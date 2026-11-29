@@ -1508,10 +1508,10 @@ impl SSTableReader {
         ))
     }
 
-    /// Validates the `OMNIV2**` footer, sparse-index structure, and every
-    /// sparse-index block-start record alignment once at table load or
-    /// publication time so malformed tables fail closed before entering
-    /// `StorageRoots`.
+    /// Validates the `OMNIV2**` footer, sparse-index alignment, every record's
+    /// CRC32 and `data_end` boundary, and strict non-decreasing key ordering
+    /// once at table load or publication time so malformed tables fail closed
+    /// before entering `StorageRoots`.
     ///
     /// Returns a [`ValidatedTableSummary`] containing whether the table holds
     /// records along with its byte length and full-table SHA-256 digest for
@@ -1522,25 +1522,9 @@ impl SSTableReader {
     ) -> Result<ValidatedTableSummary, OmniError> {
         use sha2::{Digest, Sha256};
 
-        let layout = Self::parse_strict_sstable_layout(data, allow_legacy_zero_base)?;
-        for (idx, (key_range, entry_offset)) in layout.index_entries.iter().enumerate() {
-            let block_end = layout
-                .index_entries
-                .get(idx + 1)
-                .map_or(layout.data_end, |(_, next_off)| *next_off);
-            let Some((rec, _)) = OmniRecord::decode(&data[*entry_offset..block_end]) else {
-                return Err(OmniError::IoError(format!(
-                    "corrupt SSTable sparse index: block offset {entry_offset} does not point to a valid record"
-                )));
-            };
-            if rec.key.as_slice() != &data[key_range.clone()] {
-                return Err(OmniError::IoError(format!(
-                    "corrupt SSTable sparse index: key mismatch at block offset {entry_offset}"
-                )));
-            }
-        }
+        let has_records = Self::validate_all_records(data, allow_legacy_zero_base)?;
         Ok(ValidatedTableSummary {
-            has_records: layout.data_end > 0,
+            has_records,
             table_len: data.len() as u64,
             table_sha256: Sha256::digest(data).into(),
         })
@@ -1550,11 +1534,11 @@ impl SSTableReader {
     /// place (verifying sparse-index alignment, every per-record CRC32,
     /// `data_end` boundary, and non-decreasing key order), preserving the
     /// legacy 4096-byte zero base exception when `allow_legacy_zero_base` is
-    /// `true`.
+    /// `true`. Returns `Ok(true)` when the table contains at least one record.
     pub(crate) fn validate_all_records(
         data: &[u8],
         allow_legacy_zero_base: bool,
-    ) -> Result<(), OmniError> {
+    ) -> Result<bool, OmniError> {
         let layout = Self::parse_strict_sstable_layout(data, allow_legacy_zero_base)?;
         let mut offset = 0usize;
         let mut next_index_pos = 0usize;
@@ -1613,7 +1597,7 @@ impl SSTableReader {
                 "corrupt SSTable sparse index: unmatched trailing index entries".into(),
             ));
         }
-        Ok(())
+        Ok(layout.data_end > 0)
     }
 
     /// Resolves `(data_end, start_offset)` for strict internal read paths
@@ -1958,6 +1942,7 @@ pub struct SSTableWriter<'a> {
     offset: usize,
     index: Vec<(Vec<u8>, u64)>,
     current_block_start_key: Option<Vec<u8>>,
+    last_key: Option<Vec<u8>>,
     block_size: usize,
 }
 
@@ -1974,12 +1959,20 @@ impl<'a> SSTableWriter<'a> {
             offset: 0,
             index: Vec::new(),
             current_block_start_key: None,
+            last_key: None,
             block_size: 4096,
         }
     }
 
     pub fn append(&mut self, record: &OmniRecord) -> Result<(), OmniError> {
         validate_key_len(&record.key)?;
+        if let Some(prev_key) = self.last_key.as_deref()
+            && record.key.as_slice() < prev_key
+        {
+            return Err(OmniError::IoError(
+                "SSTableWriter::append requires keys in non-decreasing order".into(),
+            ));
+        }
         let bytes = record.encode();
 
         if self.current_block_start_key.is_none() {
@@ -1989,6 +1982,7 @@ impl<'a> SSTableWriter<'a> {
 
         self.writer.write_all(&bytes)?;
         self.offset += bytes.len();
+        self.last_key = Some(record.key.clone());
 
         if self.current_block_start_key.is_some()
             && self.offset as u64
@@ -8197,35 +8191,85 @@ mod tests {
         );
     }
 
+    fn encode_raw_v2_sstable_unchecked(records: &[OmniRecord], block_size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut index: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut current_block_start: Option<u64> = None;
+
+        for rec in records {
+            let offset = out.len() as u64;
+            if current_block_start.is_none() {
+                current_block_start = Some(offset);
+                index.push((rec.key.clone(), offset));
+            }
+            out.extend_from_slice(&rec.encode());
+            if let Some(block_start) = current_block_start
+                && (out.len() as u64) - block_start >= block_size as u64
+            {
+                current_block_start = None;
+            }
+        }
+
+        let index_offset = out.len() as u64;
+        out.extend_from_slice(&(index.len() as u64).to_le_bytes());
+        for (key, off) in &index {
+            out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&index_offset.to_le_bytes());
+        out.extend_from_slice(b"OMNIV2**");
+        out
+    }
+
     #[test]
-    fn out_of_order_sstable_records_fail_validation_and_bloom_new_respects_word_cap() {
+    fn out_of_order_sstable_records_fail_writer_validation_and_recovery_even_with_matching_bloom() {
+        use sha2::{Digest, Sha256};
+
         let dir = TempDir::new().expect("out-of-order sst dir");
 
-        // 1. Intra-block out-of-order: `["a", "z", "b"]` in Block 0.
-        let intra_path = dir.path().join("intra_ooo.sst");
-        let intra_file = OpenOptions::new()
+        // 1. `SSTableWriter::append` allows equal keys (multiple MVCC versions)
+        //    and rejects strictly decreasing keys atomically.
+        let writer_path = dir.path().join("writer_order.sst");
+        let writer_file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
-            .open(&intra_path)
-            .expect("create intra sst");
-        let mut writer = SSTableWriter::new(&intra_file);
+            .open(&writer_path)
+            .expect("create writer sst");
+        let mut writer = SSTableWriter::new(&writer_file);
         writer
             .append(&OmniRecord::new(1, b"a".to_vec(), 0, 0, 0, 0))
             .expect("append a");
         writer
-            .append(&OmniRecord::new(2, b"z".to_vec(), 0, 0, 0, 0))
-            .expect("append z");
+            .append(&OmniRecord::new(2, b"b".to_vec(), 0, 0, 0, 0))
+            .expect("append b v1");
         writer
             .append(&OmniRecord::new(3, b"b".to_vec(), 0, 0, 0, 0))
-            .expect("append b");
-        writer.finish().expect("finish intra sst");
-        drop(intra_file);
+            .expect("equal key MVCC version must be allowed");
+        let writer_err = writer
+            .append(&OmniRecord::new(4, b"a".to_vec(), 0, 0, 0, 0))
+            .expect_err("decreasing key must be rejected by SSTableWriter::append");
+        assert!(writer_err.to_string().contains("non-decreasing"));
+        writer.finish().expect("finish valid sorted sst");
+        drop(writer_file);
+        let valid_writer_bytes = std::fs::read(&writer_path).expect("read valid writer sst");
+        SSTableReader::validate_table_layout(&valid_writer_bytes, false)
+            .expect("table after rejected out-of-order append must remain valid");
 
-        let intra_bytes = std::fs::read(&intra_path).expect("read intra sst");
-        let intra_err = SSTableReader::validate_all_records(&intra_bytes, false)
-            .expect_err("intra-block out-of-order SSTable must fail validation");
-        assert!(intra_err.to_string().contains("out-of-order"));
+        // 2. Externally crafted intra-block (`["a", "c", "b"]`) and cross-block
+        //    (`["a", "m_..."]` | `["d", "e"]`) out-of-order SSTables fail BOTH
+        //    `validate_table_layout` (used on recovery) and `try_iter_all`.
+        let intra_records = vec![
+            OmniRecord::new(3, b"a".to_vec(), 0, 0, 0, 0),
+            OmniRecord::new(4, b"c".to_vec(), 0, 0, 0, 0),
+            OmniRecord::new(5, b"b".to_vec(), 0, 0, 0, 0),
+        ];
+        let intra_bytes = encode_raw_v2_sstable_unchecked(&intra_records, 4096);
+        let intra_layout_err = SSTableReader::validate_table_layout(&intra_bytes, false)
+            .err()
+            .expect("validate_table_layout must reject intra-block out-of-order SSTable");
+        assert!(intra_layout_err.to_string().contains("out-of-order"));
         let intra_iter_err = SSTableReader::new(&intra_bytes)
             .try_iter_all(false)
             .expect("start checked iter")
@@ -8233,38 +8277,101 @@ mod tests {
             .expect_err("try_iter_all must reject intra-block out-of-order SSTable");
         assert!(intra_iter_err.to_string().contains("out-of-order"));
 
-        // 2. Cross-block out-of-order: Block 0 `["a", "m_..."]` (>=4096B) then
-        //    Block 1 `["d", "e"]` (sparse index keys `["a", "d"]` are sorted!).
-        let cross_path = dir.path().join("cross_ooo.sst");
-        let cross_file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&cross_path)
-            .expect("create cross sst");
-        let mut writer = SSTableWriter::new(&cross_file);
         let big_m = format!("m_{}", "x".repeat(4200)).into_bytes();
-        writer
-            .append(&OmniRecord::new(1, b"a".to_vec(), 0, 0, 0, 0))
-            .expect("append block0 a");
-        writer
-            .append(&OmniRecord::new(2, big_m, 0, 0, 0, 0))
-            .expect("append block0 m");
-        writer
-            .append(&OmniRecord::new(3, b"d".to_vec(), 0, 0, 0, 0))
-            .expect("append block1 d");
-        writer
-            .append(&OmniRecord::new(4, b"e".to_vec(), 0, 0, 0, 0))
-            .expect("append block1 e");
-        writer.finish().expect("finish cross sst");
-        drop(cross_file);
+        let cross_records = vec![
+            OmniRecord::new(1, b"a".to_vec(), 0, 0, 0, 0),
+            OmniRecord::new(2, big_m, 0, 0, 0, 0),
+            OmniRecord::new(3, b"d".to_vec(), 0, 0, 0, 0),
+            OmniRecord::new(4, b"e".to_vec(), 0, 0, 0, 0),
+        ];
+        let cross_bytes = encode_raw_v2_sstable_unchecked(&cross_records, 4096);
+        let cross_layout_err = SSTableReader::validate_table_layout(&cross_bytes, false)
+            .err()
+            .expect("validate_table_layout must reject cross-block out-of-order SSTable");
+        assert!(cross_layout_err.to_string().contains("out-of-order"));
 
-        let cross_bytes = std::fs::read(&cross_path).expect("read cross sst");
-        let cross_err = SSTableReader::validate_all_records(&cross_bytes, false)
-            .expect_err("cross-block out-of-order SSTable must fail validation");
-        assert!(cross_err.to_string().contains("out-of-order"));
+        // 3. End-to-end recovery regression across L0, L1, and base:
+        //    Base contains `"b" = "old_base_val"`. A malformed out-of-order
+        //    table `[("a", seq+1), ("c", seq+2), ("b", seq+3 tombstone)]` is
+        //    paired with a matching v2 SHA-256 Bloom filter so recovery cannot
+        //    rely on Bloom rebuild. `OmniKV::open` must reject it for every
+        //    tier instead of exposing `"old_base_val"`.
+        for tier in ["l0", "l1", "base"] {
+            let trial_dir = TempDir::new().expect("ooo recovery trial dir");
+            let m_str = trial_dir
+                .path()
+                .join("manifest.json")
+                .to_str()
+                .expect("utf-8 manifest")
+                .to_string();
+            let w_str = trial_dir
+                .path()
+                .join("wal.bin")
+                .to_str()
+                .expect("utf-8 wal")
+                .to_string();
 
-        // 3. `BloomFilter::new` caps at `MAX_BLOOM_WORDS` without overflowing.
+            let db = OmniKV::open(&m_str, &w_str).expect("open trial db");
+            let mut base_batch = WriteBatch::new();
+            base_batch
+                .set("b", "old_base_val".into())
+                .expect("stage old b");
+            db.commit_batch(&base_batch).expect("commit old b");
+            db.compact_sstables().expect("flush base L0");
+            db.compact_l0_to_l1().expect("compact base L1");
+            db.compact_l1_to_l2().expect("compact base L2");
+            let next_seq = db.get_seq();
+            drop(db);
+
+            let bad_records = vec![
+                OmniRecord::new(next_seq, b"a".to_vec(), 0, 0, 0, 0),
+                OmniRecord::new(next_seq + 1, b"c".to_vec(), 0, 0, 0, 0),
+                OmniRecord::new(next_seq + 2, b"b".to_vec(), 0, 0, 0, 0),
+            ];
+            let bad_bytes = encode_raw_v2_sstable_unchecked(&bad_records, 4096);
+            let bad_sst_path = trial_dir
+                .path()
+                .join(format!("malformed_{tier}.sst"))
+                .to_str()
+                .expect("utf-8 bad sst")
+                .to_string();
+            std::fs::write(&bad_sst_path, &bad_bytes).expect("write bad sst");
+
+            let bad_sha256: [u8; 32] = Sha256::digest(&bad_bytes).into();
+            let mut matching_bloom = BloomFilter::new(100);
+            for rec in &bad_records {
+                matching_bloom.add(bloom_key_hash(&rec.key));
+            }
+            matching_bloom.bind_to_table(bad_bytes.len() as u64, bad_sha256);
+            assert!(
+                matching_bloom.matches_table(true, bad_bytes.len() as u64, bad_sha256),
+                "{tier}: forged bloom must match exact table bytes"
+            );
+            matching_bloom
+                .save(&bloom_path_for_base(&bad_sst_path))
+                .expect("save matching bound bloom");
+
+            let mut manifest = Manifest::load(&m_str).expect("load manifest");
+            manifest.max_seq = next_seq + 3;
+            match tier {
+                "l0" => manifest.sstables.push(bad_sst_path),
+                "l1" => manifest.l1_sstables.push(bad_sst_path),
+                "base" => manifest.base_path = bad_sst_path,
+                _ => unreachable!(),
+            }
+            manifest.save(&m_str).expect("save tampered manifest");
+
+            let open_err = OmniKV::open(&m_str, &w_str)
+                .err()
+                .expect("OmniKV::open must reject out-of-order SSTable even with matching bloom");
+            let msg = open_err.to_string();
+            assert!(
+                msg.contains("out-of-order"),
+                "{tier}: expected out-of-order rejection, got {msg}"
+            );
+        }
+
+        // 4. `BloomFilter::new` caps at `MAX_BLOOM_WORDS` without overflowing.
         let capped = BloomFilter::new(usize::MAX);
         assert_eq!(capped.bitset.len(), MAX_BLOOM_WORDS);
         assert_eq!(capped.num_bits, MAX_BLOOM_WORDS * 64);
