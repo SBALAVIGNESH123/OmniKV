@@ -2506,16 +2506,78 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
     );
     drop(reopened);
 
-    // Crafted manifest with `max_seq == u64::MAX` must fail closed on open.
-    let mut m = Manifest::load(&manifest_str).expect("load manifest");
-    m.max_seq = u64::MAX;
-    m.save(&manifest_str).expect("save u64::MAX manifest");
-    let open_err = OmniKV::open(&manifest_str, &wal_str)
-        .err()
-        .expect("open with max_seq == u64::MAX must fail closed");
+    // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence) in
+    // `manifest.max_seq`, so a legacy DB that committed up to `u64::MAX - 1`
+    // wrote `manifest.max_seq = u64::MAX` while every SSTable/WAL record stayed
+    // `< u64::MAX`. Opening it must preserve read access while rejecting any
+    // further sequence allocation without wrapping.
+    let mut legacy_m = Manifest::load(&manifest_str).expect("load manifest");
+    legacy_m.max_seq = u64::MAX;
+    legacy_m
+        .save(&manifest_str)
+        .expect("save legacy exhausted manifest");
+    let legacy_db =
+        OmniKV::open(&manifest_str, &wal_str).expect("legacy exhausted DB must open for reads");
+    assert_eq!(legacy_db.get_seq(), u64::MAX);
+    assert_eq!(legacy_db.snapshot(), u64::MAX - 1);
+    assert_eq!(
+        legacy_db
+            .find("last_k", legacy_db.snapshot())
+            .expect("read last key from legacy exhausted DB"),
+        Some("last_v".into())
+    );
+    let write_err = legacy_db
+        .commit_batch(&b_fail)
+        .expect_err("legacy exhausted DB must reject new writes without wrapping");
     assert!(
-        open_err.to_string().contains("sequence space exhausted"),
-        "unexpected max_seq open error: {open_err}"
+        write_err.to_string().contains("sequence space exhausted"),
+        "unexpected legacy write overflow error: {write_err}"
+    );
+    assert_eq!(legacy_db.get_seq(), u64::MAX);
+    drop(legacy_db);
+
+    // An actually observed sequence floor reaching `u64::MAX` (e.g.
+    // `wal_checkpoint_seq == u64::MAX` or `read_seq_floor == u64::MAX`) has no
+    // valid next sequence and must fail closed on open.
+    for field in ["wal_checkpoint_seq", "read_seq_floor"] {
+        let mut m = Manifest::load(&manifest_str).expect("load manifest");
+        m.wal_checkpoint_seq = 0;
+        m.read_seq_floor = 0;
+        if field == "wal_checkpoint_seq" {
+            m.wal_checkpoint_seq = u64::MAX;
+        } else {
+            m.read_seq_floor = u64::MAX;
+        }
+        m.save(&manifest_str)
+            .expect("save overflowed floor manifest");
+        let open_err = OmniKV::open(&manifest_str, &wal_str)
+            .err()
+            .expect("open with observed sequence floor == u64::MAX must fail closed");
+        assert!(
+            open_err.to_string().contains("sequence space exhausted"),
+            "{field}: unexpected open error: {open_err}"
+        );
+    }
+}
+
+#[test]
+fn open_creates_and_persists_nested_nonexistent_database_directory() {
+    let outer = TempDir::new().expect("outer dir");
+    let nested = outer.path().join("data").join("new_db");
+    assert!(!nested.exists());
+    let manifest_str = nested.join("manifest.json").to_string_lossy().to_string();
+    let wal_str = nested.join("wal.bin").to_string_lossy().to_string();
+
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open in nested nonexistent dir");
+    let mut b = WriteBatch::new();
+    b.set("k0", "nested_v0".into()).expect("stage");
+    db.commit_batch(&b).expect("commit in nested dir");
+    drop(db);
+
+    let reopened = OmniKV::open(&manifest_str, &wal_str).expect("reopen nested dir");
+    assert_eq!(
+        reopened.find("k0", reopened.get_seq()).expect("read"),
+        Some("nested_v0".into())
     );
 }
 

@@ -578,3 +578,91 @@ fn restore_before_manifest_promote_failpoint_leaves_no_live_manifest() {
     let restored = open_db(dst_dir.path());
     assert_eq!(read_db_state(&restored), expected);
 }
+
+#[test]
+fn restore_before_manifest_promote_preserves_existing_closed_database_until_publish() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    // Build source database B and create both with-WAL and WAL-less backups.
+    let src_dir = TempDir::new().expect("restore overwrite src");
+    let src_db = open_db(src_dir.path());
+    let expected_b = seed_failpoint_state(&src_db);
+    let archive_with_wal = src_dir.path().join("with_wal.tar.gz");
+    omni_engine::backup::create_backup_with_wal(
+        &src_db,
+        src_dir.path().join("manifest.json").to_str().unwrap(),
+        src_dir.path().join("wal.bin").to_str().unwrap(),
+        archive_with_wal.to_str().unwrap(),
+    )
+    .expect("create with-wal backup");
+    let archive_wal_less = src_dir.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(
+        &src_db,
+        src_dir.path().join("manifest.json").to_str().unwrap(),
+        archive_wal_less.to_str().unwrap(),
+    )
+    .expect("create wal-less backup");
+    drop(src_db);
+
+    for (label, archive) in [
+        ("with_wal", &archive_with_wal),
+        ("wal_less", &archive_wal_less),
+    ] {
+        // Populate closed target database A with completely different committed
+        // keys (both flushed SSTable and live unflushed WAL entries).
+        let target_dir = TempDir::new().expect("restore overwrite target");
+        let target_db = open_db(target_dir.path());
+        let mut b1 = WriteBatch::new();
+        b1.set("k00", format!("target_flushed_{label}"))
+            .expect("stage flushed");
+        target_db.commit_batch(&b1).expect("commit flushed");
+        target_db.compact_sstables().expect("flush target A");
+        let mut b2 = WriteBatch::new();
+        b2.set("k07", format!("target_wal_only_{label}"))
+            .expect("stage wal-only");
+        target_db.commit_batch(&b2).expect("commit wal-only");
+        let expected_a = read_db_state(&target_db);
+        drop(target_db);
+
+        // Arm the pre-manifest-promote failpoint and attempt overwrite restore.
+        registry.arm("backup::restore_before_manifest_promote");
+        let err = omni_engine::backup::restore_backup(
+            archive.to_str().unwrap(),
+            target_dir.path().to_str().unwrap(),
+        )
+        .expect_err("overwrite restore must fail at pre-manifest-promote failpoint");
+        registry.reset();
+        assert!(
+            err.contains("backup::restore_before_manifest_promote"),
+            "{label}: unexpected restore failpoint error: {err}"
+        );
+
+        // CRITICAL: Reopen the previous closed database A BEFORE retrying — its
+        // manifest, SSTables, heap, and WAL must remain 100% intact and openable!
+        let reopened_a = open_db(target_dir.path());
+        assert_eq!(
+            read_db_state(&reopened_a),
+            expected_a,
+            "{label}: failed restore before manifest publish must leave existing closed DB A intact and openable"
+        );
+        drop(reopened_a);
+
+        // Now retry restore with failpoint disarmed: must atomically publish B
+        // and retire A (including A's stale WAL on WAL-less restore).
+        omni_engine::backup::restore_backup(
+            archive.to_str().unwrap(),
+            target_dir.path().to_str().unwrap(),
+        )
+        .expect("retry overwrite restore after disarming succeeds");
+        let reopened_b = open_db(target_dir.path());
+        assert_eq!(
+            read_db_state(&reopened_b),
+            expected_b,
+            "{label}: retried restore must recover source DB B cleanly without A's keys"
+        );
+    }
+}

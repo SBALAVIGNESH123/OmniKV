@@ -27,6 +27,9 @@ const HEAP_ENTRY: &str = "heap.bin";
 const BASE_ENTRY: &str = "base.bin";
 const BASE_BLOOM_ENTRY: &str = "base.bloom";
 const WAL_ENTRY: &str = "wal.bin";
+const LOCK_ENTRY: &str = "LOCK";
+const RESTORE_GEN_DIR_PREFIX: &str = "restore_gen_";
+const RESTORE_GEN_WAL_PREFIX: &str = "wal.restore_gen_";
 
 /// Metadata stored inside every OmniKV backup archive.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,14 +171,14 @@ fn write_backup_archive_to_file(
     wal_path: Option<&str>,
     file: File,
 ) -> Result<(), String> {
-    let _backup_guard = db
+    let backup_guard = db
         .transition_guard
         .write()
         .map_err(|_| "storage transition lock poisoned while creating backup".to_string())?;
 
     db.compact_sstables_locked()
         .map_err(|e| format!("Flush active memtable before backup: {e}"))?;
-    db.sync_all_locked()
+    db.sync_all_locked(&backup_guard)
         .map_err(|e| format!("Sync storage before backup: {e}"))?;
 
     let source_manifest =
@@ -417,6 +420,9 @@ fn build_backup_plan(
 
     backup_manifest.heap_path = HEAP_ENTRY.to_string();
     backup_manifest.base_path = BASE_ENTRY.to_string();
+    // Portable archives always store the WAL canonically as `wal.bin` and never
+    // leak a host-specific generation-bound `wal_path`.
+    backup_manifest.wal_path = None;
 
     plan.push((
         resolve_source_path(source_manifest_dir, &source_manifest.heap_path)?,
@@ -478,9 +484,13 @@ fn build_backup_plan(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    if let Some(wal_path) = wal_path {
+    if let Some(caller_wal_path) = wal_path {
+        let effective_wal = source_manifest
+            .wal_path
+            .as_deref()
+            .unwrap_or(caller_wal_path);
         plan.push((
-            resolve_source_path(source_manifest_dir, wal_path)?,
+            resolve_source_path(source_manifest_dir, effective_wal)?,
             WAL_ENTRY.to_string(),
         ));
     }
@@ -604,6 +614,113 @@ impl Drop for TempDirCleanup {
     }
 }
 
+struct OverwriteRollbackGuard {
+    gen_dir: PathBuf,
+    gen_wal_path: PathBuf,
+    active: bool,
+}
+
+impl OverwriteRollbackGuard {
+    fn new(gen_dir: PathBuf, gen_wal_path: PathBuf) -> Self {
+        Self {
+            gen_dir,
+            gen_wal_path,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for OverwriteRollbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.gen_wal_path);
+            let _ = std::fs::remove_dir_all(&self.gen_dir);
+        }
+    }
+}
+
+fn is_reserved_lock_path(relative: &Path) -> bool {
+    relative
+        .components()
+        .find_map(|component| match component {
+            Component::CurDir => None,
+            Component::Normal(part) => Some(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => None,
+        })
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|part| part.eq_ignore_ascii_case(LOCK_ENTRY))
+}
+
+/// Read-only pre-flight containment and symlink check over every existing
+/// component of `relative` beneath canonicalized `root`. Prevents creating
+/// directories or promoting earlier files when a later entry collides with a
+/// symlink or non-directory component.
+fn precheck_contained_target_path(
+    root: &Path,
+    relative: &Path,
+    is_dir_entry: bool,
+) -> Result<(), String> {
+    let mut current = root.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for (idx, component) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let next = current.join(part);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "Restore target path component is a symlink: {}",
+                                next.display()
+                            ));
+                        }
+                        let must_be_dir = is_dir_entry || !is_last;
+                        if must_be_dir && !meta.is_dir() {
+                            return Err(format!(
+                                "Restore target path component is not a directory: {}",
+                                next.display()
+                            ));
+                        }
+                        if !must_be_dir && meta.is_dir() {
+                            return Err(format!(
+                                "Restore target file path is a directory: {}",
+                                next.display()
+                            ));
+                        }
+                        let canonical = std::fs::canonicalize(&next).map_err(|e| {
+                            format!("Canonicalize restore target {}: {e}", next.display())
+                        })?;
+                        if !canonical.starts_with(root) {
+                            return Err(format!(
+                                "Restore target escapes restore root: {}",
+                                relative.display()
+                            ));
+                        }
+                        current = canonical;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(format!("Inspect restore target {}: {err}", next.display()));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Unsafe relative restore target path: {}",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn create_unique_staging_dir(restore_root: &Path) -> Result<PathBuf, String> {
     let pid = std::process::id();
     for _ in 0..64 {
@@ -624,6 +741,119 @@ fn create_unique_staging_dir(restore_root: &Path) -> Result<PathBuf, String> {
         "Cannot allocate unique restore staging directory in {}",
         restore_root.display()
     ))
+}
+
+fn create_unique_generation_paths(restore_root: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let token = NEXT_STAGING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let gen_dir = restore_root.join(format!("{RESTORE_GEN_DIR_PREFIX}{pid}_{token}"));
+        let gen_wal = restore_root.join(format!("{RESTORE_GEN_WAL_PREFIX}{pid}_{token}.bin"));
+        if std::fs::symlink_metadata(&gen_wal).is_ok() {
+            continue;
+        }
+        match std::fs::create_dir(&gen_dir) {
+            Ok(()) => {
+                let canonical_dir = std::fs::canonicalize(&gen_dir).map_err(|e| {
+                    let _ = std::fs::remove_dir(&gen_dir);
+                    format!(
+                        "Canonicalize restore generation directory {}: {e}",
+                        gen_dir.display()
+                    )
+                })?;
+                return Ok((canonical_dir, gen_wal));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "Cannot create restore generation directory {}: {err}",
+                    gen_dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Cannot allocate unique restore generation directory in {}",
+        restore_root.display()
+    ))
+}
+
+/// Walks `relative` component by component beneath an already-canonicalized
+/// `root`, rejecting symlinks, non-directories, or paths escaping `root`
+/// BEFORE creating any missing child directory.
+///
+/// Records every parent whose directory entries changed as well as every newly
+/// created directory in `sync_dirs`.
+fn create_contained_dir_checked(
+    root: &Path,
+    relative: &Path,
+    sync_dirs: &mut HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let next = current.join(part);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "Restore target directory component is a symlink: {}",
+                                next.display()
+                            ));
+                        }
+                        if !meta.is_dir() {
+                            return Err(format!(
+                                "Restore target path component is not a directory: {}",
+                                next.display()
+                            ));
+                        }
+                        let canonical = std::fs::canonicalize(&next).map_err(|e| {
+                            format!("Canonicalize restore directory {}: {e}", next.display())
+                        })?;
+                        if !canonical.starts_with(root) {
+                            return Err(format!(
+                                "Restored directory escapes restore root: {}",
+                                relative.display()
+                            ));
+                        }
+                        current = canonical;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&next).map_err(|e| {
+                            format!("Create restored directory {}: {e}", next.display())
+                        })?;
+                        sync_dirs.insert(current.clone());
+                        let canonical = std::fs::canonicalize(&next).map_err(|e| {
+                            format!("Canonicalize restore directory {}: {e}", next.display())
+                        })?;
+                        if !canonical.starts_with(root) {
+                            return Err(format!(
+                                "Restored directory escapes restore root: {}",
+                                relative.display()
+                            ));
+                        }
+                        sync_dirs.insert(canonical.clone());
+                        current = canonical;
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "Inspect restored directory {}: {err}",
+                            next.display()
+                        ));
+                    }
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Unsafe relative restore directory path: {}",
+                    relative.display()
+                ));
+            }
+        }
+    }
+    Ok(current)
 }
 
 /// Restore a database from an encrypted backup.
@@ -662,13 +892,14 @@ fn restore_backup_reader<R: Read>(
     restore_dir: &str,
     allow_bloomless_legacy_zero_base: bool,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(restore_dir)
-        .map_err(|e| format!("Cannot create restore directory: {e}"))?;
+    let created_root_sync_dirs =
+        crate::storage::core::create_dir_all_collecting_sync_dirs(Path::new(restore_dir))
+            .map_err(|e| format!("Cannot create restore directory: {e}"))?;
     let restore_root = Path::new(restore_dir)
         .canonicalize()
         .map_err(|e| format!("Canonicalize restore directory: {e}"))?;
 
-    // Unpack, fsync, verify, and rewrite manifest inside a same-filesystem
+    // Unpack, fsync, verify, and validate manifest inside a same-filesystem
     // staging directory so any archive/CRC/metadata error cleans up cleanly
     // without clobbering `restore_root`, and promotion publishes data files
     // and synced directories strictly BEFORE renaming `manifest.json`.
@@ -682,6 +913,7 @@ fn restore_backup_reader<R: Read>(
     let mut archive = Archive::new(decoder);
     let mut extracted_files: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut extracted_dirs: Vec<PathBuf> = Vec::new();
+    let mut staging_sync_dirs: HashSet<PathBuf> = HashSet::new();
 
     for entry in archive
         .entries()
@@ -694,19 +926,15 @@ fn restore_backup_reader<R: Read>(
             .map_err(|e| format!("Read backup entry path: {e}"))?
             .into_owned();
         let safe_path = validate_archive_path(&entry_path)?;
-        let output_path = staging_root.join(&safe_path);
+        if is_reserved_lock_path(&safe_path) {
+            return Err(format!(
+                "Backup archive cannot contain reserved database lock path: {}",
+                entry_path.display()
+            ));
+        }
 
         if entry.header().entry_type().is_dir() {
-            std::fs::create_dir_all(&output_path)
-                .map_err(|e| format!("Create restore directory entry: {e}"))?;
-            let canonical_dir = std::fs::canonicalize(&output_path)
-                .map_err(|e| format!("Canonicalize restore directory entry: {e}"))?;
-            if !canonical_dir.starts_with(&staging_root) {
-                return Err(format!(
-                    "Backup directory entry escapes restore directory: {}",
-                    entry_path.display()
-                ));
-            }
+            create_contained_dir_checked(&staging_root, &safe_path, &mut staging_sync_dirs)?;
             extracted_dirs.push(safe_path);
             continue;
         }
@@ -726,19 +954,13 @@ fn restore_backup_reader<R: Read>(
             ));
         }
 
-        if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Create restore parent directory: {e}"))?;
-            let canonical_parent = std::fs::canonicalize(parent)
-                .map_err(|e| format!("Canonicalize restore parent directory: {e}"))?;
-            if !canonical_parent.starts_with(&staging_root) {
-                return Err(format!(
-                    "Backup entry parent escapes restore directory: {}",
-                    entry_path.display()
-                ));
-            }
+        if let Some(parent_rel) = safe_path.parent()
+            && !parent_rel.as_os_str().is_empty()
+        {
+            create_contained_dir_checked(&staging_root, parent_rel, &mut staging_sync_dirs)?;
         }
 
+        let output_path = staging_root.join(&safe_path);
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
@@ -784,9 +1006,8 @@ fn restore_backup_reader<R: Read>(
         }
         None => BackupArchiveGeneration::MetadataMissing,
     };
-    let manifest_rel = rewrite_restored_manifest(
+    let validated_manifest = validate_and_prepare_staged_manifest(
         &staging_root,
-        &restore_root,
         &extracted_files,
         archive_generation,
         allow_bloomless_legacy_zero_base,
@@ -795,21 +1016,69 @@ fn restore_backup_reader<R: Read>(
     promote_staged_restore(
         &staging_root,
         &restore_root,
+        &created_root_sync_dirs,
         &extracted_dirs,
         &extracted_files,
-        &manifest_rel,
+        &validated_manifest,
     )?;
 
     Ok(())
 }
 
+struct StagedManifestPlan {
+    manifest_rel: PathBuf,
+    template: Manifest,
+    heap_rel: PathBuf,
+    base_rel: PathBuf,
+    l0_rels: Vec<PathBuf>,
+    l1_rels: Vec<PathBuf>,
+}
+
+fn write_rebased_staged_manifest(
+    staged_manifest_path: &Path,
+    plan: &StagedManifestPlan,
+    data_root: &Path,
+    wal_path_override: Option<String>,
+) -> Result<(), String> {
+    let join_utf8 = |rel: &Path| -> Result<String, String> {
+        data_root
+            .join(rel)
+            .to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "Restored storage path is not valid UTF-8".to_string())
+    };
+    let mut manifest = plan.template.clone();
+    manifest.heap_path = join_utf8(&plan.heap_rel)?;
+    manifest.base_path = join_utf8(&plan.base_rel)?;
+    manifest.sstables = plan
+        .l0_rels
+        .iter()
+        .map(|rel| join_utf8(rel))
+        .collect::<Result<Vec<_>, String>>()?;
+    manifest.l1_sstables = plan
+        .l1_rels
+        .iter()
+        .map(|rel| join_utf8(rel))
+        .collect::<Result<Vec<_>, String>>()?;
+    manifest.wal_path = wal_path_override;
+
+    let manifest_path_str = staged_manifest_path
+        .to_str()
+        .ok_or_else(|| "Restore manifest path is not valid UTF-8".to_string())?;
+    manifest
+        .save(manifest_path_str)
+        .map_err(|e| format!("Rewrite restored manifest: {e}"))
+}
+
 fn promote_staged_restore(
     staging_root: &Path,
     restore_root: &Path,
+    created_root_sync_dirs: &[PathBuf],
     extracted_dirs: &[PathBuf],
     extracted_files: &HashMap<PathBuf, PathBuf>,
-    manifest_rel: &Path,
+    manifest_plan: &StagedManifestPlan,
 ) -> Result<(), String> {
+    let manifest_rel = &manifest_plan.manifest_rel;
     let live_manifest = restore_root.join(manifest_rel);
     let live_manifest_str = live_manifest
         .to_str()
@@ -824,94 +1093,193 @@ fn promote_staged_restore(
             )
         })?;
 
-    // If `restore_root` already holds an older `manifest.json`, unlink it and
-    // sync `restore_root` BEFORE overwriting data files so a crash mid-promote
-    // can never expose the old manifest pointing at newly overwritten data.
-    match std::fs::remove_file(&live_manifest) {
-        Ok(()) => {
-            crate::storage::core::sync_dir_path(restore_root)
-                .map_err(|e| format!("Sync restore root after clearing old manifest: {e}"))?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
+    // Defense-in-depth: never let any promoted directory or file target `LOCK`.
+    for rel_dir in extracted_dirs {
+        if is_reserved_lock_path(rel_dir) {
             return Err(format!(
-                "Clear pre-existing manifest {} before restore promotion: {e}",
-                live_manifest.display()
+                "Backup archive cannot promote reserved database lock path: {}",
+                rel_dir.display()
             ));
         }
     }
-
-    // When restoring a WAL-less archive into a reused directory, remove any
-    // stale leftover `wal.bin` so `OmniKV::open` cannot replay an earlier
-    // database's WAL against the newly restored heap.
-    if !extracted_files_contains(extracted_files, Path::new(WAL_ENTRY)) {
-        let stale_wal = restore_root.join(WAL_ENTRY);
-        match std::fs::remove_file(&stale_wal) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "Remove stale WAL {} before WAL-less restore: {e}",
-                    stale_wal.display()
-                ));
-            }
+    for rel in extracted_files.values() {
+        if is_reserved_lock_path(rel) {
+            return Err(format!(
+                "Backup archive cannot promote reserved database lock path: {}",
+                rel.display()
+            ));
         }
     }
 
     let mut dirs_to_sync: HashSet<PathBuf> = HashSet::new();
     dirs_to_sync.insert(restore_root.to_path_buf());
-
-    for rel_dir in extracted_dirs {
-        let live_dir = restore_root.join(rel_dir);
-        std::fs::create_dir_all(&live_dir)
-            .map_err(|e| format!("Create restored directory {}: {e}", rel_dir.display()))?;
-        let canonical_dir = std::fs::canonicalize(&live_dir)
-            .map_err(|e| format!("Canonicalize restored directory {}: {e}", rel_dir.display()))?;
-        if !canonical_dir.starts_with(restore_root) {
-            return Err(format!(
-                "Restored directory escapes restore root: {}",
-                rel_dir.display()
-            ));
-        }
-        dirs_to_sync.insert(canonical_dir);
+    for dir in created_root_sync_dirs {
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        dirs_to_sync.insert(canonical);
     }
 
+    let overwriting_existing_manifest = match std::fs::symlink_metadata(&live_manifest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Restore target manifest path is a symlink: {}",
+                    live_manifest.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "Restore target manifest path is not a regular file: {}",
+                    live_manifest.display()
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(format!(
+                "Inspect restore target manifest {}: {err}",
+                live_manifest.display()
+            ));
+        }
+    };
+    let old_manifest = if overwriting_existing_manifest {
+        Manifest::load(live_manifest_str).ok()
+    } else {
+        None
+    };
+
+    let staged_manifest = staging_root.join(manifest_rel);
     let manifest_key = extracted_path_key(manifest_rel);
+    let wal_key = extracted_path_key(Path::new(WAL_ENTRY));
     let mut data_files: Vec<&PathBuf> = extracted_files
         .iter()
         .filter_map(|(key, rel)| (*key != manifest_key).then_some(rel))
         .collect();
     data_files.sort();
 
-    for rel in data_files {
-        let src = staging_root.join(rel);
-        let dst = restore_root.join(rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Create target parent directory {}: {e}", parent.display()))?;
-            let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
-                format!(
-                    "Canonicalize target parent directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-            if !canonical_parent.starts_with(restore_root) {
+    // When overwriting an existing closed database, promote every replacement
+    // data file into a fresh non-conflicting generation directory and place
+    // the replacement WAL under a non-conflicting filename in `restore_root`
+    // referenced via `manifest.wal_path`. The previous `manifest.json`, data
+    // files, and WAL remain 100% untouched and openable until the single
+    // atomic `rename(&staged_manifest, &live_manifest)` publishes the new
+    // generation.
+    let mut overwrite_guard: Option<OverwriteRollbackGuard> = None;
+    let active_gen_paths: Option<(PathBuf, PathBuf)> = if overwriting_existing_manifest {
+        let (gen_dir, gen_wal_path) = create_unique_generation_paths(restore_root)?;
+        dirs_to_sync.insert(gen_dir.clone());
+        let gen_wal_str = gen_wal_path
+            .to_str()
+            .ok_or_else(|| "Restore generation WAL path is not valid UTF-8".to_string())?
+            .to_string();
+        let guard = OverwriteRollbackGuard::new(gen_dir.clone(), gen_wal_path.clone());
+        overwrite_guard = Some(guard);
+
+        write_rebased_staged_manifest(
+            &staged_manifest,
+            manifest_plan,
+            &gen_dir,
+            Some(gen_wal_str),
+        )?;
+
+        for rel_dir in extracted_dirs {
+            let created = create_contained_dir_checked(&gen_dir, rel_dir, &mut dirs_to_sync)?;
+            dirs_to_sync.insert(created);
+        }
+
+        for rel in &data_files {
+            let src = staging_root.join(rel);
+            if extracted_path_key(rel) == wal_key {
+                std::fs::rename(&src, &gen_wal_path).map_err(|e| {
+                    format!(
+                        "Promote restored WAL {} to {}: {e}",
+                        rel.display(),
+                        gen_wal_path.display()
+                    )
+                })?;
+                dirs_to_sync.insert(restore_root.to_path_buf());
+                continue;
+            }
+            if let Some(parent_rel) = rel.parent()
+                && !parent_rel.as_os_str().is_empty()
+            {
+                let parent_dir =
+                    create_contained_dir_checked(&gen_dir, parent_rel, &mut dirs_to_sync)?;
+                dirs_to_sync.insert(parent_dir);
+            }
+            let dst = gen_dir.join(rel);
+            std::fs::rename(&src, &dst)
+                .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
+        }
+        Some((gen_dir, gen_wal_path))
+    } else {
+        // Pre-flight every target directory and file path for symlinks or
+        // type conflicts BEFORE creating directories or promoting any file.
+        for rel_dir in extracted_dirs {
+            precheck_contained_target_path(restore_root, rel_dir, true)?;
+        }
+        for rel in &data_files {
+            precheck_contained_target_path(restore_root, rel, false)?;
+        }
+
+        write_rebased_staged_manifest(&staged_manifest, manifest_plan, restore_root, None)?;
+
+        // When restoring a WAL-less archive into a manifest-less directory that
+        // still contains a stray `wal.bin`, remove it before promotion so
+        // `OmniKV::open` cannot replay an unrelated WAL against the restored heap.
+        if !extracted_files_contains(extracted_files, Path::new(WAL_ENTRY)) {
+            let stale_wal = restore_root.join(WAL_ENTRY);
+            match std::fs::remove_file(&stale_wal) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "Remove stale WAL {} before WAL-less restore: {e}",
+                        stale_wal.display()
+                    ));
+                }
+            }
+        }
+
+        for rel_dir in extracted_dirs {
+            let created = create_contained_dir_checked(restore_root, rel_dir, &mut dirs_to_sync)?;
+            dirs_to_sync.insert(created);
+        }
+
+        for rel in &data_files {
+            if let Some(parent_rel) = rel.parent()
+                && !parent_rel.as_os_str().is_empty()
+            {
+                let parent_dir =
+                    create_contained_dir_checked(restore_root, parent_rel, &mut dirs_to_sync)?;
+                dirs_to_sync.insert(parent_dir);
+            }
+            let dst = restore_root.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&dst)
+                && meta.file_type().is_symlink()
+            {
                 return Err(format!(
-                    "Restored file target escapes restore root: {}",
-                    rel.display()
+                    "Restore target file path is a symlink: {}",
+                    dst.display()
                 ));
             }
-            dirs_to_sync.insert(canonical_parent);
+            let src = staging_root.join(rel);
+            std::fs::rename(&src, &dst)
+                .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
         }
-        std::fs::rename(&src, &dst)
-            .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
-    }
+        None
+    };
 
-    // Make every promoted data file's directory entry durable BEFORE publishing
-    // `manifest.json`, so power loss never exposes a manifest referencing
-    // unsynced or missing storage files.
+    // Sync deepest directories first, then parent directories up through
+    // `restore_root` and any newly created ancestors, BEFORE publishing
+    // `manifest.json`.
     let mut sorted_dirs: Vec<PathBuf> = dirs_to_sync.into_iter().collect();
-    sorted_dirs.sort();
+    sorted_dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
     for dir in &sorted_dirs {
         crate::storage::core::sync_dir_path(dir)
             .map_err(|e| format!("Sync restored directory {}: {e}", dir.display()))?;
@@ -920,13 +1288,136 @@ fn promote_staged_restore(
     crate::failpoints::maybe_fail("backup::restore_before_manifest_promote")
         .map_err(|e| format!("Restore failure point before manifest promote: {e}"))?;
 
-    let staged_manifest = staging_root.join(manifest_rel);
+    if let Ok(meta) = std::fs::symlink_metadata(&live_manifest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Restore target manifest path is a symlink: {}",
+            live_manifest.display()
+        ));
+    }
+
     std::fs::rename(&staged_manifest, &live_manifest)
         .map_err(|e| format!("Promote restored manifest {}: {e}", manifest_rel.display()))?;
+    if let Some(mut guard) = overwrite_guard {
+        guard.disarm();
+    }
     crate::storage::core::sync_dir_path(restore_root)
         .map_err(|e| format!("Sync restore root after manifest promote: {e}"))?;
 
+    if let Some((ref active_gen_dir, ref active_gen_wal)) = active_gen_paths {
+        retire_previous_generation(
+            restore_root,
+            &live_manifest,
+            active_gen_dir,
+            active_gen_wal,
+            old_manifest.as_ref(),
+        );
+    }
+
     Ok(())
+}
+
+/// Best-effort cleanup of the previous database generation strictly AFTER the
+/// replacement `manifest.json` has been atomically published and fsynced.
+fn retire_previous_generation(
+    restore_root: &Path,
+    live_manifest: &Path,
+    active_gen_dir: &Path,
+    active_gen_wal: &Path,
+    old_manifest: Option<&Manifest>,
+) {
+    let lock_path = restore_root.join(LOCK_ENTRY);
+    let canonical_manifest =
+        std::fs::canonicalize(live_manifest).unwrap_or_else(|_| live_manifest.to_path_buf());
+    let canonical_lock = std::fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
+    let canonical_active_wal =
+        std::fs::canonicalize(active_gen_wal).unwrap_or_else(|_| active_gen_wal.to_path_buf());
+
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
+
+    if let Some(old) = old_manifest {
+        let resolve_old = |path_str: &str| -> PathBuf {
+            let p = Path::new(path_str);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                restore_root.join(p)
+            }
+        };
+        let mut add_table = |path_str: &str| {
+            candidate_files.push(resolve_old(path_str));
+            candidate_files.push(resolve_old(&bloom_path_for_base(path_str)));
+        };
+        add_table(&old.base_path);
+        for sst in &old.sstables {
+            add_table(sst);
+        }
+        for sst in &old.l1_sstables {
+            add_table(sst);
+        }
+        candidate_files.push(resolve_old(&old.heap_path));
+        if let Some(ref old_wal) = old.wal_path {
+            candidate_files.push(resolve_old(old_wal));
+        }
+        let resolved_base = resolve_old(&old.base_path);
+        if let Some(base_parent) = resolved_base.parent()
+            && base_parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(RESTORE_GEN_DIR_PREFIX))
+        {
+            candidate_files.push(base_parent.join(METADATA_ENTRY));
+        }
+    }
+    // Always retire a stale top-level `wal.bin` after publishing a new
+    // generation whose WAL lives at `active_gen_wal`.
+    candidate_files.push(restore_root.join(WAL_ENTRY));
+
+    for path in candidate_files {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(restore_root)
+            || canonical.starts_with(active_gen_dir)
+            || canonical == canonical_manifest
+            || canonical == canonical_lock
+            || canonical == canonical_active_wal
+        {
+            continue;
+        }
+        let _ = std::fs::remove_file(&canonical);
+        let mut dir = canonical.parent();
+        while let Some(parent) = dir {
+            if parent == restore_root || !parent.starts_with(restore_root) {
+                break;
+            }
+            if parent != active_gen_dir && !parent.starts_with(active_gen_dir) {
+                candidate_dirs.insert(parent.to_path_buf());
+            }
+            dir = parent.parent();
+        }
+    }
+
+    let mut dirs_to_prune: Vec<PathBuf> = candidate_dirs.into_iter().collect();
+    dirs_to_prune.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for dir in dirs_to_prune {
+        // `remove_dir` succeeds only when empty, never removing unrelated files.
+        let _ = std::fs::remove_dir(&dir);
+    }
+    let _ = crate::storage::core::sync_dir_path(restore_root);
 }
 
 fn extracted_path_key(relative: &Path) -> PathBuf {
@@ -1075,13 +1566,12 @@ fn verify_restored_metadata(
     Ok(Some(metadata))
 }
 
-fn rewrite_restored_manifest(
+fn validate_and_prepare_staged_manifest(
     staging_root: &Path,
-    restore_root: &Path,
     extracted_files: &HashMap<PathBuf, PathBuf>,
     archive_generation: BackupArchiveGeneration,
     allow_bloomless_legacy_zero_base: bool,
-) -> Result<PathBuf, String> {
+) -> Result<StagedManifestPlan, String> {
     let Some(manifest_rel) = extracted_files_get(extracted_files, Path::new(MANIFEST_ENTRY)) else {
         return Err(format!("Backup archive is missing {MANIFEST_ENTRY}"));
     };
@@ -1089,59 +1579,50 @@ fn rewrite_restored_manifest(
     let manifest_path_str = manifest_path
         .to_str()
         .ok_or_else(|| "Restore manifest path is not valid UTF-8".to_string())?;
-    let mut manifest =
+    let manifest =
         Manifest::load(manifest_path_str).map_err(|e| format!("Load restored manifest: {e}"))?;
 
-    let ensure_extracted = |rebased: &str, label: &str| -> Result<(), String> {
-        let rel = Path::new(rebased)
-            .strip_prefix(restore_root)
-            .map_err(|_| format!("Restored {label} path escapes restore root: {rebased}"))?;
-        if !extracted_files_contains(extracted_files, rel) {
+    let validate_extracted_rel = |stored_path: &str, label: &str| -> Result<PathBuf, String> {
+        let rel = normalize_restored_relative_path(stored_path)?;
+        if !extracted_files_contains(extracted_files, &rel) {
             return Err(format!(
                 "Backup archive is missing {label} referenced by manifest: {}",
                 rel.display()
             ));
         }
-        Ok(())
+        Ok(rel)
     };
 
-    manifest.heap_path = rebase_restored_path(restore_root, &manifest.heap_path)?;
-    ensure_extracted(&manifest.heap_path, "heap file")?;
-    manifest.base_path = rebase_restored_path(restore_root, &manifest.base_path)?;
-    ensure_extracted(&manifest.base_path, "base SSTable")?;
-    manifest.sstables = manifest
+    let heap_rel = validate_extracted_rel(&manifest.heap_path, "heap file")?;
+    let base_rel = validate_extracted_rel(&manifest.base_path, "base SSTable")?;
+    let l0_rels = manifest
         .sstables
         .iter()
-        .map(|path| {
-            let rebased = rebase_restored_path(restore_root, path)?;
-            ensure_extracted(&rebased, "L0 SSTable")?;
-            Ok(rebased)
-        })
+        .map(|path| validate_extracted_rel(path, "L0 SSTable"))
         .collect::<Result<Vec<_>, String>>()?;
-    manifest.l1_sstables = manifest
+    let l1_rels = manifest
         .l1_sstables
         .iter()
-        .map(|path| {
-            let rebased = rebase_restored_path(restore_root, path)?;
-            ensure_extracted(&rebased, "L1 SSTable")?;
-            Ok(rebased)
-        })
+        .map(|path| validate_extracted_rel(path, "L1 SSTable"))
         .collect::<Result<Vec<_>, String>>()?;
 
     maybe_upgrade_legacy_zero_base(
         staging_root,
-        restore_root,
+        &base_rel,
         &manifest,
         extracted_files,
         archive_generation,
         allow_bloomless_legacy_zero_base,
     )?;
 
-    manifest
-        .save(manifest_path_str)
-        .map_err(|e| format!("Rewrite restored manifest: {e}"))?;
-
-    Ok(manifest_rel.clone())
+    Ok(StagedManifestPlan {
+        manifest_rel: manifest_rel.clone(),
+        template: manifest,
+        heap_rel,
+        base_rel,
+        l0_rels,
+        l1_rels,
+    })
 }
 
 /// Upgrades a restored pre-v2 untouched 4096-byte zero placeholder `base.bin`
@@ -1164,7 +1645,7 @@ fn rewrite_restored_manifest(
 /// 4096-byte zero file untouched so `OmniKV::open` fails closed.
 fn maybe_upgrade_legacy_zero_base(
     staging_root: &Path,
-    restore_root: &Path,
+    base_rel: &Path,
     manifest: &Manifest,
     extracted_files: &HashMap<PathBuf, PathBuf>,
     archive_generation: BackupArchiveGeneration,
@@ -1178,10 +1659,6 @@ fn maybe_upgrade_legacy_zero_base(
     {
         return Ok(());
     }
-    let base_path = Path::new(&manifest.base_path);
-    let Ok(base_rel) = base_path.strip_prefix(restore_root) else {
-        return Ok(());
-    };
     let is_canonical_top_level_base = extracted_path_key(base_rel) == Path::new(BASE_ENTRY);
     if !is_canonical_top_level_base {
         return Ok(());
@@ -1234,7 +1711,7 @@ fn maybe_upgrade_legacy_zero_base(
         })
 }
 
-fn rebase_restored_path(restore_root: &Path, stored_path: &str) -> Result<String, String> {
+fn normalize_restored_relative_path(stored_path: &str) -> Result<PathBuf, String> {
     let bytes = stored_path.as_bytes();
     let is_windows_abs = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -1243,21 +1720,15 @@ fn rebase_restored_path(restore_root: &Path, stored_path: &str) -> Result<String
     let is_unix_abs = stored_path.starts_with('/');
     let path = Path::new(stored_path);
 
-    let relative = if path.is_absolute() || is_unix_abs || is_windows_abs {
+    if path.is_absolute() || is_unix_abs || is_windows_abs {
         let base_name = stored_path
             .rsplit(['/', '\\'])
             .find(|seg| !seg.is_empty())
             .ok_or_else(|| format!("Cannot rebase absolute restored path {stored_path}"))?;
-        validate_archive_path(Path::new(base_name))?
+        validate_archive_path(Path::new(base_name))
     } else {
-        validate_archive_path(path)?
-    };
-
-    restore_root
-        .join(relative)
-        .to_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| "Restored storage path is not valid UTF-8".to_string())
+        validate_archive_path(path)
+    }
 }
 
 fn validate_archive_path(path: &Path) -> Result<PathBuf, String> {

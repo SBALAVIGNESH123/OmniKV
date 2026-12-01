@@ -1325,7 +1325,9 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        if wal_dir != data_dir {
+        let canonical_data_dir = fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
+        let canonical_wal_dir = fs::canonicalize(&wal_dir).unwrap_or_else(|_| wal_dir.clone());
+        if canonical_wal_dir != canonical_data_dir {
             return Err(io_err(
                 "snapshot install requires manifest and WAL paths in the same directory",
             ));
@@ -1388,6 +1390,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             max_seq: 0,
             wal_checkpoint_seq: 0,
             read_seq_floor: 0,
+            wal_path: None,
         };
         tmp_manifest
             .save(&tmp_manifest_path)
@@ -1493,6 +1496,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             );
         }
         installed_manifest.l1_sstables = rebased_l1_sstables;
+        installed_manifest.wal_path = self.db.load_roots().manifest.wal_path.clone();
         let cur_seq = self.db.global_seq.load(Ordering::SeqCst);
         let prev_floor = self.db.ssi_history().eviction_floor();
         let prev_read_floor = self.db.load_roots().read_seq_floor;

@@ -677,6 +677,7 @@ fn already_restored_legacy_empty_backup_upgrades_on_open_and_survives_flush_back
         max_seq: 0,
         wal_checkpoint_seq: 0,
         read_seq_floor: 0,
+        wal_path: None,
     };
     manifest
         .save(manifest_path.to_str().unwrap())
@@ -1312,10 +1313,17 @@ fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
             target_dir.path().to_str().unwrap(),
         )
         .expect_err("corrupt backup must fail restore");
-        assert!(
-            !err.is_empty(),
-            "{label}: restore must report diagnostic error"
-        );
+        if label == "bad_crc" {
+            assert!(
+                err.contains("heap.bin") && err.contains("crc32"),
+                "{label}: restore must reach file CRC validation for heap.bin, got: {err}"
+            );
+        } else {
+            assert!(
+                !err.is_empty(),
+                "{label}: restore must report diagnostic gzip/archive error"
+            );
+        }
         assert_eq!(
             std::fs::read(&sentinel_manifest).expect("read sentinel manifest"),
             b"{\"sentinel\":true}",
@@ -1334,6 +1342,255 @@ fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
             "{label}: failed restore must leave zero staged or partial files"
         );
     }
+}
+
+#[test]
+fn restore_rejects_archive_containing_reserved_lock_entry() {
+    let source_dir = tempfile::tempdir().expect("source dir");
+    let (db, manifest_str, wal_str) = open_db(&source_dir);
+    put_keys(&db, "lock_guard", 4);
+    let good_archive = source_dir.path().join("good.tar.gz");
+    create_backup_with_wal(&db, &manifest_str, &wal_str, good_archive.to_str().unwrap())
+        .expect("create good backup");
+    drop(db);
+
+    for (label, bad_entry) in [
+        ("top_level_lock", "LOCK"),
+        ("nested_under_lock", "LOCK/foo.bin"),
+    ] {
+        let crafted = source_dir.path().join(format!("with_{label}.tar.gz"));
+        {
+            let src_file = std::fs::File::open(&good_archive).expect("open good archive");
+            let mut src_tar = tar::Archive::new(flate2::read::GzDecoder::new(src_file));
+            let dst_file = std::fs::File::create(&crafted).expect("create crafted archive");
+            let mut dst_tar = Builder::new(GzEncoder::new(dst_file, Compression::default()));
+            for entry in src_tar.entries().expect("entries") {
+                let mut entry = entry.expect("entry");
+                let path = entry.path().expect("path").to_string_lossy().to_string();
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read entry");
+                append_repacked_entry(&mut dst_tar, &path, &bytes);
+            }
+            append_repacked_entry(&mut dst_tar, bad_entry, b"forged lock");
+            dst_tar.finish().expect("finish tar");
+            dst_tar.into_inner().expect("inner").finish().expect("gzip");
+        }
+
+        let restore_dir = tempfile::tempdir().expect("restore dir");
+        let err = restore_backup(
+            crafted.to_str().unwrap(),
+            restore_dir.path().to_str().unwrap(),
+        )
+        .expect_err("archive containing reserved LOCK entry must be rejected");
+        assert!(
+            err.contains("LOCK") || err.contains("reserved database lock"),
+            "{label}: expected reserved LOCK error, got: {err}"
+        );
+        assert!(
+            !restore_dir.path().join("manifest.json").exists(),
+            "{label}: rejected archive must not publish manifest.json"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_rejects_outside_symlink_before_creating_descendant_directories() {
+    use std::os::unix::fs::symlink;
+
+    let source_dir = tempfile::tempdir().expect("source dir");
+    let (db, manifest_str, wal_str) = open_db(&source_dir);
+    put_keys(&db, "sym_guard", 4);
+    let good_archive = source_dir.path().join("good.tar.gz");
+    create_backup_with_wal(&db, &manifest_str, &wal_str, good_archive.to_str().unwrap())
+        .expect("create good backup");
+    drop(db);
+
+    // Craft an archive containing a nested path `sstables/deep/escape.bin`.
+    let crafted = source_dir.path().join("nested_escape.tar.gz");
+    {
+        let src_file = std::fs::File::open(&good_archive).expect("open good archive");
+        let mut src_tar = tar::Archive::new(flate2::read::GzDecoder::new(src_file));
+        let dst_file = std::fs::File::create(&crafted).expect("create crafted archive");
+        let mut dst_tar = Builder::new(GzEncoder::new(dst_file, Compression::default()));
+        for entry in src_tar.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().to_string();
+            if path == "omnikv-backup.json" {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read entry");
+            append_repacked_entry(&mut dst_tar, &path, &bytes);
+        }
+        append_repacked_entry(&mut dst_tar, "sstables/deep/escape.bin", b"payload");
+        dst_tar.finish().expect("finish tar");
+        dst_tar.into_inner().expect("inner").finish().expect("gzip");
+    }
+
+    let outside_dir = tempfile::tempdir().expect("outside dir");
+    let restore_dir = tempfile::tempdir().expect("restore dir");
+    symlink(outside_dir.path(), restore_dir.path().join("sstables"))
+        .expect("plant symlink escaping restore root");
+
+    let err = restore_backup(
+        crafted.to_str().unwrap(),
+        restore_dir.path().to_str().unwrap(),
+    )
+    .expect_err("restore through symlink escaping root must fail");
+    assert!(
+        err.contains("symlink"),
+        "expected symlink rejection error, got: {err}"
+    );
+    assert!(
+        !outside_dir.path().join("deep").exists(),
+        "restore must reject symlink BEFORE creating descendant directories outside restore root"
+    );
+}
+
+#[test]
+fn overwrite_restore_supports_subsequent_backup_and_repeated_overwrites() {
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let (db_a, manifest_a, wal_a) = open_db(&dir_a);
+    put_keys(&db_a, "gen_a", 5);
+    let archive_a = dir_a.path().join("a.tar.gz");
+    create_backup_with_wal(&db_a, &manifest_a, &wal_a, archive_a.to_str().unwrap())
+        .expect("backup a");
+    drop(db_a);
+
+    let dir_b = tempfile::tempdir().expect("dir b");
+    let (db_b, manifest_b, wal_b) = open_db(&dir_b);
+    put_keys(&db_b, "gen_b", 6);
+    let archive_b = dir_b.path().join("b.tar.gz");
+    create_backup_with_wal(&db_b, &manifest_b, &wal_b, archive_b.to_str().unwrap())
+        .expect("backup b");
+    drop(db_b);
+
+    // Restore into a brand-new nested nonexistent path (verifying ancestor
+    // creation + syncing), then overwrite with A, then overwrite with B, then
+    // back up the overwritten DB with WAL and restore into a fresh directory.
+    let outer = tempfile::tempdir().expect("outer");
+    let target_nested = outer.path().join("nested").join("db_target");
+    restore_backup(archive_a.to_str().unwrap(), target_nested.to_str().unwrap())
+        .expect("fresh restore into nested nonexistent dir");
+
+    let target_manifest = target_nested.join("manifest.json");
+    let target_wal = target_nested.join("wal.bin");
+    {
+        let db = OmniKV::open(
+            target_manifest.to_str().unwrap(),
+            target_wal.to_str().unwrap(),
+        )
+        .expect("open nested restore");
+        verify_keys(&db, "gen_a", 5);
+    }
+
+    // Overwrite closed target with B, then overwrite again with A.
+    restore_backup(archive_b.to_str().unwrap(), target_nested.to_str().unwrap())
+        .expect("first overwrite restore");
+    {
+        let db = OmniKV::open(
+            target_manifest.to_str().unwrap(),
+            target_wal.to_str().unwrap(),
+        )
+        .expect("open after first overwrite");
+        verify_keys(&db, "gen_b", 6);
+        assert_eq!(db.find("gen_a:0000", db.get_seq()).expect("find"), None);
+        put_keys(&db, "post_overwrite", 3);
+
+        // Taking a new backup from the generation-swapped DB must locate its
+        // active manifest-bound WAL automatically.
+        let follow_up_archive = outer.path().join("follow_up.tar.gz");
+        create_backup_with_wal(
+            &db,
+            target_manifest.to_str().unwrap(),
+            target_wal.to_str().unwrap(),
+            follow_up_archive.to_str().unwrap(),
+        )
+        .expect("backup generation-swapped DB with WAL");
+
+        let final_dir = tempfile::tempdir().expect("final dir");
+        restore_backup(
+            follow_up_archive.to_str().unwrap(),
+            final_dir.path().to_str().unwrap(),
+        )
+        .expect("restore follow-up backup");
+        let final_db = OmniKV::open(
+            final_dir.path().join("manifest.json").to_str().unwrap(),
+            final_dir.path().join("wal.bin").to_str().unwrap(),
+        )
+        .expect("open final db");
+        verify_keys(&final_db, "gen_b", 6);
+        verify_keys(&final_db, "post_overwrite", 3);
+    }
+
+    // Second overwrite retires the first generation directory cleanly.
+    restore_backup(archive_a.to_str().unwrap(), target_nested.to_str().unwrap())
+        .expect("second overwrite restore");
+    let gen_dirs: Vec<String> = std::fs::read_dir(&target_nested)
+        .expect("read target nested")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            name.starts_with("restore_gen_").then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        gen_dirs.len(),
+        1,
+        "repeated overwrites must retire superseded generation directories: {gen_dirs:?}"
+    );
+    let reopened = OmniKV::open(
+        target_manifest.to_str().unwrap(),
+        target_wal.to_str().unwrap(),
+    )
+    .expect("open after second overwrite");
+    verify_keys(&reopened, "gen_a", 5);
+    assert_eq!(
+        reopened
+            .find("gen_b:0000", reopened.get_seq())
+            .expect("find"),
+        None
+    );
+}
+
+#[test]
+fn open_scavenges_orphaned_restore_generations_without_touching_active_generation() {
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let (db_a, manifest_a, wal_a) = open_db(&dir_a);
+    put_keys(&db_a, "gen_a", 4);
+    let archive_a = dir_a.path().join("a.tar.gz");
+    create_backup_with_wal(&db_a, &manifest_a, &wal_a, archive_a.to_str().unwrap())
+        .expect("backup a");
+    drop(db_a);
+
+    let target = tempfile::tempdir().expect("target dir");
+    let (old_db, target_manifest, target_wal) = open_db(&target);
+    put_keys(&old_db, "old_gen", 3);
+    drop(old_db);
+
+    restore_backup(archive_a.to_str().unwrap(), target.path().to_str().unwrap())
+        .expect("overwrite restore creates active restore_gen_*");
+
+    // Plant simulated power-loss crash orphans (unreferenced generation dir +
+    // WAL) alongside the live generation and verify `OmniKV::open` scavenges
+    // only the dead orphans while keeping the active generation intact.
+    let dead_gen_dir = target.path().join("restore_gen_999999_999999");
+    std::fs::create_dir(&dead_gen_dir).expect("create orphan gen dir");
+    std::fs::write(dead_gen_dir.join("base.bin"), b"orphan").expect("write orphan file");
+    let dead_gen_wal = target.path().join("wal.restore_gen_999999_999999.bin");
+    std::fs::write(&dead_gen_wal, b"orphan wal").expect("write orphan wal");
+
+    let scavenged =
+        OmniKV::open(&target_manifest, &target_wal).expect("open scavenges restore crash orphans");
+    assert!(
+        !dead_gen_dir.exists(),
+        "OmniKV::open must scavenge unreferenced restore_gen_* crash orphan"
+    );
+    assert!(
+        !dead_gen_wal.exists(),
+        "OmniKV::open must scavenge unreferenced wal.restore_gen_*.bin crash orphan"
+    );
+    verify_keys(&scavenged, "gen_a", 4);
 }
 
 #[test]

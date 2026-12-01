@@ -262,7 +262,10 @@ fn database_lock_path(manifest_path: &str) -> Result<PathBuf, OmniError> {
     let manifest_path = Path::new(manifest_path);
     let dir = manifest_path.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    let sync_dirs = create_dir_all_collecting_sync_dirs(dir)?;
+    for sync_dir in sync_dirs.iter().rev() {
+        sync_dir_path(sync_dir)?;
+    }
     Ok(std::fs::canonicalize(dir)?.join("LOCK"))
 }
 
@@ -401,6 +404,45 @@ pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
 #[cfg(not(unix))]
 pub(crate) fn sync_dir_path(_dir: &Path) -> Result<(), OmniError> {
     Ok(())
+}
+
+/// Creates `dir` and any missing ancestor directories, returning every
+/// directory whose metadata must be fsynced to make all newly created
+/// directory entries durable — ordered from the deepest pre-existing ancestor
+/// down to `dir` itself.
+///
+/// Returns an empty vector if `dir` already existed.
+pub(crate) fn create_dir_all_collecting_sync_dirs(dir: &Path) -> Result<Vec<PathBuf>, OmniError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing_segments: Vec<PathBuf> = Vec::new();
+    let mut cursor = dir.to_path_buf();
+    while matches!(
+        std::fs::symlink_metadata(&cursor),
+        Err(ref err) if err.kind() == ErrorKind::NotFound
+    ) {
+        missing_segments.push(cursor.clone());
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                cursor = parent.to_path_buf();
+            }
+            _ => {
+                cursor = PathBuf::from(".");
+                break;
+            }
+        }
+    }
+    if missing_segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut sync_dirs = Vec::with_capacity(missing_segments.len() + 1);
+    sync_dirs.push(cursor);
+    for created in missing_segments.into_iter().rev() {
+        sync_dirs.push(created);
+    }
+    Ok(sync_dirs)
 }
 
 /// Synchronizes the parent directory of `path` on Unix so file creations,
@@ -831,6 +873,12 @@ pub struct Manifest {
     /// stay rejected even after restart.
     #[serde(default)]
     pub read_seq_floor: u64,
+    /// Optional manifest-bound WAL path. When `Some`, `OmniKV::open` uses this
+    /// WAL path instead of the caller's fallback `wal_path` argument, allowing
+    /// crash-atomic generation-swapped restores over an existing closed database
+    /// without clobbering or replaying the previous generation's `wal.bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_path: Option<String>,
     /// Format version. Missing in old manifests → treated as v1.
     #[serde(default = "default_manifest_format_version")]
     pub format_version: u32,
@@ -1836,6 +1884,12 @@ pub(crate) struct RecoveredStorage {
     pub wal: wal::WriteAheadLog,
     pub memtable: SharedMemtable,
     pub max_seq: u64,
+    /// Highest MVCC sequence actually observed in persisted SSTable records,
+    /// WAL records/commit markers, `wal_checkpoint_seq`, or `read_seq_floor`
+    /// (excluding `manifest.max_seq`). Used to distinguish a legacy pre-PR-172
+    /// exhausted `manifest.max_seq == u64::MAX` (which stored the next sequence)
+    /// from an actually overflowed observed sequence.
+    pub observed_max_seq: u64,
 }
 
 #[derive(Default)]
@@ -2127,6 +2181,100 @@ impl OmniKV {
         Ok(())
     }
 
+    /// Removes orphaned `restore_gen_*` directories and `wal.restore_gen_*.bin`
+    /// files left behind by an abrupt power loss during an overwrite restore.
+    ///
+    /// Must only be called AFTER `DatabaseLock` is acquired and
+    /// `recover_storage_roots` succeeds: both prefixes are created exclusively
+    /// while holding `DatabaseLock`, so any entry unreferenced by `manifest` or
+    /// `effective_wal_path` is provably dead. Never touches symlinks or
+    /// `.omnikv_restore_staging.*` (which is allocated before lock acquisition).
+    fn scavenge_orphaned_restore_generations(
+        manifest_path: &str,
+        manifest: &Manifest,
+        effective_wal_path: &str,
+    ) {
+        let data_dir = Path::new(manifest_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Ok(canonical_data_dir) = std::fs::canonicalize(data_dir) else {
+            return;
+        };
+
+        let mut protected: HashSet<PathBuf> = HashSet::new();
+        let mut protect_path = |raw: &str| -> Option<()> {
+            // Fail closed: if any active manifest/WAL path cannot be
+            // canonicalized, skip scavenging entirely rather than risk
+            // treating a live generation as unreferenced.
+            let canonical = std::fs::canonicalize(raw).ok()?;
+            let mut cur = Some(canonical.as_path());
+            while let Some(path) = cur {
+                protected.insert(path.to_path_buf());
+                if path == canonical_data_dir || !path.starts_with(&canonical_data_dir) {
+                    break;
+                }
+                cur = path.parent();
+            }
+            Some(())
+        };
+        if protect_path(&manifest.base_path).is_none()
+            || protect_path(&manifest.heap_path).is_none()
+            || protect_path(effective_wal_path).is_none()
+        {
+            return;
+        }
+        for sst in &manifest.sstables {
+            if protect_path(sst).is_none() {
+                return;
+            }
+        }
+        for sst in &manifest.l1_sstables {
+            if protect_path(sst).is_none() {
+                return;
+            }
+        }
+
+        let Ok(entries) = std::fs::read_dir(&canonical_data_dir) else {
+            return;
+        };
+        let mut removed_any = false;
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(canonical_entry) = std::fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if protected.contains(&canonical_entry) {
+                continue;
+            }
+            if file_type.is_dir() && name_str.starts_with("restore_gen_") {
+                if std::fs::remove_dir_all(&canonical_entry).is_ok() {
+                    removed_any = true;
+                }
+            } else if file_type.is_file()
+                && name_str.starts_with("wal.restore_gen_")
+                && Path::new(name_str)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+                && std::fs::remove_file(&canonical_entry).is_ok()
+            {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            let _ = sync_dir_path(&canonical_data_dir);
+        }
+    }
+
     /// Opens an OmniKV database from the given manifest and WAL paths.
     /// Recovers state from WAL and initializes the storage engine.
     pub fn open(manifest_path: &str, wal_path: &str) -> Result<Arc<Self>, OmniError> {
@@ -2135,15 +2283,36 @@ impl OmniKV {
         let recovered = Self::recover_storage_roots(manifest_path, wal_path)?;
 
         let persisted_read_seq_floor = recovered.manifest.read_seq_floor;
-        let recovered_max_seq = recovered
-            .max_seq
+        let observed_max_seq = recovered
+            .observed_max_seq
             .max(recovered.manifest.wal_checkpoint_seq)
             .max(persisted_read_seq_floor);
-        let initial_global_seq = recovered_max_seq.checked_add(1).ok_or_else(|| {
-            OmniError::IoError(
-                "MVCC sequence space exhausted: recovered max_seq reached u64::MAX".into(),
-            )
-        })?;
+        let recovered_max_seq = recovered.max_seq.max(observed_max_seq);
+        let (initial_global_seq, ssi_eviction_floor) = if observed_max_seq == u64::MAX {
+            return Err(OmniError::IoError(
+                "MVCC sequence space exhausted: observed record or floor reached u64::MAX".into(),
+            ));
+        } else if let Some(next_seq) = recovered_max_seq.checked_add(1) {
+            (next_seq, recovered_max_seq)
+        } else {
+            // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence
+            // to allocate) in `manifest.max_seq`. When the last valid write hit
+            // `u64::MAX - 1`, `manifest.max_seq` became `u64::MAX` while every
+            // observed record/checkpoint/floor remained `< u64::MAX`. Keep such
+            // exhausted legacy databases openable for reads at `global_seq =
+            // u64::MAX` while `allocate_seq_range` fails closed on new writes.
+            (u64::MAX, u64::MAX - 1)
+        };
+        let effective_wal_path = recovered
+            .manifest
+            .wal_path
+            .clone()
+            .unwrap_or_else(|| wal_path.to_string());
+        Self::scavenge_orphaned_restore_generations(
+            manifest_path,
+            &recovered.manifest,
+            &effective_wal_path,
+        );
         let initial_roots = StorageRoots {
             base_mmap: recovered.base_mmap,
             base_bloom: recovered.base_bloom,
@@ -2158,7 +2327,7 @@ impl OmniKV {
         };
 
         let ssi_history = std::sync::Arc::new(crate::transaction::SsiHistory::default());
-        ssi_history.advance_eviction_floor(recovered_max_seq);
+        ssi_history.advance_eviction_floor(ssi_eviction_floor);
 
         let db = Arc::new(Self {
             roots: ArcSwap::from_pointee(initial_roots),
@@ -2169,7 +2338,7 @@ impl OmniKV {
             sql_table_locks: Arc::new(SqlTableLockRegistry::default()),
             write_mutex: Mutex::new(()),
             manifest_path: manifest_path.to_string(),
-            wal_path: wal_path.to_string(),
+            wal_path: effective_wal_path,
             metrics: Arc::new(Metrics::new()),
             active_snapshots: Mutex::new(std::collections::BTreeMap::new()),
             replica_retention_floors: Mutex::new(BTreeMap::new()),
@@ -2383,6 +2552,25 @@ impl OmniKV {
         base_path: &str,
         heap_path: &str,
     ) -> Result<(), OmniError> {
+        let base_parent = Path::new(base_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let heap_parent = Path::new(heap_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let base_created_dirs = base_parent
+            .map(create_dir_all_collecting_sync_dirs)
+            .transpose()?
+            .unwrap_or_default();
+        let heap_created_dirs = if heap_parent != base_parent {
+            heap_parent
+                .map(create_dir_all_collecting_sync_dirs)
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let base_file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -2400,11 +2588,15 @@ impl OmniKV {
             .open(heap_path)?;
         heap_file.sync_all()?;
 
-        let base_parent = Path::new(base_path).parent();
-        let heap_parent = Path::new(heap_path).parent();
         sync_parent_dir(Path::new(base_path))?;
+        for sync_dir in base_created_dirs.iter().rev() {
+            sync_dir_path(sync_dir)?;
+        }
         if heap_parent != base_parent {
             sync_parent_dir(Path::new(heap_path))?;
+            for sync_dir in heap_created_dirs.iter().rev() {
+                sync_dir_path(sync_dir)?;
+            }
         }
         Ok(())
     }
@@ -2502,6 +2694,7 @@ impl OmniKV {
                 max_seq: 0,
                 wal_checkpoint_seq: 0,
                 read_seq_floor: 0,
+                wal_path: None,
             };
             Self::init_empty_storage_files(&m.base_path, &m.heap_path)?;
             m.save(manifest_path)?;
@@ -2699,14 +2892,14 @@ impl OmniKV {
         let heap_offset = heap_file.metadata()?.len();
 
         let memtable = Arc::new(std::array::from_fn(|_| SkipMap::new()));
+        let effective_wal_path = manifest.wal_path.as_deref().unwrap_or(wal_path);
         let wal_recovery = wal::WriteAheadLog::open_and_heal_since(
-            wal_path,
+            effective_wal_path,
             &manifest.heap_path,
             Some(manifest.wal_checkpoint_seq),
         )?;
-        let mut global_seq = manifest
-            .max_seq
-            .max(manifest.wal_checkpoint_seq)
+        let mut observed_max_seq = manifest
+            .wal_checkpoint_seq
             .max(manifest.read_seq_floor)
             .max(sstable_max_seq)
             .max(wal_recovery.max_seq);
@@ -2723,11 +2916,12 @@ impl OmniKV {
                     (rec.offset, rec.length, rec.payload_crc32, rec.expiry),
                 );
                 replayed_any = true;
-                if rec.seq > global_seq {
-                    global_seq = rec.seq;
+                if rec.seq > observed_max_seq {
+                    observed_max_seq = rec.seq;
                 }
             }
         }
+        let global_seq = observed_max_seq.max(manifest.max_seq);
         if replayed_any {
             // Ensure any page-cache heap writes recovered after a process crash
             // (e.g. SIGKILL before fsync) are durable before exposing them.
@@ -2746,6 +2940,7 @@ impl OmniKV {
             wal: wal_recovery.wal,
             memtable,
             max_seq: global_seq,
+            observed_max_seq,
         })
     }
 
@@ -3397,9 +3592,12 @@ impl OmniKV {
     }
 
     pub fn append_to_heap(&self, data: &[u8]) -> Result<u64, OmniError> {
+        // Acquire the exclusive transition guard so any in-flight `commit_batch`
+        // writers finish their WAL+group-commit cycle before a direct heap sync
+        // failure can fence and poison group commit.
         let _topology_guard = self
             .transition_guard
-            .read()
+            .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
         let _guard = self
             .write_mutex
@@ -3491,14 +3689,20 @@ impl OmniKV {
     }
 
     pub fn sync_all(&self) -> Result<(), OmniError> {
-        let _topology_guard = self
+        // Acquire the exclusive transition guard so active batch writers reach
+        // a definitive outcome before a standalone sync failure can poison
+        // group commit and fence future writes.
+        let topology_guard = self
             .transition_guard
-            .read()
+            .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        self.sync_all_locked()
+        self.sync_all_locked(&topology_guard)
     }
 
-    pub(crate) fn sync_all_locked(&self) -> Result<(), OmniError> {
+    pub(crate) fn sync_all_locked(
+        &self,
+        _exclusive_transition_guard: &std::sync::RwLockWriteGuard<'_, ()>,
+    ) -> Result<(), OmniError> {
         let _guard = self
             .write_mutex
             .lock()

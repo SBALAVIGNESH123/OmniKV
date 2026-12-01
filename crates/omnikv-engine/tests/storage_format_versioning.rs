@@ -16,6 +16,7 @@ fn test_manifest(dir: &TempDir) -> Manifest {
         max_seq: 0,
         wal_checkpoint_seq: 0,
         read_seq_floor: 0,
+        wal_path: None,
         format_version: MANIFEST_FORMAT_VERSION,
     }
 }
@@ -102,6 +103,7 @@ fn test_manifest_round_trip() {
         max_seq: 12345,
         wal_checkpoint_seq: 42,
         read_seq_floor: 17,
+        wal_path: None,
         format_version: MANIFEST_FORMAT_VERSION,
     };
     original.save(&path).expect("save");

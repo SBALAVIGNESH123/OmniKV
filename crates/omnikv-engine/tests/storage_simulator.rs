@@ -14,12 +14,14 @@
 //! - Corrupt, zeroed, or deleted `.bloom` sidecars (verifying v2 SHA-256 rebuild)
 //! - Seeded single-bit-flip corruption fail-closed probes on live SSTables/heap
 //! - Backup + atomic restore roundtrips
-//! - Under `--features failpoints`, seeded fault schedules across WAL, heap,
-//!   manifest, and backup-restore failpoints
+//!
+//! For process-isolated `--features failpoints` fault-schedule simulation, see
+//! `storage_simulator_failpoints.rs`.
 //!
 //! Reproducing any failure deterministically:
 //! ```text
 //! OMNI_SIM_SEED=<seed> cargo test -p omnikv-engine --test storage_simulator --locked -- --nocapture
+//! OMNI_SIM_SEED=<seed> cargo test -p omnikv-engine --test storage_simulator_failpoints --features failpoints --locked -- --nocapture
 //! ```
 
 mod common;
@@ -107,14 +109,21 @@ fn read_state_at(db: &OmniKV, seq: u64) -> BTreeMap<String, Option<String>> {
     state
 }
 
+struct WalPrefixPoint {
+    wal_end_offset: u64,
+    commit_seq: u64,
+    state: BTreeMap<String, Option<String>>,
+}
+
 struct SimContext {
     seed: u64,
     dir: TempDir,
     db: Option<Arc<OmniKV>>,
     model: BTreeMap<String, Option<String>>,
-    /// Exact sequence of committed model states since the last WAL clear/GC,
-    /// used to verify torn-tail WAL recovery lands on an exact prefix.
-    wal_prefixes: Vec<BTreeMap<String, Option<String>>>,
+    /// Exact sequence of `(wal_end_offset, commit_seq, normalized_state)`
+    /// checkpoints since the last WAL rotation/GC, used to assert that any
+    /// torn-tail WAL truncation cut recovers the exact expected prefix.
+    wal_prefixes: Vec<WalPrefixPoint>,
     /// Active pinned MVCC snapshots: `(read_seq, expected_normalized_state)`.
     pinned_snapshots: Vec<(u64, BTreeMap<String, Option<String>>)>,
     last_commit_seq: u64,
@@ -130,11 +139,34 @@ impl SimContext {
             dir,
             db: Some(db),
             model: BTreeMap::new(),
-            wal_prefixes: vec![BTreeMap::new()],
+            wal_prefixes: vec![WalPrefixPoint {
+                wal_end_offset: 0,
+                commit_seq: 0,
+                state: BTreeMap::new(),
+            }],
             pinned_snapshots: Vec::new(),
             last_commit_seq: 0,
             trace: Vec::new(),
         }
+    }
+
+    fn reset_wal_prefixes(&mut self) {
+        self.wal_prefixes = vec![WalPrefixPoint {
+            wal_end_offset: 0,
+            commit_seq: self.last_commit_seq,
+            state: normalize_model(&self.model),
+        }];
+    }
+
+    fn record_wal_prefix(&mut self, commit_seq: u64) {
+        let wal_end_offset = fs::metadata(self.dir.path().join("wal.bin"))
+            .expect("wal metadata after commit")
+            .len();
+        self.wal_prefixes.push(WalPrefixPoint {
+            wal_end_offset,
+            commit_seq,
+            state: normalize_model(&self.model),
+        });
     }
 
     const fn db(&self) -> &Arc<OmniKV> {
@@ -246,7 +278,7 @@ impl SimContext {
         for (k, v) in staged_model_updates {
             self.model.insert(k, v);
         }
-        self.wal_prefixes.push(normalize_model(&self.model));
+        self.record_wal_prefix(commit_seq);
         self.trace.push(format!(
             "batch({step}):[{}]->{commit_seq}",
             desc_parts.join(",")
@@ -257,13 +289,14 @@ impl SimContext {
         self.pinned_snapshots.clear();
         self.db.take();
         let reopened = open_db(self.dir.path());
+        let snap = reopened.snapshot();
         assert!(
-            reopened.snapshot() >= self.last_commit_seq,
-            "reopen regressed snapshot() below last_commit_seq ({} < {}): {}",
-            reopened.snapshot(),
+            snap >= self.last_commit_seq,
+            "reopen regressed snapshot() below last_commit_seq ({snap} < {}): {}",
             self.last_commit_seq,
             self.repro(step)
         );
+        reopened.unregister_snapshot(snap);
         assert!(
             reopened.get_seq() > self.last_commit_seq,
             "reopen failed to advance global_seq past last_commit_seq ({} <= {}): {}",
@@ -284,20 +317,59 @@ impl SimContext {
         let trial = TempDir::new().expect("torn wal fork");
         copy_isolated_db_dir(self.dir.path(), trial.path());
         let cut = 1 + rng.range(usize::try_from(wal_len).expect("wal len fits usize"));
+        let cut_u64 = cut as u64;
         let wal_dst = trial.path().join("wal.bin");
         let f = fs::OpenOptions::new()
             .write(true)
             .open(&wal_dst)
             .expect("open forked wal");
-        f.set_len(cut as u64).expect("truncate forked wal");
+        f.set_len(cut_u64).expect("truncate forked wal");
         drop(f);
+
+        let expected = self
+            .wal_prefixes
+            .iter()
+            .rev()
+            .find(|prefix| prefix.wal_end_offset <= cut_u64)
+            .expect("wal_prefixes always contains baseline offset 0");
+
+        let forked_manifest = Manifest::load(
+            trial
+                .path()
+                .join("manifest.json")
+                .to_str()
+                .expect("utf8 manifest"),
+        )
+        .expect("load forked manifest");
+        let expected_seq = expected
+            .commit_seq
+            .max(forked_manifest.max_seq)
+            .max(forked_manifest.wal_checkpoint_seq)
+            .max(forked_manifest.read_seq_floor);
 
         let recovered = open_db(trial.path());
         let state = read_db_state(&recovered);
-        assert!(
-            self.wal_prefixes.contains(&state),
-            "torn WAL cut={cut}/{wal_len} recovered non-prefix state {state:?} (valid prefixes: {}): {}",
-            self.wal_prefixes.len(),
+        assert_eq!(
+            state,
+            expected.state,
+            "torn WAL cut={cut}/{wal_len} did not recover exact prefix for wal_end_offset={} (commit_seq={}): {}",
+            expected.wal_end_offset,
+            expected.commit_seq,
+            self.repro(step)
+        );
+        let rec_snap = recovered.snapshot();
+        assert_eq!(
+            rec_snap,
+            expected_seq,
+            "torn WAL cut={cut}/{wal_len} recovered wrong commit sequence (got {rec_snap}, expected {expected_seq} for wal_end_offset={}): {}",
+            expected.wal_end_offset,
+            self.repro(step)
+        );
+        recovered.unregister_snapshot(rec_snap);
+        assert_eq!(
+            recovered.get_seq(),
+            expected_seq + 1,
+            "torn WAL cut={cut}/{wal_len} recovered unexpected global_seq: {}",
             self.repro(step)
         );
         let mut post = WriteBatch::new();
@@ -326,7 +398,7 @@ impl SimContext {
             .expect("commit heap-backed batch");
         self.last_commit_seq = commit_seq;
         self.model.insert("k00".into(), Some(val));
-        self.wal_prefixes.push(normalize_model(&self.model));
+        self.record_wal_prefix(commit_seq);
 
         let trial = TempDir::new().expect("heap-lag fork");
         copy_isolated_db_dir(self.dir.path(), trial.path());
@@ -389,17 +461,21 @@ impl SimContext {
     fn fork_corrupt_bloom_recovery(&self, rng: &mut SimRng, step: usize) {
         let trial = TempDir::new().expect("bloom fault fork");
         copy_isolated_db_dir(self.dir.path(), trial.path());
-        for entry in fs::read_dir(trial.path()).expect("read bloom fork dir") {
-            let path = entry.expect("dir entry").path();
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("bloom"))
-            {
-                match rng.range(3) {
-                    0 => fs::remove_file(&path).expect("delete bloom"),
-                    1 => fs::write(&path, b"{corrupt_json").expect("corrupt bloom"),
-                    _ => fs::write(&path, vec![0u8; 32]).expect("zero bloom"),
-                }
+        let mut bloom_paths: Vec<std::path::PathBuf> = fs::read_dir(trial.path())
+            .expect("read bloom fork dir")
+            .filter_map(|entry| {
+                let path = entry.expect("dir entry").path();
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bloom"))
+                    .then_some(path)
+            })
+            .collect();
+        bloom_paths.sort();
+        for path in bloom_paths {
+            match rng.range(3) {
+                0 => fs::remove_file(&path).expect("delete bloom"),
+                1 => fs::write(&path, b"{corrupt_json").expect("corrupt bloom"),
+                _ => fs::write(&path, vec![0u8; 32]).expect("zero bloom"),
             }
         }
         let recovered = open_db(trial.path());
@@ -497,7 +573,7 @@ fn run_single_seed(seed: u64) {
             }
             55..=64 => {
                 sim.db().compact_sstables().expect("sim flush L0");
-                sim.wal_prefixes = vec![normalize_model(&sim.model)];
+                sim.reset_wal_prefixes();
                 sim.trace.push(format!("flush_l0({step})"));
             }
             65..=71 => {
@@ -511,7 +587,7 @@ fn run_single_seed(seed: u64) {
             78..=83 => {
                 let pre_gc_wal = fs::read(sim.dir.path().join("wal.bin")).expect("read pre-GC wal");
                 sim.db().run_garbage_collection().expect("sim GC");
-                sim.wal_prefixes = vec![normalize_model(&sim.model)];
+                sim.reset_wal_prefixes();
                 sim.trace.push(format!("gc({step})"));
                 if !pre_gc_wal.is_empty() {
                     sim.fork_post_gc_stale_wal_crash(&pre_gc_wal, step);
@@ -524,8 +600,13 @@ fn run_single_seed(seed: u64) {
             98 => sim.fork_bitflip_fail_closed(&mut rng, step),
             _ => {
                 sim.verify_backup_restore_roundtrip(step);
-                // Backup flushes active memtable to L0, advancing the durable prefix baseline.
-                sim.wal_prefixes = vec![normalize_model(&sim.model)];
+                // `create_backup_with_wal` flushes via `compact_sstables_locked`
+                // without rotating `wal.bin`; explicitly rotate the WAL before
+                // resetting `wal_prefixes` to offset 0.
+                sim.db()
+                    .compact_sstables()
+                    .expect("sim rotate wal after backup");
+                sim.reset_wal_prefixes();
                 sim.trace.push(format!("backup_restore({step})"));
             }
         }
@@ -546,112 +627,5 @@ fn deterministic_faultable_storage_simulator() {
     let seeds = selected_seeds(DEFAULT_SIM_SEEDS);
     for seed in seeds {
         run_single_seed(seed);
-    }
-}
-
-#[cfg(feature = "failpoints")]
-mod failpoint_sim {
-    use super::*;
-    use omni_engine::failpoints::FailRegistry;
-    use std::sync::Mutex;
-
-    static SIM_FAILPOINT_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn deterministic_failpoint_fault_schedule_simulator() {
-        let _serial = SIM_FAILPOINT_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let registry = FailRegistry::new();
-        registry.reset();
-
-        let seeds = selected_seeds(12);
-        let failpoints = [
-            "wal::sync",
-            "heap::sync_data",
-            "heap::sync_all",
-            "wal::rotate_sync",
-            "manifest::before_rename",
-            "manifest::sync_dir_after_rename",
-        ];
-
-        for seed in seeds {
-            let mut rng = SimRng::new(seed ^ 0xFA11_9017_0000_0001);
-            let mut sim = SimContext::new(seed);
-
-            // Seed base + L0 + L1 + active memtable state deterministically.
-            for step in 0..8 {
-                sim.apply_seeded_batch(&mut rng, step);
-                if step == 2 {
-                    sim.db().compact_sstables().expect("seed L0");
-                    sim.db().compact_l0_to_l1().expect("seed L1");
-                } else if step == 5 {
-                    sim.db().compact_sstables().expect("seed second L0");
-                }
-            }
-
-            let fp = failpoints[rng.range(failpoints.len())];
-            let expected_before = normalize_model(&sim.model);
-            let seq_before = sim.last_commit_seq;
-
-            registry.arm(fp);
-            let op_res = match fp {
-                "wal::sync" | "heap::sync_data" => {
-                    let mut b = WriteBatch::new();
-                    b.set("k09", format!("injected_{seed}")).expect("stage");
-                    sim.db().commit_batch(&b).map(|_| ())
-                }
-                "heap::sync_all" => sim.db().sync_all(),
-                "wal::rotate_sync" => sim.db().compact_sstables(),
-                "manifest::before_rename" | "manifest::sync_dir_after_rename" => {
-                    match rng.range(4) {
-                        0 => sim.db().compact_sstables(),
-                        1 => sim.db().compact_l0_to_l1(),
-                        2 => sim.db().compact_l1_to_l2(),
-                        _ => sim.db().run_garbage_collection(),
-                    }
-                }
-                _ => unreachable!(),
-            };
-            registry.reset();
-
-            assert!(
-                op_res.is_err(),
-                "OMNI_SIM_SEED={seed}: armed failpoint {fp} must surface error"
-            );
-
-            let expects_fence = matches!(
-                fp,
-                "wal::sync"
-                    | "heap::sync_data"
-                    | "heap::sync_all"
-                    | "wal::rotate_sync"
-                    | "manifest::sync_dir_after_rename"
-            );
-            assert_eq!(
-                sim.db().is_write_fenced(),
-                expects_fence,
-                "OMNI_SIM_SEED={seed}: unexpected write_fenced state for {fp}"
-            );
-
-            sim.db.take();
-            let reopened = open_db(sim.dir.path());
-            assert_eq!(
-                read_db_state(&reopened),
-                expected_before,
-                "OMNI_SIM_SEED={seed}: committed state lost or torn after {fp}"
-            );
-            assert!(
-                reopened.snapshot() >= seq_before,
-                "OMNI_SIM_SEED={seed}: snapshot regressed after {fp}"
-            );
-            let mut post = WriteBatch::new();
-            post.set("k08", format!("recovered_{seed}"))
-                .expect("stage post");
-            let post_seq = reopened
-                .commit_batch(&post)
-                .expect("post-fault reopen commit succeeds");
-            assert!(post_seq > seq_before);
-        }
     }
 }
