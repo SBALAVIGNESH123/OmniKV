@@ -1174,3 +1174,158 @@ fn backup_preserves_existing_destination_mode_without_forcing_new_mode() {
         target_mode
     );
 }
+
+#[test]
+fn create_backup_rejects_corrupt_source_heap_and_wal_preserving_existing_archive() {
+    let source_dir = tempfile::tempdir().expect("source dir");
+    let (db, manifest_str, wal_str) = open_db(&source_dir);
+    put_keys(&db, "heap_wal", 12);
+    db.compact_sstables().expect("flush L0");
+
+    let existing_out = source_dir.path().join("existing_healthy.tar.gz");
+    create_backup_with_wal(&db, &manifest_str, &wal_str, existing_out.to_str().unwrap())
+        .expect("create baseline backup");
+    let healthy_bytes = std::fs::read(&existing_out).expect("read baseline backup");
+
+    let heap_path = db.load_roots().manifest.heap_path.clone();
+    let orig_heap = std::fs::read(&heap_path).expect("read orig heap");
+    let orig_wal = std::fs::read(&wal_str).expect("read orig wal");
+
+    // 1. Corrupt byte inside live `heap.bin` referenced by an L0 SSTable.
+    let mut bitflipped_heap = orig_heap.clone();
+    bitflipped_heap[0] ^= 0x5A;
+    std::fs::write(&heap_path, &bitflipped_heap).expect("corrupt heap byte");
+    let heap_err =
+        create_backup_with_wal(&db, &manifest_str, &wal_str, existing_out.to_str().unwrap())
+            .expect_err("backup must reject corrupt source heap payload");
+    assert!(
+        heap_err.contains("Validate source"),
+        "expected heap validation error, got: {heap_err}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_out).expect("read preserved backup"),
+        healthy_bytes,
+        "failed heap validation must not clobber existing backup"
+    );
+
+    // 2. Truncated `heap.bin` leaving SSTable pointers out of bounds.
+    std::fs::write(&heap_path, &orig_heap[..orig_heap.len() / 2]).expect("truncate heap");
+    let trunc_err =
+        create_backup_with_wal(&db, &manifest_str, &wal_str, existing_out.to_str().unwrap())
+            .expect_err("backup must reject truncated source heap");
+    assert!(
+        trunc_err.contains("Validate source"),
+        "expected truncated heap validation error, got: {trunc_err}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_out).expect("read preserved backup"),
+        healthy_bytes
+    );
+    std::fs::write(&heap_path, &orig_heap).expect("restore healthy heap");
+
+    // 3. Corrupt trailing bytes appended to `wal.bin`.
+    let mut corrupt_wal = orig_wal.clone();
+    corrupt_wal.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
+    std::fs::write(&wal_str, &corrupt_wal).expect("corrupt wal tail");
+    let wal_err =
+        create_backup_with_wal(&db, &manifest_str, &wal_str, existing_out.to_str().unwrap())
+            .expect_err("backup must reject corrupt source WAL");
+    assert!(
+        wal_err.contains("Validate source WAL"),
+        "expected WAL validation error, got: {wal_err}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_out).expect("read preserved backup"),
+        healthy_bytes,
+        "failed WAL validation must not clobber existing backup"
+    );
+    std::fs::write(&wal_str, &orig_wal).expect("restore healthy wal");
+}
+
+#[test]
+fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
+    let source_dir = tempfile::tempdir().expect("source dir");
+    let (db, manifest_str, wal_str) = open_db(&source_dir);
+    put_keys(&db, "atomic_restore", 10);
+
+    let good_archive = source_dir.path().join("good.tar.gz");
+    create_backup_with_wal(&db, &manifest_str, &wal_str, good_archive.to_str().unwrap())
+        .expect("create good archive");
+    drop(db);
+
+    // Pre-populate target directory with a valid sentinel DB/manifest so we can
+    // prove failed restores never overwrite or leave staging directories behind.
+    let target_dir = tempfile::tempdir().expect("target dir");
+    let sentinel_manifest = target_dir.path().join("manifest.json");
+    std::fs::write(&sentinel_manifest, b"{\"sentinel\":true}").expect("write sentinel manifest");
+
+    // 1. Archive with a mismatched file CRC in `omnikv-backup.json`.
+    let bad_crc_archive = source_dir.path().join("bad_crc.tar.gz");
+    {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        use tar::Archive;
+
+        let mut archive = Archive::new(GzDecoder::new(
+            std::fs::File::open(&good_archive).expect("open"),
+        ));
+        let mut tar = Builder::new(GzEncoder::new(
+            std::fs::File::create(&bad_crc_archive).expect("create bad crc"),
+            Compression::default(),
+        ));
+        for entry in archive.entries().expect("entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry
+                .path()
+                .expect("path")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).expect("read");
+            if path == "heap.bin" && !bytes.is_empty() {
+                bytes[0] ^= 0xFF;
+            }
+            append_repacked_entry(&mut tar, &path, &bytes);
+        }
+        tar.finish().expect("finish");
+        tar.into_inner().expect("inner").finish().expect("gzip");
+    }
+
+    // 2. Truncated gzip archive.
+    let good_bytes = std::fs::read(&good_archive).expect("read good bytes");
+    let truncated_archive = source_dir.path().join("truncated.tar.gz");
+    std::fs::write(&truncated_archive, &good_bytes[..good_bytes.len() / 2])
+        .expect("write truncated archive");
+
+    for (label, archive_path) in [
+        ("bad_crc", &bad_crc_archive),
+        ("truncated_gzip", &truncated_archive),
+    ] {
+        let err = restore_backup(
+            archive_path.to_str().unwrap(),
+            target_dir.path().to_str().unwrap(),
+        )
+        .expect_err("corrupt backup must fail restore");
+        assert!(
+            !err.is_empty(),
+            "{label}: restore must report diagnostic error"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel_manifest).expect("read sentinel manifest"),
+            b"{\"sentinel\":true}",
+            "{label}: failed restore must leave pre-existing manifest untouched"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(target_dir.path())
+            .expect("read target dir")
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().to_string_lossy().to_string();
+                (name != "manifest.json").then_some(name)
+            })
+            .collect();
+        assert_eq!(
+            leftovers,
+            Vec::<String>::new(),
+            "{label}: failed restore must leave zero staged or partial files"
+        );
+    }
+}

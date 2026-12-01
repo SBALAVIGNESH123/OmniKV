@@ -187,6 +187,14 @@ fn assert_all_mutators_fenced(db: &OmniKV, context: &str) {
         db.run_garbage_collection().is_err(),
         "{context}: run_garbage_collection must reject when fenced"
     );
+    assert!(
+        db.sync_all().is_err(),
+        "{context}: sync_all must reject when fenced (fsyncgate)"
+    );
+    assert!(
+        db.append_to_heap(b"blocked_heap").is_err(),
+        "{context}: append_to_heap must reject when fenced"
+    );
     let seq_before = db.get_seq();
     db.insert_replica_record(b"k09".to_vec(), seq_before + 10, 0, 1u64 << 63, 0, 0);
     assert_eq!(
@@ -472,4 +480,101 @@ fn wal_rotate_sync_failure_after_truncation_fences_wal_and_engine() {
             "{op}: post-recovery commit must survive a second restart"
         );
     }
+}
+
+#[test]
+fn sync_all_and_append_to_heap_trip_write_fence_on_fsync_failure() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    for (label, fp) in [
+        ("sync_all", "heap::sync_all"),
+        ("append_to_heap", "heap::sync_data"),
+    ] {
+        let dir = TempDir::new().expect("fsyncgate dir");
+        let db = open_db(dir.path());
+        let expected_before = seed_failpoint_state(&db);
+
+        registry.arm(fp);
+        let res = match label {
+            "sync_all" => db.sync_all(),
+            "append_to_heap" => db.append_to_heap(b"unsynced_payload").map(|_| ()),
+            _ => unreachable!(),
+        };
+        registry.reset();
+
+        assert!(res.is_err(), "{label}: armed {fp} must fail");
+        assert_all_mutators_fenced(&db, label);
+        drop(db);
+
+        let reopened = open_db(dir.path());
+        assert_eq!(
+            read_db_state(&reopened),
+            expected_before,
+            "{label}: committed state must survive fsyncgate failure and reopen"
+        );
+    }
+}
+
+#[test]
+fn restore_before_manifest_promote_failpoint_leaves_no_live_manifest() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    let src_dir = TempDir::new().expect("restore fp src");
+    let db = open_db(src_dir.path());
+    let expected = seed_failpoint_state(&db);
+    let archive = src_dir.path().join("snap.tar.gz");
+    omni_engine::backup::create_backup_with_wal(
+        &db,
+        src_dir.path().join("manifest.json").to_str().unwrap(),
+        src_dir.path().join("wal.bin").to_str().unwrap(),
+        archive.to_str().unwrap(),
+    )
+    .expect("create backup");
+    drop(db);
+
+    let dst_dir = TempDir::new().expect("restore fp dst");
+    registry.arm("backup::restore_before_manifest_promote");
+    let err = omni_engine::backup::restore_backup(
+        archive.to_str().unwrap(),
+        dst_dir.path().to_str().unwrap(),
+    )
+    .expect_err("restore must fail at manifest promote failpoint");
+    registry.reset();
+    assert!(
+        err.contains("backup::restore_before_manifest_promote"),
+        "unexpected restore failpoint error: {err}"
+    );
+    assert!(
+        !dst_dir.path().join("manifest.json").exists(),
+        "manifest.json must not be exposed before final promotion"
+    );
+    let staging_leftovers: Vec<String> = std::fs::read_dir(dst_dir.path())
+        .expect("read dst dir")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            name.starts_with(".omnikv_restore_staging.").then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        staging_leftovers,
+        Vec::<String>::new(),
+        "staging directory must be cleaned up on promote failure"
+    );
+
+    // Retry after disarming succeeds and recovers all keys intact.
+    omni_engine::backup::restore_backup(
+        archive.to_str().unwrap(),
+        dst_dir.path().to_str().unwrap(),
+    )
+    .expect("retry restore after disarming succeeds");
+    let restored = open_db(dst_dir.path());
+    assert_eq!(read_db_state(&restored), expected);
 }

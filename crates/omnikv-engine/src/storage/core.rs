@@ -339,130 +339,7 @@ pub fn key_to_string(key: &[u8]) -> String {
     String::from_utf8_lossy(key).to_string()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OmniRecord {
-    pub seq: u64,
-    pub key: Vec<u8>,
-    pub offset: u64,
-    pub length: u64,
-    pub crc32: u32,
-    pub payload_crc32: u32,
-    pub expiry: u64,
-}
-
-impl OmniRecord {
-    pub fn new(
-        seq: u64,
-        key: Vec<u8>,
-        offset: u64,
-        length: u64,
-        payload_crc32: u32,
-        expiry: u64,
-    ) -> Self {
-        let mut rec = Self {
-            seq,
-            key,
-            offset,
-            length,
-            crc32: 0,
-            payload_crc32,
-            expiry,
-        };
-        rec.crc32 = rec.compute_crc();
-        rec
-    }
-
-    pub fn compute_crc(&self) -> u32 {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&self.seq.to_le_bytes());
-        hasher.update(&(self.key.len() as u16).to_le_bytes());
-        hasher.update(&self.key);
-        hasher.update(&self.offset.to_le_bytes());
-        hasher.update(&self.length.to_le_bytes());
-        hasher.update(&self.payload_crc32.to_le_bytes());
-        hasher.update(&self.expiry.to_le_bytes());
-        hasher.finalize()
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.crc32 == self.compute_crc()
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(42 + self.key.len());
-        buf.extend_from_slice(&self.seq.to_le_bytes());
-        buf.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&self.key);
-        buf.extend_from_slice(&self.offset.to_le_bytes());
-        buf.extend_from_slice(&self.length.to_le_bytes());
-        buf.extend_from_slice(&self.payload_crc32.to_le_bytes());
-        buf.extend_from_slice(&self.expiry.to_le_bytes());
-        buf.extend_from_slice(&self.crc32.to_le_bytes());
-        buf
-    }
-
-    pub fn decode(buf: &[u8]) -> Option<(Self, usize)> {
-        if buf.len() < 42 {
-            return None;
-        }
-        let key_len = u16::from_le_bytes(
-            buf[8..10]
-                .try_into()
-                .expect("record header length was prevalidated"),
-        ) as usize;
-        if buf.len() < 42 + key_len {
-            return None;
-        }
-
-        let seq = u64::from_le_bytes(
-            buf[0..8]
-                .try_into()
-                .expect("record sequence length was prevalidated"),
-        );
-        let key = buf[10..10 + key_len].to_vec();
-        let off = 10 + key_len;
-        let offset = u64::from_le_bytes(
-            buf[off..off + 8]
-                .try_into()
-                .expect("record offset length was prevalidated"),
-        );
-        let length = u64::from_le_bytes(
-            buf[off + 8..off + 16]
-                .try_into()
-                .expect("record value length field was prevalidated"),
-        );
-        let payload_crc32 = u32::from_le_bytes(
-            buf[off + 16..off + 20]
-                .try_into()
-                .expect("record payload checksum length was prevalidated"),
-        );
-        let expiry = u64::from_le_bytes(
-            buf[off + 20..off + 28]
-                .try_into()
-                .expect("record expiry length was prevalidated"),
-        );
-        let crc32 = u32::from_le_bytes(
-            buf[off + 28..off + 32]
-                .try_into()
-                .expect("record checksum length was prevalidated"),
-        );
-        let rec = Self {
-            seq,
-            key,
-            offset,
-            length,
-            crc32,
-            payload_crc32,
-            expiry,
-        };
-
-        if !rec.is_valid() {
-            return None; // Invalid CRC
-        }
-
-        Some((rec, 42 + key_len))
-    }
-}
+pub use omnikv_codec::OmniRecord;
 
 /// Platform-independent fixed-width little-endian FNV-1a key hash for Bloom
 /// filters so SHA-256-bound `.bloom` sidecars remain portable across 32-bit,
@@ -503,6 +380,38 @@ impl AtomicReplaceError {
             Self::BeforeRename(err) | Self::AfterRenameSyncFailed(err) => err,
         }
     }
+}
+
+/// Synchronizes a directory handle on Unix so file creations, truncations,
+/// and renames inside `dir` reach stable directory metadata.
+#[cfg(unix)]
+pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let handle = File::open(dir)
+        .map_err(|e| OmniError::IoError(format!("directory open '{}': {e}", dir.display())))?;
+    handle
+        .sync_all()
+        .map_err(|e| OmniError::IoError(format!("directory fsync '{}': {e}", dir.display())))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir_path(_dir: &Path) -> Result<(), OmniError> {
+    Ok(())
+}
+
+/// Synchronizes the parent directory of `path` on Unix so file creations,
+/// truncations, and renames reach stable directory metadata before any
+/// manifest or WAL pointer referencing them is published.
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), OmniError> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_dir_path(dir)
 }
 
 /// Atomically publish a small metadata file after its contents have reached
@@ -735,10 +644,8 @@ impl BloomFilter {
 /// install can carry far more ops than a client batch, so they commit
 /// in chunks of this size (`WriteBatch::MAX_OPS`).
 pub const MAX_BATCH_SIZE: usize = 10_000;
-pub const MAX_KEY_SIZE: usize = u16::MAX as usize;
-pub(crate) const MAX_VALUE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
-pub(crate) const MAX_ENCODED_VALUE_SIZE: u64 = (MAX_VALUE_SIZE as u64).saturating_mul(2);
-pub(crate) const UNCOMPRESSED_FLAG: u64 = 1 << 63;
+pub use omnikv_codec::MAX_KEY_SIZE;
+pub(crate) use omnikv_codec::{MAX_ENCODED_VALUE_SIZE, MAX_VALUE_SIZE, UNCOMPRESSED_FLAG};
 const NUM_SHARDS: usize = 16;
 
 pub(crate) fn validate_key_len(key: &[u8]) -> Result<(), OmniError> {
@@ -1309,11 +1216,7 @@ impl SSTableData {
     }
 }
 
-struct ValidatedSstableLayout {
-    data_end: usize,
-    /// `(key_range_in_data, block_start_offset)` for each sparse-index entry.
-    index_entries: Vec<(std::ops::Range<usize>, usize)>,
-}
+use omnikv_codec::ValidatedSstableLayout;
 
 pub struct SSTableReader {
     data: SSTableData,
@@ -1363,149 +1266,8 @@ impl SSTableReader {
         data: &[u8],
         allow_legacy_zero_base: bool,
     ) -> Result<ValidatedSstableLayout, OmniError> {
-        if data.len() >= 16 && &data[data.len() - 8..] == b"OMNIV2**" {
-            if data.len() < 24 {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable trailer: OMNIV2 file shorter than 24-byte minimum".into(),
-                ));
-            }
-            let index_offset = usize::try_from(u64::from_le_bytes(
-                data[data.len() - 16..data.len() - 8]
-                    .try_into()
-                    .expect("SSTable trailer offset length was prevalidated"),
-            ))
-            .map_err(|_| {
-                OmniError::IoError("corrupt SSTable trailer: OMNIV2 index offset overflow".into())
-            })?;
-            if index_offset > data.len() - 24 {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable trailer: invalid OMNIV2 index offset".into(),
-                ));
-            }
-
-            let index_data = &data[index_offset..data.len() - 16];
-            let num_entries = usize::try_from(u64::from_le_bytes(
-                index_data[0..8]
-                    .try_into()
-                    .expect("SSTable index header length was prevalidated"),
-            ))
-            .map_err(|_| {
-                OmniError::IoError("corrupt SSTable sparse index: entry count overflow".into())
-            })?;
-
-            if index_offset == 0 {
-                if num_entries != 0 || data.len() != 24 {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable trailer: zero index offset on non-empty table".into(),
-                    ));
-                }
-                return Ok(ValidatedSstableLayout {
-                    data_end: 0,
-                    index_entries: Vec::new(),
-                });
-            }
-            if num_entries == 0 {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable sparse index: non-empty table has zero index entries".into(),
-                ));
-            }
-
-            // Each sparse index entry is at least 10 bytes (2-byte key_len + 8-byte offset).
-            let max_possible_entries = (index_data.len() - 8) / 10;
-            if num_entries > max_possible_entries {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable sparse index: declared entry count exceeds index bounds"
-                        .into(),
-                ));
-            }
-
-            let mut index_entries = Vec::with_capacity(num_entries);
-            let mut curr = 8usize;
-            let mut prev_offset: Option<usize> = None;
-            let mut prev_key: Option<&[u8]> = None;
-
-            for i in 0..num_entries {
-                if curr + 2 > index_data.len() {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable sparse index: truncated key length".into(),
-                    ));
-                }
-                let key_len = u16::from_le_bytes(
-                    index_data[curr..curr + 2]
-                        .try_into()
-                        .expect("SSTable index key length was prevalidated"),
-                ) as usize;
-                curr += 2;
-                if curr + key_len + 8 > index_data.len() {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable sparse index: truncated entry".into(),
-                    ));
-                }
-                let key_start = index_offset + curr;
-                let key_end = key_start + key_len;
-                let key = &data[key_start..key_end];
-                curr += key_len;
-                let entry_offset = usize::try_from(u64::from_le_bytes(
-                    index_data[curr..curr + 8]
-                        .try_into()
-                        .expect("SSTable index block offset was prevalidated"),
-                ))
-                .map_err(|_| {
-                    OmniError::IoError("corrupt SSTable sparse index: block offset overflow".into())
-                })?;
-                curr += 8;
-
-                if entry_offset >= index_offset {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable sparse index: block offset outside data section".into(),
-                    ));
-                }
-                if i == 0 {
-                    if entry_offset != 0 {
-                        return Err(OmniError::IoError(
-                            "corrupt SSTable sparse index: first block offset must be 0".into(),
-                        ));
-                    }
-                } else {
-                    if prev_offset.is_some_and(|prev| entry_offset <= prev) {
-                        return Err(OmniError::IoError(
-                            "corrupt SSTable sparse index: block offsets not strictly increasing"
-                                .into(),
-                        ));
-                    }
-                    if prev_key.is_some_and(|prev| key < prev) {
-                        return Err(OmniError::IoError(
-                            "corrupt SSTable sparse index: index keys out of order".into(),
-                        ));
-                    }
-                }
-                prev_offset = Some(entry_offset);
-                prev_key = Some(key);
-                index_entries.push((key_start..key_end, entry_offset));
-            }
-
-            if curr != index_data.len() {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable sparse index: trailing unparsed bytes".into(),
-                ));
-            }
-
-            return Ok(ValidatedSstableLayout {
-                data_end: index_offset,
-                index_entries,
-            });
-        }
-
-        if allow_legacy_zero_base && data.len() == 4096 && data.iter().all(|&b| b == 0) {
-            return Ok(ValidatedSstableLayout {
-                data_end: 0,
-                index_entries: Vec::new(),
-            });
-        }
-
-        Err(OmniError::IoError(
-            "corrupt SSTable: missing OMNIV2** footer magic".into(),
-        ))
+        omnikv_codec::parse_strict_sstable_layout(data, allow_legacy_zero_base)
+            .map_err(|msg| OmniError::IoError(msg.into()))
     }
 
     /// Validates the `OMNIV2**` footer, sparse-index alignment, every record's
@@ -1539,6 +1301,20 @@ impl SSTableReader {
         data: &[u8],
         allow_legacy_zero_base: bool,
     ) -> Result<bool, OmniError> {
+        Self::validate_all_records_with(data, allow_legacy_zero_base, |_| Ok(()))
+    }
+
+    /// Same as [`Self::validate_all_records`], invoking `on_record` for every
+    /// validated record (used by backup creation to verify heap payloads
+    /// without parsing SSTables twice).
+    pub(crate) fn validate_all_records_with<F>(
+        data: &[u8],
+        allow_legacy_zero_base: bool,
+        mut on_record: F,
+    ) -> Result<bool, OmniError>
+    where
+        F: FnMut(&OmniRecord) -> Result<(), OmniError>,
+    {
         let layout = Self::parse_strict_sstable_layout(data, allow_legacy_zero_base)?;
         let mut offset = 0usize;
         let mut next_index_pos = 0usize;
@@ -1589,6 +1365,7 @@ impl SSTableReader {
                     "corrupt SSTable sparse index: block offset {next_off} falls inside record [{rec_start}..{rec_end})"
                 )));
             }
+            on_record(&rec)?;
             offset = rec_end;
         }
 
@@ -1948,9 +1725,7 @@ pub struct SSTableWriter<'a> {
 
 impl<'a> SSTableWriter<'a> {
     pub(crate) fn empty_table_bytes() -> [u8; 24] {
-        let mut bytes = [0u8; 24];
-        bytes[16..24].copy_from_slice(b"OMNIV2**");
-        bytes
+        omnikv_codec::empty_sstable_bytes()
     }
 
     pub fn new(file: &'a File) -> Self {
@@ -2352,7 +2127,15 @@ impl OmniKV {
         let recovered = Self::recover_storage_roots(manifest_path, wal_path)?;
 
         let persisted_read_seq_floor = recovered.manifest.read_seq_floor;
-        let recovered_max_seq = recovered.max_seq.max(persisted_read_seq_floor);
+        let recovered_max_seq = recovered
+            .max_seq
+            .max(recovered.manifest.wal_checkpoint_seq)
+            .max(persisted_read_seq_floor);
+        let initial_global_seq = recovered_max_seq.checked_add(1).ok_or_else(|| {
+            OmniError::IoError(
+                "MVCC sequence space exhausted: recovered max_seq reached u64::MAX".into(),
+            )
+        })?;
         let initial_roots = StorageRoots {
             base_mmap: recovered.base_mmap,
             base_bloom: recovered.base_bloom,
@@ -2371,7 +2154,7 @@ impl OmniKV {
 
         let db = Arc::new(Self {
             roots: ArcSwap::from_pointee(initial_roots),
-            global_seq: AtomicU64::new(recovered_max_seq.saturating_add(1)),
+            global_seq: AtomicU64::new(initial_global_seq),
             heap_file: Mutex::new(recovered.heap_file),
             heap_offset: AtomicU64::new(recovered.heap_offset),
             wal: Mutex::new(recovered.wal),
@@ -2608,6 +2391,13 @@ impl OmniKV {
             .write(true)
             .open(heap_path)?;
         heap_file.sync_all()?;
+
+        let base_parent = Path::new(base_path).parent();
+        let heap_parent = Path::new(heap_path).parent();
+        sync_parent_dir(Path::new(base_path))?;
+        if heap_parent != base_parent {
+            sync_parent_dir(Path::new(heap_path))?;
+        }
         Ok(())
     }
 
@@ -2898,16 +2688,20 @@ impl OmniKV {
         let heap_offset = heap_file.metadata()?.len();
 
         let memtable = Arc::new(std::array::from_fn(|_| SkipMap::new()));
-        let mut global_seq = manifest.max_seq;
-
-        let (wal, recovered_records) = wal::WriteAheadLog::open_and_heal_since(
+        let wal_recovery = wal::WriteAheadLog::open_and_heal_since(
             wal_path,
             &manifest.heap_path,
             Some(manifest.wal_checkpoint_seq),
         )?;
+        let mut global_seq = manifest
+            .max_seq
+            .max(manifest.wal_checkpoint_seq)
+            .max(manifest.read_seq_floor)
+            .max(wal_recovery.max_seq);
+
         let mut replayed_any = false;
-        if !recovered_records.is_empty() {
-            for rec in recovered_records {
+        if !wal_recovery.records.is_empty() {
+            for rec in wal_recovery.records {
                 if rec.seq <= manifest.wal_checkpoint_seq {
                     continue;
                 }
@@ -2937,7 +2731,7 @@ impl OmniKV {
             manifest: Arc::new(manifest),
             heap_file,
             heap_offset,
-            wal,
+            wal: wal_recovery.wal,
             memtable,
             max_seq: global_seq,
         })
@@ -3533,6 +3327,51 @@ impl OmniKV {
         self.global_seq.store(seq, Ordering::SeqCst);
     }
 
+    fn allocate_seq_range(
+        &self,
+        num_records: u64,
+    ) -> Result<omnikv_codec::SeqAllocation, OmniError> {
+        let mut cur = self.global_seq.load(Ordering::SeqCst);
+        loop {
+            let Some(alloc) = omnikv_codec::checked_seq_allocation(cur, num_records) else {
+                return Err(OmniError::IoError(
+                    "MVCC sequence space exhausted: cannot allocate sequence range without u64 overflow"
+                        .into(),
+                ));
+            };
+            match self.global_seq.compare_exchange_weak(
+                cur,
+                alloc.next_seq,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(alloc),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn reserve_heap_offset(&self, bytes: u64) -> Result<u64, OmniError> {
+        let mut cur = self.heap_offset.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return Err(OmniError::IoError(
+                    "heap byte offset space exhausted: cannot reserve heap bytes without u64 overflow"
+                        .into(),
+                ));
+            };
+            match self.heap_offset.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(prev) => return Ok(prev),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
     pub fn total_records(&self) -> usize {
         self.memtable_size() // + other counts if needed
     }
@@ -3546,6 +3385,10 @@ impl OmniKV {
     }
 
     pub fn append_to_heap(&self, data: &[u8]) -> Result<u64, OmniError> {
+        let _topology_guard = self
+            .transition_guard
+            .read()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
         let _guard = self
             .write_mutex
             .lock()
@@ -3556,6 +3399,11 @@ impl OmniKV {
             .lock()
             .map_err(|_| OmniError::LockPoisoned("heap_file".into()))?;
         let offset = self.heap_offset.load(Ordering::SeqCst);
+        let next_offset = offset.checked_add(data.len() as u64).ok_or_else(|| {
+            OmniError::IoError(
+                "heap byte offset space exhausted: cannot append without u64 overflow".into(),
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt as _;
@@ -3574,11 +3422,19 @@ impl OmniKV {
                 pos += n as u64;
             }
         }
-        crate::failpoints::maybe_fail("heap::sync_data")
-            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))?;
-        heap.sync_data()?;
-        self.heap_offset
-            .store(offset + data.len() as u64, Ordering::SeqCst);
+        let sync_res = crate::failpoints::maybe_fail("heap::sync_data")
+            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))
+            .and_then(|()| {
+                heap.sync_data()
+                    .map_err(|e| OmniError::IoError(format!("heap fsync failed: {e}")))
+            });
+        if let Err(err) = sync_res {
+            let reason =
+                format!("heap append fsync failed ({err}); writes halted until database reopen");
+            self.fence_and_poison_group_commit(reason, Some(err.clone()));
+            return Err(err);
+        }
+        self.heap_offset.store(next_offset, Ordering::SeqCst);
         Ok(offset)
     }
 
@@ -3623,17 +3479,35 @@ impl OmniKV {
     }
 
     pub fn sync_all(&self) -> Result<(), OmniError> {
+        let _topology_guard = self
+            .transition_guard
+            .read()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        self.sync_all_locked()
+    }
+
+    pub(crate) fn sync_all_locked(&self) -> Result<(), OmniError> {
         let _guard = self
             .write_mutex
             .lock()
             .map_err(|_| OmniError::LockPoisoned("sync write mutex".into()))?;
+        self.ensure_writes_not_fenced()?;
         let heap = self
             .heap_file
             .lock()
             .map_err(|_| OmniError::LockPoisoned("heap_file".into()))?;
-        crate::failpoints::maybe_fail("heap::sync_all")
-            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))?;
-        heap.sync_all()?;
+        let sync_res = crate::failpoints::maybe_fail("heap::sync_all")
+            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))
+            .and_then(|()| {
+                heap.sync_all()
+                    .map_err(|e| OmniError::IoError(format!("heap sync_all failed: {e}")))
+            });
+        if let Err(err) = sync_res {
+            let reason =
+                format!("heap sync_all failed ({err}); writes halted until database reopen");
+            self.fence_and_poison_group_commit(reason, Some(err.clone()));
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -4277,9 +4151,13 @@ impl OmniKV {
         // Calculate total byte size needed in the heap for offset reservation
         let total_heap_bytes: u64 = prepped_writes
             .iter()
-            .map(|(_, _, length, _, _)| length & !UNCOMPRESSED_FLAG)
-            .sum();
-        let num_records = prepped_writes.len() as u64 + tx.buffered_deletes.len() as u64;
+            .try_fold(0u64, |acc, (_, _, length, _, _)| {
+                acc.checked_add(length & !UNCOMPRESSED_FLAG)
+            })
+            .ok_or_else(|| OmniError::IoError("batch heap byte size overflowed u64".into()))?;
+        let num_records = (prepped_writes.len() as u64)
+            .checked_add(tx.buffered_deletes.len() as u64)
+            .ok_or_else(|| OmniError::IoError("batch record count overflowed u64".into()))?;
 
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         // PHASE 2: Sequence, heap-offset & in-flight key reservation — WRITE_MUTEX
@@ -4298,8 +4176,9 @@ impl OmniKV {
             {
                 return Err(OmniError::IoError(conflict));
             }
-            let seq = self.global_seq.fetch_add(num_records + 1, Ordering::SeqCst);
-            let commit_marker_seq = seq + num_records;
+            let alloc = self.allocate_seq_range(num_records)?;
+            let seq = alloc.base_seq;
+            let commit_marker_seq = alloc.commit_marker_seq;
             let mut in_flight_entries =
                 Vec::with_capacity(prepped_writes.len() + tx.buffered_deletes.len());
             let mut reserved_seq = seq;
@@ -4311,7 +4190,6 @@ impl OmniKV {
                 in_flight_entries.push((key.clone(), reserved_seq));
                 reserved_seq += 1;
             }
-            let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
             let mut stamped_any = false;
             if skip_prepared_check {
                 for ((key, value, _), prepped) in
@@ -4346,14 +4224,17 @@ impl OmniKV {
             let effective_heap_bytes = if stamped_any {
                 prepped_writes
                     .iter()
-                    .map(|(_, _, length, _, _)| length & !UNCOMPRESSED_FLAG)
-                    .sum()
+                    .try_fold(0u64, |acc, (_, _, length, _, _)| {
+                        acc.checked_add(length & !UNCOMPRESSED_FLAG)
+                    })
+                    .ok_or_else(|| {
+                        OmniError::IoError("stamped batch heap byte size overflowed u64".into())
+                    })?
             } else {
                 total_heap_bytes
             };
-            let offset = self
-                .heap_offset
-                .fetch_add(effective_heap_bytes, Ordering::SeqCst);
+            let offset = self.reserve_heap_offset(effective_heap_bytes)?;
+            let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
             self.ssi_history.record_plain_batch(tx, commit_marker_seq);
             (seq, offset, in_flight_guard)
         };
@@ -5276,6 +5157,7 @@ impl OmniKV {
             writer.finish()?;
 
             file.sync_all()?;
+            sync_parent_dir(Path::new(&sst_path))?;
 
             // SAFETY: The new L0 SSTable is fully written, flushed, and fsynced
             // before this read-only mapping is created. After publication, OmniKV
@@ -5293,7 +5175,9 @@ impl OmniKV {
 
             let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
             manifest.sstables.push(sst_path.clone());
-            manifest.max_seq = manifest.max_seq.max(self.global_seq.load(Ordering::SeqCst));
+            manifest.max_seq = manifest
+                .max_seq
+                .max(self.global_seq.load(Ordering::SeqCst).saturating_sub(1));
             self.publish_manifest_or_fence(&manifest, Some(&mut output_guard))?;
 
             // CRITICAL: Publish manifest + sstables + frozen removal in a SINGLE
@@ -5440,6 +5324,7 @@ impl OmniKV {
         }
         writer.finish()?;
         file.sync_all()?;
+        sync_parent_dir(Path::new(&sst_path))?;
 
         // SAFETY: The new L1 SSTable is fully materialized and synced before
         // mapping. Compaction installs the mapping via an atomic root swap and
@@ -5452,7 +5337,9 @@ impl OmniKV {
         let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
         manifest.sstables.clear();
         manifest.l1_sstables.push(sst_path.clone());
-        manifest.max_seq = manifest.max_seq.max(self.global_seq.load(Ordering::SeqCst));
+        manifest.max_seq = manifest
+            .max_seq
+            .max(self.global_seq.load(Ordering::SeqCst).saturating_sub(1));
         self.publish_manifest_or_fence(&manifest, Some(&mut output_guard))?;
 
         // CRITICAL: Publish manifest + l1_sstables + cleared L0 in a SINGLE atomic swap.
@@ -5615,6 +5502,7 @@ impl OmniKV {
         }
         writer.finish()?;
         file.sync_all()?;
+        sync_parent_dir(Path::new(&new_base_path))?;
 
         // SAFETY: The replacement base SSTable is complete and fsynced before
         // mapping. Existing readers retain Arc-owned mappings for old files,
@@ -5904,6 +5792,10 @@ impl OmniKV {
         base_sst_writer.finish()?;
         new_heap_file.sync_all()?;
         new_base_file.sync_all()?;
+        sync_parent_dir(Path::new(&new_heap_path))?;
+        if Path::new(&new_base_path).parent() != Path::new(&new_heap_path).parent() {
+            sync_parent_dir(Path::new(&new_base_path))?;
+        }
 
         drop(new_heap_writer);
 
@@ -5925,7 +5817,7 @@ impl OmniKV {
         let checkpoint_seq = cur_next_seq.saturating_sub(1);
         manifest_for_roots.wal_checkpoint_seq =
             manifest_for_roots.wal_checkpoint_seq.max(checkpoint_seq);
-        manifest_for_roots.max_seq = manifest_for_roots.max_seq.max(cur_next_seq);
+        manifest_for_roots.max_seq = manifest_for_roots.max_seq.max(checkpoint_seq);
 
         // Acquire `heap_file` BEFORE persisting the replacement manifest so no
         // fallible lock acquisition remains between `publish_manifest_or_fence`

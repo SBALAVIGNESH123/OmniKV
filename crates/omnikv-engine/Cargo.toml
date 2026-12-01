@@ -19,6 +19,7 @@ failpoints = []
 workspace = true
 
 [dependencies]
+omnikv-codec = { path = "../omnikv-codec" }
 memmap2 = "0.9.11"
 tokio = { version = "1.52.1", features = ["full", "macros"] }
 crossbeam-skiplist = "0.1.3"

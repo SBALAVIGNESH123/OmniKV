@@ -1,0 +1,782 @@
+//! Pure-Rust, zero-`unsafe` storage binary codec and framing validators shared
+//! between `omnikv-engine` and bounded Kani formal verification harnesses.
+
+#![forbid(unsafe_code)]
+
+use std::ops::Range;
+
+/// Maximum key size representable in `OmniRecord` (`u16` length prefix).
+pub const MAX_KEY_SIZE: usize = u16::MAX as usize;
+/// Maximum uncompressed value payload size (10 MiB).
+pub const MAX_VALUE_SIZE: usize = 10 * 1024 * 1024;
+/// Upper bound on on-disk encoded payload bytes (2× `MAX_VALUE_SIZE`).
+pub const MAX_ENCODED_VALUE_SIZE: u64 = (MAX_VALUE_SIZE as u64).saturating_mul(2);
+/// High-bit flag in `OmniRecord::length` indicating an uncompressed payload.
+pub const UNCOMPRESSED_FLAG: u64 = 1 << 63;
+/// Maximum number of records accepted in a single WAL batch.
+pub const MAX_WAL_BATCH_RECORDS: usize = 100_000;
+/// Minimum encoded byte length of a single `OmniRecord` (zero-length key).
+pub const MIN_ENCODED_RECORD_BYTES: usize = 42;
+/// 8-byte trailer magic for v2 `SSTables`.
+pub const SSTABLE_FOOTER_MAGIC: &[u8; 8] = b"OMNIV2**";
+
+/// Canonical 24-byte empty `OMNIV2**` `SSTable` image.
+#[must_use]
+pub const fn empty_sstable_bytes() -> [u8; 24] {
+    let mut bytes = [0u8; 24];
+    bytes[16] = b'O';
+    bytes[17] = b'M';
+    bytes[18] = b'N';
+    bytes[19] = b'I';
+    bytes[20] = b'V';
+    bytes[21] = b'2';
+    bytes[22] = b'*';
+    bytes[23] = b'*';
+    bytes
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn build_ieee_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const IEEE_CRC32_TABLE: [u32; 256] = build_ieee_crc32_table();
+
+/// Pure-Rust IEEE 802.3 CRC-32 reference implementation (used under `cfg(kani)`
+/// so symbolic model checking avoids CPUID/SIMD intrinsics, and cross-checked
+/// against `crc32fast` in unit tests).
+#[must_use]
+pub fn ieee_crc32_reference(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ IEEE_CRC32_TABLE[idx];
+    }
+    !crc
+}
+
+/// Computes IEEE 802.3 CRC-32 over a sequence of byte slices.
+#[cfg(not(kani))]
+fn crc32_slices(slices: &[&[u8]]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    for slice in slices {
+        hasher.update(slice);
+    }
+    hasher.finalize()
+}
+
+/// Computes IEEE 802.3 CRC-32 over a sequence of byte slices without SIMD/CPUID
+/// intrinsics when running under Kani.
+#[cfg(kani)]
+fn crc32_slices(slices: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for slice in slices {
+        for &byte in *slice {
+            let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ IEEE_CRC32_TABLE[idx];
+        }
+    }
+    !crc
+}
+
+/// On-disk record framing used across both WAL batches and `SSTable` data blocks.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OmniRecord {
+    pub seq: u64,
+    pub key: Vec<u8>,
+    pub offset: u64,
+    pub length: u64,
+    pub crc32: u32,
+    pub payload_crc32: u32,
+    pub expiry: u64,
+}
+
+impl OmniRecord {
+    /// Builds a record and computes its self-describing IEEE CRC-32 checksum.
+    #[must_use]
+    pub fn new(
+        seq: u64,
+        key: Vec<u8>,
+        offset: u64,
+        length: u64,
+        payload_crc32: u32,
+        expiry: u64,
+    ) -> Self {
+        let mut rec = Self {
+            seq,
+            key,
+            offset,
+            length,
+            crc32: 0,
+            payload_crc32,
+            expiry,
+        };
+        rec.crc32 = rec.compute_crc();
+        rec
+    }
+
+    /// Computes the IEEE CRC-32 covering every metadata field and key byte.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn compute_crc(&self) -> u32 {
+        let seq_bytes = self.seq.to_le_bytes();
+        let key_len_bytes = (self.key.len() as u16).to_le_bytes();
+        let offset_bytes = self.offset.to_le_bytes();
+        let length_bytes = self.length.to_le_bytes();
+        let payload_crc_bytes = self.payload_crc32.to_le_bytes();
+        let expiry_bytes = self.expiry.to_le_bytes();
+        crc32_slices(&[
+            &seq_bytes,
+            &key_len_bytes,
+            &self.key,
+            &offset_bytes,
+            &length_bytes,
+            &payload_crc_bytes,
+            &expiry_bytes,
+        ])
+    }
+
+    /// Returns `true` when the stored CRC-32 matches the recomputed checksum.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.crc32 == self.compute_crc()
+    }
+
+    /// Serializes this record into its canonical little-endian binary frame.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(MIN_ENCODED_RECORD_BYTES + self.key.len());
+        buf.extend_from_slice(&self.seq.to_le_bytes());
+        buf.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&self.key);
+        buf.extend_from_slice(&self.offset.to_le_bytes());
+        buf.extend_from_slice(&self.length.to_le_bytes());
+        buf.extend_from_slice(&self.payload_crc32.to_le_bytes());
+        buf.extend_from_slice(&self.expiry.to_le_bytes());
+        buf.extend_from_slice(&self.crc32.to_le_bytes());
+        buf
+    }
+
+    /// Decodes a single `OmniRecord` frame without verifying its CRC-32.
+    ///
+    /// Returns `Some((record, bytes_consumed))` if `buf` holds a complete frame,
+    /// or `None` if truncated.
+    #[must_use]
+    pub fn decode_frame_unchecked(buf: &[u8]) -> Option<(Self, usize)> {
+        if buf.len() < MIN_ENCODED_RECORD_BYTES {
+            return None;
+        }
+        let key_len = usize::from(u16::from_le_bytes([buf[8], buf[9]]));
+        let total_len = MIN_ENCODED_RECORD_BYTES.checked_add(key_len)?;
+        if buf.len() < total_len {
+            return None;
+        }
+
+        let seq = u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]);
+        let key = buf[10..10 + key_len].to_vec();
+        let off = 10 + key_len;
+        let offset = u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
+        let length = u64::from_le_bytes([
+            buf[off + 8],
+            buf[off + 9],
+            buf[off + 10],
+            buf[off + 11],
+            buf[off + 12],
+            buf[off + 13],
+            buf[off + 14],
+            buf[off + 15],
+        ]);
+        let payload_crc32 =
+            u32::from_le_bytes([buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]]);
+        let expiry = u64::from_le_bytes([
+            buf[off + 20],
+            buf[off + 21],
+            buf[off + 22],
+            buf[off + 23],
+            buf[off + 24],
+            buf[off + 25],
+            buf[off + 26],
+            buf[off + 27],
+        ]);
+        let crc32 =
+            u32::from_le_bytes([buf[off + 28], buf[off + 29], buf[off + 30], buf[off + 31]]);
+        let rec = Self {
+            seq,
+            key,
+            offset,
+            length,
+            crc32,
+            payload_crc32,
+            expiry,
+        };
+        Some((rec, total_len))
+    }
+
+    /// Decodes a single `OmniRecord` frame and verifies its IEEE CRC-32 checksum.
+    #[must_use]
+    pub fn decode(buf: &[u8]) -> Option<(Self, usize)> {
+        let (rec, total_len) = Self::decode_frame_unchecked(buf)?;
+        if !rec.is_valid() {
+            return None;
+        }
+        Some((rec, total_len))
+    }
+}
+
+/// Validated `OMNIV2**` `SSTable` footer and sparse-index layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSstableLayout {
+    pub data_end: usize,
+    pub index_entries: Vec<(Range<usize>, usize)>,
+}
+
+/// Strictly parses and validates an `OMNIV2**` `SSTable` trailer and sparse index.
+///
+/// Enforces:
+/// - 24-byte minimum length when `OMNIV2**` magic is present.
+/// - When `index_offset == 0`, requires `num_entries == 0 && data.len() == 24`.
+/// - When `index_offset > 0`, requires `num_entries >= 1`, exact consumption of
+///   `index_offset..data.len() - 16`, `entries[0].1 == 0`, strictly increasing
+///   offsets `< index_offset`, and non-decreasing index keys.
+/// - Accepts a 4096-byte all-zero placeholder only when `allow_legacy_zero_base`
+///   is `true`.
+///
+/// # Errors
+///
+/// Returns a static diagnostic describing the structural violation.
+pub fn parse_strict_sstable_layout(
+    data: &[u8],
+    allow_legacy_zero_base: bool,
+) -> Result<ValidatedSstableLayout, &'static str> {
+    if data.len() >= 16 && &data[data.len() - 8..] == SSTABLE_FOOTER_MAGIC {
+        if data.len() < 24 {
+            return Err("corrupt SSTable trailer: OMNIV2 file shorter than 24-byte minimum");
+        }
+        let footer_off = data.len() - 16;
+        let index_offset_u64 = u64::from_le_bytes([
+            data[footer_off],
+            data[footer_off + 1],
+            data[footer_off + 2],
+            data[footer_off + 3],
+            data[footer_off + 4],
+            data[footer_off + 5],
+            data[footer_off + 6],
+            data[footer_off + 7],
+        ]);
+        let index_offset = usize::try_from(index_offset_u64)
+            .map_err(|_| "corrupt SSTable trailer: OMNIV2 index offset overflow")?;
+        if index_offset > data.len() - 24 {
+            return Err("corrupt SSTable trailer: invalid OMNIV2 index offset");
+        }
+
+        let index_data = &data[index_offset..footer_off];
+        let num_entries_u64 = u64::from_le_bytes([
+            index_data[0],
+            index_data[1],
+            index_data[2],
+            index_data[3],
+            index_data[4],
+            index_data[5],
+            index_data[6],
+            index_data[7],
+        ]);
+        let num_entries = usize::try_from(num_entries_u64)
+            .map_err(|_| "corrupt SSTable sparse index: entry count overflow")?;
+
+        if index_offset == 0 {
+            if num_entries != 0 || data.len() != 24 {
+                return Err("corrupt SSTable trailer: zero index offset on non-empty table");
+            }
+            return Ok(ValidatedSstableLayout {
+                data_end: 0,
+                index_entries: Vec::new(),
+            });
+        }
+        if num_entries == 0 {
+            return Err("corrupt SSTable sparse index: non-empty table has zero index entries");
+        }
+
+        // Each sparse index entry is at least 10 bytes (2-byte key_len + 8-byte offset).
+        let max_possible_entries = (index_data.len() - 8) / 10;
+        if num_entries > max_possible_entries {
+            return Err("corrupt SSTable sparse index: declared entry count exceeds index bounds");
+        }
+
+        let index_entries =
+            parse_sstable_sparse_index(data, index_offset, index_data, num_entries)?;
+        return Ok(ValidatedSstableLayout {
+            data_end: index_offset,
+            index_entries,
+        });
+    }
+
+    if allow_legacy_zero_base && data.len() == 4096 && data.iter().all(|&b| b == 0) {
+        return Ok(ValidatedSstableLayout {
+            data_end: 0,
+            index_entries: Vec::new(),
+        });
+    }
+
+    Err("corrupt SSTable: missing OMNIV2** footer magic")
+}
+
+fn parse_sstable_sparse_index(
+    data: &[u8],
+    index_offset: usize,
+    index_data: &[u8],
+    num_entries: usize,
+) -> Result<Vec<(Range<usize>, usize)>, &'static str> {
+    let mut index_entries = Vec::with_capacity(num_entries);
+    let mut curr = 8usize;
+    let mut prev_offset: Option<usize> = None;
+    let mut prev_key: Option<&[u8]> = None;
+
+    for i in 0..num_entries {
+        if curr + 2 > index_data.len() {
+            return Err("corrupt SSTable sparse index: truncated key length");
+        }
+        let key_len = usize::from(u16::from_le_bytes([index_data[curr], index_data[curr + 1]]));
+        curr += 2;
+        let Some(entry_end) = curr.checked_add(key_len).and_then(|v| v.checked_add(8)) else {
+            return Err("corrupt SSTable sparse index: entry length overflow");
+        };
+        if entry_end > index_data.len() {
+            return Err("corrupt SSTable sparse index: truncated entry");
+        }
+        let key_start = index_offset + curr;
+        let key_end = key_start + key_len;
+        let key = &data[key_start..key_end];
+        curr += key_len;
+        let entry_offset_u64 = u64::from_le_bytes([
+            index_data[curr],
+            index_data[curr + 1],
+            index_data[curr + 2],
+            index_data[curr + 3],
+            index_data[curr + 4],
+            index_data[curr + 5],
+            index_data[curr + 6],
+            index_data[curr + 7],
+        ]);
+        let entry_offset = usize::try_from(entry_offset_u64)
+            .map_err(|_| "corrupt SSTable sparse index: block offset overflow")?;
+        curr += 8;
+
+        if entry_offset >= index_offset {
+            return Err("corrupt SSTable sparse index: block offset outside data section");
+        }
+        if i == 0 {
+            if entry_offset != 0 {
+                return Err("corrupt SSTable sparse index: first block offset must be 0");
+            }
+        } else {
+            if prev_offset.is_some_and(|prev| entry_offset <= prev) {
+                return Err("corrupt SSTable sparse index: block offsets not strictly increasing");
+            }
+            if prev_key.is_some_and(|prev| key < prev) {
+                return Err("corrupt SSTable sparse index: index keys out of order");
+            }
+        }
+        prev_offset = Some(entry_offset);
+        prev_key = Some(key);
+        index_entries.push((key_start..key_end, entry_offset));
+    }
+
+    if curr != index_data.len() {
+        return Err("corrupt SSTable sparse index: trailing unparsed bytes");
+    }
+
+    Ok(index_entries)
+}
+
+/// Validated heap payload pointer classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapPointerSlice {
+    /// Deletion tombstone (`length == 0`); no heap bytes referenced.
+    Tombstone,
+    /// Uncompressed empty string (`length == UNCOMPRESSED_FLAG`); no heap bytes referenced.
+    EmptyUncompressed,
+    /// Non-empty heap payload within `[offset, offset + raw_len) <= heap_len`.
+    Range {
+        offset: u64,
+        raw_len: u64,
+        is_uncompressed: bool,
+    },
+}
+
+/// Validates a record's `(offset, length_with_flag)` heap pointer against `heap_len`.
+///
+/// # Errors
+///
+/// Returns a static diagnostic if the length violates encoding bounds or
+/// overflows / exceeds `heap_len`.
+pub const fn validate_heap_pointer_bounds(
+    offset: u64,
+    length_with_flag: u64,
+    heap_len: u64,
+) -> Result<HeapPointerSlice, &'static str> {
+    if length_with_flag == 0 {
+        return Ok(HeapPointerSlice::Tombstone);
+    }
+    let is_uncompressed = (length_with_flag & UNCOMPRESSED_FLAG) != 0;
+    let raw_len = length_with_flag & !UNCOMPRESSED_FLAG;
+    if is_uncompressed && raw_len == 0 {
+        return Ok(HeapPointerSlice::EmptyUncompressed);
+    }
+    if !is_uncompressed && raw_len < 4 {
+        return Err("corrupt heap record: missing LZ4 size prefix");
+    }
+    if raw_len > MAX_ENCODED_VALUE_SIZE {
+        return Err("corrupt heap record: encoded length exceeds maximum");
+    }
+    let Some(end) = offset.checked_add(raw_len) else {
+        return Err("corrupt heap pointer: offset + length overflow");
+    };
+    if end > heap_len {
+        return Err("corrupt heap pointer: range exceeds heap file size");
+    }
+    Ok(HeapPointerSlice::Range {
+        offset,
+        raw_len,
+        is_uncompressed,
+    })
+}
+
+/// Checked MVCC sequence allocation for a batch of `num_records` records plus
+/// its trailing `__COMMIT_MARKER__`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqAllocation {
+    pub base_seq: u64,
+    pub commit_marker_seq: u64,
+    pub next_seq: u64,
+}
+
+/// Computes `(base_seq, commit_marker_seq, next_seq)` without overflowing `u64`.
+#[must_use]
+pub const fn checked_seq_allocation(cur_seq: u64, num_records: u64) -> Option<SeqAllocation> {
+    let Some(delta) = num_records.checked_add(1) else {
+        return None;
+    };
+    let Some(next_seq) = cur_seq.checked_add(delta) else {
+        return None;
+    };
+    let commit_marker_seq = cur_seq + num_records;
+    Some(SeqAllocation {
+        base_seq: cur_seq,
+        commit_marker_seq,
+        next_seq,
+    })
+}
+
+/// Parsed WAL batch framing header and safe preallocation bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalBatchHeader {
+    pub record_count: usize,
+    pub prealloc_capacity: usize,
+}
+
+/// Parses the 4-byte record-count header of a WAL batch and computes a safe
+/// preallocation hint bounded by the physically remaining bytes in `buf`.
+#[must_use]
+pub const fn parse_wal_batch_header(buf: &[u8]) -> Option<WalBatchHeader> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if count == 0 || count > MAX_WAL_BATCH_RECORDS {
+        return None;
+    }
+    let remaining = buf.len() - 4;
+    let max_fit = remaining / MIN_ENCODED_RECORD_BYTES;
+    let prealloc_capacity = if count < max_fit { count } else { max_fit };
+    Some(WalBatchHeader {
+        record_count: count,
+        prealloc_capacity,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_crc32_matches_crc32fast_across_payloads() {
+        let samples: [&[u8]; 5] = [
+            b"",
+            b"a",
+            b"123456789",
+            b"OmniKV deterministic storage codec proof",
+            &[0xA5u8; 4096],
+        ];
+        for sample in samples {
+            assert_eq!(ieee_crc32_reference(sample), crc32fast::hash(sample));
+        }
+    }
+
+    #[test]
+    fn omni_record_roundtrip_and_single_bit_flip_detection() {
+        let rec = OmniRecord::new(
+            42,
+            b"alpha".to_vec(),
+            128,
+            64 | UNCOMPRESSED_FLAG,
+            0x1234,
+            999,
+        );
+        let encoded = rec.encode();
+        assert_eq!(OmniRecord::decode(&encoded), Some((rec, encoded.len())));
+        for prefix in 0..encoded.len() {
+            assert_eq!(OmniRecord::decode(&encoded[..prefix]), None);
+        }
+        for byte_idx in 0..encoded.len() {
+            for bit in 0..8u8 {
+                let mut flipped = encoded.clone();
+                flipped[byte_idx] ^= 1 << bit;
+                assert_eq!(
+                    OmniRecord::decode(&flipped),
+                    None,
+                    "single bit flip at byte {byte_idx} bit {bit} must fail CRC"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_sstable_and_bounds_helpers_match_invariants() {
+        let empty = empty_sstable_bytes();
+        let layout = parse_strict_sstable_layout(&empty, false).expect("valid empty v2 table");
+        assert_eq!(layout.data_end, 0);
+        assert_eq!(layout.index_entries, Vec::new());
+
+        assert_eq!(
+            validate_heap_pointer_bounds(0, 0, 0),
+            Ok(HeapPointerSlice::Tombstone)
+        );
+        assert_eq!(
+            validate_heap_pointer_bounds(0, UNCOMPRESSED_FLAG, 0),
+            Ok(HeapPointerSlice::EmptyUncompressed)
+        );
+        assert!(validate_heap_pointer_bounds(u64::MAX, 4 | UNCOMPRESSED_FLAG, u64::MAX).is_err());
+        assert!(validate_heap_pointer_bounds(0, 3, 100).is_err());
+
+        assert!(checked_seq_allocation(u64::MAX - 1, 1).is_none());
+        let alloc = checked_seq_allocation(u64::MAX - 2, 1).expect("exact u64::MAX fit");
+        assert_eq!(alloc.base_seq, u64::MAX - 2);
+        assert_eq!(alloc.commit_marker_seq, u64::MAX - 1);
+        assert_eq!(alloc.next_seq, u64::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_omni_record_encode_decode_roundtrip() {
+        let key_len: usize = kani::any();
+        kani::assume(key_len <= 8);
+        let raw_key: [u8; 8] = kani::any();
+        let key = raw_key[..key_len].to_vec();
+
+        let rec = OmniRecord::new(
+            kani::any(),
+            key,
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        );
+        let encoded = rec.encode();
+        assert_eq!(encoded.len(), MIN_ENCODED_RECORD_BYTES + key_len);
+
+        let decoded = OmniRecord::decode(&encoded);
+        assert!(decoded.is_some());
+        if let Some((out, consumed)) = decoded {
+            assert_eq!(consumed, encoded.len());
+            assert_eq!(out, rec);
+        }
+
+        // Any strict prefix is rejected.
+        let prefix_len: usize = kani::any();
+        kani::assume(prefix_len < encoded.len());
+        assert!(OmniRecord::decode_frame_unchecked(&encoded[..prefix_len]).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(32)]
+    fn proof_omni_record_decode_frame_never_panics() {
+        let len: usize = kani::any();
+        kani::assume(len <= 64);
+        let raw: [u8; 64] = kani::any();
+        let slice = &raw[..len];
+
+        if let Some((rec, consumed)) = OmniRecord::decode_frame_unchecked(slice) {
+            assert_eq!(consumed, MIN_ENCODED_RECORD_BYTES + rec.key.len());
+            assert!(consumed <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    fn proof_sstable_layout_parser_never_panics_and_enforces_invariants() {
+        let len: usize = kani::any();
+        kani::assume(len <= 64);
+        let raw: [u8; 64] = kani::any();
+        let slice = &raw[..len];
+        let allow_legacy: bool = kani::any();
+
+        if let Ok(layout) = parse_strict_sstable_layout(slice, allow_legacy) {
+            assert!(layout.data_end <= len);
+            if layout.data_end == 0 {
+                assert!(layout.index_entries.is_empty());
+            } else {
+                assert!(!layout.index_entries.is_empty());
+                assert_eq!(layout.index_entries[0].1, 0);
+                let mut prev_off: Option<usize> = None;
+                let mut prev_key: Option<&[u8]> = None;
+                for (key_range, off) in &layout.index_entries {
+                    assert!(key_range.start <= key_range.end);
+                    assert!(key_range.end <= len);
+                    assert!(*off < layout.data_end);
+                    if let Some(p_off) = prev_off {
+                        assert!(*off > p_off);
+                    }
+                    let key_slice = &slice[key_range.clone()];
+                    if let Some(p_key) = prev_key {
+                        assert!(key_slice >= p_key);
+                    }
+                    prev_off = Some(*off);
+                    prev_key = Some(key_slice);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_heap_pointer_bounds_never_overflows_or_reads_oob() {
+        let offset: u64 = kani::any();
+        let length_with_flag: u64 = kani::any();
+        let heap_len: u64 = kani::any();
+
+        match validate_heap_pointer_bounds(offset, length_with_flag, heap_len) {
+            Ok(HeapPointerSlice::Tombstone) => {
+                assert_eq!(length_with_flag, 0);
+            }
+            Ok(HeapPointerSlice::EmptyUncompressed) => {
+                assert_eq!(length_with_flag, UNCOMPRESSED_FLAG);
+            }
+            Ok(HeapPointerSlice::Range {
+                offset: out_off,
+                raw_len,
+                is_uncompressed,
+            }) => {
+                assert_eq!(out_off, offset);
+                assert!(raw_len <= MAX_ENCODED_VALUE_SIZE);
+                if !is_uncompressed {
+                    assert!(raw_len >= 4);
+                } else {
+                    assert!(raw_len > 0);
+                }
+                let end = out_off.checked_add(raw_len);
+                assert!(end.is_some());
+                assert!(end.unwrap_or(u64::MAX) <= heap_len);
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[kani::proof]
+    fn proof_seq_allocation_never_wraps_u64_max() {
+        let cur_seq: u64 = kani::any();
+        let num_records: u64 = kani::any();
+
+        match checked_seq_allocation(cur_seq, num_records) {
+            Some(alloc) => {
+                assert_eq!(alloc.base_seq, cur_seq);
+                assert!(alloc.commit_marker_seq >= alloc.base_seq);
+                assert!(alloc.next_seq > alloc.commit_marker_seq);
+                assert_eq!(alloc.commit_marker_seq - alloc.base_seq, num_records);
+                assert_eq!(alloc.next_seq - alloc.commit_marker_seq, 1);
+            }
+            None => {
+                let exact_fits = num_records
+                    .checked_add(1)
+                    .and_then(|d| cur_seq.checked_add(d))
+                    .is_some();
+                assert!(!exact_fits);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_wal_batch_header_never_panics_and_caps_prealloc() {
+        let len: usize = kani::any();
+        kani::assume(len <= 64);
+        let raw: [u8; 64] = kani::any();
+        let slice = &raw[..len];
+
+        if let Some(header) = parse_wal_batch_header(slice) {
+            assert!(len >= 4);
+            assert!(header.record_count >= 1);
+            assert!(header.record_count <= MAX_WAL_BATCH_RECORDS);
+            assert!(header.prealloc_capacity <= header.record_count);
+            assert!(header.prealloc_capacity <= (len - 4) / MIN_ENCODED_RECORD_BYTES);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn proof_omni_record_single_bit_flip_detected() {
+        let key_len: usize = kani::any();
+        kani::assume(key_len <= 4);
+        let raw_key: [u8; 4] = kani::any();
+        let rec = OmniRecord::new(
+            kani::any(),
+            raw_key[..key_len].to_vec(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+            kani::any(),
+        );
+        let mut encoded = rec.encode();
+        let byte_idx: usize = kani::any();
+        let bit_idx: u8 = kani::any();
+        kani::assume(byte_idx < encoded.len());
+        kani::assume(bit_idx < 8);
+        encoded[byte_idx] ^= 1u8 << bit_idx;
+        // Any single bit flip either fails CRC-32 or alters `key_len` so the
+        // frame no longer matches its exact byte boundary.
+        assert!(!matches!(
+            OmniRecord::decode(&encoded),
+            Some((_, consumed)) if consumed == encoded.len()
+        ));
+    }
+}

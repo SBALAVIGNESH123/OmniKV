@@ -1836,6 +1836,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnikv-codec"
+version = "0.4.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
 name = "omnikv-engine"
 version = "0.4.0"
 dependencies = [
@@ -1853,6 +1860,7 @@ dependencies = [
  "lz4_flex",
  "memmap2",
  "moka",
+ "omnikv-codec",
  "openraft",
  "opentelemetry",
  "opentelemetry_sdk",

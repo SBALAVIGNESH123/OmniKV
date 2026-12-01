@@ -1499,6 +1499,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let snapshot_floor = envelope
             .max_seq
             .max(installed_manifest.max_seq)
+            .max(installed_manifest.wal_checkpoint_seq)
             .max(cur_seq.saturating_add(1))
             .max(prev_floor)
             .max(prev_read_floor)

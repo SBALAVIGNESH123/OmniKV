@@ -175,7 +175,7 @@ fn write_backup_archive_to_file(
 
     db.compact_sstables_locked()
         .map_err(|e| format!("Flush active memtable before backup: {e}"))?;
-    db.sync_all()
+    db.sync_all_locked()
         .map_err(|e| format!("Sync storage before backup: {e}"))?;
 
     let source_manifest =
@@ -186,6 +186,17 @@ fn write_backup_archive_to_file(
 
     let (backup_manifest, file_plan) =
         build_backup_plan(&source_manifest, source_manifest_dir, wal_path)?;
+    let source_heap_path = file_plan
+        .iter()
+        .find_map(|(src, archive_path)| (archive_path == HEAP_ENTRY).then_some(src.as_path()))
+        .ok_or_else(|| "Backup plan missing heap file".to_string())?;
+    let mut heap_validator =
+        crate::wal::HeapValidator::open_required(source_heap_path).map_err(|e| {
+            format!(
+                "Validate source heap {} for backup: {e}",
+                source_heap_path.display()
+            )
+        })?;
 
     let allow_legacy_base =
         OmniKV::manifest_allows_legacy_zero_base(&source_manifest, manifest_path);
@@ -212,6 +223,8 @@ fn write_backup_archive_to_file(
             &source,
             &archive_path,
             allow_legacy_base,
+            source_manifest.wal_checkpoint_seq,
+            &mut heap_validator,
             &mut metadata,
         )?;
     }
@@ -250,17 +263,48 @@ fn create_backup_internal(
     Ok(output_path.to_string())
 }
 
+fn verify_sstable_heap_record(
+    rec: &crate::OmniRecord,
+    heap_validator: &mut crate::wal::HeapValidator,
+) -> Result<(), crate::OmniError> {
+    if !heap_validator.verify_record(rec)? {
+        return Err(crate::OmniError::IoError(format!(
+            "corrupt or out-of-bounds heap payload referenced by record seq={} offset={} len={}",
+            rec.seq, rec.offset, rec.length
+        )));
+    }
+    Ok(())
+}
+
 fn append_validated_backup_entry<W: Write>(
     tar: &mut Builder<W>,
     source: &Path,
     archive_path: &str,
     allow_legacy_base: bool,
+    wal_checkpoint_seq: u64,
+    heap_validator: &mut crate::wal::HeapValidator,
     metadata: &mut BackupMetadata,
 ) -> Result<(), String> {
+    if archive_path == HEAP_ENTRY {
+        let heap_bytes = std::fs::read(source)
+            .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
+        if heap_bytes.len() as u64 != heap_validator.len() {
+            return Err(format!(
+                "Validate source heap {} for backup: heap length changed concurrently ({} != {})",
+                source.display(),
+                heap_bytes.len(),
+                heap_validator.len()
+            ));
+        }
+        return append_bytes(tar, archive_path, &heap_bytes, metadata);
+    }
     if archive_path == BASE_ENTRY {
         let base_bytes = std::fs::read(source)
             .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
-        SSTableReader::validate_all_records(&base_bytes, allow_legacy_base).map_err(|e| {
+        SSTableReader::validate_all_records_with(&base_bytes, allow_legacy_base, |rec| {
+            verify_sstable_heap_record(rec, heap_validator)
+        })
+        .map_err(|e| {
             format!(
                 "Validate source base SSTable {} for backup: {e}",
                 source.display()
@@ -279,13 +323,27 @@ fn append_validated_backup_entry<W: Write>(
     {
         let sst_bytes = std::fs::read(source)
             .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
-        SSTableReader::validate_all_records(&sst_bytes, false).map_err(|e| {
+        SSTableReader::validate_all_records_with(&sst_bytes, false, |rec| {
+            verify_sstable_heap_record(rec, heap_validator)
+        })
+        .map_err(|e| {
             format!(
                 "Validate source SSTable {} for backup: {e}",
                 source.display()
             )
         })?;
         return append_bytes(tar, archive_path, &sst_bytes, metadata);
+    }
+    if archive_path == WAL_ENTRY {
+        let wal_bytes = std::fs::read(source)
+            .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
+        crate::wal::WriteAheadLog::validate_complete_bytes(
+            &wal_bytes,
+            heap_validator,
+            Some(wal_checkpoint_seq),
+        )
+        .map_err(|e| format!("Validate source WAL {} for backup: {e}", source.display()))?;
+        return append_bytes(tar, archive_path, &wal_bytes, metadata);
     }
     append_existing_file(tar, source, archive_path, metadata)
 }
@@ -471,6 +529,44 @@ impl Drop for TempFileCleanup {
     }
 }
 
+struct TempDirCleanup {
+    path: PathBuf,
+}
+
+impl TempDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_unique_staging_dir(restore_root: &Path) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let token = NEXT_STAGING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let candidate = restore_root.join(format!(".omnikv_restore_staging.{pid}.{token}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "Cannot create restore staging directory {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Cannot allocate unique restore staging directory in {}",
+        restore_root.display()
+    ))
+}
+
 /// Restore a database from an encrypted backup.
 pub fn restore_encrypted_backup(
     encrypted_backup_path: &str,
@@ -513,9 +609,20 @@ fn restore_backup_reader<R: Read>(
         .canonicalize()
         .map_err(|e| format!("Canonicalize restore directory: {e}"))?;
 
+    // Unpack, fsync, verify, and rewrite manifest inside a same-filesystem
+    // staging directory so any archive/CRC/metadata error cleans up cleanly
+    // without clobbering `restore_root`, and promotion publishes data files
+    // and synced directories strictly BEFORE renaming `manifest.json`.
+    let staging_dir = create_unique_staging_dir(&restore_root)?;
+    let _staging_cleanup = TempDirCleanup::new(staging_dir.clone());
+    let staging_root = staging_dir
+        .canonicalize()
+        .map_err(|e| format!("Canonicalize restore staging directory: {e}"))?;
+
     let decoder = GzDecoder::new(reader);
     let mut archive = Archive::new(decoder);
     let mut extracted_files: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut extracted_dirs: Vec<PathBuf> = Vec::new();
 
     for entry in archive
         .entries()
@@ -528,19 +635,20 @@ fn restore_backup_reader<R: Read>(
             .map_err(|e| format!("Read backup entry path: {e}"))?
             .into_owned();
         let safe_path = validate_archive_path(&entry_path)?;
-        let output_path = restore_root.join(&safe_path);
+        let output_path = staging_root.join(&safe_path);
 
         if entry.header().entry_type().is_dir() {
             std::fs::create_dir_all(&output_path)
                 .map_err(|e| format!("Create restore directory entry: {e}"))?;
             let canonical_dir = std::fs::canonicalize(&output_path)
                 .map_err(|e| format!("Canonicalize restore directory entry: {e}"))?;
-            if !canonical_dir.starts_with(&restore_root) {
+            if !canonical_dir.starts_with(&staging_root) {
                 return Err(format!(
                     "Backup directory entry escapes restore directory: {}",
                     entry_path.display()
                 ));
             }
+            extracted_dirs.push(safe_path);
             continue;
         }
 
@@ -564,20 +672,39 @@ fn restore_backup_reader<R: Read>(
                 .map_err(|e| format!("Create restore parent directory: {e}"))?;
             let canonical_parent = std::fs::canonicalize(parent)
                 .map_err(|e| format!("Canonicalize restore parent directory: {e}"))?;
-            if !canonical_parent.starts_with(&restore_root) {
+            if !canonical_parent.starts_with(&staging_root) {
                 return Err(format!(
                     "Backup entry parent escapes restore directory: {}",
                     entry_path.display()
                 ));
             }
         }
-        entry
-            .unpack(&output_path)
+
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out_file = options
+            .open(&output_path)
+            .map_err(|e| format!("Create staged restore file {}: {e}", entry_path.display()))?;
+        std::io::copy(&mut entry, &mut out_file)
             .map_err(|e| format!("Unpack {}: {e}", entry_path.display()))?;
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Sync restored file {}: {e}", entry_path.display()))?;
         extracted_files.insert(path_key, safe_path);
     }
 
-    let metadata = verify_restored_metadata(&restore_root, &extracted_files)?;
+    // Drain any trailing gzip stream bytes so flate2 verifies the gzip CRC32
+    // and ISIZE trailer (tar stops at the two zero EOF blocks).
+    let mut decoder = archive.into_inner();
+    std::io::copy(&mut decoder, &mut std::io::sink())
+        .map_err(|e| format!("Verify backup gzip trailer: {e}"))?;
+
+    let metadata = verify_restored_metadata(&staging_root, &extracted_files)?;
     let archive_generation = match metadata {
         Some(meta) if meta.base_format_v2 => BackupArchiveGeneration::ModernV2,
         Some(meta) => {
@@ -598,12 +725,100 @@ fn restore_backup_reader<R: Read>(
         }
         None => BackupArchiveGeneration::MetadataMissing,
     };
-    rewrite_restored_manifest(
+    let manifest_rel = rewrite_restored_manifest(
+        &staging_root,
         &restore_root,
         &extracted_files,
         archive_generation,
         allow_bloomless_legacy_zero_base,
     )?;
+
+    promote_staged_restore(
+        &staging_root,
+        &restore_root,
+        &extracted_dirs,
+        &extracted_files,
+        &manifest_rel,
+    )?;
+
+    Ok(())
+}
+
+fn promote_staged_restore(
+    staging_root: &Path,
+    restore_root: &Path,
+    extracted_dirs: &[PathBuf],
+    extracted_files: &HashMap<PathBuf, PathBuf>,
+    manifest_rel: &Path,
+) -> Result<(), String> {
+    let mut dirs_to_sync: HashSet<PathBuf> = HashSet::new();
+    dirs_to_sync.insert(restore_root.to_path_buf());
+
+    for rel_dir in extracted_dirs {
+        let live_dir = restore_root.join(rel_dir);
+        std::fs::create_dir_all(&live_dir)
+            .map_err(|e| format!("Create restored directory {}: {e}", rel_dir.display()))?;
+        let canonical_dir = std::fs::canonicalize(&live_dir)
+            .map_err(|e| format!("Canonicalize restored directory {}: {e}", rel_dir.display()))?;
+        if !canonical_dir.starts_with(restore_root) {
+            return Err(format!(
+                "Restored directory escapes restore root: {}",
+                rel_dir.display()
+            ));
+        }
+        dirs_to_sync.insert(canonical_dir);
+    }
+
+    let manifest_key = extracted_path_key(manifest_rel);
+    let mut data_files: Vec<&PathBuf> = extracted_files
+        .iter()
+        .filter_map(|(key, rel)| (*key != manifest_key).then_some(rel))
+        .collect();
+    data_files.sort();
+
+    for rel in data_files {
+        let src = staging_root.join(rel);
+        let dst = restore_root.join(rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Create target parent directory {}: {e}", parent.display()))?;
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+                format!(
+                    "Canonicalize target parent directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+            if !canonical_parent.starts_with(restore_root) {
+                return Err(format!(
+                    "Restored file target escapes restore root: {}",
+                    rel.display()
+                ));
+            }
+            dirs_to_sync.insert(canonical_parent);
+        }
+        std::fs::rename(&src, &dst)
+            .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
+    }
+
+    // Make every promoted data file's directory entry durable BEFORE publishing
+    // `manifest.json`, so power loss never exposes a manifest referencing
+    // unsynced or missing storage files.
+    let mut sorted_dirs: Vec<PathBuf> = dirs_to_sync.into_iter().collect();
+    sorted_dirs.sort();
+    for dir in &sorted_dirs {
+        crate::storage::core::sync_dir_path(dir)
+            .map_err(|e| format!("Sync restored directory {}: {e}", dir.display()))?;
+    }
+
+    crate::failpoints::maybe_fail("backup::restore_before_manifest_promote")
+        .map_err(|e| format!("Restore failure point before manifest promote: {e}"))?;
+
+    let staged_manifest = staging_root.join(manifest_rel);
+    let live_manifest = restore_root.join(manifest_rel);
+    std::fs::rename(&staged_manifest, &live_manifest)
+        .map_err(|e| format!("Promote restored manifest {}: {e}", manifest_rel.display()))?;
+    crate::storage::core::sync_dir_path(restore_root)
+        .map_err(|e| format!("Sync restore root after manifest promote: {e}"))?;
 
     Ok(())
 }
@@ -755,15 +970,16 @@ fn verify_restored_metadata(
 }
 
 fn rewrite_restored_manifest(
+    staging_root: &Path,
     restore_root: &Path,
     extracted_files: &HashMap<PathBuf, PathBuf>,
     archive_generation: BackupArchiveGeneration,
     allow_bloomless_legacy_zero_base: bool,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let Some(manifest_rel) = extracted_files_get(extracted_files, Path::new(MANIFEST_ENTRY)) else {
         return Err(format!("Backup archive is missing {MANIFEST_ENTRY}"));
     };
-    let manifest_path = restore_root.join(manifest_rel);
+    let manifest_path = staging_root.join(manifest_rel);
     let manifest_path_str = manifest_path
         .to_str()
         .ok_or_else(|| "Restore manifest path is not valid UTF-8".to_string())?;
@@ -807,6 +1023,7 @@ fn rewrite_restored_manifest(
         .collect::<Result<Vec<_>, String>>()?;
 
     maybe_upgrade_legacy_zero_base(
+        staging_root,
         restore_root,
         &manifest,
         extracted_files,
@@ -818,7 +1035,7 @@ fn rewrite_restored_manifest(
         .save(manifest_path_str)
         .map_err(|e| format!("Rewrite restored manifest: {e}"))?;
 
-    Ok(())
+    Ok(manifest_rel.clone())
 }
 
 /// Upgrades a restored pre-v2 untouched 4096-byte zero placeholder `base.bin`
@@ -840,6 +1057,7 @@ fn rewrite_restored_manifest(
 /// in via [`restore_legacy_backup_allowing_zero_base`]. Otherwise leaves the
 /// 4096-byte zero file untouched so `OmniKV::open` fails closed.
 fn maybe_upgrade_legacy_zero_base(
+    staging_root: &Path,
     restore_root: &Path,
     manifest: &Manifest,
     extracted_files: &HashMap<PathBuf, PathBuf>,
@@ -855,12 +1073,14 @@ fn maybe_upgrade_legacy_zero_base(
         return Ok(());
     }
     let base_path = Path::new(&manifest.base_path);
-    let is_canonical_top_level_base = base_path
-        .strip_prefix(restore_root)
-        .is_ok_and(|rel| extracted_path_key(rel) == Path::new(BASE_ENTRY));
+    let Ok(base_rel) = base_path.strip_prefix(restore_root) else {
+        return Ok(());
+    };
+    let is_canonical_top_level_base = extracted_path_key(base_rel) == Path::new(BASE_ENTRY);
     if !is_canonical_top_level_base {
         return Ok(());
     }
+    let staged_base_path = staging_root.join(base_rel);
     let manifest_proves_empty_db = manifest.max_seq == 0
         && manifest.read_seq_floor == 0
         && manifest.sstables.is_empty()
@@ -875,7 +1095,7 @@ fn maybe_upgrade_legacy_zero_base(
         );
 
     if let Some(bloom_rel) = extracted_bloom_rel {
-        let bloom_path = restore_root.join(bloom_rel);
+        let bloom_path = staging_root.join(bloom_rel);
         let Some(bloom_path_str) = bloom_path.to_str() else {
             return Ok(());
         };
@@ -898,12 +1118,12 @@ fn maybe_upgrade_legacy_zero_base(
         return Ok(());
     }
 
-    OmniKV::upgrade_legacy_zero_base_file(base_path)
+    OmniKV::upgrade_legacy_zero_base_file(&staged_base_path)
         .map(|_| ())
         .map_err(|e| {
             format!(
                 "Upgrade restored legacy empty base {}: {e}",
-                base_path.display()
+                staged_base_path.display()
             )
         })
 }

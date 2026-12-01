@@ -20,9 +20,8 @@ use std::path::Path;
 //
 // Each record is self-describing via OmniRecord::encode / decode.
 
-pub(crate) const MAX_WAL_BATCH_RECORDS: usize = 100_000;
+pub(crate) use omnikv_codec::MAX_WAL_BATCH_RECORDS;
 const HEAP_CRC_SCRATCH_BYTES: usize = 64 * 1024;
-const MIN_ENCODED_RECORD_BYTES: usize = 42;
 
 fn fenced_wal_error(action: &str) -> OmniError {
     OmniError::IoError(format!(
@@ -30,22 +29,8 @@ fn fenced_wal_error(action: &str) -> OmniError {
     ))
 }
 
-#[cfg(unix)]
 fn sync_parent_dir(path: &str) -> Result<(), OmniError> {
-    let dir = Path::new(path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let handle = File::open(dir)
-        .map_err(|e| OmniError::IoError(format!("WAL parent dir open '{}': {e}", dir.display())))?;
-    handle
-        .sync_all()
-        .map_err(|e| OmniError::IoError(format!("WAL parent dir fsync '{}': {e}", dir.display())))
-}
-
-#[cfg(windows)]
-fn sync_parent_dir(_path: &str) -> Result<(), OmniError> {
-    Ok(())
+    crate::storage::core::sync_parent_dir(Path::new(path))
 }
 
 #[cfg(unix)]
@@ -71,52 +56,61 @@ fn read_exact_at_file(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::
     Ok(())
 }
 
-struct HeapValidator {
+pub(crate) struct HeapValidator {
     file: File,
     len: u64,
     scratch: Vec<u8>,
 }
 
 impl HeapValidator {
-    fn open(heap_path: &str) -> Result<Option<Self>, OmniError> {
+    pub(crate) fn open(heap_path: &str) -> Result<Option<Self>, OmniError> {
         if heap_path.is_empty() {
             return Ok(None);
         }
+        Self::open_required(Path::new(heap_path)).map(Some)
+    }
+
+    pub(crate) fn open_required(heap_path: &Path) -> Result<Self, OmniError> {
         let file = File::open(heap_path)
-            .map_err(|e| OmniError::IoError(format!("WAL heap open '{heap_path}': {e}")))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| OmniError::IoError(format!("WAL heap metadata '{heap_path}': {e}")))?;
+            .map_err(|e| OmniError::IoError(format!("heap open '{}': {e}", heap_path.display())))?;
+        let meta = file.metadata().map_err(|e| {
+            OmniError::IoError(format!("heap metadata '{}': {e}", heap_path.display()))
+        })?;
         if !meta.is_file() {
             return Err(OmniError::IoError(format!(
-                "WAL heap path '{heap_path}' is not a regular file"
+                "heap path '{}' is not a regular file",
+                heap_path.display()
             )));
         }
-        Ok(Some(Self {
+        Ok(Self {
             file,
             len: meta.len(),
             scratch: vec![0u8; HEAP_CRC_SCRATCH_BYTES],
-        }))
+        })
     }
 
-    fn verify_record(&mut self, rec: &OmniRecord) -> Result<bool, OmniError> {
-        let is_uncompressed = (rec.length & crate::storage::core::UNCOMPRESSED_FLAG) != 0;
-        let raw_len = rec.length & !crate::storage::core::UNCOMPRESSED_FLAG;
-        if (!is_uncompressed && raw_len < 4)
-            || raw_len > crate::storage::core::MAX_ENCODED_VALUE_SIZE
-        {
-            return Ok(false);
-        }
-        let Some(end) = rec.offset.checked_add(raw_len) else {
-            return Ok(false);
-        };
-        if end > self.len {
-            return Ok(false);
-        }
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn verify_record(&mut self, rec: &OmniRecord) -> Result<bool, OmniError> {
+        let (pos_start, raw_len, is_uncompressed) =
+            match omnikv_codec::validate_heap_pointer_bounds(rec.offset, rec.length, self.len) {
+                Ok(omnikv_codec::HeapPointerSlice::Tombstone) => return Ok(true),
+                Ok(omnikv_codec::HeapPointerSlice::EmptyUncompressed) => {
+                    return Ok(crc32fast::hash(b"") == rec.payload_crc32);
+                }
+                Ok(omnikv_codec::HeapPointerSlice::Range {
+                    offset,
+                    raw_len,
+                    is_uncompressed,
+                }) => (offset, raw_len, is_uncompressed),
+                Err(_) => return Ok(false),
+            };
 
         let mut hasher = crc32fast::Hasher::new();
         let mut remaining = raw_len;
-        let mut pos = rec.offset;
+        let mut pos = pos_start;
         let mut checked_lz4_header = is_uncompressed;
 
         while remaining > 0 {
@@ -158,6 +152,15 @@ enum WalWriterState {
     Fenced,
 }
 
+pub(crate) struct WalRecovery {
+    pub wal: WriteAheadLog,
+    pub records: Vec<OmniRecord>,
+    /// Highest MVCC sequence observed across all accepted WAL batches,
+    /// including each batch's `__COMMIT_MARKER__` sequence so reopening
+    /// never regresses `snapshot()` or reuses a previously returned commit seq.
+    pub max_seq: u64,
+}
+
 pub struct WriteAheadLog {
     path: String,
     /// Explicit runtime writer state: `WalWriterState::Open` holds the active
@@ -197,7 +200,7 @@ impl WriteAheadLog {
         file.read_to_end(&mut existing)
             .map_err(|e| OmniError::IoError(format!("WAL validate read: {}", e)))?;
         let file_len = existing.len();
-        let (_records, valid_end) =
+        let (_records, valid_end, _max_seq) =
             Self::parse_valid_prefix(&existing, &mut HeapCheck::Skip, None, false)?;
         if valid_end < file_len {
             return Err(OmniError::IoError(format!(
@@ -227,12 +230,13 @@ impl WriteAheadLog {
     /// Reads the WAL once, verifies every non-checkpointed batch against
     /// `heap_path`, durably truncates any torn/corrupt/heap-incomplete tail,
     /// syncs the file and parent directory, and returns the ready-to-append
-    /// `WriteAheadLog` handle alongside the recovered records.
+    /// `WriteAheadLog` handle alongside the recovered records and highest
+    /// accepted sequence number (including `__COMMIT_MARKER__` sequences).
     pub(crate) fn open_and_heal_since(
         wal_path: &str,
         heap_path: &str,
         wal_checkpoint_seq: Option<u64>,
-    ) -> Result<(Self, Vec<OmniRecord>), OmniError> {
+    ) -> Result<WalRecovery, OmniError> {
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -246,8 +250,8 @@ impl WriteAheadLog {
             .map_err(|e| OmniError::IoError(format!("WAL open_and_heal read: {e}")))?;
         let file_len = all_data.len();
 
-        let (records, valid_end) = if all_data.is_empty() {
-            (Vec::new(), 0)
+        let (records, valid_end, max_seq) = if all_data.is_empty() {
+            (Vec::new(), 0, 0)
         } else {
             let mut heap_validator = HeapValidator::open(heap_path)?;
             let mut heap_check = HeapCheck::Verify(heap_validator.as_mut());
@@ -276,15 +280,16 @@ impl WriteAheadLog {
         file.seek(SeekFrom::End(0))
             .map_err(|e| OmniError::IoError(format!("WAL open_and_heal seek EOF: {e}")))?;
 
-        Ok((
-            Self {
+        Ok(WalRecovery {
+            wal: Self {
                 path: wal_path.to_string(),
                 writer: WalWriterState::Open(BufWriter::new(file)),
                 durable_offset: valid_end as u64,
                 pending: 0,
             },
             records,
-        ))
+            max_seq,
+        })
     }
 
     /// Returns `true` if the WAL writer has been fenced after an unrecovered
@@ -306,6 +311,30 @@ impl WriteAheadLog {
             // without flushing onto disk on Drop.
             let (_old_file, _discarded_buf) = old_writer.into_parts();
         }
+    }
+
+    /// Validates that `wal_bytes` consists exclusively of complete, committed,
+    /// CRC-valid batches whose active (post-checkpoint) records reference intact
+    /// payloads in `heap_validator`. Rejects any trailing torn, uncommitted, or
+    /// heap-corrupt bytes.
+    pub(crate) fn validate_complete_bytes(
+        wal_bytes: &[u8],
+        heap_validator: &mut HeapValidator,
+        wal_checkpoint_seq: Option<u64>,
+    ) -> Result<(), OmniError> {
+        if wal_bytes.is_empty() {
+            return Ok(());
+        }
+        let mut heap_check = HeapCheck::Verify(Some(heap_validator));
+        let (_records, valid_end, _max_seq) =
+            Self::parse_valid_prefix(wal_bytes, &mut heap_check, wal_checkpoint_seq, false)?;
+        if valid_end != wal_bytes.len() {
+            return Err(OmniError::IoError(format!(
+                "corrupt or incomplete WAL bytes at offset {valid_end} (file length {})",
+                wal_bytes.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Replay the WAL from disk without mutating the WAL file.
@@ -346,6 +375,7 @@ impl WriteAheadLog {
                 .map_err(|e| OmniError::IoError(format!("WAL heal truncate: {e}")))?;
             file.sync_all()
                 .map_err(|e| OmniError::IoError(format!("WAL heal fsync: {e}")))?;
+            sync_parent_dir(wal_path)?;
             tracing::warn!(
                 wal_path,
                 valid_end,
@@ -383,7 +413,7 @@ impl WriteAheadLog {
         let mut heap_validator = HeapValidator::open(heap_path)?;
         let mut heap_check = HeapCheck::Verify(heap_validator.as_mut());
         let file_len = all_data.len();
-        let (records, valid_end) =
+        let (records, valid_end, _max_seq) =
             Self::parse_valid_prefix(&all_data, &mut heap_check, wal_checkpoint_seq, true)?;
         Ok((records, valid_end, file_len))
     }
@@ -439,28 +469,20 @@ impl WriteAheadLog {
         heap_check: &mut HeapCheck<'_>,
         wal_checkpoint_seq: Option<u64>,
         collect_records: bool,
-    ) -> Result<(Vec<OmniRecord>, usize), OmniError> {
+    ) -> Result<(Vec<OmniRecord>, usize, u64), OmniError> {
         let mut records = Vec::new();
         let mut offset = 0;
         let mut valid_end = 0;
+        let mut max_seen_seq = 0u64;
 
         while offset + 4 <= all_data.len() {
             let batch_start = offset;
-            let count =
-                u32::from_le_bytes(all_data[offset..offset + 4].try_into().unwrap_or([0; 4]))
-                    as usize;
-            offset += 4;
-
-            // Sanity check: reject obviously corrupt record counts (prevents OOM)
-            if count > MAX_WAL_BATCH_RECORDS || count == 0 {
+            let Some(header) = omnikv_codec::parse_wal_batch_header(&all_data[offset..]) else {
                 break;
-            }
-
-            // Cap preallocation to the maximum number of encoded records that
-            // could physically fit in the remaining WAL bytes.
-            let remaining = all_data.len().saturating_sub(offset);
-            let mut batch_records =
-                Vec::with_capacity(count.min(remaining / MIN_ENCODED_RECORD_BYTES));
+            };
+            offset += 4;
+            let count = header.record_count;
+            let mut batch_records = Vec::with_capacity(header.prealloc_capacity);
             let mut batch_ok = true;
 
             for _ in 0..count {
@@ -527,6 +549,10 @@ impl WriteAheadLog {
                     );
                     break;
                 }
+                max_seen_seq = max_seen_seq.max(commit_marker_seq);
+                for rec in &batch_records {
+                    max_seen_seq = max_seen_seq.max(rec.seq);
+                }
                 if collect_records {
                     records.extend(batch_records);
                 }
@@ -537,7 +563,7 @@ impl WriteAheadLog {
             }
         }
 
-        Ok((records, valid_end))
+        Ok((records, valid_end, max_seen_seq))
     }
 
     fn encode_batch(records: &[(OmniRecord, Option<Vec<u8>>)]) -> (Vec<u8>, u32) {
@@ -756,6 +782,7 @@ impl WriteAheadLog {
             .map_err(|e| OmniError::IoError(format!("WAL rotate failure point: {e}")))?;
         file.sync_all()
             .map_err(|e| OmniError::IoError(format!("WAL rotate fsync: {}", e)))?;
+        sync_parent_dir(&self.path)?;
         self.writer = WalWriterState::Open(BufWriter::new(file));
         Ok(())
     }

@@ -2394,3 +2394,127 @@ fn block_cache_key_includes_length_and_crc_to_prevent_corrupt_alias_hit() {
         "shorter length at cached offset must not return full neighbor value from block_cache"
     );
 }
+
+#[test]
+fn wal_reopen_preserves_commit_marker_seq_and_checkpoint_floor() {
+    let dir = TempDir::new().expect("seq recovery dir");
+    let manifest_path = dir.path().join("manifest.json");
+    let wal_path = dir.path().join("wal.bin");
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let wal_str = wal_path.to_string_lossy().to_string();
+
+    // 1. WAL-only commit without flush: reopen must preserve `commit_marker_seq`
+    // so `snapshot()` never regresses and the next write never reuses it.
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open fresh db");
+    let mut b1 = WriteBatch::new();
+    b1.set("k1", "v1".into()).expect("stage k1");
+    let commit1 = db.commit_batch(&b1).expect("commit b1");
+    let snap1 = db.snapshot();
+    assert_eq!(snap1, commit1);
+    drop(db);
+
+    let db2 = OmniKV::open(&manifest_str, &wal_str).expect("reopen wal-only db");
+    assert!(
+        db2.snapshot() >= commit1,
+        "WAL reopen must not regress snapshot() below commit_marker_seq ({} < {})",
+        db2.snapshot(),
+        commit1
+    );
+    assert!(
+        db2.get_seq() > commit1,
+        "WAL reopen must advance next global_seq strictly past commit_marker_seq ({} <= {})",
+        db2.get_seq(),
+        commit1
+    );
+    let mut b2 = WriteBatch::new();
+    b2.set("k2", "v2".into()).expect("stage k2");
+    let commit2 = db2.commit_batch(&b2).expect("commit b2");
+    assert!(
+        commit2 > commit1 + 1,
+        "next batch record seq must not reuse previous commit_marker_seq ({commit2} vs {commit1})"
+    );
+    db2.compact_sstables().expect("flush L0");
+    let snap_after_flush = db2.snapshot();
+    drop(db2);
+
+    // 2. Reopen after flush must keep snapshot() stable and honor wal_checkpoint_seq
+    // even if a manifest carries wal_checkpoint_seq > max_seq.
+    let mut m = Manifest::load(&manifest_str).expect("load manifest");
+    let elevated_cp = snap_after_flush + 50;
+    m.wal_checkpoint_seq = elevated_cp;
+    m.save(&manifest_str).expect("save elevated checkpoint");
+
+    let db3 = OmniKV::open(&manifest_str, &wal_str).expect("reopen with checkpoint floor");
+    assert!(
+        db3.snapshot() >= elevated_cp,
+        "reopen must respect manifest.wal_checkpoint_seq floor ({} < {})",
+        db3.snapshot(),
+        elevated_cp
+    );
+    let mut b3 = WriteBatch::new();
+    b3.set("k3", "v3".into()).expect("stage k3");
+    let commit3 = db3.commit_batch(&b3).expect("commit b3");
+    assert!(commit3 > elevated_cp);
+}
+
+#[test]
+fn sequence_allocation_and_open_fail_closed_at_u64_max() {
+    let dir = TempDir::new().expect("seq max dir");
+    let manifest_path = dir.path().join("manifest.json");
+    let wal_path = dir.path().join("wal.bin");
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let wal_str = wal_path.to_string_lossy().to_string();
+
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open db");
+    // Only 1 sequence left before u64::MAX — a 1-write batch requires 2
+    // sequences (record + commit marker) and must fail closed without wrapping.
+    db.set_global_seq(u64::MAX - 1);
+    let mut b_fail = WriteBatch::new();
+    b_fail.set("overflow_k", "v".into()).expect("stage");
+    let err = db
+        .commit_batch(&b_fail)
+        .expect_err("sequence overflow must fail closed");
+    assert!(
+        err.to_string().contains("sequence space exhausted"),
+        "unexpected overflow error: {err}"
+    );
+    assert_eq!(db.get_seq(), u64::MAX - 1, "global_seq must not wrap");
+
+    // Exactly 2 sequences available (`u64::MAX - 2` for record, `u64::MAX - 1`
+    // for commit marker, advancing `global_seq` to `u64::MAX`): succeeds,
+    // flushes, and reopens readable while rejecting further writes.
+    db.set_global_seq(u64::MAX - 2);
+    let mut b_last = WriteBatch::new();
+    b_last.set("last_k", "last_v".into()).expect("stage last");
+    let last_commit = db.commit_batch(&b_last).expect("final valid batch commits");
+    assert_eq!(last_commit, u64::MAX - 1);
+    assert_eq!(db.get_seq(), u64::MAX);
+    db.compact_sstables().expect("flush at u64::MAX boundary");
+    drop(db);
+
+    let reopened = OmniKV::open(&manifest_str, &wal_str).expect("reopen at max_seq = u64::MAX - 1");
+    assert_eq!(reopened.get_seq(), u64::MAX);
+    assert_eq!(
+        reopened
+            .find("last_k", u64::MAX - 1)
+            .expect("read last key"),
+        Some("last_v".into())
+    );
+    assert!(
+        reopened.commit_batch(&b_fail).is_err(),
+        "further writes at u64::MAX must fail closed"
+    );
+    drop(reopened);
+
+    // Crafted manifest with `max_seq == u64::MAX` must fail closed on open.
+    let mut m = Manifest::load(&manifest_str).expect("load manifest");
+    m.max_seq = u64::MAX;
+    m.save(&manifest_str).expect("save u64::MAX manifest");
+    let open_err = OmniKV::open(&manifest_str, &wal_str)
+        .err()
+        .expect("open with max_seq == u64::MAX must fail closed");
+    assert!(
+        open_err.to_string().contains("sequence space exhausted"),
+        "unexpected max_seq open error: {open_err}"
+    );
+}
