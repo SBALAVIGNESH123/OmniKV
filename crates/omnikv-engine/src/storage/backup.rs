@@ -276,6 +276,75 @@ fn verify_sstable_heap_record(
     Ok(())
 }
 
+struct Crc32Reader<R> {
+    inner: R,
+    hasher: crc32fast::Hasher,
+    bytes_read: u64,
+}
+
+impl<R: Read> Crc32Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+            bytes_read: 0,
+        }
+    }
+
+    fn finish(self) -> (u64, u32) {
+        (self.bytes_read, self.hasher.finalize())
+    }
+}
+
+impl<R: Read> Read for Crc32Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+fn append_streamed_heap<W: Write>(
+    tar: &mut Builder<W>,
+    source: &Path,
+    archive_path: &str,
+    heap_validator: &mut crate::wal::HeapValidator,
+    metadata: &mut BackupMetadata,
+) -> Result<(), String> {
+    validate_archive_path(Path::new(archive_path))?;
+    let expected_len = heap_validator.len();
+    let file = heap_validator
+        .file_for_streaming_read()
+        .map_err(|e| format!("Prepare source heap {} for backup: {e}", source.display()))?;
+
+    let mut header = Header::new_gnu();
+    header.set_size(expected_len);
+    header.set_mode(0o600);
+    header.set_mtime(unix_timestamp_secs());
+    header.set_cksum();
+
+    let mut crc_reader = Crc32Reader::new(file.take(expected_len));
+    tar.append_data(&mut header, archive_path, &mut crc_reader)
+        .map_err(|e| format!("Append {archive_path} to backup: {e}"))?;
+    let (actual_len, file_crc) = crc_reader.finish();
+    if actual_len != expected_len {
+        return Err(format!(
+            "Validate source heap {} for backup: heap length changed during streaming ({actual_len} != {expected_len})",
+            source.display()
+        ));
+    }
+
+    metadata.files.push(BackupFileMetadata {
+        path: archive_path.to_string(),
+        bytes: actual_len,
+        crc32: file_crc,
+    });
+    Ok(())
+}
+
 fn append_validated_backup_entry<W: Write>(
     tar: &mut Builder<W>,
     source: &Path,
@@ -286,17 +355,7 @@ fn append_validated_backup_entry<W: Write>(
     metadata: &mut BackupMetadata,
 ) -> Result<(), String> {
     if archive_path == HEAP_ENTRY {
-        let heap_bytes = std::fs::read(source)
-            .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
-        if heap_bytes.len() as u64 != heap_validator.len() {
-            return Err(format!(
-                "Validate source heap {} for backup: heap length changed concurrently ({} != {})",
-                source.display(),
-                heap_bytes.len(),
-                heap_validator.len()
-            ));
-        }
-        return append_bytes(tar, archive_path, &heap_bytes, metadata);
+        return append_streamed_heap(tar, source, archive_path, heap_validator, metadata);
     }
     if archive_path == BASE_ENTRY {
         let base_bytes = std::fs::read(source)
@@ -751,6 +810,54 @@ fn promote_staged_restore(
     extracted_files: &HashMap<PathBuf, PathBuf>,
     manifest_rel: &Path,
 ) -> Result<(), String> {
+    let live_manifest = restore_root.join(manifest_rel);
+    let live_manifest_str = live_manifest
+        .to_str()
+        .ok_or_else(|| "Restore target manifest path is not valid UTF-8".to_string())?;
+    // Acquire the exclusive database lock before modifying `restore_root` so
+    // restore can never overwrite files underneath an actively open `OmniKV`.
+    let _restore_lock =
+        crate::storage::core::DatabaseLock::acquire(live_manifest_str).map_err(|e| {
+            format!(
+                "Cannot lock restore directory {}: {e}",
+                restore_root.display()
+            )
+        })?;
+
+    // If `restore_root` already holds an older `manifest.json`, unlink it and
+    // sync `restore_root` BEFORE overwriting data files so a crash mid-promote
+    // can never expose the old manifest pointing at newly overwritten data.
+    match std::fs::remove_file(&live_manifest) {
+        Ok(()) => {
+            crate::storage::core::sync_dir_path(restore_root)
+                .map_err(|e| format!("Sync restore root after clearing old manifest: {e}"))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Clear pre-existing manifest {} before restore promotion: {e}",
+                live_manifest.display()
+            ));
+        }
+    }
+
+    // When restoring a WAL-less archive into a reused directory, remove any
+    // stale leftover `wal.bin` so `OmniKV::open` cannot replay an earlier
+    // database's WAL against the newly restored heap.
+    if !extracted_files_contains(extracted_files, Path::new(WAL_ENTRY)) {
+        let stale_wal = restore_root.join(WAL_ENTRY);
+        match std::fs::remove_file(&stale_wal) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Remove stale WAL {} before WAL-less restore: {e}",
+                    stale_wal.display()
+                ));
+            }
+        }
+    }
+
     let mut dirs_to_sync: HashSet<PathBuf> = HashSet::new();
     dirs_to_sync.insert(restore_root.to_path_buf());
 
@@ -814,7 +921,6 @@ fn promote_staged_restore(
         .map_err(|e| format!("Restore failure point before manifest promote: {e}"))?;
 
     let staged_manifest = staging_root.join(manifest_rel);
-    let live_manifest = restore_root.join(manifest_rel);
     std::fs::rename(&staged_manifest, &live_manifest)
         .map_err(|e| format!("Promote restored manifest {}: {e}", manifest_rel.display()))?;
     crate::storage::core::sync_dir_path(restore_root)

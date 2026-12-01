@@ -266,13 +266,13 @@ fn database_lock_path(manifest_path: &str) -> Result<PathBuf, OmniError> {
     Ok(std::fs::canonicalize(dir)?.join("LOCK"))
 }
 
-struct DatabaseLock {
+pub(crate) struct DatabaseLock {
     file: File,
     path: PathBuf,
 }
 
 impl DatabaseLock {
-    fn acquire(manifest_path: &str) -> Result<Self, OmniError> {
+    pub(crate) fn acquire(manifest_path: &str) -> Result<Self, OmniError> {
         let path = database_lock_path(manifest_path)?;
         {
             let mut locks = process_db_locks()
@@ -1225,6 +1225,7 @@ pub struct SSTableReader {
 #[derive(Clone, Copy)]
 pub(crate) struct ValidatedTableSummary {
     pub has_records: bool,
+    pub max_seq: u64,
     pub table_len: u64,
     pub table_sha256: [u8; 32],
 }
@@ -1284,9 +1285,16 @@ impl SSTableReader {
     ) -> Result<ValidatedTableSummary, OmniError> {
         use sha2::{Digest, Sha256};
 
-        let has_records = Self::validate_all_records(data, allow_legacy_zero_base)?;
+        let mut max_seq = 0u64;
+        let has_records = Self::validate_all_records_with(data, allow_legacy_zero_base, |rec| {
+            if rec.seq > max_seq {
+                max_seq = rec.seq;
+            }
+            Ok(())
+        })?;
         Ok(ValidatedTableSummary {
             has_records,
+            max_seq,
             table_len: data.len() as u64,
             table_sha256: Sha256::digest(data).into(),
         })
@@ -2566,6 +2574,7 @@ impl OmniKV {
                     manifest.base_path
                 ))
             })?;
+        let mut sstable_max_seq = base_summary.max_seq;
         let base_bloom = match BloomFilter::load(&base_bloom_path) {
             Ok(b)
                 if b.matches_table(
@@ -2608,6 +2617,7 @@ impl OmniKV {
                     "corrupt L0 SSTable '{sst_path}' referenced by manifest: {e}"
                 ))
             })?;
+            sstable_max_seq = sstable_max_seq.max(l0_summary.max_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -2654,6 +2664,7 @@ impl OmniKV {
                     "corrupt L1 SSTable '{sst_path}' referenced by manifest: {e}"
                 ))
             })?;
+            sstable_max_seq = sstable_max_seq.max(l1_summary.max_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -2697,6 +2708,7 @@ impl OmniKV {
             .max_seq
             .max(manifest.wal_checkpoint_seq)
             .max(manifest.read_seq_floor)
+            .max(sstable_max_seq)
             .max(wal_recovery.max_seq);
 
         let mut replayed_any = false;
@@ -3501,10 +3513,17 @@ impl OmniKV {
             .and_then(|()| {
                 heap.sync_all()
                     .map_err(|e| OmniError::IoError(format!("heap sync_all failed: {e}")))
+            })
+            .and_then(|()| {
+                let mut wal = self
+                    .wal
+                    .lock()
+                    .map_err(|_| OmniError::LockPoisoned("wal".into()))?;
+                wal.sync_all()
             });
         if let Err(err) = sync_res {
             let reason =
-                format!("heap sync_all failed ({err}); writes halted until database reopen");
+                format!("storage sync_all failed ({err}); writes halted until database reopen");
             self.fence_and_poison_group_commit(reason, Some(err.clone()));
             return Err(err);
         }

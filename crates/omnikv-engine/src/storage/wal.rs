@@ -93,6 +93,15 @@ impl HeapValidator {
         self.len
     }
 
+    /// Rewinds and borrows the already-open heap file handle for streaming
+    /// backup archival without reopening by path.
+    pub(crate) fn file_for_streaming_read(&mut self) -> Result<&mut File, OmniError> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| OmniError::IoError(format!("heap seek start: {e}")))?;
+        Ok(&mut self.file)
+    }
+
     pub(crate) fn verify_record(&mut self, rec: &OmniRecord) -> Result<bool, OmniError> {
         let (pos_start, raw_len, is_uncompressed) =
             match omnikv_codec::validate_heap_pointer_bounds(rec.offset, rec.length, self.len) {
@@ -737,6 +746,23 @@ impl WriteAheadLog {
             }
             Err(e) => Err(OmniError::IoError(format!("WAL fsync: {}", e))),
         }
+    }
+
+    /// Fsync the WAL file data and metadata to stable storage, flushing any
+    /// buffered bytes first. Rejects fenced WAL instances.
+    pub(crate) fn sync_all(&mut self) -> Result<(), OmniError> {
+        let WalWriterState::Open(writer) = &mut self.writer else {
+            return Err(fenced_wal_error("sync_all"));
+        };
+        writer
+            .flush()
+            .map_err(|e| OmniError::IoError(format!("WAL sync_all flush: {e}")))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| OmniError::IoError(format!("WAL sync_all fsync: {e}")))?;
+        self.mark_pending_durable();
+        Ok(())
     }
 
     /// Truncates the WAL to the last offset known to be on stable storage.

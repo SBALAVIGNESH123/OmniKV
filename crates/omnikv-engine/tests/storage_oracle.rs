@@ -2518,3 +2518,46 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
         "unexpected max_seq open error: {open_err}"
     );
 }
+
+#[test]
+fn reopen_with_stale_manifest_max_seq_honors_sstable_record_sequences() {
+    let dir = TempDir::new().expect("stale max_seq dir");
+    let manifest_path = dir.path().join("manifest.json");
+    let wal_path = dir.path().join("wal.bin");
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let wal_str = wal_path.to_string_lossy().to_string();
+
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open db");
+    let mut b = WriteBatch::new();
+    for i in 0..8 {
+        b.set(&format!("k{i}"), format!("old_{i}")).expect("stage");
+    }
+    let commit1 = db.commit_batch(&b).expect("commit initial batch");
+    db.compact_sstables().expect("flush L0 and rotate WAL");
+    drop(db);
+
+    // Simulate a stale/downgraded `manifest.max_seq = 0` while L0 SSTable holds
+    // records up to `commit1 - 1` and WAL is empty.
+    let mut m = Manifest::load(&manifest_str).expect("load manifest");
+    m.max_seq = 0;
+    m.save(&manifest_str).expect("save stale manifest");
+
+    let reopened = OmniKV::open(&manifest_str, &wal_str).expect("reopen with stale max_seq");
+    assert!(
+        reopened.get_seq() >= commit1,
+        "reopen must advance global_seq past SSTable record seqs ({} < {commit1})",
+        reopened.get_seq()
+    );
+
+    // Overwriting an existing SSTable key MUST win over the older SSTable record!
+    let mut overwrite = WriteBatch::new();
+    overwrite
+        .set("k0", "new_after_stale_manifest".into())
+        .expect("stage overwrite");
+    let commit2 = reopened.commit_batch(&overwrite).expect("commit overwrite");
+    assert_eq!(
+        reopened.find("k0", commit2).expect("read overwritten key"),
+        Some("new_after_stale_manifest".into()),
+        "new write must not be shadowed by older SSTable record when manifest.max_seq was stale"
+    );
+}

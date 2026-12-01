@@ -35,38 +35,31 @@ pub const fn empty_sstable_bytes() -> [u8; 24] {
     bytes
 }
 
-#[allow(clippy::cast_possible_truncation)]
-const fn build_ieee_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i] = crc;
-        i += 1;
+#[inline]
+fn ieee_crc32_step_byte(mut crc: u32, byte: u8) -> u32 {
+    crc ^= u32::from(byte);
+    // Unrolled 8-bit branchless GF(2) IEEE 802.3 CRC-32 step (polynomial
+    // 0xEDB8_8320). Using pure bit-level XORs instead of a 256-entry lookup
+    // table avoids 256-way array multiplexers in CBMC symbolic verification.
+    let mut bit = 0;
+    while bit < 8 {
+        let mask = (crc & 1).wrapping_neg();
+        crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        bit += 1;
     }
-    table
+    crc
 }
 
-const IEEE_CRC32_TABLE: [u32; 256] = build_ieee_crc32_table();
-
-/// Pure-Rust IEEE 802.3 CRC-32 reference implementation (used under `cfg(kani)`
-/// so symbolic model checking avoids CPUID/SIMD intrinsics, and cross-checked
-/// against `crc32fast` in unit tests).
+/// Pure-Rust IEEE 802.3 CRC-32 reference implementation.
+///
+/// Used under `cfg(kani)` so symbolic model checking avoids CPUID/SIMD
+/// intrinsics and table muxes, and cross-checked bit-for-bit against
+/// `crc32fast` in unit tests.
 #[must_use]
 pub fn ieee_crc32_reference(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
-        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ IEEE_CRC32_TABLE[idx];
+        crc = ieee_crc32_step_byte(crc, byte);
     }
     !crc
 }
@@ -82,14 +75,13 @@ fn crc32_slices(slices: &[&[u8]]) -> u32 {
 }
 
 /// Computes IEEE 802.3 CRC-32 over a sequence of byte slices without SIMD/CPUID
-/// intrinsics when running under Kani.
+/// intrinsics or 256-entry table multiplexers when running under Kani.
 #[cfg(kani)]
 fn crc32_slices(slices: &[&[u8]]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for slice in slices {
         for &byte in *slice {
-            let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ IEEE_CRC32_TABLE[idx];
+            crc = ieee_crc32_step_byte(crc, byte);
         }
     }
     !crc

@@ -1291,15 +1291,21 @@ fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
         tar.into_inner().expect("inner").finish().expect("gzip");
     }
 
-    // 2. Truncated gzip archive.
+    // 2. Truncated gzip archive and 3. Bit-flipped gzip CRC32/ISIZE trailer.
     let good_bytes = std::fs::read(&good_archive).expect("read good bytes");
     let truncated_archive = source_dir.path().join("truncated.tar.gz");
     std::fs::write(&truncated_archive, &good_bytes[..good_bytes.len() / 2])
         .expect("write truncated archive");
+    let mut bad_trailer = good_bytes;
+    let trailer_pos = bad_trailer.len() - 4;
+    bad_trailer[trailer_pos] ^= 0x01;
+    let bad_trailer_archive = source_dir.path().join("bad_gzip_trailer.tar.gz");
+    std::fs::write(&bad_trailer_archive, &bad_trailer).expect("write bad trailer archive");
 
     for (label, archive_path) in [
         ("bad_crc", &bad_crc_archive),
         ("truncated_gzip", &truncated_archive),
+        ("bad_gzip_trailer", &bad_trailer_archive),
     ] {
         let err = restore_backup(
             archive_path.to_str().unwrap(),
@@ -1328,4 +1334,58 @@ fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
             "{label}: failed restore must leave zero staged or partial files"
         );
     }
+}
+
+#[test]
+fn restore_refuses_active_open_database_and_wal_less_restore_clears_stale_wal() {
+    let source_dir = tempfile::tempdir().expect("source dir");
+    let (db, manifest_str, _wal_str) = open_db(&source_dir);
+    put_keys(&db, "clean_snap", 6);
+    // Create a WAL-less backup using `create_backup`.
+    let wal_less_archive = source_dir.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(&db, &manifest_str, wal_less_archive.to_str().unwrap())
+        .expect("create wal-less backup");
+    drop(db);
+
+    // 1. Live open target DB must reject restore before modifying any files.
+    let live_dir = tempfile::tempdir().expect("live target dir");
+    let (live_db, live_manifest, live_wal) = open_db(&live_dir);
+    put_keys(&live_db, "live_only", 4);
+    let lock_err = restore_backup(
+        wal_less_archive.to_str().unwrap(),
+        live_dir.path().to_str().unwrap(),
+    )
+    .expect_err("restore into actively locked live DB must fail");
+    assert!(
+        lock_err.contains("Cannot lock restore directory"),
+        "expected lock refusal error, got: {lock_err}"
+    );
+    verify_keys(&live_db, "live_only", 4);
+    drop(live_db);
+
+    // 2. Once closed, restoring the WAL-less archive into `live_dir` must clear
+    //    the stale `wal.bin` so `live_only` keys do NOT replay onto the restored DB.
+    assert!(
+        live_dir.path().join("wal.bin").exists(),
+        "stale wal.bin must exist prior to WAL-less restore"
+    );
+    restore_backup(
+        wal_less_archive.to_str().unwrap(),
+        live_dir.path().to_str().unwrap(),
+    )
+    .expect("restore WAL-less archive after closing target DB");
+    assert!(
+        !live_dir.path().join("wal.bin").exists(),
+        "WAL-less restore must remove stale wal.bin"
+    );
+
+    let reopened = OmniKV::open(&live_manifest, &live_wal).expect("open restored WAL-less DB");
+    verify_keys(&reopened, "clean_snap", 6);
+    assert_eq!(
+        reopened
+            .find("live_only:0000", reopened.get_seq())
+            .expect("find stale key"),
+        None,
+        "stale pre-restore WAL entries must not resurrect in restored DB"
+    );
 }
