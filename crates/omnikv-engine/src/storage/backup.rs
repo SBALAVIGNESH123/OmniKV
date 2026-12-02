@@ -648,25 +648,59 @@ impl OverwriteRollbackGuard {
     }
 }
 
+fn remove_generation_from_ledger_if_confirmed_absent_and_synced(
+    restore_root: &Path,
+    gen_dir: &Path,
+    gen_wal_path: &Path,
+    gen_record: &crate::storage::core::RestoreGenerationRecord,
+) {
+    let wal_gone = matches!(
+        std::fs::symlink_metadata(gen_wal_path),
+        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+    );
+    let dir_gone = matches!(
+        std::fs::symlink_metadata(gen_dir),
+        Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+    );
+    if wal_gone && dir_gone && crate::storage::core::sync_dir_path(restore_root).is_ok() {
+        crate::storage::core::remove_restore_generation_from_ledger(restore_root, gen_record);
+    }
+}
+
+struct FileRollbackGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl FileRollbackGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for FileRollbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 impl Drop for OverwriteRollbackGuard {
     fn drop(&mut self) {
         if self.active {
             let _ = std::fs::remove_file(&self.gen_wal_path);
             let _ = std::fs::remove_dir_all(&self.gen_dir);
-            let wal_gone = matches!(
-                std::fs::symlink_metadata(&self.gen_wal_path),
-                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+            remove_generation_from_ledger_if_confirmed_absent_and_synced(
+                &self.restore_root,
+                &self.gen_dir,
+                &self.gen_wal_path,
+                &self.gen_record,
             );
-            let dir_gone = matches!(
-                std::fs::symlink_metadata(&self.gen_dir),
-                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-            );
-            if wal_gone && dir_gone {
-                crate::storage::core::remove_restore_generation_from_ledger(
-                    &self.restore_root,
-                    &self.gen_record,
-                );
-            }
         }
     }
 }
@@ -826,8 +860,10 @@ fn allocate_recorded_generation_paths(
             Ok(()) => {
                 let canonical_dir = std::fs::canonicalize(&gen_dir).map_err(|e| {
                     let _ = std::fs::remove_dir(&gen_dir);
-                    crate::storage::core::remove_restore_generation_from_ledger(
+                    remove_generation_from_ledger_if_confirmed_absent_and_synced(
                         restore_root,
+                        &gen_dir,
+                        &gen_wal,
                         &gen_record,
                     );
                     format!(
@@ -844,8 +880,10 @@ fn allocate_recorded_generation_paths(
                 );
             }
             Err(err) => {
-                crate::storage::core::remove_restore_generation_from_ledger(
+                remove_generation_from_ledger_if_confirmed_absent_and_synced(
                     restore_root,
+                    &gen_dir,
+                    &gen_wal,
                     &gen_record,
                 );
                 return Err(format!(
@@ -1107,6 +1145,7 @@ fn restore_backup_reader<R: Read>(
         archive_generation,
         allow_bloomless_legacy_zero_base,
     )?;
+    validate_staged_storage_layout(&staging_root, &extracted_files, &validated_manifest)?;
 
     promote_staged_restore(
         &staging_root,
@@ -1127,6 +1166,154 @@ struct StagedManifestPlan {
     base_rel: PathBuf,
     l0_rels: Vec<PathBuf>,
     l1_rels: Vec<PathBuf>,
+}
+
+fn create_empty_wal_file(path: &Path) -> Result<(), std::io::Error> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let empty_wal = options.open(path)?;
+    empty_wal.sync_all()
+}
+
+fn create_non_overwrite_empty_wal(
+    restore_root: &Path,
+    extracted_files: &HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, String> {
+    let default_wal = restore_root.join(WAL_ENTRY);
+    match create_empty_wal_file(&default_wal) {
+        Ok(()) => return Ok(default_wal),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(format!(
+                "Create empty restored WAL {}: {err}",
+                default_wal.display()
+            ));
+        }
+    }
+
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let token = NEXT_STAGING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let candidate_name = format!("{RESTORE_GEN_WAL_PREFIX}{pid}_{token}.bin");
+        if extracted_files_contains(extracted_files, Path::new(&candidate_name)) {
+            continue;
+        }
+        let candidate = restore_root.join(&candidate_name);
+        match create_empty_wal_file(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "Create empty restored WAL {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "Cannot allocate unique empty WAL file in {}",
+        restore_root.display()
+    ))
+}
+
+fn validate_staged_sstable(
+    staging_root: &Path,
+    rel: &Path,
+    label: &str,
+    heap_validator: &mut crate::wal::HeapValidator,
+) -> Result<(), String> {
+    let staged_path = staging_root.join(rel);
+    let bytes = std::fs::read(&staged_path)
+        .map_err(|e| format!("Read staged {label} '{}': {e}", rel.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("corrupt empty {label} '{}'", rel.display()));
+    }
+    crate::SSTableReader::validate_all_records_with(&bytes, false, |rec| {
+        verify_sstable_heap_record(rec, heap_validator)
+    })
+    .map_err(|e| format!("corrupt {label} '{}': {e}", rel.display()))?;
+    Ok(())
+}
+
+/// Validates the complete staged database storage layout (heap file, base
+/// SSTable, every L0/L1 SSTable and all referenced heap records, plus any
+/// included WAL) BEFORE promoting files into `restore_root` or retiring any
+/// existing working generation.
+fn validate_staged_storage_layout(
+    staging_root: &Path,
+    extracted_files: &HashMap<PathBuf, PathBuf>,
+    plan: &StagedManifestPlan,
+) -> Result<(), String> {
+    let staged_heap = staging_root.join(&plan.heap_rel);
+    let mut heap_validator = crate::wal::HeapValidator::open_required(&staged_heap)
+        .map_err(|e| format!("corrupt staged heap '{}': {e}", plan.heap_rel.display()))?;
+
+    validate_staged_sstable(
+        staging_root,
+        &plan.base_rel,
+        "base SSTable",
+        &mut heap_validator,
+    )?;
+    for rel in &plan.l0_rels {
+        validate_staged_sstable(staging_root, rel, "L0 SSTable", &mut heap_validator)?;
+    }
+    for rel in &plan.l1_rels {
+        validate_staged_sstable(staging_root, rel, "L1 SSTable", &mut heap_validator)?;
+    }
+    if let Some(wal_rel) = extracted_files_get(extracted_files, Path::new(WAL_ENTRY)) {
+        let wal_bytes = std::fs::read(staging_root.join(wal_rel))
+            .map_err(|e| format!("Read staged WAL '{}': {e}", wal_rel.display()))?;
+        crate::wal::WriteAheadLog::validate_complete_bytes(
+            &wal_bytes,
+            &mut heap_validator,
+            Some(plan.template.wal_checkpoint_seq),
+        )
+        .map_err(|e| format!("corrupt WAL '{}': {e}", wal_rel.display()))?;
+    }
+    drop(heap_validator);
+    Ok(())
+}
+
+fn prune_retired_restore_generations(
+    restore_root: &Path,
+    active_gen_record: &crate::storage::core::RestoreGenerationRecord,
+) {
+    // Sync `restore_root` BEFORE pruning retired generation entries so POSIX
+    // cannot persist the ledger removal while losing the earlier unlinks.
+    if crate::storage::core::sync_dir_path(restore_root).is_err() {
+        return;
+    }
+    if let Ok(existing_ledger) =
+        crate::storage::core::load_restore_generation_ledger_strict(restore_root)
+    {
+        let mut retained = existing_ledger.map(|l| l.generations).unwrap_or_default();
+        let path_not_confirmed_gone = |path: &Path| {
+            !matches!(
+                std::fs::symlink_metadata(path),
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+        };
+        retained.retain(|rec| {
+            rec == active_gen_record
+                || path_not_confirmed_gone(&restore_root.join(&rec.dir_name))
+                || path_not_confirmed_gone(&restore_root.join(&rec.wal_name))
+        });
+        if !retained.contains(active_gen_record) {
+            retained.push(active_gen_record.clone());
+        }
+        let _ = crate::storage::core::save_restore_generation_ledger(
+            restore_root,
+            &crate::storage::core::RestoreGenerationLedger {
+                generations: retained,
+            },
+        );
+    }
 }
 
 fn write_rebased_staged_manifest(
@@ -1256,7 +1443,12 @@ fn promote_staged_restore(
         None
     };
 
-    let staged_manifest = staging_root.join(manifest_rel);
+    // Write the rebased manifest inside an isolated same-filesystem scratch
+    // directory so `Manifest::save` can never collide with any staged archive
+    // entry (e.g., an archive whose heap or SSTable is named `manifest.json.tmp`).
+    let manifest_scratch_dir = create_unique_staging_dir(restore_root)?;
+    let _manifest_scratch_cleanup = TempDirCleanup::new(manifest_scratch_dir.clone());
+    let staged_manifest = manifest_scratch_dir.join(MANIFEST_ENTRY);
     let manifest_key = extracted_path_key(manifest_rel);
     let wal_key = extracted_path_key(Path::new(WAL_ENTRY));
     let mut data_files: Vec<&PathBuf> = extracted_files
@@ -1273,6 +1465,7 @@ fn promote_staged_restore(
     // atomic `rename(&staged_manifest, &live_manifest)` publishes the new
     // generation.
     let mut overwrite_guard: Option<OverwriteRollbackGuard> = None;
+    let mut empty_wal_guard: Option<FileRollbackGuard> = None;
     let active_gen_paths: Option<(
         PathBuf,
         PathBuf,
@@ -1335,21 +1528,11 @@ fn promote_staged_restore(
             // file BEFORE publishing the manifest so `OmniKV::open` can require
             // every manifest-bound WAL to exist and fail closed if a committed
             // generation WAL is later deleted.
-            let mut options = OpenOptions::new();
-            options.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let empty_wal = options.open(&gen_wal_path).map_err(|e| {
+            create_empty_wal_file(&gen_wal_path).map_err(|e| {
                 format!(
-                    "Create empty generation WAL {}: {e}",
+                    "Create and sync empty generation WAL {}: {e}",
                     gen_wal_path.display()
                 )
-            })?;
-            empty_wal.sync_all().map_err(|e| {
-                format!("Sync empty generation WAL {}: {e}", gen_wal_path.display())
             })?;
             dirs_to_sync.insert(restore_root.to_path_buf());
         }
@@ -1358,30 +1541,40 @@ fn promote_staged_restore(
         // Pre-flight every target directory and file path for symlinks or
         // type conflicts BEFORE creating directories or promoting any file.
         for rel_dir in extracted_dirs {
+            if is_reserved_top_level_component(rel_dir, WAL_ENTRY) {
+                return Err(format!(
+                    "Backup archive cannot promote directory at reserved WAL path: {}",
+                    rel_dir.display()
+                ));
+            }
             precheck_contained_target_path(restore_root, rel_dir, true)?;
         }
         for rel in &data_files {
             precheck_contained_target_path(restore_root, rel, false)?;
         }
 
-        write_rebased_staged_manifest(&staged_manifest, manifest_plan, restore_root, None)?;
+        // Always bind the restored manifest to the actual WAL restored from the
+        // archive or to a newly created, synced empty WAL so `OmniKV::open`
+        // cannot replay an unrelated custom WAL or ignore an archived WAL.
+        let bound_wal_path =
+            if let Some(wal_rel) = extracted_files_get(extracted_files, Path::new(WAL_ENTRY)) {
+                restore_root.join(wal_rel)
+            } else {
+                let empty_wal = create_non_overwrite_empty_wal(restore_root, extracted_files)?;
+                empty_wal_guard = Some(FileRollbackGuard::new(empty_wal.clone()));
+                empty_wal
+            };
+        let bound_wal_str = bound_wal_path
+            .to_str()
+            .ok_or_else(|| "Restored WAL path is not valid UTF-8".to_string())?
+            .to_string();
 
-        // When restoring a WAL-less archive into a manifest-less directory that
-        // still contains a stray `wal.bin`, remove it before promotion so
-        // `OmniKV::open` cannot replay an unrelated WAL against the restored heap.
-        if !extracted_files_contains(extracted_files, Path::new(WAL_ENTRY)) {
-            let stale_wal = restore_root.join(WAL_ENTRY);
-            match std::fs::remove_file(&stale_wal) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!(
-                        "Remove stale WAL {} before WAL-less restore: {e}",
-                        stale_wal.display()
-                    ));
-                }
-            }
-        }
+        write_rebased_staged_manifest(
+            &staged_manifest,
+            manifest_plan,
+            restore_root,
+            Some(bound_wal_str),
+        )?;
 
         for rel_dir in extracted_dirs {
             let created = create_contained_dir_checked(restore_root, rel_dir, &mut dirs_to_sync)?;
@@ -1456,6 +1649,9 @@ fn promote_staged_restore(
     if let Some(mut guard) = overwrite_guard {
         guard.disarm();
     }
+    if let Some(mut guard) = empty_wal_guard {
+        guard.disarm();
+    }
     crate::storage::core::sync_dir_path(restore_root)
         .map_err(|e| format!("Sync restore root after manifest promote: {e}"))?;
 
@@ -1468,35 +1664,7 @@ fn promote_staged_restore(
             active_gen_wal,
             old_manifest.as_ref(),
         );
-        // Prune retired generations from the ledger only once their files are
-        // confirmed `NotFound`, while retaining the active generation and any
-        // unretired/uninspectable generation so startup scavenging can reclaim
-        // leftovers.
-        if let Ok(existing_ledger) =
-            crate::storage::core::load_restore_generation_ledger_strict(restore_root)
-        {
-            let mut retained = existing_ledger.map(|l| l.generations).unwrap_or_default();
-            let path_not_confirmed_gone = |path: &Path| {
-                !matches!(
-                    std::fs::symlink_metadata(path),
-                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-                )
-            };
-            retained.retain(|rec| {
-                rec == active_gen_record
-                    || path_not_confirmed_gone(&restore_root.join(&rec.dir_name))
-                    || path_not_confirmed_gone(&restore_root.join(&rec.wal_name))
-            });
-            if !retained.contains(active_gen_record) {
-                retained.push(active_gen_record.clone());
-            }
-            let _ = crate::storage::core::save_restore_generation_ledger(
-                restore_root,
-                &crate::storage::core::RestoreGenerationLedger {
-                    generations: retained,
-                },
-            );
-        }
+        prune_retired_restore_generations(restore_root, active_gen_record);
     }
 
     Ok(())
@@ -1525,14 +1693,11 @@ fn retire_previous_generation(
     let mut candidate_dirs: HashSet<PathBuf> = HashSet::new();
 
     if let Some(old) = old_manifest {
-        let resolve_old = |path_str: &str| -> PathBuf {
-            let p = Path::new(path_str);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                restore_root.join(p)
-            }
-        };
+        // Resolve every path recorded in `old_manifest` identically to
+        // `OmniKV::recover_storage_roots` (relative paths resolve against the
+        // process working directory, NOT relative to `restore_root`), then
+        // enforce canonical containment inside `restore_root` below.
+        let resolve_old = |path_str: &str| PathBuf::from(path_str);
         let mut add_table = |path_str: &str| {
             candidate_files.push(resolve_old(path_str));
             candidate_files.push(resolve_old(&bloom_path_for_base(path_str)));
@@ -1558,9 +1723,12 @@ fn retire_previous_generation(
             candidate_files.push(base_parent.join(METADATA_ENTRY));
         }
     }
-    // Always retire a stale top-level `wal.bin` after publishing a new
-    // generation whose WAL lives at `active_gen_wal`.
-    candidate_files.push(restore_root.join(WAL_ENTRY));
+    // Retire a stale top-level `wal.bin` when replacing an unbound v1
+    // generation (or an unparseable manifest) whose fallback WAL lived at
+    // `restore_root/wal.bin`.
+    if old_manifest.is_none_or(|old| old.wal_path.is_none()) {
+        candidate_files.push(restore_root.join(WAL_ENTRY));
+    }
 
     for path in candidate_files {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {

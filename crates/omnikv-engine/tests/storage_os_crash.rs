@@ -93,35 +93,77 @@ fn build_batch_only(batch_id: usize) -> WriteBatch {
     apply_deterministic_batch_ops(batch_id, &mut scratch)
 }
 
-fn emit_line(stdout: &mut std::io::StdoutLock<'_>, line: &str) {
+fn emit_line(line: &str) {
+    let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{line}").expect("write worker protocol line");
     stdout.flush().expect("flush worker protocol line");
 }
 
-fn run_worker(db_dir: &Path, start_batch: usize, mode: &str) {
+#[cfg(feature = "failpoints")]
+fn arm_pause_hook(point: &str) {
+    let point_owned = point.to_string();
+    let reg = omni_engine::failpoints::FailRegistry::new();
+    reg.set_hook(point, move || {
+        emit_line(&format!("PAUSED {point_owned}"));
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    });
+}
+
+#[cfg(feature = "failpoints")]
+fn maybe_arm_pause_hook(ready: bool, pause_point: Option<&str>) {
+    if ready && let Some(point) = pause_point {
+        arm_pause_hook(point);
+    }
+}
+
+fn run_worker(
+    db_dir: &Path,
+    start_batch: usize,
+    mode: &str,
+    target_acks: usize,
+    pause_point: Option<&str>,
+) {
     let db = open_db(db_dir);
-    let mut stdout = std::io::stdout().lock();
     let mut batch_id = start_batch;
+    #[cfg(feature = "failpoints")]
+    let mut acks_done = 0usize;
 
     loop {
+        #[cfg(feature = "failpoints")]
+        maybe_arm_pause_hook(mode == "wal" && acks_done >= target_acks, pause_point);
+        #[cfg(not(feature = "failpoints"))]
+        let _ = (target_acks, pause_point);
+
         let batch = build_batch_only(batch_id);
-        emit_line(&mut stdout, &format!("BEFORE {batch_id}"));
+        emit_line(&format!("BEFORE {batch_id}"));
         let commit_seq = db.commit_batch(&batch).expect("worker commit_batch");
-        emit_line(&mut stdout, &format!("ACK {batch_id} {commit_seq}"));
+        emit_line(&format!("ACK {batch_id} {commit_seq}"));
+        #[cfg(feature = "failpoints")]
+        {
+            acks_done += 1;
+        }
 
         match mode {
             "wal" => {}
             "compact" => {
                 if batch_id.is_multiple_of(3) {
-                    emit_line(&mut stdout, "OP compact");
+                    #[cfg(feature = "failpoints")]
+                    maybe_arm_pause_hook(acks_done >= target_acks, pause_point);
+                    emit_line("OP compact");
                     db.compact_sstables().expect("worker flush L0");
                 }
                 if batch_id.is_multiple_of(6) {
-                    emit_line(&mut stdout, "OP compact");
+                    #[cfg(feature = "failpoints")]
+                    maybe_arm_pause_hook(acks_done >= target_acks, pause_point);
+                    emit_line("OP compact");
                     db.compact_l0_to_l1().expect("worker L0->L1");
                 }
                 if batch_id.is_multiple_of(9) {
-                    emit_line(&mut stdout, "OP compact");
+                    #[cfg(feature = "failpoints")]
+                    maybe_arm_pause_hook(acks_done >= target_acks, pause_point);
+                    emit_line("OP compact");
                     db.compact_l1_to_l2().expect("worker L1->L2");
                 }
             }
@@ -130,7 +172,9 @@ fn run_worker(db_dir: &Path, start_batch: usize, mode: &str) {
                     db.compact_sstables().expect("worker flush L0");
                 }
                 if batch_id.is_multiple_of(5) {
-                    emit_line(&mut stdout, "OP gc");
+                    #[cfg(feature = "failpoints")]
+                    maybe_arm_pause_hook(acks_done >= target_acks, pause_point);
+                    emit_line("OP gc");
                     db.run_garbage_collection().expect("worker GC");
                 }
                 if batch_id.is_multiple_of(7) {
@@ -158,7 +202,18 @@ fn os_crash_worker_entry() {
         .parse()
         .expect("parse start batch");
     let mode = std::env::var("OMNI_CRASH_MODE").expect("OMNI_CRASH_MODE env");
-    run_worker(Path::new(&dir), start_batch, &mode);
+    let target_acks: usize = std::env::var("OMNI_CRASH_TARGET_ACKS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let pause_point = std::env::var("OMNI_CRASH_PAUSE_POINT").ok();
+    run_worker(
+        Path::new(&dir),
+        start_batch,
+        &mode,
+        target_acks,
+        pause_point.as_deref(),
+    );
 }
 
 struct CrashCycleState {
@@ -198,6 +253,9 @@ fn process_protocol_line(
         }
         return None;
     }
+    if let Some(rest) = trimmed.strip_prefix("PAUSED ") {
+        return Some(format!("PAUSED:{rest}"));
+    }
     trimmed.strip_prefix("OP ").map(ToOwned::to_owned)
 }
 
@@ -226,6 +284,26 @@ fn drain_remaining_stdout(
     }
 }
 
+fn target_pause_point_for_cycle(cycle: usize, mode: &str) -> &'static str {
+    match mode {
+        "wal" => {
+            if cycle.is_multiple_of(2) {
+                "heap::sync_data"
+            } else {
+                "wal::sync"
+            }
+        }
+        "compact" | "gc" => {
+            if cycle.is_multiple_of(2) {
+                "manifest::before_rename"
+            } else {
+                "manifest::sync_dir_after_rename"
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn run_single_os_kill_cycle(
     exe: &Path,
     db_dir: &Path,
@@ -234,18 +312,24 @@ fn run_single_os_kill_cycle(
     state: &mut CrashCycleState,
 ) {
     let target_acks = 6 + (cycle % 5);
-    let mut child = Command::new(exe)
-        .arg("--exact")
+    let pause_point = target_pause_point_for_cycle(cycle, mode);
+    let mut cmd = Command::new(exe);
+    cmd.arg("--exact")
         .arg("os_crash_worker_entry")
         .arg("--nocapture")
         .env("OMNI_CRASH_WORKER", "1")
         .env("OMNI_CRASH_DIR", db_dir)
         .env("OMNI_CRASH_START_BATCH", state.next_batch_id.to_string())
         .env("OMNI_CRASH_MODE", mode)
+        .env("OMNI_CRASH_TARGET_ACKS", target_acks.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn crash worker process");
+        .stderr(Stdio::piped());
+    #[cfg(feature = "failpoints")]
+    cmd.env("OMNI_CRASH_PAUSE_POINT", pause_point);
+    #[cfg(not(feature = "failpoints"))]
+    let _ = pause_point;
+
+    let mut child = cmd.spawn().expect("spawn crash worker process");
 
     let stdout = child.stdout.take().expect("capture worker stdout");
     let mut reader = BufReader::new(stdout);
@@ -260,17 +344,20 @@ fn run_single_os_kill_cycle(
             n > 0,
             "cycle {cycle} ({mode}): worker exited unexpectedly before kill (acks={acks_this_cycle})"
         );
-        let op = process_protocol_line(
+        let event = process_protocol_line(
             line.trim(),
             cycle,
             state,
             &mut in_flight_batch,
             &mut acks_this_cycle,
         );
+        #[cfg(feature = "failpoints")]
+        let ready_to_kill = event.as_deref() == Some(format!("PAUSED:{pause_point}").as_str());
+        #[cfg(not(feature = "failpoints"))]
         let ready_to_kill = match mode {
             "wal" => acks_this_cycle >= target_acks && in_flight_batch.is_some(),
-            "compact" => acks_this_cycle >= target_acks && op.as_deref() == Some("compact"),
-            "gc" => acks_this_cycle >= target_acks && op.as_deref() == Some("gc"),
+            "compact" => acks_this_cycle >= target_acks && event.as_deref() == Some("compact"),
+            "gc" => acks_this_cycle >= target_acks && event.as_deref() == Some("gc"),
             _ => unreachable!(),
         };
         if ready_to_kill {
@@ -294,22 +381,31 @@ fn run_single_os_kill_cycle(
     let reopened = open_db(db_dir);
     let recovered_state = read_db_state(&reopened);
     let expected_without_inflight = normalize_model(&state.confirmed_model);
-    let candidate_inflight_id = in_flight_batch.unwrap_or(state.next_batch_id);
-    let mut model_with_inflight = state.confirmed_model.clone();
-    let _ = apply_deterministic_batch_ops(candidate_inflight_id, &mut model_with_inflight);
-    let expected_with_inflight = normalize_model(&model_with_inflight);
 
     if recovered_state == expected_without_inflight {
-        // In-flight batch did not land (or was healed cleanly on reopen).
-    } else if recovered_state == expected_with_inflight {
-        // In-flight batch landed atomically right before OS kill.
+        // Every acknowledged batch survived; any in-flight batch did not land
+        // (or its partial tail was healed cleanly on reopen).
+    } else if let Some(inflight_id) = in_flight_batch {
+        // Only accept an additional batch when the worker actually emitted
+        // `BEFORE <inflight_id>` prior to termination — never allow an
+        // unstarted batch during `compact` or `gc`.
+        let mut model_with_inflight = state.confirmed_model.clone();
+        let _ = apply_deterministic_batch_ops(inflight_id, &mut model_with_inflight);
+        let expected_with_inflight = normalize_model(&model_with_inflight);
+        assert_eq!(
+            recovered_state, expected_with_inflight,
+            "cycle {cycle} ({mode}): recovered state after OS kill matched NEITHER acked model NOR acked+inflight({inflight_id})"
+        );
         state.confirmed_model = model_with_inflight;
+        state.next_batch_id = state.next_batch_id.max(inflight_id + 1);
     } else {
         panic!(
-            "cycle {cycle} ({mode}): recovered state after OS kill matched NEITHER acked model NOR acked+inflight({candidate_inflight_id})!\nrecovered: {recovered_state:?}\nacked:     {expected_without_inflight:?}\nwith_inf:  {expected_with_inflight:?}"
+            "cycle {cycle} ({mode}): no batch was in flight, yet recovered state diverged from acked model!\nrecovered: {recovered_state:?}\nacked:     {expected_without_inflight:?}"
         );
     }
-    state.next_batch_id = state.next_batch_id.max(candidate_inflight_id + 1);
+    if let Some(inflight_id) = in_flight_batch {
+        state.next_batch_id = state.next_batch_id.max(inflight_id + 1);
+    }
 
     assert!(
         reopened.snapshot() >= state.last_acked_commit_seq,

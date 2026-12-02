@@ -1,10 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+
+type HookCallback = Arc<dyn Fn() + Send + Sync>;
 
 fn global_active() -> Arc<Mutex<HashSet<String>>> {
     static ACTIVE: OnceLock<Arc<Mutex<HashSet<String>>>> = OnceLock::new();
     ACTIVE
         .get_or_init(|| Arc::new(Mutex::new(HashSet::new())))
+        .clone()
+}
+
+fn global_hooks() -> Arc<Mutex<HashMap<String, HookCallback>>> {
+    static HOOKS: OnceLock<Arc<Mutex<HashMap<String, HookCallback>>>> = OnceLock::new();
+    HOOKS
+        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
         .clone()
 }
 
@@ -16,6 +25,7 @@ fn global_active() -> Arc<Mutex<HashSet<String>>> {
 #[derive(Clone)]
 pub struct FailRegistry {
     active: Arc<Mutex<HashSet<String>>>,
+    hooks: Arc<Mutex<HashMap<String, HookCallback>>>,
 }
 
 impl Default for FailRegistry {
@@ -28,27 +38,71 @@ impl FailRegistry {
     pub fn new() -> Self {
         Self {
             active: global_active(),
+            hooks: global_hooks(),
         }
     }
 
     /// Arm a named failure point.
     pub fn arm(&self, name: &str) {
-        self.active.lock().unwrap().insert(name.to_string());
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string());
     }
 
     /// Disarm a named failure point.
     pub fn disarm(&self, name: &str) {
-        self.active.lock().unwrap().remove(name);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
     }
 
     /// Returns true if the named failure point is currently armed.
     pub fn is_armed(&self, name: &str) -> bool {
-        self.active.lock().unwrap().contains(name)
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
     }
 
-    /// Disarm all failure points.
+    /// Register a callback invoked when execution reaches `name` (only active
+    /// when built with the `failpoints` feature). Useful for deterministic
+    /// synchronization in external process-kill tests.
+    pub fn set_hook<F>(&self, name: &str, hook: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), Arc::new(hook));
+    }
+
+    /// Remove a previously registered callback for `name`.
+    pub fn clear_hook(&self, name: &str) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+    }
+
+    /// Disarm all failure points and clear all registered hooks.
     pub fn reset(&self) {
-        self.active.lock().unwrap().clear();
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn get_hook(&self, name: &str) -> Option<HookCallback> {
+        self.hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
     }
 }
 
@@ -60,10 +114,16 @@ impl FailRegistry {
 #[inline]
 pub fn maybe_fail(name: &str) -> std::io::Result<()> {
     #[cfg(feature = "failpoints")]
-    if FailRegistry::new().is_armed(name) {
-        return Err(std::io::Error::other(format!(
-            "failure point armed: {name}"
-        )));
+    {
+        let registry = FailRegistry::new();
+        if let Some(hook) = registry.get_hook(name) {
+            hook();
+        }
+        if registry.is_armed(name) {
+            return Err(std::io::Error::other(format!(
+                "failure point armed: {name}"
+            )));
+        }
     }
 
     Ok(())

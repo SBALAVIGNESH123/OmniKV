@@ -10,17 +10,39 @@
 
 ```json
 {
-  "heap_path":          "<string> — path to heap/value log",
-  "base_path":          "<string> — path to base SSTable",
-  "sstables":           ["<string>"] — L0 SSTable paths",
-  "l1_sstables":        ["<string>"] — L1 SSTable paths",
-  "max_seq":            <u64> — highest committed sequence number",
-  "wal_checkpoint_seq": <u64> — highest sequence checkpointed into SSTables (optional)",
-  "read_seq_floor":     <u64> — minimum readable snapshot floor after snapshot install (optional)",
-  "wal_path":           "<string> — manifest-bound WAL path (optional; requires format_version >= 2)",
-  "format_version":     <u32> — missing field treated as v1; written as 2 whenever wal_path is set"
+  "heap_path": "/var/lib/omnikv/manifest.json_heap.bin",
+  "base_path": "/var/lib/omnikv/manifest.json_base.bin",
+  "sstables": ["/var/lib/omnikv/l0_0001.sst"],
+  "l1_sstables": ["/var/lib/omnikv/l1_0001.sst"],
+  "max_seq": 42,
+  "wal_checkpoint_seq": 40,
+  "read_seq_floor": 0,
+  "wal_path": "/var/lib/omnikv/wal.bin",
+  "format_version": 2
 }
 ```
+
+| Field | Type | Description |
+|---|---|---|
+| `heap_path` | `string` | Path to heap/value log |
+| `base_path` | `string` | Path to base SSTable |
+| `sstables` | `string[]` | L0 SSTable paths |
+| `l1_sstables` | `string[]` | L1 SSTable paths |
+| `max_seq` | `u64` | Highest committed sequence number |
+| `wal_checkpoint_seq` | `u64` | Highest sequence checkpointed into SSTables (optional, default `0`) |
+| `read_seq_floor` | `u64` | Minimum readable snapshot floor after snapshot install (optional, default `0`) |
+| `wal_path` | `string` | Manifest-bound WAL path (optional; requires `format_version >= 2`) |
+| `format_version` | `u32` | Missing field treated as `1`; written as `2` whenever `wal_path` is set |
+
+### Platform Durability Note (Directory `fsync`)
+
+On Unix targets (`#[cfg(unix)]`), OmniKV opens and calls `sync_all()` on parent
+directories after creating, unlinking, or atomically renaming manifests, WALs,
+SSTables, restore generations, and the restore-generation ledger so directory
+entries survive power loss. On non-Unix targets (including Windows), directory
+`fsync` is currently a no-op; file contents are synced with `File::sync_all()` /
+`File::sync_data()`, while equivalent crash-durable directory-entry flushing is
+only enforced on Unix.
 
 ## Database Directory Lock (`LOCK`)
 

@@ -2506,11 +2506,27 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
     );
     assert!(
         reopened
-            .try_insert_replica_record(b"replica_max".to_vec(), u64::MAX, 0, 0, 0, 0)
+            .try_insert_replica_record(
+                b"replica_max".to_vec(),
+                u64::MAX,
+                0,
+                UNCOMPRESSED_FLAG,
+                0,
+                0
+            )
             .is_err(),
         "replica ingestion at u64::MAX must fail closed to stay aligned with recovery"
     );
-    reopened.insert_replica_record(b"replica_max".to_vec(), u64::MAX, 0, 0, 0, 0);
+    // Use `UNCOMPRESSED_FLAG` with CRC 0 (visible empty string `Some("")`)
+    // rather than a tombstone so `find == None` proves the wrapper dropped it.
+    reopened.insert_replica_record(
+        b"replica_max".to_vec(),
+        u64::MAX,
+        0,
+        UNCOMPRESSED_FLAG,
+        0,
+        0,
+    );
     assert_eq!(
         reopened
             .find("replica_max", u64::MAX)
@@ -2519,6 +2535,8 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
         "insert_replica_record must drop records at seq == u64::MAX"
     );
     drop(reopened);
+
+    assert_direct_wal_rejects_u64_max();
 
     // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence) in
     // `manifest.max_seq`, so a legacy DB that committed up to `u64::MAX - 1`
@@ -2550,11 +2568,16 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
     assert_eq!(legacy_db.get_seq(), u64::MAX);
     drop(legacy_db);
 
-    // An actually observed sequence floor reaching `u64::MAX` (e.g.
-    // `wal_checkpoint_seq == u64::MAX` or `read_seq_floor == u64::MAX`) has no
-    // valid next sequence and must fail closed on open.
+    assert_u64_max_floors_open_read_only(&manifest_str, &wal_str, &b_fail);
+}
+
+fn assert_u64_max_floors_open_read_only(manifest_str: &str, wal_str: &str, b_fail: &WriteBatch) {
+    // Legacy databases that persisted an observed sequence floor or record at
+    // `u64::MAX` (via older replica ingestion or direct WAL writes) open in
+    // explicit read-only exhausted mode: reads at `snapshot() == u64::MAX`
+    // succeed while all writes, compactions, and replica inserts fail closed.
     for field in ["wal_checkpoint_seq", "read_seq_floor"] {
-        let mut m = Manifest::load(&manifest_str).expect("load manifest");
+        let mut m = Manifest::load(manifest_str).expect("load manifest");
         m.wal_checkpoint_seq = 0;
         m.read_seq_floor = 0;
         if field == "wal_checkpoint_seq" {
@@ -2562,16 +2585,187 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
         } else {
             m.read_seq_floor = u64::MAX;
         }
-        m.save(&manifest_str)
+        m.save(manifest_str)
             .expect("save overflowed floor manifest");
-        let open_err = OmniKV::open(&manifest_str, &wal_str)
-            .err()
-            .expect("open with observed sequence floor == u64::MAX must fail closed");
-        assert!(
-            open_err.to_string().contains("sequence space exhausted"),
-            "{field}: unexpected open error: {open_err}"
+        let ro_db = OmniKV::open(manifest_str, wal_str)
+            .expect("observed u64::MAX floor must open in read-only exhausted mode");
+        assert!(ro_db.is_write_fenced(), "{field}: must fence writes");
+        assert_eq!(ro_db.snapshot(), u64::MAX, "{field}: snapshot at u64::MAX");
+        assert_eq!(
+            ro_db
+                .find("last_k", ro_db.snapshot())
+                .expect("read existing key in read-only exhausted mode"),
+            Some("last_v".into())
         );
+        let commit_err = ro_db
+            .commit_batch(b_fail)
+            .expect_err("read-only exhausted DB must reject writes");
+        assert!(
+            commit_err.to_string().contains("sequence space exhausted"),
+            "{field}: unexpected write error: {commit_err}"
+        );
+        let compact_err = ro_db
+            .compact_sstables()
+            .expect_err("read-only exhausted DB must reject compaction");
+        assert!(
+            compact_err.to_string().contains("sequence space exhausted"),
+            "{field}: unexpected compact error: {compact_err}"
+        );
+        drop(ro_db);
     }
+}
+
+fn assert_direct_wal_rejects_u64_max() {
+    // Direct WAL API must reject `seq == u64::MAX` on any data record or commit
+    // marker before writing, while still accepting `u64::MAX - 1`.
+    let direct_wal_dir = TempDir::new().expect("direct wal u64 max dir");
+    let direct_wal_path = direct_wal_dir.path().join("wal.bin");
+    let mut direct_wal = omni_engine::wal::WriteAheadLog::new(direct_wal_path.to_str().unwrap())
+        .expect("open direct wal");
+    let rec_max_err = direct_wal
+        .append_batch(&[
+            (
+                OmniRecord::new(u64::MAX, b"k_max".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0),
+                None,
+            ),
+            (
+                OmniRecord::new(u64::MAX - 1, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect_err("direct WAL must reject data record at u64::MAX");
+    assert!(rec_max_err.to_string().contains("u64::MAX"));
+    let marker_max_err = direct_wal
+        .append_batch(&[
+            (
+                OmniRecord::new(u64::MAX - 1, b"k_ok".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0),
+                None,
+            ),
+            (
+                OmniRecord::new(u64::MAX, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect_err("direct WAL must reject commit marker at u64::MAX");
+    assert!(marker_max_err.to_string().contains("u64::MAX"));
+    assert_eq!(
+        std::fs::metadata(&direct_wal_path).expect("wal meta").len(),
+        0,
+        "rejected u64::MAX WAL batches must not write any bytes"
+    );
+    direct_wal
+        .append_batch(&[
+            (
+                OmniRecord::new(u64::MAX - 2, b"k_ok".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0),
+                None,
+            ),
+            (
+                OmniRecord::new(u64::MAX - 1, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect("direct WAL must still accept u64::MAX - 1 as final commit marker");
+}
+
+#[test]
+fn legacy_persisted_u64_max_sstable_and_wal_records_open_read_only() {
+    // 1. Legacy SSTable containing a record persisted at `seq == u64::MAX`
+    //    (producible by pre-PR-172 `insert_replica_record` + compaction).
+    let sst_dir = TempDir::new().expect("legacy max sst dir");
+    let sst_manifest = sst_dir.path().join("manifest.json");
+    let sst_wal = sst_dir.path().join("wal.bin");
+    let db = OmniKV::open(sst_manifest.to_str().unwrap(), sst_wal.to_str().unwrap())
+        .expect("init legacy sst db");
+    let heap_val = b"legacy_max_sstable_val";
+    let offset = db.append_to_heap(heap_val).expect("append heap value");
+    let crc = crc32fast::hash(heap_val);
+    let length = (heap_val.len() as u64) | UNCOMPRESSED_FLAG;
+    drop(db);
+
+    let mut manifest = Manifest::load(sst_manifest.to_str().unwrap()).expect("load manifest");
+    let legacy_l0 = sst_dir.path().join("legacy_max_l0.sst");
+    {
+        let file = std::fs::File::create(&legacy_l0).expect("create legacy l0");
+        let mut writer = omni_engine::SSTableWriter::new(&file);
+        writer
+            .append(&OmniRecord::new(
+                u64::MAX,
+                b"legacy_sst_k".to_vec(),
+                offset,
+                length,
+                crc,
+                0,
+            ))
+            .expect("append u64::MAX record");
+        writer.finish().expect("finish legacy l0");
+        file.sync_all().expect("sync legacy l0");
+    }
+    manifest
+        .sstables
+        .push(legacy_l0.to_str().unwrap().to_string());
+    manifest.max_seq = u64::MAX;
+    manifest
+        .save(sst_manifest.to_str().unwrap())
+        .expect("save legacy sst manifest");
+
+    let ro_sst = OmniKV::open(sst_manifest.to_str().unwrap(), sst_wal.to_str().unwrap())
+        .expect("legacy u64::MAX SSTable DB must open read-only");
+    assert!(ro_sst.is_write_fenced());
+    assert_eq!(ro_sst.snapshot(), u64::MAX);
+    assert_eq!(
+        ro_sst
+            .find("legacy_sst_k", ro_sst.snapshot())
+            .expect("read legacy u64::MAX SSTable key"),
+        Some("legacy_max_sstable_val".into())
+    );
+    let mut wb = WriteBatch::new();
+    wb.set("new_k", "v".into()).expect("stage");
+    assert!(ro_sst.commit_batch(&wb).is_err());
+    assert!(ro_sst.compact_sstables().is_err());
+    drop(ro_sst);
+
+    // 2. Legacy WAL containing a batch with `seq == u64::MAX` commit marker
+    //    (producible by pre-PR-172 direct `WriteAheadLog::append_batch`).
+    let wal_dir = TempDir::new().expect("legacy max wal dir");
+    let wal_manifest = wal_dir.path().join("manifest.json");
+    let wal_file = wal_dir.path().join("wal.bin");
+    let db2 = OmniKV::open(wal_manifest.to_str().unwrap(), wal_file.to_str().unwrap())
+        .expect("init legacy wal db");
+    let wal_val = b"legacy_max_wal_val";
+    let w_off = db2.append_to_heap(wal_val).expect("append wal heap value");
+    let w_crc = crc32fast::hash(wal_val);
+    let w_len = (wal_val.len() as u64) | UNCOMPRESSED_FLAG;
+    drop(db2);
+
+    let r1 = OmniRecord::new(
+        u64::MAX - 1,
+        b"legacy_wal_k".to_vec(),
+        w_off,
+        w_len,
+        w_crc,
+        0,
+    );
+    let r2 = OmniRecord::new(u64::MAX, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0);
+    let mut batch_buf = Vec::new();
+    batch_buf.extend_from_slice(&2u32.to_le_bytes());
+    batch_buf.extend_from_slice(&r1.encode());
+    batch_buf.extend_from_slice(&r2.encode());
+    let batch_crc = crc32fast::hash(&batch_buf);
+    batch_buf.extend_from_slice(&batch_crc.to_le_bytes());
+    std::fs::write(&wal_file, &batch_buf).expect("write legacy u64::MAX WAL");
+
+    let ro_wal = OmniKV::open(wal_manifest.to_str().unwrap(), wal_file.to_str().unwrap())
+        .expect("legacy u64::MAX WAL DB must open read-only");
+    assert!(ro_wal.is_write_fenced());
+    assert_eq!(ro_wal.snapshot(), u64::MAX);
+    assert_eq!(
+        ro_wal
+            .find("legacy_wal_k", ro_wal.snapshot())
+            .expect("read legacy u64::MAX WAL key"),
+        Some("legacy_max_wal_val".into())
+    );
+    assert!(ro_wal.commit_batch(&wb).is_err());
+    assert!(ro_wal.compact_sstables().is_err());
 }
 
 #[test]

@@ -359,31 +359,19 @@ fn assert_restored_legacy_archive_runs_gc_and_l1_to_l2(
     }
 }
 
-fn assert_zero_base_untouched_and_open_fails_base_validation(
+fn assert_restore_rejects_corrupt_base(
+    result: Result<(), String>,
     restore_dir: &std::path::Path,
-    base_rel: &str,
     reason: &str,
 ) {
-    let base_bytes = std::fs::read(restore_dir.join(base_rel)).expect("read restored zero base");
-    assert_eq!(
-        base_bytes.len(),
-        4096,
-        "{reason}: restored {base_rel} must remain 4096 bytes untouched"
+    let err = result.expect_err(reason);
+    assert!(
+        err.contains("corrupt base SSTable") || err.contains("corrupt empty base SSTable"),
+        "{reason}: expected staged base SSTable validation error, got: {err}"
     );
     assert!(
-        base_bytes.iter().all(|&b| b == 0),
-        "{reason}: restored {base_rel} must remain all-zero bytes"
-    );
-    let err = OmniKV::open(
-        restore_dir.join("manifest.json").to_str().unwrap(),
-        restore_dir.join("wal.bin").to_str().unwrap(),
-    )
-    .err()
-    .expect(reason);
-    let msg = err.to_string();
-    assert!(
-        msg.contains("corrupt base SSTable"),
-        "{reason}: expected base SSTable validation error, got {msg}"
+        !restore_dir.join("manifest.json").exists(),
+        "{reason}: rejected corrupt archive must not publish manifest.json"
     );
 }
 
@@ -393,27 +381,23 @@ fn assert_corrupt_archive_fails_closed_on_open(
     reason: &str,
 ) {
     let default_dir = tempfile::tempdir().expect("default corrupt restore dir");
-    restore_backup(
-        archive.to_str().unwrap(),
-        default_dir.path().to_str().unwrap(),
-    )
-    .expect("unpack archive with matching CRCs");
-    assert_zero_base_untouched_and_open_fails_base_validation(
+    assert_restore_rejects_corrupt_base(
+        restore_backup(
+            archive.to_str().unwrap(),
+            default_dir.path().to_str().unwrap(),
+        ),
         default_dir.path(),
-        "base.bin",
         &format!("default restore: {reason}"),
     );
 
     if also_reject_legacy_opt_in {
         let opt_in_dir = tempfile::tempdir().expect("opt-in corrupt restore dir");
-        restore_legacy_backup_allowing_zero_base(
-            archive.to_str().unwrap(),
-            opt_in_dir.path().to_str().unwrap(),
-        )
-        .expect("unpack archive under legacy opt-in");
-        assert_zero_base_untouched_and_open_fails_base_validation(
+        assert_restore_rejects_corrupt_base(
+            restore_legacy_backup_allowing_zero_base(
+                archive.to_str().unwrap(),
+                opt_in_dir.path().to_str().unwrap(),
+            ),
             opt_in_dir.path(),
-            "base.bin",
             &format!("legacy opt-in restore: {reason}"),
         );
     }
@@ -519,14 +503,12 @@ fn assert_leftover_bloom_and_encrypted_legacy_restore(
                 .unwrap(),
         )
         .expect("plant leftover empty base.bloom");
-    restore_backup(
-        bloomless_archive.to_str().unwrap(),
-        dirty_restore_dir.path().to_str().unwrap(),
-    )
-    .expect("unpack into dirty restore dir");
-    assert_zero_base_untouched_and_open_fails_base_validation(
+    assert_restore_rejects_corrupt_base(
+        restore_backup(
+            bloomless_archive.to_str().unwrap(),
+            dirty_restore_dir.path().to_str().unwrap(),
+        ),
         dirty_restore_dir.path(),
-        "base.bin",
         "untracked leftover empty base.bloom must not authorize silent zero-base upgrade",
     );
 
@@ -552,14 +534,12 @@ fn assert_leftover_bloom_and_encrypted_legacy_restore(
             ..RepackOverrides::default()
         },
     );
-    restore_backup(
-        metadata_less_bloomless.to_str().unwrap(),
-        retained_meta_dir.path().to_str().unwrap(),
-    )
-    .expect("unpack metadata-less archive into dirty dir");
-    assert_zero_base_untouched_and_open_fails_base_validation(
+    assert_restore_rejects_corrupt_base(
+        restore_backup(
+            metadata_less_bloomless.to_str().unwrap(),
+            retained_meta_dir.path().to_str().unwrap(),
+        ),
         retained_meta_dir.path(),
-        "base.bin",
         "retained metadata and sidecar from prior restore must not qualify current archive",
     );
 
@@ -572,15 +552,13 @@ fn assert_leftover_bloom_and_encrypted_legacy_restore(
     std::fs::write(&encrypted_legacy, enc_bytes).expect("write encrypted legacy archive");
 
     let enc_default_dir = tempfile::tempdir().expect("enc default dir");
-    restore_encrypted_backup(
-        encrypted_legacy.to_str().unwrap(),
-        enc_default_dir.path().to_str().unwrap(),
-        "legacy-pass",
-    )
-    .expect("unpack encrypted legacy archive");
-    assert_zero_base_untouched_and_open_fails_base_validation(
+    assert_restore_rejects_corrupt_base(
+        restore_encrypted_backup(
+            encrypted_legacy.to_str().unwrap(),
+            enc_default_dir.path().to_str().unwrap(),
+            "legacy-pass",
+        ),
         enc_default_dir.path(),
-        "base.bin",
         "default encrypted restore must fail closed on bloom-less pre-v2 archive",
     );
 
@@ -1034,22 +1012,20 @@ fn assert_nested_zero_base_not_authorized_by_top_level_bloom(
 
     for opt_in in [false, true] {
         let restore_dir = tempfile::tempdir().expect("nested restore dir");
-        if opt_in {
+        let res = if opt_in {
             restore_legacy_backup_allowing_zero_base(
                 nested_archive.to_str().unwrap(),
                 restore_dir.path().to_str().unwrap(),
             )
-            .expect("restore nested archive under opt-in");
         } else {
             restore_backup(
                 nested_archive.to_str().unwrap(),
                 restore_dir.path().to_str().unwrap(),
             )
-            .expect("restore nested archive");
-        }
-        assert_zero_base_untouched_and_open_fails_base_validation(
+        };
+        assert_restore_rejects_corrupt_base(
+            res,
             restore_dir.path(),
-            "nested/base.bin",
             &format!(
                 "nested base must not be converted using top-level evidence (opt_in={opt_in})"
             ),
@@ -1068,24 +1044,22 @@ fn assert_encrypted_modern_missing_bloom_fails_closed(
     std::fs::write(&enc_modern_missing, enc_missing).expect("write encrypted modern");
     for opt_in in [false, true] {
         let restore_dir = tempfile::tempdir().expect("enc modern restore dir");
-        if opt_in {
+        let res = if opt_in {
             restore_encrypted_legacy_backup_allowing_zero_base(
                 enc_modern_missing.to_str().unwrap(),
                 restore_dir.path().to_str().unwrap(),
                 "modern-pass",
             )
-            .expect("unpack encrypted modern under opt-in");
         } else {
             restore_encrypted_backup(
                 enc_modern_missing.to_str().unwrap(),
                 restore_dir.path().to_str().unwrap(),
                 "modern-pass",
             )
-            .expect("unpack encrypted modern");
-        }
-        assert_zero_base_untouched_and_open_fails_base_validation(
+        };
+        assert_restore_rejects_corrupt_base(
+            res,
             restore_dir.path(),
-            "base.bin",
             &format!("encrypted modern missing-bloom archive must fail closed (opt_in={opt_in})"),
         );
     }
@@ -1774,12 +1748,24 @@ fn open_scavenges_orphaned_restore_generations_without_touching_active_generatio
         let meta_bytes = read_archive_entry(&check_archive, "omnikv-backup.json");
         let meta: omni_engine::backup::BackupMetadata =
             serde_json::from_slice(&meta_bytes).expect("parse backup metadata");
-        assert!(
+        let active_manifest =
+            omni_engine::Manifest::load(&target_manifest).expect("load active manifest");
+        let expected_wal = std::fs::canonicalize(
+            active_manifest
+                .wal_path
+                .as_deref()
+                .expect("overwritten manifest must bind wal_path"),
+        )
+        .expect("canonicalize active manifest wal_path");
+        let recorded_wal = std::fs::canonicalize(
             meta.source_wal_path
                 .as_deref()
-                .is_some_and(|p| p.contains("wal.restore_gen_")),
-            "backup metadata must record actual generation WAL read, got: {:?}",
-            meta.source_wal_path
+                .expect("backup metadata must record source_wal_path"),
+        )
+        .expect("canonicalize metadata source_wal_path");
+        assert_eq!(
+            recorded_wal, expected_wal,
+            "backup metadata source_wal_path must match active manifest wal_path exactly"
         );
     }
 
@@ -2040,4 +2026,400 @@ fn restore_refuses_active_open_database_and_wal_less_restore_clears_stale_wal() 
         None,
         "stale pre-restore WAL entries must not resurrect in restored DB"
     );
+}
+
+#[test]
+fn non_overwrite_restore_binds_wal_for_wal_less_and_wal_included_archives() {
+    // 1. WAL-less archive restored into a manifest-less directory containing an
+    //    unrelated `custom.wal` with a committed tombstone for a restored key.
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&src_db, "keep", 4);
+    let wal_less = src_dir.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(&src_db, &src_manifest, wal_less.to_str().unwrap())
+        .expect("create wal-less archive");
+
+    // Also add an unflushed WAL-only key and create a WAL-included archive.
+    let mut wb = WriteBatch::new();
+    wb.set("wal_only_key", "from_archive_wal".into())
+        .expect("stage wal_only_key");
+    src_db.commit_batch(&wb).expect("commit wal_only_key");
+    let with_wal = src_dir.path().join("with_wal.tar.gz");
+    create_backup_with_wal(&src_db, &src_manifest, &src_wal, with_wal.to_str().unwrap())
+        .expect("create wal-included archive");
+    drop(src_db);
+
+    // Build an unrelated `custom.wal` containing a high-seq tombstone for `keep:0000`.
+    let custom_dir = tempfile::tempdir().expect("custom wal restore dir");
+    let custom_wal = custom_dir.path().join("custom.wal");
+    {
+        let mut w = omni_engine::wal::WriteAheadLog::new(custom_wal.to_str().unwrap())
+            .expect("create custom");
+        w.append_batch(&[
+            (
+                omni_engine::OmniRecord::new(999, b"keep:0000".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+            (
+                omni_engine::OmniRecord::new(1000, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect("append custom tombstone");
+    }
+
+    restore_backup(
+        wal_less.to_str().unwrap(),
+        custom_dir.path().to_str().unwrap(),
+    )
+    .expect("restore WAL-less archive into dir with custom.wal");
+    assert!(
+        custom_wal.exists(),
+        "WAL-less restore must not delete unrelated custom.wal"
+    );
+    let restored_manifest =
+        omni_engine::Manifest::load(custom_dir.path().join("manifest.json").to_str().unwrap())
+            .expect("load restored WAL-less manifest");
+    assert_eq!(restored_manifest.format_version, 2);
+    assert!(
+        restored_manifest.wal_path.is_some(),
+        "WAL-less restore must bind a newly created empty WAL"
+    );
+    let opened = OmniKV::open(
+        custom_dir.path().join("manifest.json").to_str().unwrap(),
+        custom_wal.to_str().unwrap(),
+    )
+    .expect("open WAL-less restore with custom.wal argument");
+    verify_keys(&opened, "keep", 4);
+    drop(opened);
+
+    // 2. WAL-less archive into a manifest-less directory with a pre-existing
+    //    `wal.bin` preserves the unrelated `wal.bin` and binds a unique empty WAL.
+    let stray_dir = tempfile::tempdir().expect("stray wal.bin dir");
+    let stray_wal = stray_dir.path().join("wal.bin");
+    std::fs::copy(&custom_wal, &stray_wal).expect("plant stray wal.bin");
+    restore_backup(
+        wal_less.to_str().unwrap(),
+        stray_dir.path().to_str().unwrap(),
+    )
+    .expect("restore WAL-less archive beside stray wal.bin");
+    assert!(stray_wal.exists(), "stray wal.bin must not be deleted");
+    let opened_stray = OmniKV::open(
+        stray_dir.path().join("manifest.json").to_str().unwrap(),
+        stray_wal.to_str().unwrap(),
+    )
+    .expect("open WAL-less restore with stray wal.bin");
+    verify_keys(&opened_stray, "keep", 4);
+    drop(opened_stray);
+
+    // 3. WAL-included archive restored into a fresh directory binds the archived
+    //    `wal.bin` so opening with an unrelated `custom.wal` still replays it.
+    let with_wal_dir = tempfile::tempdir().expect("with-wal restore dir");
+    restore_backup(
+        with_wal.to_str().unwrap(),
+        with_wal_dir.path().to_str().unwrap(),
+    )
+    .expect("restore WAL-included archive");
+    let opened_wal = OmniKV::open(
+        with_wal_dir.path().join("manifest.json").to_str().unwrap(),
+        with_wal_dir.path().join("other.wal").to_str().unwrap(),
+    )
+    .expect("open WAL-included restore with custom WAL path");
+    assert_eq!(
+        opened_wal
+            .find("wal_only_key", opened_wal.snapshot())
+            .expect("read archived WAL key"),
+        Some("from_archive_wal".into()),
+        "archived WAL must be replayed even when caller passes a different WAL path"
+    );
+}
+
+#[test]
+fn restore_rejects_zero_byte_base_and_corrupt_wal_without_retiring_working_db() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&src_db, "src", 4);
+    let good_archive = src_dir.path().join("good.tar.gz");
+    create_backup_with_wal(
+        &src_db,
+        &src_manifest,
+        &src_wal,
+        good_archive.to_str().unwrap(),
+    )
+    .expect("create good archive");
+    drop(src_db);
+
+    // Working target DB that must remain untouched on every invalid restore.
+    let target_dir = tempfile::tempdir().expect("working target dir");
+    let (working_db, target_manifest, target_wal) = open_db(&target_dir);
+    put_keys(&working_db, "working", 5);
+    working_db.compact_sstables().expect("flush working db");
+    drop(working_db);
+
+    // 1. Metadata-less archive with valid gzip trailer + 0-byte `base.bin`.
+    let zero_byte_base_archive = src_dir.path().join("zero_byte_base.tar.gz");
+    repack_backup_archive_with_overrides(
+        &good_archive,
+        &zero_byte_base_archive,
+        &RepackOverrides {
+            replace_base: Some(&[]),
+            omit_metadata: true,
+            ..RepackOverrides::default()
+        },
+    );
+    let err = restore_backup(
+        zero_byte_base_archive.to_str().unwrap(),
+        target_dir.path().to_str().unwrap(),
+    )
+    .expect_err("restore must reject 0-byte base.bin before promotion");
+    assert!(
+        err.contains("base SSTable"),
+        "expected base SSTable error, got: {err}"
+    );
+
+    // 2. Metadata-less archive with corrupt trailing bytes in `wal.bin`.
+    let corrupt_wal_archive = src_dir.path().join("corrupt_wal.tar.gz");
+    {
+        let src_file = std::fs::File::open(&good_archive).expect("open good archive");
+        let mut src_tar = tar::Archive::new(flate2::read::GzDecoder::new(src_file));
+        let dst_file =
+            std::fs::File::create(&corrupt_wal_archive).expect("create corrupt wal archive");
+        let gz = GzEncoder::new(dst_file, Compression::default());
+        let mut dst_tar = Builder::new(gz);
+        for entry in src_tar.entries().expect("good archive entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            if path == "omnikv-backup.json" {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read entry");
+            if path == "wal.bin" {
+                bytes.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]);
+            }
+            append_repacked_entry(&mut dst_tar, &path, &bytes);
+        }
+        dst_tar.finish().expect("finish tar");
+        dst_tar.into_inner().expect("inner").finish().expect("gzip");
+    }
+    let wal_err = restore_backup(
+        corrupt_wal_archive.to_str().unwrap(),
+        target_dir.path().to_str().unwrap(),
+    )
+    .expect_err("restore must reject corrupt WAL before promotion");
+    assert!(
+        wal_err.contains("corrupt WAL"),
+        "expected corrupt WAL error, got: {wal_err}"
+    );
+
+    // Previous working database must still open cleanly with every key intact.
+    let intact = OmniKV::open(&target_manifest, &target_wal)
+        .expect("working DB must remain openable after rejected invalid restores");
+    verify_keys(&intact, "working", 5);
+}
+
+#[test]
+fn overwrite_restore_retires_cwd_relative_old_paths_and_preserves_doubled_decoy() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&src_db, "replacement", 3);
+    let archive = src_dir.path().join("replacement.tar.gz");
+    create_backup_with_wal(&src_db, &src_manifest, &src_wal, archive.to_str().unwrap())
+        .expect("create replacement archive");
+    drop(src_db);
+
+    let target = tempfile::tempdir().expect("target dir");
+    let (old_db, target_manifest, target_wal) = open_db(&target);
+    put_keys(&old_db, "old", 3);
+    drop(old_db);
+
+    // Plant an unrelated regular file at `<restore_root>/data/decoy_heap.bin`
+    // and set the old manifest's `heap_path` to the CWD-relative path
+    // `data/decoy_heap.bin`. Buggy `restore_root.join(p)` resolution would
+    // construct `<restore_root>/data/decoy_heap.bin` and delete the decoy!
+    let decoy_dir = target.path().join("data");
+    std::fs::create_dir(&decoy_dir).expect("create decoy subdir");
+    let decoy_file = decoy_dir.join("decoy_heap.bin");
+    std::fs::write(&decoy_file, b"unrelated-user-file").expect("write decoy file");
+
+    let mut old_manifest =
+        omni_engine::Manifest::load(&target_manifest).expect("load old manifest");
+    old_manifest.heap_path = "data/decoy_heap.bin".to_string();
+    old_manifest
+        .save(&target_manifest)
+        .expect("save manifest with relative path");
+
+    restore_backup(archive.to_str().unwrap(), target.path().to_str().unwrap())
+        .expect("overwrite restore with relative old manifest path");
+    assert!(
+        decoy_file.exists(),
+        "retirement must resolve relative paths from CWD, not restore_root.join(p)"
+    );
+    assert_eq!(
+        std::fs::read(&decoy_file).expect("read decoy"),
+        b"unrelated-user-file"
+    );
+
+    let opened = OmniKV::open(&target_manifest, &target_wal).expect("open replaced db");
+    verify_keys(&opened, "replacement", 3);
+}
+
+#[test]
+fn restore_preserves_preexisting_ledger_tmp_and_supports_manifest_tmp_heap_name() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&src_db, "safe", 4);
+    src_db.compact_sstables().expect("flush safe keys");
+    let good_archive = src_dir.path().join("good.tar.gz");
+    create_backup_with_wal(
+        &src_db,
+        &src_manifest,
+        &src_wal,
+        good_archive.to_str().unwrap(),
+    )
+    .expect("create good archive");
+    drop(src_db);
+
+    // 1. Pre-existing `.omnikv_restore_generations.json.tmp` must not be
+    //    truncated or removed when overwrite restore updates the ledger.
+    let target = tempfile::tempdir().expect("target dir");
+    let (old_db, target_manifest, target_wal) = open_db(&target);
+    put_keys(&old_db, "old", 2);
+    drop(old_db);
+    let user_tmp = target.path().join(".omnikv_restore_generations.json.tmp");
+    std::fs::write(&user_tmp, b"keep-my-tmp-file").expect("plant user tmp file");
+    restore_backup(
+        good_archive.to_str().unwrap(),
+        target.path().to_str().unwrap(),
+    )
+    .expect("overwrite restore with preexisting .tmp file");
+    assert_eq!(
+        std::fs::read(&user_tmp).expect("read preserved .tmp file"),
+        b"keep-my-tmp-file",
+        "atomic ledger update must use unique create_new temp files and never touch .tmp"
+    );
+
+    // 2. Archive whose `heap_path` is literally `manifest.json.tmp` must restore
+    //    cleanly because the rebased manifest is written outside staging_root.
+    let colliding_archive = src_dir.path().join("manifest_tmp_heap.tar.gz");
+    {
+        let src_file = std::fs::File::open(&good_archive).expect("open good archive");
+        let mut src_tar = tar::Archive::new(flate2::read::GzDecoder::new(src_file));
+        let dst_file = std::fs::File::create(&colliding_archive).expect("create colliding archive");
+        let gz = GzEncoder::new(dst_file, Compression::default());
+        let mut dst_tar = Builder::new(gz);
+        for entry in src_tar.entries().expect("good archive entries") {
+            let mut entry = entry.expect("entry");
+            let path = entry.path().expect("path").to_string_lossy().into_owned();
+            if path == "omnikv-backup.json" {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read entry");
+            if path == "manifest.json" {
+                let mut manifest: omni_engine::Manifest =
+                    serde_json::from_slice(&bytes).expect("parse manifest");
+                manifest.heap_path = "manifest.json.tmp".to_string();
+                let rewritten = serde_json::to_vec(&manifest).expect("serialize manifest");
+                append_repacked_entry(&mut dst_tar, "manifest.json", &rewritten);
+            } else if path == "heap.bin" {
+                append_repacked_entry(&mut dst_tar, "manifest.json.tmp", &bytes);
+            } else {
+                append_repacked_entry(&mut dst_tar, &path, &bytes);
+            }
+        }
+        dst_tar.finish().expect("finish tar");
+        dst_tar.into_inner().expect("inner").finish().expect("gzip");
+    }
+
+    let tmp_heap_dir = tempfile::tempdir().expect("manifest.json.tmp heap dir");
+    restore_backup(
+        colliding_archive.to_str().unwrap(),
+        tmp_heap_dir.path().to_str().unwrap(),
+    )
+    .expect("restore archive with heap named manifest.json.tmp");
+    let reopened = OmniKV::open(
+        tmp_heap_dir.path().join("manifest.json").to_str().unwrap(),
+        tmp_heap_dir.path().join("wal.bin").to_str().unwrap(),
+    )
+    .expect("open restored DB with manifest.json.tmp heap");
+    verify_keys(&reopened, "safe", 4);
+    let _ = (target_manifest, target_wal);
+}
+
+#[test]
+fn open_scavenging_protects_restore_generation_traversed_by_active_wal_path() {
+    let src = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src);
+    put_keys(&src_db, "trav", 3);
+    let archive = src.path().join("trav.tar.gz");
+    create_backup_with_wal(&src_db, &src_manifest, &src_wal, archive.to_str().unwrap())
+        .expect("create archive");
+    drop(src_db);
+
+    let target = tempfile::tempdir().expect("target dir");
+    let (old_db, target_manifest, target_wal) = open_db(&target);
+    put_keys(&old_db, "old", 2);
+    drop(old_db);
+    restore_backup(archive.to_str().unwrap(), target.path().to_str().unwrap())
+        .expect("overwrite restore");
+
+    // Plant two ledger-tracked orphan generations: one traversed by the active
+    // manifest's `wal_path` via `..`, and one truly unreferenced.
+    let traversed_dir = target.path().join("restore_gen_777777_1");
+    std::fs::create_dir(&traversed_dir).expect("create traversed orphan dir");
+    let traversed_wal = target.path().join("wal.restore_gen_777777_1.bin");
+    std::fs::write(&traversed_wal, b"orphan").expect("write traversed orphan wal");
+
+    let unused_dir = target.path().join("restore_gen_777777_2");
+    std::fs::create_dir(&unused_dir).expect("create unused orphan dir");
+    let unused_wal = target.path().join("wal.restore_gen_777777_2.bin");
+    std::fs::write(&unused_wal, b"orphan").expect("write unused orphan wal");
+
+    let ledger_path = target.path().join(".omnikv_restore_generations.json");
+    let mut ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ledger_path).expect("read ledger"))
+            .expect("parse ledger");
+    let gens = ledger["generations"].as_array_mut().expect("generations");
+    gens.push(serde_json::json!({
+        "dir_name": "restore_gen_777777_1",
+        "wal_name": "wal.restore_gen_777777_1.bin",
+    }));
+    gens.push(serde_json::json!({
+        "dir_name": "restore_gen_777777_2",
+        "wal_name": "wal.restore_gen_777777_2.bin",
+    }));
+    std::fs::write(&ledger_path, serde_json::to_vec(&ledger).expect("ser"))
+        .expect("write updated ledger");
+
+    // Route the active manifest's `wal_path` through `restore_gen_777777_1/..`.
+    let mut manifest = omni_engine::Manifest::load(&target_manifest).expect("load manifest");
+    let actual_wal_name = std::path::Path::new(
+        manifest
+            .wal_path
+            .as_deref()
+            .expect("active manifest must bind wal_path"),
+    )
+    .file_name()
+    .expect("wal file name")
+    .to_os_string();
+    let traversed_active_wal = traversed_dir.join("..").join(actual_wal_name);
+    manifest.wal_path = Some(traversed_active_wal.to_str().unwrap().to_string());
+    manifest.save(&target_manifest).expect("save traversed wal");
+
+    let db1 = OmniKV::open(&target_manifest, &target_wal).expect("first open with traversed wal");
+    verify_keys(&db1, "trav", 3);
+    assert!(
+        traversed_dir.exists(),
+        "scavenging must preserve generation directory traversed by active wal_path"
+    );
+    assert!(
+        !unused_dir.exists() && !unused_wal.exists(),
+        "scavenging must still reclaim unreferenced orphan generations"
+    );
+    drop(db1);
+
+    let db2 = OmniKV::open(&target_manifest, &target_wal)
+        .expect("subsequent open must succeed because traversed directory survived");
+    verify_keys(&db2, "trav", 3);
 }

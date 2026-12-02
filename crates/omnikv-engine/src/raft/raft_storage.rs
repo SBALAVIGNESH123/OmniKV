@@ -1456,6 +1456,27 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             ));
         }
         let data_dir = canonical_data_dir;
+        if data_dir.to_str().is_none() {
+            return Err(io_err(
+                "snapshot install refuses canonical data directory path that is not valid UTF-8",
+            ));
+        }
+        let manifest_file_name = std::path::Path::new(&manifest_path)
+            .file_name()
+            .ok_or_else(|| io_err("manifest path has no file name"))?;
+        if manifest_file_name.to_str().is_none() {
+            return Err(io_err(
+                "snapshot install refuses manifest file name that is not valid UTF-8",
+            ));
+        }
+        let wal_file_name = std::path::Path::new(&wal_path)
+            .file_name()
+            .ok_or_else(|| io_err("WAL path has no file name"))?;
+        if wal_file_name.to_str().is_none() {
+            return Err(io_err(
+                "snapshot install refuses WAL file name that is not valid UTF-8",
+            ));
+        }
         let tmp_dir = data_dir.join(format!(
             "omni_snapshot_{}",
             std::time::SystemTime::now()
@@ -1489,19 +1510,19 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         };
 
         // ── Phase C: Write snapshot entries into a fresh WriteBatch in tmp engine ──
-        let manifest_file_name = std::path::Path::new(&manifest_path)
-            .file_name()
-            .ok_or_else(|| io_err("manifest path has no file name"))?;
-        let wal_file_name = std::path::Path::new(&wal_path)
-            .file_name()
-            .ok_or_else(|| io_err("WAL path has no file name"))?;
-        let tmp_manifest_path = tmp_dir
-            .join(manifest_file_name)
-            .to_string_lossy()
-            .to_string();
-        let tmp_wal_path = tmp_dir.join(wal_file_name).to_string_lossy().to_string();
-        let tmp_heap_path = tmp_dir.join("data_heap.bin").to_string_lossy().to_string();
-        let tmp_base_path = tmp_dir.join("data_base.bin").to_string_lossy().to_string();
+        let path_to_utf8 = |path: std::path::PathBuf, label: &str| -> Result<String, String> {
+            path.to_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("{label} is not valid UTF-8"))
+        };
+        let tmp_manifest_path = path_to_utf8(tmp_dir.join(manifest_file_name), "tmp manifest path")
+            .map_err(|e| io_err(&e))?;
+        let tmp_wal_path =
+            path_to_utf8(tmp_dir.join(wal_file_name), "tmp WAL path").map_err(|e| io_err(&e))?;
+        let tmp_heap_path =
+            path_to_utf8(tmp_dir.join("data_heap.bin"), "tmp heap path").map_err(|e| io_err(&e))?;
+        let tmp_base_path =
+            path_to_utf8(tmp_dir.join("data_base.bin"), "tmp base path").map_err(|e| io_err(&e))?;
 
         OmniKV::init_empty_storage_files(&tmp_base_path, &tmp_heap_path)
             .map_err(|e| io_err(&format!("init tmp storage files: {}", e)))?;
@@ -1584,49 +1605,40 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .map_err(|e| io_err(&format!("sync 2PC prepared reservations: {e}")))?;
         drop(tmp_db);
 
-        let rebase_snapshot_path = |path: &str| -> Option<String> {
-            let file_name = std::path::Path::new(path).file_name()?;
-            Some(data_dir.join(file_name).to_string_lossy().to_string())
+        let rebase_snapshot_path = |path: &str| -> Result<String, String> {
+            let file_name = std::path::Path::new(path)
+                .file_name()
+                .ok_or_else(|| format!("snapshot path has no file name: {path}"))?;
+            data_dir
+                .join(file_name)
+                .to_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("rebased snapshot path is not valid UTF-8: {path}"))
         };
         let mut installed_manifest = crate::Manifest::load(&tmp_manifest_path)
             .map_err(|e| io_err(&format!("load installed snapshot manifest: {e}")))?;
-        installed_manifest.heap_path = rebase_snapshot_path(&installed_manifest.heap_path)
-            .ok_or_else(|| {
-                io_err(&format!(
-                    "snapshot path has no file name: {}",
-                    installed_manifest.heap_path
-                ))
-            })?;
-        installed_manifest.base_path = rebase_snapshot_path(&installed_manifest.base_path)
-            .ok_or_else(|| {
-                io_err(&format!(
-                    "snapshot path has no file name: {}",
-                    installed_manifest.base_path
-                ))
-            })?;
+        installed_manifest.heap_path =
+            rebase_snapshot_path(&installed_manifest.heap_path).map_err(|e| io_err(&e))?;
+        installed_manifest.base_path =
+            rebase_snapshot_path(&installed_manifest.base_path).map_err(|e| io_err(&e))?;
         let mut rebased_sstables = Vec::with_capacity(installed_manifest.sstables.len());
         for path in &installed_manifest.sstables {
-            rebased_sstables.push(
-                rebase_snapshot_path(path)
-                    .ok_or_else(|| io_err(&format!("snapshot path has no file name: {path}")))?,
-            );
+            rebased_sstables.push(rebase_snapshot_path(path).map_err(|e| io_err(&e))?);
         }
         installed_manifest.sstables = rebased_sstables;
         let mut rebased_l1_sstables = Vec::with_capacity(installed_manifest.l1_sstables.len());
         for path in &installed_manifest.l1_sstables {
-            rebased_l1_sstables.push(
-                rebase_snapshot_path(path)
-                    .ok_or_else(|| io_err(&format!("snapshot path has no file name: {path}")))?,
-            );
+            rebased_l1_sstables.push(rebase_snapshot_path(path).map_err(|e| io_err(&e))?);
         }
         installed_manifest.l1_sstables = rebased_l1_sstables;
-        installed_manifest.wal_path = self
-            .db
-            .load_roots()
-            .manifest
-            .wal_path
-            .as_ref()
-            .map(|_| data_dir.join(wal_file_name).to_string_lossy().to_string());
+        installed_manifest.wal_path = if self.db.load_roots().manifest.wal_path.is_some() {
+            Some(
+                path_to_utf8(data_dir.join(wal_file_name), "rebased snapshot WAL path")
+                    .map_err(|e| io_err(&e))?,
+            )
+        } else {
+            None
+        };
         let cur_seq = self.db.global_seq.load(Ordering::SeqCst);
         let prev_floor = self.db.ssi_history().eviction_floor();
         let prev_read_floor = self.db.load_roots().read_seq_floor;
@@ -1698,9 +1710,6 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .file_name()
             .ok_or_else(|| io_err("temporary snapshot directory has no file name"))?
             .to_os_string();
-        let manifest_file_name = std::path::Path::new(&manifest_path)
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("manifest.json"));
         let mut moved_to_old: Vec<std::ffi::OsString> = Vec::new();
         let mut promoted_from_tmp: Vec<std::ffi::OsString> = Vec::new();
         let rollback_promotion = |moved_to_old: &[std::ffi::OsString],
@@ -3422,6 +3431,74 @@ mod tests {
         assert!(
             depends_on_entry_inside_data_dir(&loop_a, &canonical_db).is_err(),
             "cyclic symlinks must fail closed with hop limit error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_snapshot_rejects_non_utf8_canonical_data_dir_before_staging() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let non_utf8_dir = root.path().join(OsStr::from_bytes(b"db_\xff_nonutf8"));
+        std::fs::create_dir(&non_utf8_dir).expect("create non-utf8 dir");
+        let utf8_link = root.path().join("utf8_alias");
+        symlink(&non_utf8_dir, &utf8_link).expect("create utf8 symlink to non-utf8 dir");
+
+        let manifest_str = utf8_link
+            .join("manifest.json")
+            .to_str()
+            .expect("utf8 manifest path")
+            .to_string();
+        let wal_str = utf8_link
+            .join("wal.bin")
+            .to_str()
+            .expect("utf8 wal path")
+            .to_string();
+        let db = OmniKV::open(&manifest_str, &wal_str).expect("open db through utf8 alias");
+        let mut wb = WriteBatch::new();
+        wb.set("live_k", "keep_me".into()).expect("stage live_k");
+        db.commit_batch_local(&wb).expect("commit live_k");
+
+        let mut storage = OmniRaftStorage::new(db.clone());
+        let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 10);
+        let envelope = SnapshotEnvelope {
+            version: SNAPSHOT_VERSION,
+            last_log_id: Some(snap_log),
+            membership: StoredMembership::default(),
+            max_seq: 50,
+            entries: vec![("snap_k".into(), "snap_v".into())],
+            ssi_history: Vec::new(),
+            ssi_eviction_floor: 0,
+        };
+        let snap_meta = SnapshotMeta {
+            last_log_id: Some(snap_log),
+            last_membership: StoredMembership::default(),
+            snapshot_id: "non-utf8-canonical-reject".into(),
+        };
+        let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
+        let err = storage
+            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes)))
+            .await
+            .expect_err("install_snapshot must reject non-UTF-8 canonical data dir");
+        assert!(
+            err.to_string().contains("not valid UTF-8"),
+            "expected UTF-8 rejection error, got: {err}"
+        );
+        // Verify no staging/rollback directory was created and original data is intact.
+        for entry in std::fs::read_dir(&non_utf8_dir).expect("read target dir") {
+            let name = entry.expect("dir entry").file_name();
+            let lossy = name.to_string_lossy();
+            assert!(
+                !lossy.starts_with("omni_snapshot_") && !lossy.starts_with(OLD_SNAPSHOT_DIR_PREFIX),
+                "rejected snapshot install must not stage or move files, found: {lossy}"
+            );
+        }
+        assert_eq!(
+            db.find_latest_internal("live_k").expect("read live_k"),
+            Some("keep_me".into())
         );
     }
 }

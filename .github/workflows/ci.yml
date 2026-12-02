@@ -131,6 +131,8 @@ jobs:
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: Deterministic storage simulator with failure injection enabled
       run: cargo test -p omnikv-engine --test storage_simulator_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
+    - name: External OS process-kill crash oracle with deterministic mid-operation pause hooks
+      run: cargo test -p omnikv-engine --test storage_os_crash --features failpoints --locked -- --test-threads=1 --nocapture
 
   test-transactions:
     name: Transaction & Concurrency Tests

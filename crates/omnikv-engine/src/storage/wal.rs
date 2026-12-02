@@ -711,6 +711,11 @@ impl WriteAheadLog {
         }
         for (rec, _) in records {
             crate::storage::core::validate_key_len(&rec.key)?;
+            if rec.seq == u64::MAX {
+                return Err(OmniError::IoError(
+                    "MVCC sequence space exhausted: WAL cannot accept sequence u64::MAX".into(),
+                ));
+            }
         }
         let (batch_buf, batch_crc) = Self::encode_batch(records);
         if let Err(err) = self.write_batch_payload(&batch_buf, batch_crc) {

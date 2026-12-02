@@ -541,6 +541,46 @@ pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), OmniError> {
     sync_dir_path(dir)
 }
 
+static NEXT_ATOMIC_TMP_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_atomic_tmp(target_path: &str) -> Result<(PathBuf, File), OmniError> {
+    let target = Path::new(target_path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        OmniError::IoError(format!(
+            "atomic replace target has invalid file name: {target_path}"
+        ))
+    })?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let token = NEXT_ATOMIC_TMP_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.omnikv_tmp.{pid}.{token}"));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(OmniError::IoError(format!(
+                    "create atomic temp file '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(OmniError::IoError(format!(
+        "cannot allocate unique temporary file for '{target_path}'"
+    )))
+}
+
 /// Atomically publish a small metadata file after its contents have reached
 /// stable storage, distinguishing failures before `rename()` from failures in
 /// post-rename directory durability.
@@ -550,13 +590,9 @@ fn atomic_replace_checked(
     before_rename_failpoint: Option<&str>,
     after_rename_failpoint: Option<&str>,
 ) -> Result<(), AtomicReplaceError> {
-    let tmp_path = format!("{path}.tmp");
+    let (tmp_path, mut file) =
+        create_unique_atomic_tmp(path).map_err(AtomicReplaceError::BeforeRename)?;
     let before_rename = (|| {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
@@ -2295,10 +2331,16 @@ pub struct OmniKV {
 
     // Fail-stop write fence tripped whenever on-disk durability or WAL state
     // becomes uncertain (post-rename manifest sync failure, group-commit fsync
-    // failure, failed WAL partial-append rollback, or post-truncation WAL
-    // rotation sync failure), halting all storage mutations until reopen.
+    // failure, failed WAL partial-append rollback, post-truncation WAL
+    // rotation sync failure, or read-only recovery at MVCC sequence u64::MAX),
+    // halting all storage mutations until reopen.
     write_fenced: AtomicBool,
     write_fence_reason: Mutex<Option<String>>,
+    // True only when opening a legacy database that already contains a
+    // persisted record or floor at `u64::MAX`. Such databases open in explicit
+    // read-only exhausted mode with `snapshot() == u64::MAX` so every record
+    // remains readable for export/migration while all writes fail closed.
+    sequence_exhausted: AtomicBool,
 
     // Must be declared last: Rust drops struct fields in declaration order, so
     // all mmap-bearing roots and files are released before the database LOCK
@@ -2439,8 +2481,7 @@ impl OmniKV {
         };
 
         let mut protected: HashSet<PathBuf> = HashSet::new();
-        let mut protect_path = |raw: &Path| -> Option<()> {
-            let canonical = std::fs::canonicalize(raw).ok()?;
+        let insert_canonical_chain = |canonical: PathBuf, protected: &mut HashSet<PathBuf>| {
             let mut cur = Some(canonical.as_path());
             while let Some(path) = cur {
                 protected.insert(path.to_path_buf());
@@ -2449,6 +2490,48 @@ impl OmniKV {
                 }
                 cur = path.parent();
             }
+        };
+        let protect_traversed_components = |raw: &Path, protected: &mut HashSet<PathBuf>| {
+            let anchored = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(raw)
+            } else {
+                raw.to_path_buf()
+            };
+            let mut prefix = PathBuf::new();
+            for component in anchored.components() {
+                prefix.push(component.as_os_str());
+                if matches!(component, std::path::Component::Normal(_)) {
+                    if let Ok(canonical_step) = std::fs::canonicalize(&prefix) {
+                        insert_canonical_chain(canonical_step, protected);
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(&prefix)
+                        && meta.file_type().is_symlink()
+                        && let Ok(link_target) = std::fs::read_link(&prefix)
+                    {
+                        let link_base = prefix.parent().unwrap_or_else(|| Path::new("."));
+                        let mut link_prefix = if link_target.is_absolute() {
+                            PathBuf::new()
+                        } else {
+                            link_base.to_path_buf()
+                        };
+                        for link_comp in link_target.components() {
+                            link_prefix.push(link_comp.as_os_str());
+                            if matches!(link_comp, std::path::Component::Normal(_))
+                                && let Ok(canonical_link_step) = std::fs::canonicalize(&link_prefix)
+                            {
+                                insert_canonical_chain(canonical_link_step, protected);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let mut protect_path = |raw: &Path| -> Option<()> {
+            protect_traversed_components(raw, &mut protected);
+            let canonical = std::fs::canonicalize(raw).ok()?;
+            insert_canonical_chain(canonical, &mut protected);
             Some(())
         };
         if protect_path(Path::new(manifest_path)).is_none()
@@ -2581,7 +2664,7 @@ impl OmniKV {
             }
         }
 
-        if changed {
+        if changed && sync_dir_path(&canonical_data_dir).is_ok() {
             if retained.is_empty() {
                 let _ = std::fs::remove_file(&canonical_ledger);
             } else {
@@ -2609,12 +2692,28 @@ impl OmniKV {
             .max(recovered.manifest.wal_checkpoint_seq)
             .max(persisted_read_seq_floor);
         let recovered_max_seq = recovered.max_seq.max(observed_max_seq);
-        let (initial_global_seq, ssi_eviction_floor) = if observed_max_seq == u64::MAX {
-            return Err(OmniError::IoError(
-                "MVCC sequence space exhausted: observed record or floor reached u64::MAX".into(),
-            ));
+        let (
+            initial_global_seq,
+            ssi_eviction_floor,
+            sequence_exhausted,
+            initial_write_fence_reason,
+        ) = if observed_max_seq == u64::MAX {
+            // Legacy databases written by older direct WAL or replica
+            // ingestion APIs could persist records or floors at `u64::MAX`.
+            // Open them in explicit read-only exhausted mode so every
+            // record remains readable for export/migration while all
+            // writes and compactions fail closed via the write fence.
+            (
+                u64::MAX,
+                u64::MAX,
+                true,
+                Some(
+                    "MVCC sequence space exhausted: database opened read-only at u64::MAX"
+                        .to_string(),
+                ),
+            )
         } else if let Some(next_seq) = recovered_max_seq.checked_add(1) {
-            (next_seq, recovered_max_seq)
+            (next_seq, recovered_max_seq, false, None)
         } else {
             // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence
             // to allocate) in `manifest.max_seq`. When the last valid write hit
@@ -2622,7 +2721,7 @@ impl OmniKV {
             // observed record/checkpoint/floor remained `< u64::MAX`. Keep such
             // exhausted legacy databases openable for reads at `global_seq =
             // u64::MAX` while `allocate_seq_range` fails closed on new writes.
-            (u64::MAX, u64::MAX - 1)
+            (u64::MAX, u64::MAX - 1, false, None)
         };
         let effective_wal_path = recovered
             .manifest
@@ -2681,8 +2780,9 @@ impl OmniKV {
             // Start from a process-unique seed so reopening a database does
             // not immediately reuse the previous instance's token sequence.
             file_seq: std::sync::atomic::AtomicU64::new(rand::random()),
-            write_fenced: AtomicBool::new(false),
-            write_fence_reason: Mutex::new(None),
+            write_fenced: AtomicBool::new(initial_write_fence_reason.is_some()),
+            write_fence_reason: Mutex::new(initial_write_fence_reason),
+            sequence_exhausted: AtomicBool::new(sequence_exhausted),
             db_lock,
         });
         db.sync_prepared_2pc_reservations()?;
@@ -3296,7 +3396,11 @@ impl OmniKV {
             .transition_guard
             .write()
             .expect("FATAL: transition lock poisoned");
-        let seq = self.get_seq().saturating_sub(1);
+        let seq = if self.sequence_exhausted.load(Ordering::Acquire) {
+            u64::MAX
+        } else {
+            self.get_seq().saturating_sub(1)
+        };
         let mut snaps = self
             .active_snapshots
             .lock()
@@ -3325,7 +3429,13 @@ impl OmniKV {
             .keys()
             .next()
             .copied()
-            .unwrap_or_else(|| self.get_seq().saturating_sub(1))
+            .unwrap_or_else(|| {
+                if self.sequence_exhausted.load(Ordering::Acquire) {
+                    u64::MAX
+                } else {
+                    self.get_seq().saturating_sub(1)
+                }
+            })
     }
 
     fn oldest_active_snapshot(&self) -> Result<Option<u64>, OmniError> {

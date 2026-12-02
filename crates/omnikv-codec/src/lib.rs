@@ -743,12 +743,20 @@ mod tests {
         assert!(bad_count_err.contains("declared entry count exceeds index bounds"));
 
         // Truncated 1-byte remainder before key_len of second entry (curr + 2 > index_data.len()).
-        let mut trunc_second_keylen = build_v2_sstable(4, &[(b"a", 0), (b"b", 1)]);
+        // Use a 9-byte first key so 20 entry bytes remain after `num_entries`,
+        // passing the `num_entries * 10` pre-allocation guard and reaching the
+        // second entry's key-length parser directly.
+        let mut trunc_second_keylen = build_v2_sstable(4, &[(b"123456789", 0), (b"b", 1)]);
         let cut = trunc_second_keylen.len() - 16;
         trunc_second_keylen.drain((cut - 10)..cut);
         let new_footer = trunc_second_keylen.len() - 16;
         trunc_second_keylen[new_footer..new_footer + 8].copy_from_slice(&4u64.to_le_bytes());
-        assert!(parse_strict_sstable_layout(&trunc_second_keylen, false).is_err());
+        let trunc_err = parse_strict_sstable_layout(&trunc_second_keylen, false)
+            .expect_err("truncated second key length must fail closed");
+        assert!(
+            trunc_err.contains("truncated key length"),
+            "expected truncated key length error, got: {trunc_err}"
+        );
 
         // Every high byte in footer `index_offset` and entry `entry_offset` must be parsed.
         for shift in (8..64).step_by(8) {
