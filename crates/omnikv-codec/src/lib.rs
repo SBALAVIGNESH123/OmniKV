@@ -657,6 +657,237 @@ mod tests {
                 );
             }
         }
+        let empty_key = OmniRecord::new(1, Vec::new(), 0, UNCOMPRESSED_FLAG, 0, 0);
+        let empty_encoded = empty_key.encode();
+        assert_eq!(empty_encoded.len(), MIN_ENCODED_RECORD_BYTES);
+        assert_eq!(
+            OmniRecord::decode(&empty_encoded),
+            Some((empty_key, MIN_ENCODED_RECORD_BYTES))
+        );
+    }
+
+    fn build_v2_sstable(data_len: usize, entries: &[(&[u8], u64)]) -> Vec<u8> {
+        let mut buf = vec![0x5Au8; data_len];
+        let index_offset = buf.len() as u64;
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (key, off) in entries {
+            let key_len = u16::try_from(key.len()).expect("test key fits u16");
+            buf.extend_from_slice(&key_len.to_le_bytes());
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        buf.extend_from_slice(&index_offset.to_le_bytes());
+        buf.extend_from_slice(SSTABLE_FOOTER_MAGIC);
+        buf
+    }
+
+    #[test]
+    fn sstable_layout_parser_validates_entries_ordering_and_legacy_zero_base() {
+        // Valid multi-entry table (including equal adjacent keys, 0-byte key at
+        // exact 10B/entry bound, 260B key exercising high byte of `key_len`,
+        // and multi-byte offsets so every index byte is non-zero).
+        let long_key = vec![b'k'; 260];
+        let valid = build_v2_sstable(
+            300,
+            &[(b"", 0), (b"alpha", 1), (&long_key, 257), (&long_key, 299)],
+        );
+        let parsed = parse_strict_sstable_layout(&valid, false).expect("valid 4-entry table");
+        assert_eq!(parsed.data_end, 300);
+        assert_eq!(parsed.index_entries.len(), 4);
+        assert_eq!(&valid[parsed.index_entries[0].0.clone()], b"");
+        assert_eq!(parsed.index_entries[0].1, 0);
+        assert_eq!(&valid[parsed.index_entries[1].0.clone()], b"alpha");
+        assert_eq!(parsed.index_entries[1].1, 1);
+        assert_eq!(
+            &valid[parsed.index_entries[2].0.clone()],
+            long_key.as_slice()
+        );
+        assert_eq!(parsed.index_entries[2].1, 257);
+        assert_eq!(
+            &valid[parsed.index_entries[3].0.clone()],
+            long_key.as_slice()
+        );
+        assert_eq!(parsed.index_entries[3].1, 299);
+
+        // Exact max_possible_entries density (0-byte keys -> 10 bytes per entry).
+        let dense = build_v2_sstable(4, &[(b"", 0), (b"", 2)]);
+        let dense_parsed = parse_strict_sstable_layout(&dense, false).expect("dense 0-byte keys");
+        assert_eq!(dense_parsed.index_entries.len(), 2);
+
+        // Non-zero bytes immediately preceding footer_off catch footer `+` -> `-` index mutants.
+        let mut nonzero_before_footer = build_v2_sstable(300, &[(b"a", 0), (b"z", 299)]);
+        let nbf_off = nonzero_before_footer.len() - 16;
+        nonzero_before_footer[nbf_off - 6..nbf_off].fill(0xAA);
+        assert!(parse_strict_sstable_layout(&nonzero_before_footer, false).is_err());
+
+        // Short (<24B) table with valid footer magic, and missing magic.
+        let mut short_magic = vec![0u8; 16];
+        short_magic[8..16].copy_from_slice(SSTABLE_FOOTER_MAGIC);
+        assert!(parse_strict_sstable_layout(&short_magic, false).is_err());
+        assert!(parse_strict_sstable_layout(&[0u8; 24], false).is_err());
+
+        // Zero index offset requires num_entries == 0 AND exact 24B length.
+        let mut zero_nonzero_count = empty_sstable_bytes();
+        zero_nonzero_count[0] = 1;
+        assert!(parse_strict_sstable_layout(&zero_nonzero_count, false).is_err());
+        let mut zero_extra_byte = vec![0u8; 25];
+        zero_extra_byte[17..25].copy_from_slice(SSTABLE_FOOTER_MAGIC);
+        assert!(parse_strict_sstable_layout(&zero_extra_byte, false).is_err());
+
+        // Non-empty data section with zero entries or oversized entry count.
+        assert!(parse_strict_sstable_layout(&build_v2_sstable(4, &[]), false).is_err());
+        let mut bad_count = build_v2_sstable(4, &[(b"a", 0)]);
+        bad_count[4..12].copy_from_slice(&2u64.to_le_bytes());
+        let bad_count_err = parse_strict_sstable_layout(&bad_count, false)
+            .expect_err("oversized entry count must fail pre-allocation bound");
+        assert!(bad_count_err.contains("declared entry count exceeds index bounds"));
+
+        // Truncated 1-byte remainder before key_len of second entry (curr + 2 > index_data.len()).
+        let mut trunc_second_keylen = build_v2_sstable(4, &[(b"a", 0), (b"b", 1)]);
+        let cut = trunc_second_keylen.len() - 16;
+        trunc_second_keylen.drain((cut - 10)..cut);
+        let new_footer = trunc_second_keylen.len() - 16;
+        trunc_second_keylen[new_footer..new_footer + 8].copy_from_slice(&4u64.to_le_bytes());
+        assert!(parse_strict_sstable_layout(&trunc_second_keylen, false).is_err());
+
+        // Every high byte in footer `index_offset` and entry `entry_offset` must be parsed.
+        for shift in (8..64).step_by(8) {
+            let mut bad_idx = valid.clone();
+            let f_off = bad_idx.len() - 16;
+            bad_idx[f_off..f_off + 8].copy_from_slice(&(1u64 << shift).to_le_bytes());
+            assert!(parse_strict_sstable_layout(&bad_idx, false).is_err());
+
+            let bad_entry = build_v2_sstable(4, &[(b"a", 0), (b"b", 1u64 << shift)]);
+            assert!(parse_strict_sstable_layout(&bad_entry, false).is_err());
+        }
+
+        // First offset != 0, offset >= index_offset, non-increasing offsets, out-of-order keys.
+        assert!(parse_strict_sstable_layout(&build_v2_sstable(10, &[(b"a", 1)]), false).is_err());
+        assert!(parse_strict_sstable_layout(&build_v2_sstable(10, &[(b"a", 10)]), false).is_err());
+        assert!(
+            parse_strict_sstable_layout(&build_v2_sstable(10, &[(b"a", 0), (b"b", 0)]), false)
+                .is_err()
+        );
+        assert!(
+            parse_strict_sstable_layout(&build_v2_sstable(10, &[(b"b", 0), (b"a", 1)]), false)
+                .is_err()
+        );
+
+        // Truncated sparse index and trailing unparsed bytes.
+        let mut trailing = build_v2_sstable(4, &[(b"a", 0)]);
+        let f_off = trailing.len() - 16;
+        trailing.insert(f_off, 0xFF);
+        assert!(parse_strict_sstable_layout(&trailing, false).is_err());
+        let mut trunc_key = build_v2_sstable(4, &[(b"abcd", 0)]);
+        trunc_key[12..14].copy_from_slice(&20u16.to_le_bytes());
+        assert!(parse_strict_sstable_layout(&trunc_key, false).is_err());
+
+        // Legacy 4096-byte zero base allowed iff `allow_legacy_zero_base && len == 4096 && all 0`.
+        let zeros = vec![0u8; 4096];
+        let legacy = parse_strict_sstable_layout(&zeros, true).expect("legacy zero base");
+        assert_eq!(legacy.data_end, 0);
+        assert!(parse_strict_sstable_layout(&zeros, false).is_err());
+        assert!(parse_strict_sstable_layout(&vec![0u8; 4095], true).is_err());
+        let mut nonzero = zeros;
+        nonzero[4095] = 1;
+        assert!(parse_strict_sstable_layout(&nonzero, true).is_err());
+    }
+
+    #[test]
+    fn heap_pointer_and_wal_header_exact_boundaries() {
+        assert_eq!(MAX_VALUE_SIZE, 10_485_760);
+        assert_eq!(MAX_ENCODED_VALUE_SIZE, 20_971_520);
+
+        // Compressed min (4B) and uncompressed 1B (<4B allowed when uncompressed).
+        assert_eq!(
+            validate_heap_pointer_bounds(10, 4, 14),
+            Ok(HeapPointerSlice::Range {
+                offset: 10,
+                raw_len: 4,
+                is_uncompressed: false,
+            })
+        );
+        assert!(validate_heap_pointer_bounds(10, 4, 13).is_err());
+        assert_eq!(
+            validate_heap_pointer_bounds(0, 1 | UNCOMPRESSED_FLAG, 1),
+            Ok(HeapPointerSlice::Range {
+                offset: 0,
+                raw_len: 1,
+                is_uncompressed: true,
+            })
+        );
+        assert!(
+            validate_heap_pointer_bounds(
+                0,
+                MAX_ENCODED_VALUE_SIZE | UNCOMPRESSED_FLAG,
+                MAX_ENCODED_VALUE_SIZE
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_heap_pointer_bounds(
+                0,
+                (MAX_ENCODED_VALUE_SIZE + 1) | UNCOMPRESSED_FLAG,
+                MAX_ENCODED_VALUE_SIZE + 1
+            )
+            .is_err()
+        );
+
+        // WAL batch header exact boundaries.
+        assert_eq!(parse_wal_batch_header(&[1, 0, 0]), None);
+        assert_eq!(parse_wal_batch_header(&0u32.to_le_bytes()), None);
+        assert_eq!(
+            parse_wal_batch_header(
+                &u32::try_from(MAX_WAL_BATCH_RECORDS + 1)
+                    .expect("fits u32")
+                    .to_le_bytes()
+            ),
+            None
+        );
+        let at_cap = parse_wal_batch_header(
+            &u32::try_from(MAX_WAL_BATCH_RECORDS)
+                .expect("fits u32")
+                .to_le_bytes(),
+        )
+        .expect("exact MAX_WAL_BATCH_RECORDS header");
+        assert_eq!(at_cap.record_count, MAX_WAL_BATCH_RECORDS);
+        assert_eq!(at_cap.prealloc_capacity, 0);
+
+        let mut almost_one_fit = vec![0u8; 4 + MIN_ENCODED_RECORD_BYTES - 1];
+        almost_one_fit[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_wal_batch_header(&almost_one_fit),
+            Some(WalBatchHeader {
+                record_count: 1,
+                prealloc_capacity: 0,
+            })
+        );
+
+        let mut two_fit = vec![0u8; 4 + 2 * MIN_ENCODED_RECORD_BYTES];
+        two_fit[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_wal_batch_header(&two_fit),
+            Some(WalBatchHeader {
+                record_count: 1,
+                prealloc_capacity: 1,
+            })
+        );
+        two_fit[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            parse_wal_batch_header(&two_fit),
+            Some(WalBatchHeader {
+                record_count: 2,
+                prealloc_capacity: 2,
+            })
+        );
+        two_fit[0..4].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            parse_wal_batch_header(&two_fit),
+            Some(WalBatchHeader {
+                record_count: 5,
+                prealloc_capacity: 2,
+            })
+        );
     }
 
     #[test]

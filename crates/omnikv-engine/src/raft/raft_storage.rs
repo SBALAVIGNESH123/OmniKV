@@ -3414,5 +3414,14 @@ mod tests {
                 .expect("external-to-internal symlink chain"),
             "external symlink hopping through /db/alias must be rejected"
         );
+
+        let loop_a = root.path().join("loop_a");
+        let loop_b = root.path().join("loop_b");
+        symlink(&loop_b, &loop_a).expect("create loop_a");
+        symlink(&loop_a, &loop_b).expect("create loop_b");
+        assert!(
+            depends_on_entry_inside_data_dir(&loop_a, &canonical_db).is_err(),
+            "cyclic symlinks must fail closed with hop limit error"
+        );
     }
 }

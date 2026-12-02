@@ -1354,9 +1354,23 @@ fn restore_rejects_archive_containing_reserved_lock_entry() {
         .expect("create good backup");
     drop(db);
 
-    for (label, bad_entry) in [
-        ("top_level_lock", "LOCK"),
-        ("nested_under_lock", "LOCK/foo.bin"),
+    for (label, bad_entry, expected_diag) in [
+        ("top_level_lock", "LOCK", "reserved database lock path"),
+        (
+            "nested_under_lock",
+            "LOCK/foo.bin",
+            "reserved database lock path",
+        ),
+        (
+            "top_level_ledger",
+            ".omnikv_restore_generations.json",
+            "reserved restore ledger path",
+        ),
+        (
+            "nested_under_ledger",
+            ".omnikv_restore_generations.json/foo.bin",
+            "reserved restore ledger path",
+        ),
     ] {
         let crafted = source_dir.path().join(format!("with_{label}.tar.gz"));
         {
@@ -1371,7 +1385,7 @@ fn restore_rejects_archive_containing_reserved_lock_entry() {
                 std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read entry");
                 append_repacked_entry(&mut dst_tar, &path, &bytes);
             }
-            append_repacked_entry(&mut dst_tar, bad_entry, b"forged lock");
+            append_repacked_entry(&mut dst_tar, bad_entry, b"forged reserved");
             dst_tar.finish().expect("finish tar");
             dst_tar.into_inner().expect("inner").finish().expect("gzip");
         }
@@ -1381,10 +1395,10 @@ fn restore_rejects_archive_containing_reserved_lock_entry() {
             crafted.to_str().unwrap(),
             restore_dir.path().to_str().unwrap(),
         )
-        .expect_err("archive containing reserved LOCK entry must be rejected");
+        .expect_err("archive containing reserved path must be rejected");
         assert!(
-            err.contains("reserved database lock path"),
-            "{label}: expected reserved database lock path error, got: {err}"
+            err.contains(expected_diag),
+            "{label}: expected '{expected_diag}', got: {err}"
         );
         assert!(
             !restore_dir.path().join("manifest.json").exists(),
@@ -1524,10 +1538,84 @@ fn overwrite_restore_supports_subsequent_backup_and_repeated_overwrites() {
         verify_keys(&final_db, "post_overwrite", 3);
     }
 
-    // Second overwrite retires the first generation directory cleanly.
+    assert_repeated_overwrite_prunes_retired_and_retains_unretired_ledger(
+        &target_nested,
+        &archive_a,
+        &target_manifest,
+        &target_wal,
+    );
+}
+
+fn assert_repeated_overwrite_prunes_retired_and_retains_unretired_ledger(
+    target_nested: &std::path::Path,
+    archive_a: &std::path::Path,
+    target_manifest: &std::path::Path,
+    target_wal: &std::path::Path,
+) {
+    // Capture the first overwrite generation name and plant a still-existing
+    // unretired generation in the ledger before running the second overwrite.
+    let ledger_path = target_nested.join(".omnikv_restore_generations.json");
+    let first_ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ledger_path).expect("read first ledger"))
+            .expect("parse first ledger");
+    let first_gen_dir = first_ledger["generations"][0]["dir_name"]
+        .as_str()
+        .expect("first gen dir")
+        .to_string();
+    let unretired_dir = target_nested.join("restore_gen_unretired_1");
+    std::fs::create_dir(&unretired_dir).expect("create unretired dir");
+    let mut seeded_ledger = first_ledger;
+    seeded_ledger["generations"]
+        .as_array_mut()
+        .expect("generations array")
+        .push(serde_json::json!({
+            "dir_name": "restore_gen_unretired_1",
+            "wal_name": "wal.restore_gen_unretired_1.bin",
+        }));
+    std::fs::write(
+        &ledger_path,
+        serde_json::to_vec(&seeded_ledger).expect("encode seeded ledger"),
+    )
+    .expect("write seeded ledger");
+
+    // Second overwrite retires the first generation directory cleanly, prunes
+    // it from `.omnikv_restore_generations.json`, and keeps both the new active
+    // generation and the still-present unretired generation in the ledger.
     restore_backup(archive_a.to_str().unwrap(), target_nested.to_str().unwrap())
         .expect("second overwrite restore");
-    let gen_dirs: Vec<String> = std::fs::read_dir(&target_nested)
+    let second_ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ledger_path).expect("ledger must survive retire"))
+            .expect("parse second ledger");
+    let recorded_dirs: Vec<&str> = second_ledger["generations"]
+        .as_array()
+        .expect("generations array")
+        .iter()
+        .filter_map(|rec| rec["dir_name"].as_str())
+        .collect();
+    assert!(
+        !recorded_dirs.contains(&first_gen_dir.as_str()),
+        "retired first generation must be pruned from ledger: {recorded_dirs:?}"
+    );
+    assert!(
+        recorded_dirs.contains(&"restore_gen_unretired_1"),
+        "still-existing unretired generation must be retained in ledger: {recorded_dirs:?}"
+    );
+    assert_eq!(
+        recorded_dirs.len(),
+        2,
+        "ledger should contain active generation plus unretired orphan: {recorded_dirs:?}"
+    );
+
+    let reopened = OmniKV::open(
+        target_manifest.to_str().unwrap(),
+        target_wal.to_str().unwrap(),
+    )
+    .expect("open after second overwrite");
+    assert!(
+        !unretired_dir.exists(),
+        "OmniKV::open must scavenge retained unretired orphan from ledger"
+    );
+    let gen_dirs: Vec<String> = std::fs::read_dir(target_nested)
         .expect("read target nested")
         .filter_map(|e| {
             let name = e.ok()?.file_name().to_string_lossy().to_string();
@@ -1537,13 +1625,8 @@ fn overwrite_restore_supports_subsequent_backup_and_repeated_overwrites() {
     assert_eq!(
         gen_dirs.len(),
         1,
-        "repeated overwrites must retire superseded generation directories: {gen_dirs:?}"
+        "only the active generation directory should remain after open: {gen_dirs:?}"
     );
-    let reopened = OmniKV::open(
-        target_manifest.to_str().unwrap(),
-        target_wal.to_str().unwrap(),
-    )
-    .expect("open after second overwrite");
     verify_keys(&reopened, "gen_a", 5);
     assert_eq!(
         reopened
@@ -1551,6 +1634,111 @@ fn overwrite_restore_supports_subsequent_backup_and_repeated_overwrites() {
             .expect("find"),
         None
     );
+}
+
+#[test]
+fn restore_ledger_rejects_unsafe_entries_wrong_types_and_corrupt_ledger() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&src_db, "ledger_sec", 3);
+    let archive = src_dir.path().join("sec.tar.gz");
+    create_backup_with_wal(&src_db, &src_manifest, &src_wal, archive.to_str().unwrap())
+        .expect("backup sec");
+    drop(src_db);
+
+    // 1. Overwrite restore fails closed BEFORE creating any `restore_gen_*`
+    //    dir when `.omnikv_restore_generations.json` is corrupt JSON or a symlink.
+    let bad_ledger_dir = tempfile::tempdir().expect("bad ledger dir");
+    let (db, bad_manifest, bad_wal) = open_db(&bad_ledger_dir);
+    put_keys(&db, "existing", 2);
+    drop(db);
+    let ledger_path = bad_ledger_dir
+        .path()
+        .join(".omnikv_restore_generations.json");
+    std::fs::write(&ledger_path, br#"{"unexpected":"user_file"}"#).expect("write non-ledger json");
+    let err = restore_backup(
+        archive.to_str().unwrap(),
+        bad_ledger_dir.path().to_str().unwrap(),
+    )
+    .expect_err("overwrite restore must fail closed on unrecognized ledger JSON");
+    assert!(
+        err.contains("Record restore generation ledger"),
+        "expected ledger error, got: {err}"
+    );
+    let leaked_gens: Vec<_> = std::fs::read_dir(bad_ledger_dir.path())
+        .expect("read dir")
+        .filter_map(|e| {
+            let n = e.ok()?.file_name().to_string_lossy().to_string();
+            n.starts_with("restore_gen_").then_some(n)
+        })
+        .collect();
+    assert!(
+        leaked_gens.is_empty(),
+        "failed ledger check must not create restore_gen_* dirs: {leaked_gens:?}"
+    );
+
+    // 2. Scavenger must ignore unsafe names (traversal, wrong prefix, wrong ext)
+    //    and wrong-type entries (regular file where dir expected, dir where WAL expected).
+    let keep_dir = bad_ledger_dir.path().join("other_user_dir");
+    std::fs::create_dir(&keep_dir).expect("create user dir");
+    let keep_txt = bad_ledger_dir.path().join("wal.restore_gen_1.txt");
+    std::fs::write(&keep_txt, b"keep").expect("write txt");
+    let wrong_dir_is_file = bad_ledger_dir.path().join("restore_gen_wrong_type");
+    std::fs::write(&wrong_dir_is_file, b"file not dir").expect("write wrong file");
+    let wrong_wal_is_dir = bad_ledger_dir.path().join("wal.restore_gen_wrong_type.bin");
+    std::fs::create_dir(&wrong_wal_is_dir).expect("create wrong dir");
+
+    let malicious_ledger = serde_json::json!({
+        "generations": [
+            {"dir_name": "../escape", "wal_name": "wal.restore_gen_1.bin"},
+            {"dir_name": "restore_gen_a/b", "wal_name": "wal.restore_gen_1.bin"},
+            {"dir_name": "other_user_dir", "wal_name": "wal.restore_gen_1.bin"},
+            {"dir_name": "restore_gen_1", "wal_name": "wal.restore_gen_1.txt"},
+            {"dir_name": "restore_gen_1", "wal_name": "other.bin"},
+            {"dir_name": "restore_gen_wrong_type", "wal_name": "wal.restore_gen_wrong_type.bin"}
+        ]
+    });
+    std::fs::write(
+        &ledger_path,
+        serde_json::to_vec(&malicious_ledger).expect("encode malicious ledger"),
+    )
+    .expect("write malicious ledger");
+
+    let reopened = OmniKV::open(&bad_manifest, &bad_wal).expect("open with malicious ledger");
+    verify_keys(&reopened, "existing", 2);
+    assert!(
+        keep_dir.exists(),
+        "non-prefix user dir must never be deleted"
+    );
+    assert!(keep_txt.exists(), "non-.bin file must never be deleted");
+    assert!(
+        wrong_dir_is_file.exists(),
+        "regular file at restore_gen_* dir entry must never be deleted"
+    );
+    assert!(
+        wrong_wal_is_dir.exists(),
+        "directory at wal.restore_gen_*.bin entry must never be deleted"
+    );
+    drop(reopened);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_target = tempfile::tempdir().expect("sym target");
+        let target_file = sym_target.path().join("precious.json");
+        std::fs::write(&target_file, br#"{"generations":[]}"#).expect("write target");
+        std::fs::remove_file(&ledger_path).expect("remove old ledger");
+        symlink(&target_file, &ledger_path).expect("symlink ledger");
+        let sym_err = restore_backup(
+            archive.to_str().unwrap(),
+            bad_ledger_dir.path().to_str().unwrap(),
+        )
+        .expect_err("overwrite restore must reject symlinked ledger");
+        assert!(
+            sym_err.contains("not a regular file"),
+            "expected non-regular ledger error, got: {sym_err}"
+        );
+    }
 }
 
 #[test]

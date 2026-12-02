@@ -2575,6 +2575,24 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
 }
 
 #[test]
+fn try_insert_replica_record_advances_global_seq_by_one() {
+    let replica_dir = TempDir::new().expect("replica seq tempdir");
+    let replica_db = OmniKV::open(
+        replica_dir.path().join("manifest.json").to_str().unwrap(),
+        replica_dir.path().join("wal.bin").to_str().unwrap(),
+    )
+    .expect("open replica db");
+    replica_db
+        .try_insert_replica_record(b"r_k".to_vec(), 42, 0, 0, 0, 0)
+        .expect("valid replica insert");
+    assert_eq!(
+        replica_db.get_seq(),
+        43,
+        "try_insert_replica_record must advance global_seq to seq + 1"
+    );
+}
+
+#[test]
 fn open_creates_and_persists_nested_nonexistent_database_directory() {
     let outer = TempDir::new().expect("outer dir");
     let nested = outer.path().join("data").join("new_db");
