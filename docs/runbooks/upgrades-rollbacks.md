@@ -4,15 +4,19 @@ Use this runbook when moving OmniKV between versions.
 
 ## Storage format compatibility
 
-The current manifest format is `MANIFEST_FORMAT_VERSION = 1`.
+The baseline manifest format is `MANIFEST_FORMAT_VERSION = 1`. Manifests that
+bind an explicit `wal_path` (for example after an overwrite restore) are written
+with `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` so older v1-only binaries fail
+closed rather than opening a stale fallback `wal.bin`.
 
 Compatibility behavior:
 
 | Manifest `format_version` | Current behavior |
 | --- | --- |
-| missing | treated as v1 for backward compatibility |
-| `1` | loads normally |
-| `> 1` | fails with `UnsupportedVersion` |
+| missing | treated as v1 for backward compatibility (`wal_path` must be absent) |
+| `1` | loads normally without `wal_path`; fails closed if `wal_path` is present |
+| `2` | loads normally (supports manifest-bound `wal_path`, which must exist on open) |
+| `> 2` | fails with `UnsupportedVersion` |
 
 See [Storage format reference](../storage-format.md).
 

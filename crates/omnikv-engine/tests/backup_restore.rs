@@ -1383,8 +1383,8 @@ fn restore_rejects_archive_containing_reserved_lock_entry() {
         )
         .expect_err("archive containing reserved LOCK entry must be rejected");
         assert!(
-            err.contains("LOCK") || err.contains("reserved database lock"),
-            "{label}: expected reserved LOCK error, got: {err}"
+            err.contains("reserved database lock path"),
+            "{label}: expected reserved database lock path error, got: {err}"
         );
         assert!(
             !restore_dir.path().join("manifest.json").exists(),
@@ -1571,26 +1571,233 @@ fn open_scavenges_orphaned_restore_generations_without_touching_active_generatio
     restore_backup(archive_a.to_str().unwrap(), target.path().to_str().unwrap())
         .expect("overwrite restore creates active restore_gen_*");
 
-    // Plant simulated power-loss crash orphans (unreferenced generation dir +
-    // WAL) alongside the live generation and verify `OmniKV::open` scavenges
-    // only the dead orphans while keeping the active generation intact.
+    // Verify `create_backup_with_wal` on an overwrite-restored DB records the
+    // actual generation WAL in `omnikv-backup.json` rather than the fallback.
+    {
+        let db = OmniKV::open(&target_manifest, &target_wal).expect("open overwritten db");
+        let check_archive = dir_a.path().join("meta_check.tar.gz");
+        create_backup_with_wal(
+            &db,
+            &target_manifest,
+            &target_wal,
+            check_archive.to_str().unwrap(),
+        )
+        .expect("backup overwritten db");
+        let meta_bytes = read_archive_entry(&check_archive, "omnikv-backup.json");
+        let meta: omni_engine::backup::BackupMetadata =
+            serde_json::from_slice(&meta_bytes).expect("parse backup metadata");
+        assert!(
+            meta.source_wal_path
+                .as_deref()
+                .is_some_and(|p| p.contains("wal.restore_gen_")),
+            "backup metadata must record actual generation WAL read, got: {:?}",
+            meta.source_wal_path
+        );
+    }
+
+    // Plant BOTH:
+    // 1. A crash orphan recorded in `.omnikv_restore_generations.json` (scavenged), and
+    // 2. Unrecognized user entries with the same prefixes NOT in the ledger (preserved).
     let dead_gen_dir = target.path().join("restore_gen_999999_999999");
     std::fs::create_dir(&dead_gen_dir).expect("create orphan gen dir");
     std::fs::write(dead_gen_dir.join("base.bin"), b"orphan").expect("write orphan file");
     let dead_gen_wal = target.path().join("wal.restore_gen_999999_999999.bin");
     std::fs::write(&dead_gen_wal, b"orphan wal").expect("write orphan wal");
+    let ledger_path = target.path().join(".omnikv_restore_generations.json");
+    let mut ledger_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&ledger_path).expect("read restore generation ledger"),
+    )
+    .expect("parse restore generation ledger");
+    ledger_json["generations"]
+        .as_array_mut()
+        .expect("generations array")
+        .push(serde_json::json!({
+            "dir_name": "restore_gen_999999_999999",
+            "wal_name": "wal.restore_gen_999999_999999.bin",
+        }));
+    std::fs::write(
+        &ledger_path,
+        serde_json::to_vec(&ledger_json).expect("serialize ledger"),
+    )
+    .expect("write ledger");
+
+    let user_dir = target.path().join("restore_gen_exports");
+    std::fs::create_dir(&user_dir).expect("create unrecognized user dir");
+    std::fs::write(user_dir.join("report.txt"), b"keep me").expect("write user file");
+    let user_file = target.path().join("wal.restore_gen_user.bin");
+    std::fs::write(&user_file, b"keep user file").expect("write user file");
 
     let scavenged =
         OmniKV::open(&target_manifest, &target_wal).expect("open scavenges restore crash orphans");
     assert!(
         !dead_gen_dir.exists(),
-        "OmniKV::open must scavenge unreferenced restore_gen_* crash orphan"
+        "OmniKV::open must scavenge ledger-owned restore_gen_* crash orphan"
     );
     assert!(
         !dead_gen_wal.exists(),
-        "OmniKV::open must scavenge unreferenced wal.restore_gen_*.bin crash orphan"
+        "OmniKV::open must scavenge ledger-owned wal.restore_gen_*.bin crash orphan"
+    );
+    assert!(
+        user_dir.join("report.txt").exists(),
+        "OmniKV::open must NEVER delete unrecognized user restore_gen_* directories"
+    );
+    assert!(
+        user_file.exists(),
+        "OmniKV::open must NEVER delete unrecognized user wal.restore_gen_*.bin files"
     );
     verify_keys(&scavenged, "gen_a", 4);
+}
+
+#[test]
+fn open_preserves_custom_manifest_or_decoy_json_named_as_restore_ledger() {
+    // 1. A live manifest literally named `.omnikv_restore_generations.json`
+    //    must NEVER be unlinked by `OmniKV::open`.
+    let custom_dir = tempfile::tempdir().expect("custom ledger dir");
+    let custom_manifest = custom_dir
+        .path()
+        .join(".omnikv_restore_generations.json")
+        .to_string_lossy()
+        .to_string();
+    let custom_wal = custom_dir
+        .path()
+        .join("wal.bin")
+        .to_string_lossy()
+        .to_string();
+    let custom_db = OmniKV::open(&custom_manifest, &custom_wal).expect("open custom manifest");
+    put_keys(&custom_db, "custom_ledger_name", 2);
+    drop(custom_db);
+    assert!(
+        std::path::Path::new(&custom_manifest).exists(),
+        "OmniKV::open must never delete a live manifest named .omnikv_restore_generations.json"
+    );
+    let custom_reopen =
+        OmniKV::open(&custom_manifest, &custom_wal).expect("reopen custom manifest");
+    verify_keys(&custom_reopen, "custom_ledger_name", 2);
+    drop(custom_reopen);
+
+    // 2. An arbitrary unrecognized user JSON object named
+    //    `.omnikv_restore_generations.json` must NEVER be deleted either.
+    let decoy_dir = tempfile::tempdir().expect("decoy json dir");
+    let (decoy_db, decoy_manifest, decoy_wal) = open_db(&decoy_dir);
+    put_keys(&decoy_db, "decoy_user", 2);
+    drop(decoy_db);
+    let decoy_file = decoy_dir.path().join(".omnikv_restore_generations.json");
+    std::fs::write(&decoy_file, br#"{"user_note":"do not delete"}"#).expect("write decoy json");
+    let decoy_reopen = OmniKV::open(&decoy_manifest, &decoy_wal).expect("open with decoy json");
+    verify_keys(&decoy_reopen, "decoy_user", 2);
+    assert!(
+        decoy_file.exists(),
+        "OmniKV::open must never delete an unrecognized JSON object named .omnikv_restore_generations.json"
+    );
+}
+
+#[test]
+fn missing_manifest_bound_wal_fails_closed_and_manifest_cannot_reference_wal_as_heap() {
+    let dir_a = tempfile::tempdir().expect("dir a");
+    let (db_a, manifest_a, wal_a) = open_db(&dir_a);
+    put_keys(&db_a, "bound_wal", 4);
+    let archive_wal_less = dir_a.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(&db_a, &manifest_a, archive_wal_less.to_str().unwrap())
+        .expect("create wal-less backup");
+    let archive_with_wal = dir_a.path().join("with_wal.tar.gz");
+    create_backup_with_wal(
+        &db_a,
+        &manifest_a,
+        &wal_a,
+        archive_with_wal.to_str().unwrap(),
+    )
+    .expect("create with-wal backup");
+    drop(db_a);
+
+    // 1. WAL-less overwrite restore creates an empty generation WAL on disk;
+    //    if that manifest-bound WAL is deleted later, `OmniKV::open` must fail
+    //    closed rather than recreating an empty WAL.
+    let target = tempfile::tempdir().expect("target dir");
+    let (old_db, target_manifest, target_wal) = open_db(&target);
+    put_keys(&old_db, "old_db", 2);
+    drop(old_db);
+
+    restore_backup(
+        archive_wal_less.to_str().unwrap(),
+        target.path().to_str().unwrap(),
+    )
+    .expect("wal-less overwrite restore");
+    let manifest =
+        omni_engine::Manifest::load(&target_manifest).expect("load overwritten manifest");
+    assert_eq!(
+        manifest.format_version,
+        omni_engine::MANIFEST_FORMAT_VERSION_WITH_WAL_PATH
+    );
+    let bound_wal = manifest
+        .wal_path
+        .expect("overwrite restore must bind manifest.wal_path");
+    assert!(
+        std::path::Path::new(&bound_wal).exists(),
+        "WAL-less overwrite restore must create empty generation WAL before publish"
+    );
+    std::fs::remove_file(&bound_wal).expect("remove manifest-bound WAL");
+    let open_err = OmniKV::open(&target_manifest, &target_wal)
+        .err()
+        .expect("missing manifest-bound WAL must fail closed on open");
+    assert!(
+        open_err.to_string().contains("manifest-bound WAL"),
+        "expected missing manifest-bound WAL error, got: {open_err}"
+    );
+    assert!(
+        !std::path::Path::new(&bound_wal).exists(),
+        "failed open must not recreate deleted manifest-bound WAL"
+    );
+
+    // 2. Crafted archive whose manifest references `wal.bin` (including
+    //    case-variants like `WAL.BIN` for APFS/Windows) or `omnikv-backup.json`
+    //    as `heap_path` must be rejected before promotion.
+    for (bad_heap_path, expected_err) in [
+        ("wal.bin", "must not reference wal.bin"),
+        ("WAL.BIN", "must not reference wal.bin"),
+        (
+            "omnikv-backup.json",
+            "must not reference omnikv-backup.json",
+        ),
+    ] {
+        let crafted = dir_a.path().join(format!(
+            "manifest_heap_is_{}.tar.gz",
+            bad_heap_path.replace('.', "_")
+        ));
+        {
+            let src_file = std::fs::File::open(&archive_with_wal).expect("open archive");
+            let mut src_tar = tar::Archive::new(flate2::read::GzDecoder::new(src_file));
+            let dst_file = std::fs::File::create(&crafted).expect("create crafted");
+            let mut dst_tar = Builder::new(GzEncoder::new(dst_file, Compression::default()));
+            for entry in src_tar.entries().expect("entries") {
+                let mut entry = entry.expect("entry");
+                let path = entry.path().expect("path").to_string_lossy().to_string();
+                if path == "omnikv-backup.json" {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read");
+                if path == "manifest.json" {
+                    let mut m: omni_engine::Manifest =
+                        serde_json::from_slice(&bytes).expect("parse manifest");
+                    m.heap_path = bad_heap_path.to_string();
+                    bytes = serde_json::to_vec(&m).expect("serialize");
+                }
+                append_repacked_entry(&mut dst_tar, &path, &bytes);
+            }
+            dst_tar.finish().expect("finish");
+            dst_tar.into_inner().expect("inner").finish().expect("gzip");
+        }
+        let bad_restore = tempfile::tempdir().expect("bad restore dir");
+        let err = restore_backup(
+            crafted.to_str().unwrap(),
+            bad_restore.path().to_str().unwrap(),
+        )
+        .expect_err("manifest referencing reserved entry as heap_path must be rejected");
+        assert!(
+            err.contains(expected_err),
+            "for {bad_heap_path}: expected '{expected_err}', got: {err}"
+        );
+    }
 }
 
 #[test]

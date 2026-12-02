@@ -640,6 +640,13 @@ fn restore_before_manifest_promote_preserves_existing_closed_database_until_publ
             err.contains("backup::restore_before_manifest_promote"),
             "{label}: unexpected restore failpoint error: {err}"
         );
+        assert!(
+            !target_dir
+                .path()
+                .join(".omnikv_restore_generations.json")
+                .exists(),
+            "{label}: rolled-back overwrite restore on a clean DB must not leave a stale generation ledger"
+        );
 
         // CRITICAL: Reopen the previous closed database A BEFORE retrying — its
         // manifest, SSTables, heap, and WAL must remain 100% intact and openable!

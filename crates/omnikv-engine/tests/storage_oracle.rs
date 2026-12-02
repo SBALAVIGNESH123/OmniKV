@@ -2504,6 +2504,20 @@ fn sequence_allocation_and_open_fail_closed_at_u64_max() {
         reopened.commit_batch(&b_fail).is_err(),
         "further writes at u64::MAX must fail closed"
     );
+    assert!(
+        reopened
+            .try_insert_replica_record(b"replica_max".to_vec(), u64::MAX, 0, 0, 0, 0)
+            .is_err(),
+        "replica ingestion at u64::MAX must fail closed to stay aligned with recovery"
+    );
+    reopened.insert_replica_record(b"replica_max".to_vec(), u64::MAX, 0, 0, 0, 0);
+    assert_eq!(
+        reopened
+            .find("replica_max", u64::MAX)
+            .expect("read rejected replica key"),
+        None,
+        "insert_replica_record must drop records at seq == u64::MAX"
+    );
     drop(reopened);
 
     // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence) in

@@ -206,12 +206,16 @@ fn write_backup_archive_to_file(
     let encoder = GzEncoder::new(file, Compression::default());
     let mut tar = Builder::new(encoder);
 
+    let planned_wal_source = file_plan.iter().find_map(|(src, archive_path)| {
+        (archive_path == WAL_ENTRY).then(|| src.to_string_lossy().into_owned())
+    });
+
     let mut metadata = BackupMetadata {
         format_version: BACKUP_FORMAT_VERSION,
         created_at_unix_secs: unix_timestamp_secs(),
-        includes_wal: wal_path.is_some(),
+        includes_wal: planned_wal_source.is_some(),
         source_manifest_path: manifest_path.to_string(),
-        source_wal_path: wal_path.map(ToOwned::to_owned),
+        source_wal_path: planned_wal_source,
         base_format_v2: true,
         files: Vec::new(),
     };
@@ -421,8 +425,9 @@ fn build_backup_plan(
     backup_manifest.heap_path = HEAP_ENTRY.to_string();
     backup_manifest.base_path = BASE_ENTRY.to_string();
     // Portable archives always store the WAL canonically as `wal.bin` and never
-    // leak a host-specific generation-bound `wal_path`.
+    // leak a host-specific generation-bound `wal_path` or v2 requirement.
     backup_manifest.wal_path = None;
+    backup_manifest.format_version = crate::MANIFEST_FORMAT_VERSION;
 
     plan.push((
         resolve_source_path(source_manifest_dir, &source_manifest.heap_path)?,
@@ -615,16 +620,25 @@ impl Drop for TempDirCleanup {
 }
 
 struct OverwriteRollbackGuard {
+    restore_root: PathBuf,
     gen_dir: PathBuf,
     gen_wal_path: PathBuf,
+    gen_record: crate::storage::core::RestoreGenerationRecord,
     active: bool,
 }
 
 impl OverwriteRollbackGuard {
-    fn new(gen_dir: PathBuf, gen_wal_path: PathBuf) -> Self {
+    fn new(
+        restore_root: PathBuf,
+        gen_dir: PathBuf,
+        gen_wal_path: PathBuf,
+        gen_record: crate::storage::core::RestoreGenerationRecord,
+    ) -> Self {
         Self {
+            restore_root,
             gen_dir,
             gen_wal_path,
+            gen_record,
             active: true,
         }
     }
@@ -639,11 +653,25 @@ impl Drop for OverwriteRollbackGuard {
         if self.active {
             let _ = std::fs::remove_file(&self.gen_wal_path);
             let _ = std::fs::remove_dir_all(&self.gen_dir);
+            let wal_gone = matches!(
+                std::fs::symlink_metadata(&self.gen_wal_path),
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            let dir_gone = matches!(
+                std::fs::symlink_metadata(&self.gen_dir),
+                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+            );
+            if wal_gone && dir_gone {
+                crate::storage::core::remove_restore_generation_from_ledger(
+                    &self.restore_root,
+                    &self.gen_record,
+                );
+            }
         }
     }
 }
 
-fn is_reserved_lock_path(relative: &Path) -> bool {
+fn is_reserved_top_level_component(relative: &Path, reserved: &str) -> bool {
     relative
         .components()
         .find_map(|component| match component {
@@ -652,7 +680,15 @@ fn is_reserved_lock_path(relative: &Path) -> bool {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => None,
         })
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|part| part.eq_ignore_ascii_case(LOCK_ENTRY))
+        .is_some_and(|part| part.eq_ignore_ascii_case(reserved))
+}
+
+fn is_reserved_lock_path(relative: &Path) -> bool {
+    is_reserved_top_level_component(relative, LOCK_ENTRY)
+}
+
+fn is_reserved_ledger_path(relative: &Path) -> bool {
+    is_reserved_top_level_component(relative, crate::storage::core::RESTORE_GENERATIONS_LEDGER)
 }
 
 /// Read-only pre-flight containment and symlink check over every existing
@@ -743,28 +779,75 @@ fn create_unique_staging_dir(restore_root: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn create_unique_generation_paths(restore_root: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn allocate_recorded_generation_paths(
+    restore_root: &Path,
+) -> Result<
+    (
+        PathBuf,
+        PathBuf,
+        crate::storage::core::RestoreGenerationRecord,
+    ),
+    String,
+> {
     let pid = std::process::id();
     for _ in 0..64 {
         let token = NEXT_STAGING_TOKEN.fetch_add(1, Ordering::Relaxed);
-        let gen_dir = restore_root.join(format!("{RESTORE_GEN_DIR_PREFIX}{pid}_{token}"));
-        let gen_wal = restore_root.join(format!("{RESTORE_GEN_WAL_PREFIX}{pid}_{token}.bin"));
-        if std::fs::symlink_metadata(&gen_wal).is_ok() {
-            continue;
+        let dir_name = format!("{RESTORE_GEN_DIR_PREFIX}{pid}_{token}");
+        let wal_name = format!("{RESTORE_GEN_WAL_PREFIX}{pid}_{token}.bin");
+        let gen_dir = restore_root.join(&dir_name);
+        let gen_wal = restore_root.join(&wal_name);
+        match std::fs::symlink_metadata(&gen_dir) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Inspect candidate restore generation directory {}: {err}",
+                    gen_dir.display()
+                ));
+            }
         }
+        match std::fs::symlink_metadata(&gen_wal) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Inspect candidate restore generation WAL {}: {err}",
+                    gen_wal.display()
+                ));
+            }
+        }
+        let gen_record = crate::storage::core::RestoreGenerationRecord { dir_name, wal_name };
+        // Journal OmniKV ownership in the durable ledger BEFORE creating
+        // `gen_dir` so even an abrupt power loss immediately after `mkdir`
+        // leaves a positively owned record that startup scavenging can reclaim.
+        crate::storage::core::record_restore_generation_in_ledger(restore_root, gen_record.clone())
+            .map_err(|e| format!("Record restore generation ledger: {e}"))?;
         match std::fs::create_dir(&gen_dir) {
             Ok(()) => {
                 let canonical_dir = std::fs::canonicalize(&gen_dir).map_err(|e| {
                     let _ = std::fs::remove_dir(&gen_dir);
+                    crate::storage::core::remove_restore_generation_from_ledger(
+                        restore_root,
+                        &gen_record,
+                    );
                     format!(
                         "Canonicalize restore generation directory {}: {e}",
                         gen_dir.display()
                     )
                 })?;
-                return Ok((canonical_dir, gen_wal));
+                return Ok((canonical_dir, gen_wal, gen_record));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::storage::core::remove_restore_generation_from_ledger(
+                    restore_root,
+                    &gen_record,
+                );
+            }
             Err(err) => {
+                crate::storage::core::remove_restore_generation_from_ledger(
+                    restore_root,
+                    &gen_record,
+                );
                 return Err(format!(
                     "Cannot create restore generation directory {}: {err}",
                     gen_dir.display()
@@ -818,6 +901,12 @@ fn create_contained_dir_checked(
                                 relative.display()
                             ));
                         }
+                        // Also record every traversed existing directory and
+                        // its parent so retries after an earlier failed dir
+                        // sync still sync the full chain before publishing
+                        // `manifest.json`.
+                        sync_dirs.insert(current.clone());
+                        sync_dirs.insert(canonical.clone());
                         current = canonical;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -929,6 +1018,12 @@ fn restore_backup_reader<R: Read>(
         if is_reserved_lock_path(&safe_path) {
             return Err(format!(
                 "Backup archive cannot contain reserved database lock path: {}",
+                entry_path.display()
+            ));
+        }
+        if is_reserved_ledger_path(&safe_path) {
+            return Err(format!(
+                "Backup archive cannot contain reserved restore ledger path: {}",
                 entry_path.display()
             ));
         }
@@ -1093,11 +1188,18 @@ fn promote_staged_restore(
             )
         })?;
 
-    // Defense-in-depth: never let any promoted directory or file target `LOCK`.
+    // Defense-in-depth: never let any promoted directory or file target `LOCK`
+    // or the database-owned restore-generation ledger.
     for rel_dir in extracted_dirs {
         if is_reserved_lock_path(rel_dir) {
             return Err(format!(
                 "Backup archive cannot promote reserved database lock path: {}",
+                rel_dir.display()
+            ));
+        }
+        if is_reserved_ledger_path(rel_dir) {
+            return Err(format!(
+                "Backup archive cannot promote reserved restore ledger path: {}",
                 rel_dir.display()
             ));
         }
@@ -1106,6 +1208,12 @@ fn promote_staged_restore(
         if is_reserved_lock_path(rel) {
             return Err(format!(
                 "Backup archive cannot promote reserved database lock path: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_ledger_path(rel) {
+            return Err(format!(
+                "Backup archive cannot promote reserved restore ledger path: {}",
                 rel.display()
             ));
         }
@@ -1165,14 +1273,23 @@ fn promote_staged_restore(
     // atomic `rename(&staged_manifest, &live_manifest)` publishes the new
     // generation.
     let mut overwrite_guard: Option<OverwriteRollbackGuard> = None;
-    let active_gen_paths: Option<(PathBuf, PathBuf)> = if overwriting_existing_manifest {
-        let (gen_dir, gen_wal_path) = create_unique_generation_paths(restore_root)?;
+    let active_gen_paths: Option<(
+        PathBuf,
+        PathBuf,
+        crate::storage::core::RestoreGenerationRecord,
+    )> = if overwriting_existing_manifest {
+        let (gen_dir, gen_wal_path, gen_record) = allocate_recorded_generation_paths(restore_root)?;
         dirs_to_sync.insert(gen_dir.clone());
         let gen_wal_str = gen_wal_path
             .to_str()
             .ok_or_else(|| "Restore generation WAL path is not valid UTF-8".to_string())?
             .to_string();
-        let guard = OverwriteRollbackGuard::new(gen_dir.clone(), gen_wal_path.clone());
+        let guard = OverwriteRollbackGuard::new(
+            restore_root.to_path_buf(),
+            gen_dir.clone(),
+            gen_wal_path.clone(),
+            gen_record.clone(),
+        );
         overwrite_guard = Some(guard);
 
         write_rebased_staged_manifest(
@@ -1187,6 +1304,7 @@ fn promote_staged_restore(
             dirs_to_sync.insert(created);
         }
 
+        let mut promoted_wal = false;
         for rel in &data_files {
             let src = staging_root.join(rel);
             if extracted_path_key(rel) == wal_key {
@@ -1198,6 +1316,7 @@ fn promote_staged_restore(
                     )
                 })?;
                 dirs_to_sync.insert(restore_root.to_path_buf());
+                promoted_wal = true;
                 continue;
             }
             if let Some(parent_rel) = rel.parent()
@@ -1211,7 +1330,30 @@ fn promote_staged_restore(
             std::fs::rename(&src, &dst)
                 .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
         }
-        Some((gen_dir, gen_wal_path))
+        if !promoted_wal {
+            // For WAL-less overwrites, create and sync an empty generation WAL
+            // file BEFORE publishing the manifest so `OmniKV::open` can require
+            // every manifest-bound WAL to exist and fail closed if a committed
+            // generation WAL is later deleted.
+            let mut options = OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let empty_wal = options.open(&gen_wal_path).map_err(|e| {
+                format!(
+                    "Create empty generation WAL {}: {e}",
+                    gen_wal_path.display()
+                )
+            })?;
+            empty_wal.sync_all().map_err(|e| {
+                format!("Sync empty generation WAL {}: {e}", gen_wal_path.display())
+            })?;
+            dirs_to_sync.insert(restore_root.to_path_buf());
+        }
+        Some((gen_dir, gen_wal_path, gen_record))
     } else {
         // Pre-flight every target directory and file path for symlinks or
         // type conflicts BEFORE creating directories or promoting any file.
@@ -1284,6 +1426,18 @@ fn promote_staged_restore(
         crate::storage::core::sync_dir_path(dir)
             .map_err(|e| format!("Sync restored directory {}: {e}", dir.display()))?;
     }
+    if !overwriting_existing_manifest || !created_root_sync_dirs.is_empty() {
+        crate::storage::core::sync_dir_and_ancestors_until_durable(
+            restore_root,
+            created_root_sync_dirs,
+        )
+        .map_err(|e| {
+            format!(
+                "Sync restore root ancestor chain {}: {e}",
+                restore_root.display()
+            )
+        })?;
+    }
 
     crate::failpoints::maybe_fail("backup::restore_before_manifest_promote")
         .map_err(|e| format!("Restore failure point before manifest promote: {e}"))?;
@@ -1305,7 +1459,8 @@ fn promote_staged_restore(
     crate::storage::core::sync_dir_path(restore_root)
         .map_err(|e| format!("Sync restore root after manifest promote: {e}"))?;
 
-    if let Some((ref active_gen_dir, ref active_gen_wal)) = active_gen_paths {
+    if let Some((ref active_gen_dir, ref active_gen_wal, ref active_gen_record)) = active_gen_paths
+    {
         retire_previous_generation(
             restore_root,
             &live_manifest,
@@ -1313,6 +1468,35 @@ fn promote_staged_restore(
             active_gen_wal,
             old_manifest.as_ref(),
         );
+        // Prune retired generations from the ledger only once their files are
+        // confirmed `NotFound`, while retaining the active generation and any
+        // unretired/uninspectable generation so startup scavenging can reclaim
+        // leftovers.
+        if let Ok(existing_ledger) =
+            crate::storage::core::load_restore_generation_ledger_strict(restore_root)
+        {
+            let mut retained = existing_ledger.map(|l| l.generations).unwrap_or_default();
+            let path_not_confirmed_gone = |path: &Path| {
+                !matches!(
+                    std::fs::symlink_metadata(path),
+                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            };
+            retained.retain(|rec| {
+                rec == active_gen_record
+                    || path_not_confirmed_gone(&restore_root.join(&rec.dir_name))
+                    || path_not_confirmed_gone(&restore_root.join(&rec.wal_name))
+            });
+            if !retained.contains(active_gen_record) {
+                retained.push(active_gen_record.clone());
+            }
+            let _ = crate::storage::core::save_restore_generation_ledger(
+                restore_root,
+                &crate::storage::core::RestoreGenerationLedger {
+                    generations: retained,
+                },
+            );
+        }
     }
 
     Ok(())
@@ -1328,9 +1512,12 @@ fn retire_previous_generation(
     old_manifest: Option<&Manifest>,
 ) {
     let lock_path = restore_root.join(LOCK_ENTRY);
+    let ledger_path = restore_root.join(crate::storage::core::RESTORE_GENERATIONS_LEDGER);
     let canonical_manifest =
         std::fs::canonicalize(live_manifest).unwrap_or_else(|_| live_manifest.to_path_buf());
     let canonical_lock = std::fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
+    let canonical_ledger =
+        std::fs::canonicalize(&ledger_path).unwrap_or_else(|_| ledger_path.clone());
     let canonical_active_wal =
         std::fs::canonicalize(active_gen_wal).unwrap_or_else(|_| active_gen_wal.to_path_buf());
 
@@ -1389,6 +1576,7 @@ fn retire_previous_generation(
             || canonical.starts_with(active_gen_dir)
             || canonical == canonical_manifest
             || canonical == canonical_lock
+            || canonical == canonical_ledger
             || canonical == canonical_active_wal
         {
             continue;
@@ -1532,19 +1720,16 @@ fn verify_restored_metadata(
             ));
         };
         let restored_path = restore_root.join(extracted_rel);
-        let bytes = std::fs::read(&restored_path)
+        let (actual_bytes, actual_crc) = stream_file_len_and_crc32(&restored_path)
             .map_err(|e| format!("Read restored file {}: {e}", file.path))?;
 
-        if bytes.len() as u64 != file.bytes {
+        if actual_bytes != file.bytes {
             return Err(format!(
                 "Restored file {} has {} bytes, expected {}",
-                file.path,
-                bytes.len(),
-                file.bytes
+                file.path, actual_bytes, file.bytes
             ));
         }
 
-        let actual_crc = crc32(&bytes);
         if actual_crc != file.crc32 {
             return Err(format!(
                 "Restored file {} has crc32 {}, expected {}",
@@ -1566,6 +1751,31 @@ fn verify_restored_metadata(
     Ok(Some(metadata))
 }
 
+/// Counts bytes and computes IEEE CRC-32 in one bounded buffered pass so
+/// restoring multi-gigabyte backups never loads `heap.bin` into a `Vec`.
+fn stream_file_len_and_crc32(path: &Path) -> std::io::Result<(u64, u32)> {
+    let mut file = File::open(path)?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        hasher.update(&buf[..read]);
+        total_bytes = total_bytes.checked_add(read as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "restored file size overflow",
+            )
+        })?;
+    }
+    Ok((total_bytes, hasher.finalize()))
+}
+
 fn validate_and_prepare_staged_manifest(
     staging_root: &Path,
     extracted_files: &HashMap<PathBuf, PathBuf>,
@@ -1584,6 +1794,36 @@ fn validate_and_prepare_staged_manifest(
 
     let validate_extracted_rel = |stored_path: &str, label: &str| -> Result<PathBuf, String> {
         let rel = normalize_restored_relative_path(stored_path)?;
+        if is_reserved_top_level_component(&rel, WAL_ENTRY) {
+            return Err(format!(
+                "Backup manifest {label} must not reference {WAL_ENTRY}: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_top_level_component(&rel, MANIFEST_ENTRY) {
+            return Err(format!(
+                "Backup manifest {label} must not reference {MANIFEST_ENTRY}: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_top_level_component(&rel, METADATA_ENTRY) {
+            return Err(format!(
+                "Backup manifest {label} must not reference {METADATA_ENTRY}: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_lock_path(&rel) {
+            return Err(format!(
+                "Backup manifest {label} must not reference reserved database lock path: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_ledger_path(&rel) {
+            return Err(format!(
+                "Backup manifest {label} must not reference reserved restore ledger path: {}",
+                rel.display()
+            ));
+        }
         if !extracted_files_contains(extracted_files, &rel) {
             return Err(format!(
                 "Backup archive is missing {label} referenced by manifest: {}",

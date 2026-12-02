@@ -2,18 +2,23 @@
 
 ## Manifest (`manifest.json`)
 
-**Version:** `MANIFEST_FORMAT_VERSION = 1`
+**Versions:**
+- `MANIFEST_FORMAT_VERSION = 1` (baseline schema; caller-supplied WAL path)
+- `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` (required whenever `wal_path` is explicitly bound in the manifest, e.g. crash-atomic overwrite restores, so older v1-only binaries fail closed instead of opening a stale fallback `wal.bin`)
 
-### Schema (v1)
+### Schema (v1 / v2)
 
 ```json
 {
-  "heap_path":      "<string> — path to heap/value log",
-  "base_path":      "<string> — directory containing SSTables",
-  "sstables":       ["<string>"] — L0 SSTable names",
-  "l1_sstables":    ["<string>"] — L1 SSTable names",
-  "max_seq":        <u64> — highest committed sequence number",
-  "format_version": <u32> — missing field treated as v1"
+  "heap_path":          "<string> — path to heap/value log",
+  "base_path":          "<string> — path to base SSTable",
+  "sstables":           ["<string>"] — L0 SSTable paths",
+  "l1_sstables":        ["<string>"] — L1 SSTable paths",
+  "max_seq":            <u64> — highest committed sequence number",
+  "wal_checkpoint_seq": <u64> — highest sequence checkpointed into SSTables (optional)",
+  "read_seq_floor":     <u64> — minimum readable snapshot floor after snapshot install (optional)",
+  "wal_path":           "<string> — manifest-bound WAL path (optional; requires format_version >= 2)",
+  "format_version":     <u32> — missing field treated as v1; written as 2 whenever wal_path is set"
 }
 ```
 
@@ -39,9 +44,10 @@ handles are dropped.
 
 | `format_version` | Behaviour |
 |---|---|
-| Missing | Treated as v1 (backward compat) |
-| 1 | Loads normally |
-| > 1 | Hard failure: `OmniError::UnsupportedVersion` |
+| Missing | Treated as v1 (backward compat; `wal_path` must be absent) |
+| 1 | Loads normally when `wal_path` is absent; fails closed if `wal_path` is set |
+| 2 | Loads normally (supports manifest-bound `wal_path`, which must exist on open) |
+| > 2 | Hard failure: `OmniError::UnsupportedVersion` |
 
 ---
 

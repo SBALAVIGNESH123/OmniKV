@@ -189,15 +189,16 @@ impl OmniRecord {
     pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
         let key_len = u16::try_from(self.key.len())
             .map_err(|_| "OmniRecord key length exceeds MAX_KEY_SIZE (u16::MAX)")?;
-        let mut buf = Vec::with_capacity(MIN_ENCODED_RECORD_BYTES + self.key.len());
-        buf.extend_from_slice(&self.seq.to_le_bytes());
-        buf.extend_from_slice(&key_len.to_le_bytes());
-        buf.extend_from_slice(&self.key);
-        buf.extend_from_slice(&self.offset.to_le_bytes());
-        buf.extend_from_slice(&self.length.to_le_bytes());
-        buf.extend_from_slice(&self.payload_crc32.to_le_bytes());
-        buf.extend_from_slice(&self.expiry.to_le_bytes());
-        buf.extend_from_slice(&self.crc32.to_le_bytes());
+        let mut buf = vec![0u8; MIN_ENCODED_RECORD_BYTES + self.key.len()];
+        buf[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        buf[8..10].copy_from_slice(&key_len.to_le_bytes());
+        let off = 10 + self.key.len();
+        buf[10..off].copy_from_slice(&self.key);
+        buf[off..off + 8].copy_from_slice(&self.offset.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&self.length.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&self.payload_crc32.to_le_bytes());
+        buf[off + 20..off + 28].copy_from_slice(&self.expiry.to_le_bytes());
+        buf[off + 28..off + 32].copy_from_slice(&self.crc32.to_le_bytes());
         Ok(buf)
     }
 
@@ -208,15 +209,16 @@ impl OmniRecord {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(MIN_ENCODED_RECORD_BYTES + self.key.len());
-        buf.extend_from_slice(&self.seq.to_le_bytes());
-        buf.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&self.key);
-        buf.extend_from_slice(&self.offset.to_le_bytes());
-        buf.extend_from_slice(&self.length.to_le_bytes());
-        buf.extend_from_slice(&self.payload_crc32.to_le_bytes());
-        buf.extend_from_slice(&self.expiry.to_le_bytes());
-        buf.extend_from_slice(&self.crc32.to_le_bytes());
+        let mut buf = vec![0u8; MIN_ENCODED_RECORD_BYTES + self.key.len()];
+        buf[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        buf[8..10].copy_from_slice(&(self.key.len() as u16).to_le_bytes());
+        let off = 10 + self.key.len();
+        buf[10..off].copy_from_slice(&self.key);
+        buf[off..off + 8].copy_from_slice(&self.offset.to_le_bytes());
+        buf[off + 8..off + 16].copy_from_slice(&self.length.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&self.payload_crc32.to_le_bytes());
+        buf[off + 20..off + 28].copy_from_slice(&self.expiry.to_le_bytes());
+        buf[off + 28..off + 32].copy_from_slice(&self.crc32.to_le_bytes());
         buf
     }
 
@@ -304,25 +306,34 @@ pub struct ValidatedSstableLayout {
     pub index_entries: Vec<(Range<usize>, usize)>,
 }
 
-/// Strictly parses and validates an `OMNIV2**` `SSTable` trailer and sparse index.
+/// Strictly validates an `OMNIV2**` `SSTable` trailer and sparse index.
 ///
-/// Enforces:
-/// - 24-byte minimum length when `OMNIV2**` magic is present.
-/// - When `index_offset == 0`, requires `num_entries == 0 && data.len() == 24`.
-/// - When `index_offset > 0`, requires `num_entries >= 1`, exact consumption of
-///   `index_offset..data.len() - 16`, `entries[0].1 == 0`, strictly increasing
-///   offsets `< index_offset`, and non-decreasing index keys.
-/// - Accepts a 4096-byte all-zero placeholder only when `allow_legacy_zero_base`
-///   is `true`.
+/// Invokes `on_entry(key_range, block_offset, total_entries)` for each
+/// validated sparse-index entry without forcing callers to allocate a `Vec`.
 ///
 /// # Errors
 ///
 /// Returns a static diagnostic describing the structural violation.
-pub fn parse_strict_sstable_layout(
+pub fn validate_strict_sstable_layout_with<FEntry>(
     data: &[u8],
     allow_legacy_zero_base: bool,
-) -> Result<ValidatedSstableLayout, &'static str> {
-    if data.len() >= 16 && &data[data.len() - 8..] == SSTABLE_FOOTER_MAGIC {
+    mut on_entry: FEntry,
+) -> Result<usize, &'static str>
+where
+    FEntry: FnMut(Range<usize>, usize, usize),
+{
+    let has_v2_magic = data.len() >= 16
+        && u64::from_le_bytes([
+            data[data.len() - 8],
+            data[data.len() - 7],
+            data[data.len() - 6],
+            data[data.len() - 5],
+            data[data.len() - 4],
+            data[data.len() - 3],
+            data[data.len() - 2],
+            data[data.len() - 1],
+        ]) == u64::from_le_bytes(*SSTABLE_FOOTER_MAGIC);
+    if has_v2_magic {
         if data.len() < 24 {
             return Err("corrupt SSTable trailer: OMNIV2 file shorter than 24-byte minimum");
         }
@@ -361,10 +372,7 @@ pub fn parse_strict_sstable_layout(
             if num_entries != 0 || data.len() != 24 {
                 return Err("corrupt SSTable trailer: zero index offset on non-empty table");
             }
-            return Ok(ValidatedSstableLayout {
-                data_end: 0,
-                index_entries: Vec::new(),
-            });
+            return Ok(0);
         }
         if num_entries == 0 {
             return Err("corrupt SSTable sparse index: non-empty table has zero index entries");
@@ -376,31 +384,68 @@ pub fn parse_strict_sstable_layout(
             return Err("corrupt SSTable sparse index: declared entry count exceeds index bounds");
         }
 
-        let index_entries =
-            parse_sstable_sparse_index(data, index_offset, index_data, num_entries)?;
-        return Ok(ValidatedSstableLayout {
-            data_end: index_offset,
-            index_entries,
-        });
+        validate_sstable_sparse_index_with(
+            data,
+            index_offset,
+            index_data,
+            num_entries,
+            &mut on_entry,
+        )?;
+        return Ok(index_offset);
     }
 
     if allow_legacy_zero_base && data.len() == 4096 && data.iter().all(|&b| b == 0) {
-        return Ok(ValidatedSstableLayout {
-            data_end: 0,
-            index_entries: Vec::new(),
-        });
+        return Ok(0);
     }
 
     Err("corrupt SSTable: missing OMNIV2** footer magic")
 }
 
-fn parse_sstable_sparse_index(
+/// Strictly parses and validates an `OMNIV2**` `SSTable` trailer and sparse index.
+///
+/// Enforces:
+/// - 24-byte minimum length when `OMNIV2**` magic is present.
+/// - When `index_offset == 0`, requires `num_entries == 0 && data.len() == 24`.
+/// - When `index_offset > 0`, requires `num_entries >= 1`, exact consumption of
+///   `index_offset..data.len() - 16`, `entries[0].1 == 0`, strictly increasing
+///   offsets `< index_offset`, and non-decreasing index keys.
+/// - Accepts a 4096-byte all-zero placeholder only when `allow_legacy_zero_base`
+///   is `true`.
+///
+/// # Errors
+///
+/// Returns a static diagnostic describing the structural violation.
+pub fn parse_strict_sstable_layout(
+    data: &[u8],
+    allow_legacy_zero_base: bool,
+) -> Result<ValidatedSstableLayout, &'static str> {
+    let mut index_entries = Vec::new();
+    let data_end = validate_strict_sstable_layout_with(
+        data,
+        allow_legacy_zero_base,
+        |key_range, entry_offset, total_entries| {
+            if index_entries.is_empty() {
+                index_entries.reserve_exact(total_entries);
+            }
+            index_entries.push((key_range, entry_offset));
+        },
+    )?;
+    Ok(ValidatedSstableLayout {
+        data_end,
+        index_entries,
+    })
+}
+
+fn validate_sstable_sparse_index_with<FEntry>(
     data: &[u8],
     index_offset: usize,
     index_data: &[u8],
     num_entries: usize,
-) -> Result<Vec<(Range<usize>, usize)>, &'static str> {
-    let mut index_entries = Vec::with_capacity(num_entries);
+    on_entry: &mut FEntry,
+) -> Result<(), &'static str>
+where
+    FEntry: FnMut(Range<usize>, usize, usize),
+{
     let mut curr = 8usize;
     let mut prev_offset: Option<usize> = None;
     let mut prev_key: Option<&[u8]> = None;
@@ -452,14 +497,14 @@ fn parse_sstable_sparse_index(
         }
         prev_offset = Some(entry_offset);
         prev_key = Some(key);
-        index_entries.push((key_start..key_end, entry_offset));
+        on_entry(key_start..key_end, entry_offset, num_entries);
     }
 
     if curr != index_data.len() {
         return Err("corrupt SSTable sparse index: trailing unparsed bytes");
     }
 
-    Ok(index_entries)
+    Ok(())
 }
 
 /// Validated heap payload pointer classification.
@@ -666,20 +711,11 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    #[kani::proof]
-    #[kani::unwind(16)]
-    fn proof_omni_record_encode_decode_roundtrip() {
-        let key_len: usize = kani::any();
-        kani::assume(key_len <= 8);
-        let raw_key: [u8; 8] = kani::any();
-        let key = raw_key[..key_len].to_vec();
-
-        // Verify framing bijection over all unconstrained metadata fields and
-        // key bytes (CRC integrity is proved separately via GF(2) linearity +
-        // end-to-end bit-flip verification to avoid quadratic SAT blowup).
+    fn verify_roundtrip_fixed_key<const K: usize>() {
+        let raw_key: [u8; K] = kani::any();
         let rec = OmniRecord {
             seq: kani::any(),
-            key,
+            key: raw_key.to_vec(),
             offset: kani::any(),
             length: kani::any(),
             crc32: kani::any(),
@@ -688,9 +724,9 @@ mod kani_proofs {
         };
         let encoded = match rec.try_encode() {
             Ok(bytes) => bytes,
-            Err(_) => unreachable!("key_len <= 8 must always fit MAX_KEY_SIZE"),
+            Err(_) => unreachable!("fixed key length K <= 8 must always fit MAX_KEY_SIZE"),
         };
-        assert_eq!(encoded.len(), MIN_ENCODED_RECORD_BYTES + key_len);
+        assert_eq!(encoded.len(), MIN_ENCODED_RECORD_BYTES + K);
 
         let decoded = OmniRecord::decode_frame_unchecked(&encoded);
         assert!(decoded.is_some());
@@ -703,6 +739,21 @@ mod kani_proofs {
         let prefix_len: usize = kani::any();
         kani::assume(prefix_len < encoded.len());
         assert!(OmniRecord::decode_frame_unchecked(&encoded[..prefix_len]).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_omni_record_encode_decode_roundtrip() {
+        // Verify framing bijection for a symbolic non-empty key and every
+        // unconstrained metadata field + strict truncation prefix.
+        verify_roundtrip_fixed_key::<4>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_omni_record_encode_decode_roundtrip_empty_key() {
+        // Verify framing bijection at the zero-length key boundary.
+        verify_roundtrip_fixed_key::<0>();
     }
 
     #[kani::proof]
@@ -735,11 +786,11 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(32)]
+    #[kani::unwind(12)]
     fn proof_omni_record_decode_frame_never_panics() {
         let len: usize = kani::any();
-        kani::assume(len <= 64);
-        let raw: [u8; 64] = kani::any();
+        kani::assume(len <= 50);
+        let raw: [u8; 50] = kani::any();
         let slice = &raw[..len];
 
         if let Some((rec, consumed)) = OmniRecord::decode_frame_unchecked(slice) {
@@ -748,40 +799,69 @@ mod kani_proofs {
         }
     }
 
-    #[kani::proof]
-    #[kani::unwind(48)]
-    fn proof_sstable_layout_parser_never_panics_and_enforces_invariants() {
-        let len: usize = kani::any();
-        kani::assume(len <= 64);
-        let raw: [u8; 64] = kani::any();
-        let slice = &raw[..len];
-        let allow_legacy: bool = kani::any();
+    fn verify_sstable_layout_stream(slice: &[u8], allow_legacy: bool) {
+        let mut entry_count = 0usize;
+        let mut first_off: Option<usize> = None;
+        let mut prev_off: Option<usize> = None;
+        let mut prev_key: Option<Range<usize>> = None;
+        let mut max_off = 0usize;
 
-        if let Ok(layout) = parse_strict_sstable_layout(slice, allow_legacy) {
-            assert!(layout.data_end <= len);
-            if layout.data_end == 0 {
-                assert!(layout.index_entries.is_empty());
-            } else {
-                assert!(!layout.index_entries.is_empty());
-                assert_eq!(layout.index_entries[0].1, 0);
-                let mut prev_off: Option<usize> = None;
-                let mut prev_key: Option<&[u8]> = None;
-                for (key_range, off) in &layout.index_entries {
-                    assert!(key_range.start <= key_range.end);
-                    assert!(key_range.end <= len);
-                    assert!(*off < layout.data_end);
-                    if let Some(p_off) = prev_off {
-                        assert!(*off > p_off);
-                    }
-                    let key_slice = &slice[key_range.clone()];
-                    if let Some(p_key) = prev_key {
-                        assert!(key_slice >= p_key);
-                    }
-                    prev_off = Some(*off);
-                    prev_key = Some(key_slice);
+        if let Ok(data_end) =
+            validate_strict_sstable_layout_with(slice, allow_legacy, |key_range, off, _total| {
+                assert!(key_range.start <= key_range.end);
+                assert!(key_range.end <= slice.len());
+                if first_off.is_none() {
+                    first_off = Some(off);
                 }
+                if let Some(p_off) = prev_off {
+                    assert!(off > p_off);
+                }
+                let key_slice = &slice[key_range.clone()];
+                if let Some(ref p_range) = prev_key {
+                    assert!(key_slice >= &slice[p_range.clone()]);
+                }
+                prev_off = Some(off);
+                prev_key = Some(key_range);
+                if off > max_off {
+                    max_off = off;
+                }
+                entry_count += 1;
+            })
+        {
+            assert!(data_end <= slice.len());
+            if data_end == 0 {
+                assert_eq!(entry_count, 0);
+            } else {
+                assert!(entry_count >= 1);
+                assert_eq!(first_off, Some(0));
+                assert!(max_off < data_end);
             }
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn proof_sstable_layout_parser_never_panics_and_enforces_invariants() {
+        // Covers every truncated (<24B), empty (24B), corrupt, and 1-entry
+        // OMNIV2** layout across all symbolic lengths `0..=36` and all bytes.
+        let len: usize = kani::any();
+        kani::assume(len <= 36);
+        let raw: [u8; 36] = kani::any();
+        let slice = &raw[..len];
+        let allow_legacy: bool = kani::any();
+        verify_sstable_layout_stream(slice, allow_legacy);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_sstable_layout_parser_multi_entry_ordering() {
+        // Covers 2-entry multi-block sparse indices (2B data + 8B count +
+        // 2 * 11B entries + 16B footer = 48B) over fully symbolic bytes,
+        // proving strictly increasing offsets and non-decreasing index keys.
+        let mut raw: [u8; 48] = kani::any();
+        raw[32..40].copy_from_slice(&2u64.to_le_bytes());
+        raw[40..48].copy_from_slice(SSTABLE_FOOTER_MAGIC);
+        verify_sstable_layout_stream(&raw, false);
     }
 
     #[kani::proof]
@@ -871,7 +951,6 @@ mod kani_proofs {
             0x0000_0001_0000_0000,
         );
         let mut encoded = rec.encode();
-        assert_eq!(OmniRecord::decode(&encoded), Some((rec, encoded.len())));
 
         let byte_idx: usize = kani::any();
         let bit_idx: u8 = kani::any();

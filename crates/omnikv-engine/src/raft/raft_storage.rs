@@ -405,6 +405,105 @@ fn storage_read_err(e: impl std::fmt::Display) -> openraft::StorageError<u64> {
     )
 }
 
+/// Returns `true` if resolving `raw_dir` (including relative paths, `..`
+/// traversals, and multi-hop symlinks) steps through any child entry strictly
+/// inside `canonical_data_dir`.
+///
+/// Snapshot promotion moves every direct child of `canonical_data_dir` (other
+/// than `LOCK` and staging/rollback directories) into `old_dir`; any configured
+/// manifest/WAL directory path that traverses a child inside
+/// `canonical_data_dir` (e.g. `/db/alias`, relative `alias`, `sub/..`, or
+/// `/outside/link -> /db/alias -> /db`) would be invalidated mid-promotion or
+/// mid-rollback, whereas clean external symlinks (`/outside/link -> /db`) or
+/// `.` inside `/db` remain valid.
+fn depends_on_entry_inside_data_dir(
+    raw_dir: &std::path::Path,
+    canonical_data_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+
+    enum OwnedComponent {
+        Prefix(OsString),
+        RootDir,
+        CurDir,
+        ParentDir,
+        Normal(OsString),
+    }
+
+    fn to_owned_components(path: &std::path::Path) -> Vec<OwnedComponent> {
+        path.components()
+            .map(|c| match c {
+                Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_os_string()),
+                Component::RootDir => OwnedComponent::RootDir,
+                Component::CurDir => OwnedComponent::CurDir,
+                Component::ParentDir => OwnedComponent::ParentDir,
+                Component::Normal(n) => OwnedComponent::Normal(n.to_os_string()),
+            })
+            .collect()
+    }
+
+    let mut cur = if raw_dir.is_absolute() {
+        PathBuf::new()
+    } else {
+        let cwd = std::env::current_dir()?;
+        let canonical_cwd = std::fs::canonicalize(&cwd)?;
+        if canonical_cwd != canonical_data_dir && canonical_cwd.starts_with(canonical_data_dir) {
+            return Ok(true);
+        }
+        cwd
+    };
+    let mut pending: VecDeque<OwnedComponent> = to_owned_components(raw_dir).into();
+    let mut symlink_hops = 0usize;
+
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            OwnedComponent::Prefix(prefix) => cur.push(prefix),
+            OwnedComponent::RootDir => cur.push(std::path::MAIN_SEPARATOR.to_string()),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                if !cur.as_os_str().is_empty()
+                    && let Ok(canonical_cur) = std::fs::canonicalize(&cur)
+                    && canonical_cur != canonical_data_dir
+                    && canonical_cur.starts_with(canonical_data_dir)
+                {
+                    return Ok(true);
+                }
+                cur.push("..");
+            }
+            OwnedComponent::Normal(part) => {
+                if !cur.as_os_str().is_empty()
+                    && std::fs::canonicalize(&cur).ok().as_deref() == Some(canonical_data_dir)
+                {
+                    return Ok(true);
+                }
+                let next = cur.join(&part);
+                let meta = std::fs::symlink_metadata(&next)?;
+                if meta.file_type().is_symlink() {
+                    symlink_hops += 1;
+                    if symlink_hops > 40 {
+                        return Err(std::io::Error::other(
+                            "too many levels of symbolic links while checking snapshot path",
+                        ));
+                    }
+                    let target = std::fs::read_link(&next)?;
+                    if target.is_absolute() {
+                        cur.clear();
+                    }
+                    for target_comp in to_owned_components(&target).into_iter().rev() {
+                        pending.push_front(target_comp);
+                    }
+                } else {
+                    cur = next;
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 /// Flush directory metadata so renames and unlinks inside `dir` survive power
 /// loss.
 ///
@@ -1315,23 +1414,48 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .ensure_writes_not_fenced()
             .map_err(|e| io_err(&format!("refusing snapshot install on fenced storage: {e}")))?;
 
-        let data_dir = std::path::Path::new(&manifest_path)
+        let raw_data_dir = std::path::Path::new(&manifest_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        let wal_dir = std::path::Path::new(&wal_path)
+        let raw_wal_dir = std::path::Path::new(&wal_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        let canonical_data_dir = fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
-        let canonical_wal_dir = fs::canonicalize(&wal_dir).unwrap_or_else(|_| wal_dir.clone());
+        let canonical_data_dir = fs::canonicalize(&raw_data_dir)
+            .map_err(|e| io_err(&format!("canonicalize manifest directory: {e}")))?;
+        let canonical_wal_dir = fs::canonicalize(&raw_wal_dir)
+            .map_err(|e| io_err(&format!("canonicalize WAL directory: {e}")))?;
         if canonical_wal_dir != canonical_data_dir {
             return Err(io_err(
                 "snapshot install requires manifest and WAL paths in the same directory",
             ));
         }
+        // Reject symlinks on the manifest/WAL files themselves or any alias
+        // (direct, relative, `..`-routed, or external-to-internal symlink
+        // chain) that steps through a child entry inside `canonical_data_dir`,
+        // because Phase D moves entries inside `canonical_data_dir` to
+        // `old_dir`, which would invalidate such paths mid-promotion or
+        // mid-rollback.
+        if fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink())
+            || fs::symlink_metadata(&wal_path).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(io_err(
+                "snapshot install refuses symlinked manifest or WAL file path",
+            ));
+        }
+        if depends_on_entry_inside_data_dir(&raw_data_dir, &canonical_data_dir)
+            .map_err(|e| io_err(&format!("inspect manifest directory alias: {e}")))?
+            || depends_on_entry_inside_data_dir(&raw_wal_dir, &canonical_data_dir)
+                .map_err(|e| io_err(&format!("inspect WAL directory alias: {e}")))?
+        {
+            return Err(io_err(
+                "snapshot install refuses manifest or WAL path routed through an alias inside the data directory",
+            ));
+        }
+        let data_dir = canonical_data_dir;
         let tmp_dir = data_dir.join(format!(
             "omni_snapshot_{}",
             std::time::SystemTime::now()
@@ -1496,7 +1620,13 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             );
         }
         installed_manifest.l1_sstables = rebased_l1_sstables;
-        installed_manifest.wal_path = self.db.load_roots().manifest.wal_path.clone();
+        installed_manifest.wal_path = self
+            .db
+            .load_roots()
+            .manifest
+            .wal_path
+            .as_ref()
+            .map(|_| data_dir.join(wal_file_name).to_string_lossy().to_string());
         let cur_seq = self.db.global_seq.load(Ordering::SeqCst);
         let prev_floor = self.db.ssi_history().eviction_floor();
         let prev_read_floor = self.db.load_roots().read_seq_floor;
@@ -1731,7 +1861,12 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         }
 
         // ── Phase E: Recover fresh storage from installed snapshot ──
-        let recovered = match OmniKV::recover_storage_roots(&manifest_path, &wal_path) {
+        let live_manifest_path = data_dir
+            .join(manifest_file_name)
+            .to_string_lossy()
+            .to_string();
+        let live_wal_path = data_dir.join(wal_file_name).to_string_lossy().to_string();
+        let recovered = match OmniKV::recover_storage_roots(&live_manifest_path, &live_wal_path) {
             Ok(recovered) => recovered,
             Err(e) => {
                 rollback_promotion(&moved_to_old, &promoted_from_tmp, &mut tmp_cleanup);
@@ -3229,6 +3364,55 @@ mod tests {
                 .expect("read snap_k after rejected fenced install"),
             None,
             "rejected fenced snapshot install must leave storage state unchanged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn depends_on_entry_inside_data_dir_catches_all_internal_alias_shapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let db_dir = root.path().join("db");
+        std::fs::create_dir(&db_dir).expect("create db dir");
+        let canonical_db = std::fs::canonicalize(&db_dir).expect("canonical db");
+
+        let sub_dir = db_dir.join("sub");
+        std::fs::create_dir(&sub_dir).expect("create sub dir");
+
+        let internal_alias = db_dir.join("alias");
+        symlink(&db_dir, &internal_alias).expect("create internal alias");
+
+        let external_clean = root.path().join("ext_clean");
+        symlink(&db_dir, &external_clean).expect("create clean external symlink");
+
+        let external_to_internal = root.path().join("ext_to_internal");
+        symlink(&internal_alias, &external_to_internal)
+            .expect("create external-to-internal symlink");
+
+        assert!(
+            !depends_on_entry_inside_data_dir(&db_dir, &canonical_db).expect("plain dir"),
+            "plain data dir must be allowed"
+        );
+        assert!(
+            !depends_on_entry_inside_data_dir(&external_clean, &canonical_db)
+                .expect("clean external symlink"),
+            "clean external symlink pointing directly to data dir must be allowed"
+        );
+        assert!(
+            depends_on_entry_inside_data_dir(&internal_alias, &canonical_db)
+                .expect("direct internal alias"),
+            "direct internal alias /db/alias -> /db must be rejected"
+        );
+        assert!(
+            depends_on_entry_inside_data_dir(&sub_dir.join(".."), &canonical_db)
+                .expect("parent traversal through child subdir"),
+            "path stepping through /db/sub/.. must be rejected"
+        );
+        assert!(
+            depends_on_entry_inside_data_dir(&external_to_internal, &canonical_db)
+                .expect("external-to-internal symlink chain"),
+            "external symlink hopping through /db/alias must be rejected"
         );
     }
 }

@@ -260,11 +260,19 @@ where
 
 fn database_lock_path(manifest_path: &str) -> Result<PathBuf, OmniError> {
     let manifest_path = Path::new(manifest_path);
+    let manifest_exists = manifest_path.exists();
     let dir = manifest_path.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
-    let sync_dirs = create_dir_all_collecting_sync_dirs(dir)?;
-    for sync_dir in sync_dirs.iter().rev() {
-        sync_dir_path(sync_dir)?;
+    let created_sync_dirs = create_dir_all_collecting_sync_dirs(dir)?;
+    if (!created_sync_dirs.is_empty() || !manifest_exists)
+        && let Err(err) = sync_dir_and_ancestors_until_durable(dir, &created_sync_dirs)
+    {
+        // Roll back any empty directories created by this call so a retry
+        // starts cleanly rather than leaving unsynced empty directories.
+        for created in created_sync_dirs.iter().skip(1).rev() {
+            let _ = std::fs::remove_dir(created);
+        }
+        return Err(err);
     }
     Ok(std::fs::canonicalize(dir)?.join("LOCK"))
 }
@@ -385,24 +393,101 @@ impl AtomicReplaceError {
     }
 }
 
-/// Synchronizes a directory handle on Unix so file creations, truncations,
-/// and renames inside `dir` reach stable directory metadata.
 #[cfg(unix)]
-pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
+fn sync_dir_path_io(dir: &Path) -> std::io::Result<()> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    let handle = File::open(dir)
-        .map_err(|e| OmniError::IoError(format!("directory open '{}': {e}", dir.display())))?;
-    handle
-        .sync_all()
-        .map_err(|e| OmniError::IoError(format!("directory fsync '{}': {e}", dir.display())))
+    let handle = File::open(dir)?;
+    handle.sync_all()
 }
 
 #[cfg(not(unix))]
-pub(crate) fn sync_dir_path(_dir: &Path) -> Result<(), OmniError> {
+fn sync_dir_path_io(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Synchronizes a directory handle on Unix so file creations, truncations,
+/// and renames inside `dir` reach stable directory metadata.
+pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
+    sync_dir_path_io(dir)
+        .map_err(|e| OmniError::IoError(format!("directory fsync '{}': {e}", dir.display())))
+}
+
+/// Synchronizes `dir`, every directory in `must_sync`, and the containing
+/// ancestor directory chain on the same filesystem upward to establish
+/// durability for a newly created or not-yet-initialized database/restore
+/// directory (including retries after a previous attempt created directories
+/// and failed or crashed before syncing their parents).
+///
+/// Propagates every I/O error on `must_sync` and `dir` itself; on pre-existing
+/// higher ancestors stops cleanly at filesystem mount boundaries (`st_dev`
+/// change on Unix) or when an ancestor directory is unreadable
+/// (`PermissionDenied`, e.g. a `0711` parent owned by another user), while
+/// still propagating all other I/O errors (`EIO`, `ENOSPC`, etc.).
+pub(crate) fn sync_dir_and_ancestors_until_durable(
+    dir: &Path,
+    must_sync: &[PathBuf],
+) -> Result<(), OmniError> {
+    let mut synced: HashSet<PathBuf> = HashSet::new();
+    for path in must_sync.iter().rev() {
+        sync_dir_path(path)?;
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        synced.insert(canonical);
+    }
+
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let canonical_target = std::fs::canonicalize(target)?;
+    #[cfg(unix)]
+    let target_dev = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&canonical_target)?.dev()
+    };
+    let mut cur = Some(canonical_target.as_path());
+    let mut depth_above_target = 0usize;
+    while let Some(ancestor) = cur {
+        #[cfg(unix)]
+        if depth_above_target >= 1 {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(ancestor) {
+                Ok(meta) if meta.dev() != target_dev => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => break,
+                Err(err) => {
+                    return Err(OmniError::IoError(format!(
+                        "directory metadata '{}': {err}",
+                        ancestor.display()
+                    )));
+                }
+            }
+        }
+        if !synced.contains(ancestor) {
+            match sync_dir_path_io(ancestor) {
+                Ok(()) => {
+                    synced.insert(ancestor.to_path_buf());
+                }
+                Err(err)
+                    if depth_above_target >= 1 && err.kind() == ErrorKind::PermissionDenied =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    return Err(OmniError::IoError(format!(
+                        "directory fsync '{}': {err}",
+                        ancestor.display()
+                    )));
+                }
+            }
+        }
+        depth_above_target += 1;
+        cur = ancestor.parent();
+    }
     Ok(())
 }
 
@@ -846,11 +931,151 @@ impl WriteBatch {
     pub const MAX_OPS: usize = MAX_BATCH_SIZE;
 }
 
-/// Current on-disk manifest format version. Increment for incompatible changes.
+/// Baseline on-disk manifest format version (caller-supplied WAL path).
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+/// Manifest format version required whenever `wal_path` is explicitly bound in
+/// the manifest, ensuring older v1-only binaries fail closed instead of opening
+/// a stale fallback `wal.bin`.
+pub const MANIFEST_FORMAT_VERSION_WITH_WAL_PATH: u32 = 2;
 
 fn default_manifest_format_version() -> u32 {
     MANIFEST_FORMAT_VERSION
+}
+
+/// Database-owned ledger file recording restore generations created by OmniKV's
+/// crash-atomic overwrite restore so startup scavenging only reclaims
+/// positively owned generations and never deletes unrecognized user entries.
+pub(crate) const RESTORE_GENERATIONS_LEDGER: &str = ".omnikv_restore_generations.json";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreGenerationLedger {
+    pub generations: Vec<RestoreGenerationRecord>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreGenerationRecord {
+    pub dir_name: String,
+    pub wal_name: String,
+}
+
+pub(crate) fn is_safe_restore_gen_dir_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && name.starts_with("restore_gen_")
+}
+
+pub(crate) fn is_safe_restore_gen_wal_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && name.starts_with("wal.restore_gen_")
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+}
+
+pub(crate) fn load_restore_generation_ledger_strict(
+    data_dir: &Path,
+) -> Result<Option<RestoreGenerationLedger>, OmniError> {
+    let ledger_path = data_dir.join(RESTORE_GENERATIONS_LEDGER);
+    let meta = match std::fs::symlink_metadata(&ledger_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(OmniError::IoError(format!(
+                "inspect restore generation ledger '{}': {err}",
+                ledger_path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(OmniError::IoError(format!(
+            "restore generation ledger '{}' is not a regular file",
+            ledger_path.display()
+        )));
+    }
+    let bytes = std::fs::read(&ledger_path).map_err(|e| {
+        OmniError::IoError(format!(
+            "read restore generation ledger '{}': {e}",
+            ledger_path.display()
+        ))
+    })?;
+    let ledger = serde_json::from_slice(&bytes).map_err(|e| {
+        OmniError::IoError(format!(
+            "parse restore generation ledger '{}': {e}",
+            ledger_path.display()
+        ))
+    })?;
+    Ok(Some(ledger))
+}
+
+pub(crate) fn save_restore_generation_ledger(
+    data_dir: &Path,
+    ledger: &RestoreGenerationLedger,
+) -> Result<(), OmniError> {
+    let ledger_path = data_dir.join(RESTORE_GENERATIONS_LEDGER);
+    match std::fs::symlink_metadata(&ledger_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(OmniError::IoError(format!(
+                "refusing to overwrite non-regular restore generation ledger '{}'",
+                ledger_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(OmniError::IoError(format!(
+                "inspect restore generation ledger '{}': {err}",
+                ledger_path.display()
+            )));
+        }
+    }
+    let ledger_path_str = ledger_path.to_str().ok_or_else(|| {
+        OmniError::IoError("restore generation ledger path is not valid UTF-8".into())
+    })?;
+    let bytes = serde_json::to_vec(ledger)
+        .map_err(|e| OmniError::IoError(format!("serialize restore generation ledger: {e}")))?;
+    atomic_replace_checked(ledger_path_str, &bytes, None, None)
+        .map_err(AtomicReplaceError::into_omni_error)
+}
+
+pub(crate) fn record_restore_generation_in_ledger(
+    data_dir: &Path,
+    record: RestoreGenerationRecord,
+) -> Result<(), OmniError> {
+    let mut ledger = load_restore_generation_ledger_strict(data_dir)?.unwrap_or_default();
+    if !ledger.generations.contains(&record) {
+        ledger.generations.push(record);
+    }
+    save_restore_generation_ledger(data_dir, &ledger)
+}
+
+pub(crate) fn remove_restore_generation_from_ledger(
+    data_dir: &Path,
+    record: &RestoreGenerationRecord,
+) {
+    let Ok(Some(mut ledger)) = load_restore_generation_ledger_strict(data_dir) else {
+        return;
+    };
+    let before = ledger.generations.len();
+    ledger.generations.retain(|existing| existing != record);
+    if ledger.generations.len() == before {
+        return;
+    }
+    if ledger.generations.is_empty() {
+        let ledger_path = data_dir.join(RESTORE_GENERATIONS_LEDGER);
+        if std::fs::symlink_metadata(&ledger_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        {
+            let _ = std::fs::remove_file(&ledger_path);
+            let _ = sync_dir_path(data_dir);
+        }
+    } else {
+        let _ = save_restore_generation_ledger(data_dir, &ledger);
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -873,10 +1098,10 @@ pub struct Manifest {
     /// stay rejected even after restart.
     #[serde(default)]
     pub read_seq_floor: u64,
-    /// Optional manifest-bound WAL path. When `Some`, `OmniKV::open` uses this
-    /// WAL path instead of the caller's fallback `wal_path` argument, allowing
-    /// crash-atomic generation-swapped restores over an existing closed database
-    /// without clobbering or replaying the previous generation's `wal.bin`.
+    /// Optional manifest-bound WAL path. When `Some`, `Manifest::save` writes
+    /// [`MANIFEST_FORMAT_VERSION_WITH_WAL_PATH`] (`2`) so older v1-only
+    /// binaries fail closed, and `OmniKV::open` requires this WAL file to
+    /// exist rather than recreating an empty fallback `wal.bin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_path: Option<String>,
     /// Format version. Missing in old manifests → treated as v1.
@@ -889,18 +1114,27 @@ impl Manifest {
         let content = std::fs::read_to_string(path)?;
         let m: Self =
             serde_json::from_str(&content).map_err(|e| OmniError::IoError(e.to_string()))?;
-        if m.format_version > MANIFEST_FORMAT_VERSION {
+        if m.format_version > MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
             return Err(OmniError::UnsupportedVersion {
                 found: m.format_version,
-                supported: MANIFEST_FORMAT_VERSION,
+                supported: MANIFEST_FORMAT_VERSION_WITH_WAL_PATH,
             });
+        }
+        if m.wal_path.is_some() && m.format_version < MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
+            return Err(OmniError::IoError(format!(
+                "corrupt manifest: wal_path requires format_version >= {MANIFEST_FORMAT_VERSION_WITH_WAL_PATH}, found {}",
+                m.format_version
+            )));
         }
         Ok(m)
     }
     fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
-        // Always write current format version.
         let mut to_save = self.clone();
-        to_save.format_version = MANIFEST_FORMAT_VERSION;
+        to_save.format_version = if to_save.wal_path.is_some() {
+            MANIFEST_FORMAT_VERSION_WITH_WAL_PATH
+        } else {
+            MANIFEST_FORMAT_VERSION
+        };
         let content = serde_json::to_string(&to_save).map_err(|e| {
             AtomicReplaceError::BeforeRename(OmniError::IoError(format!(
                 "Manifest serialize: {}",
@@ -2181,14 +2415,16 @@ impl OmniKV {
         Ok(())
     }
 
-    /// Removes orphaned `restore_gen_*` directories and `wal.restore_gen_*.bin`
-    /// files left behind by an abrupt power loss during an overwrite restore.
+    /// Removes orphaned restore generations positively recorded in the
+    /// database-owned `.omnikv_restore_generations.json` ledger after an
+    /// interrupted overwrite restore.
     ///
     /// Must only be called AFTER `DatabaseLock` is acquired and
-    /// `recover_storage_roots` succeeds: both prefixes are created exclusively
-    /// while holding `DatabaseLock`, so any entry unreferenced by `manifest` or
-    /// `effective_wal_path` is provably dead. Never touches symlinks or
-    /// `.omnikv_restore_staging.*` (which is allocated before lock acquisition).
+    /// `recover_storage_roots` succeeds. Unrecognized files or directories not
+    /// recorded in the ledger are NEVER touched, and `manifest_path`, `LOCK`,
+    /// and every file/ancestor referenced by the live manifest or WAL are
+    /// always protected (failing closed if any active path cannot be
+    /// canonicalized).
     fn scavenge_orphaned_restore_generations(
         manifest_path: &str,
         manifest: &Manifest,
@@ -2203,10 +2439,7 @@ impl OmniKV {
         };
 
         let mut protected: HashSet<PathBuf> = HashSet::new();
-        let mut protect_path = |raw: &str| -> Option<()> {
-            // Fail closed: if any active manifest/WAL path cannot be
-            // canonicalized, skip scavenging entirely rather than risk
-            // treating a live generation as unreferenced.
+        let mut protect_path = |raw: &Path| -> Option<()> {
             let canonical = std::fs::canonicalize(raw).ok()?;
             let mut cur = Some(canonical.as_path());
             while let Some(path) = cur {
@@ -2218,59 +2451,147 @@ impl OmniKV {
             }
             Some(())
         };
-        if protect_path(&manifest.base_path).is_none()
-            || protect_path(&manifest.heap_path).is_none()
-            || protect_path(effective_wal_path).is_none()
+        if protect_path(Path::new(manifest_path)).is_none()
+            || protect_path(&canonical_data_dir.join("LOCK")).is_none()
+            || protect_path(Path::new(&manifest.base_path)).is_none()
+            || protect_path(Path::new(&manifest.heap_path)).is_none()
+            || protect_path(Path::new(effective_wal_path)).is_none()
         {
             return;
         }
         for sst in &manifest.sstables {
-            if protect_path(sst).is_none() {
+            if protect_path(Path::new(sst)).is_none() {
                 return;
             }
         }
         for sst in &manifest.l1_sstables {
-            if protect_path(sst).is_none() {
+            if protect_path(Path::new(sst)).is_none() {
                 return;
             }
         }
 
-        let Ok(entries) = std::fs::read_dir(&canonical_data_dir) else {
+        let ledger_path = canonical_data_dir.join(RESTORE_GENERATIONS_LEDGER);
+        let Ok(ledger_meta) = std::fs::symlink_metadata(&ledger_path) else {
             return;
         };
-        let mut removed_any = false;
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Ok(canonical_entry) = std::fs::canonicalize(entry.path()) else {
-                continue;
-            };
-            if protected.contains(&canonical_entry) {
-                continue;
-            }
-            if file_type.is_dir() && name_str.starts_with("restore_gen_") {
-                if std::fs::remove_dir_all(&canonical_entry).is_ok() {
-                    removed_any = true;
-                }
-            } else if file_type.is_file()
-                && name_str.starts_with("wal.restore_gen_")
-                && Path::new(name_str)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
-                && std::fs::remove_file(&canonical_entry).is_ok()
+        if ledger_meta.file_type().is_symlink() || !ledger_meta.is_file() {
+            return;
+        }
+        let Ok(canonical_ledger) = std::fs::canonicalize(&ledger_path) else {
+            return;
+        };
+        if protected.contains(&canonical_ledger) {
+            return;
+        }
+        let Ok(Some(ledger)) = load_restore_generation_ledger_strict(&canonical_data_dir) else {
+            return;
+        };
+        if ledger.generations.is_empty() {
+            let _ = std::fs::remove_file(&canonical_ledger);
+            let _ = sync_dir_path(&canonical_data_dir);
+            return;
+        }
+
+        let mut retained: Vec<RestoreGenerationRecord> = Vec::new();
+        let mut changed = false;
+
+        for record in ledger.generations {
+            if !is_safe_restore_gen_dir_name(&record.dir_name)
+                || !is_safe_restore_gen_wal_name(&record.wal_name)
             {
-                removed_any = true;
+                retained.push(record);
+                continue;
+            }
+            let dir_path = canonical_data_dir.join(&record.dir_name);
+            let wal_path = canonical_data_dir.join(&record.wal_name);
+
+            let dir_meta = match std::fs::symlink_metadata(&dir_path) {
+                Ok(meta) => Some(meta),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(_) => {
+                    retained.push(record);
+                    continue;
+                }
+            };
+            let wal_meta = match std::fs::symlink_metadata(&wal_path) {
+                Ok(meta) => Some(meta),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(_) => {
+                    retained.push(record);
+                    continue;
+                }
+            };
+
+            if dir_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink() || !m.is_dir())
+                || wal_meta
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_symlink() || !m.is_file())
+            {
+                retained.push(record);
+                continue;
+            }
+
+            let dir_protected = dir_meta.as_ref().is_some_and(|_| {
+                std::fs::canonicalize(&dir_path)
+                    .map(|p| protected.contains(&p))
+                    .unwrap_or(true)
+            });
+            let wal_protected = wal_meta.as_ref().is_some_and(|_| {
+                std::fs::canonicalize(&wal_path)
+                    .map(|p| protected.contains(&p))
+                    .unwrap_or(true)
+            });
+            if dir_protected || wal_protected {
+                retained.push(record);
+                continue;
+            }
+
+            let mut fully_removed = true;
+            if wal_meta.is_some() {
+                if let Ok(canonical_wal) = std::fs::canonicalize(&wal_path)
+                    && canonical_wal.starts_with(&canonical_data_dir)
+                    && !protected.contains(&canonical_wal)
+                {
+                    if std::fs::remove_file(&canonical_wal).is_err() {
+                        fully_removed = false;
+                    }
+                } else {
+                    fully_removed = false;
+                }
+            }
+            if dir_meta.is_some() {
+                if let Ok(canonical_dir) = std::fs::canonicalize(&dir_path)
+                    && canonical_dir.starts_with(&canonical_data_dir)
+                    && canonical_dir != canonical_data_dir
+                    && !protected.contains(&canonical_dir)
+                {
+                    if std::fs::remove_dir_all(&canonical_dir).is_err() {
+                        fully_removed = false;
+                    }
+                } else {
+                    fully_removed = false;
+                }
+            }
+            if fully_removed {
+                changed = true;
+            } else {
+                retained.push(record);
             }
         }
-        if removed_any {
+
+        if changed {
+            if retained.is_empty() {
+                let _ = std::fs::remove_file(&canonical_ledger);
+            } else {
+                let _ = save_restore_generation_ledger(
+                    &canonical_data_dir,
+                    &RestoreGenerationLedger {
+                        generations: retained,
+                    },
+                );
+            }
             let _ = sync_dir_path(&canonical_data_dir);
         }
     }
@@ -2588,15 +2909,11 @@ impl OmniKV {
             .open(heap_path)?;
         heap_file.sync_all()?;
 
-        sync_parent_dir(Path::new(base_path))?;
-        for sync_dir in base_created_dirs.iter().rev() {
-            sync_dir_path(sync_dir)?;
-        }
+        let base_dir = base_parent.unwrap_or_else(|| Path::new("."));
+        sync_dir_and_ancestors_until_durable(base_dir, &base_created_dirs)?;
         if heap_parent != base_parent {
-            sync_parent_dir(Path::new(heap_path))?;
-            for sync_dir in heap_created_dirs.iter().rev() {
-                sync_dir_path(sync_dir)?;
-            }
+            let heap_dir = heap_parent.unwrap_or_else(|| Path::new("."));
+            sync_dir_and_ancestors_until_durable(heap_dir, &heap_created_dirs)?;
         }
         Ok(())
     }
@@ -2892,11 +3209,13 @@ impl OmniKV {
         let heap_offset = heap_file.metadata()?.len();
 
         let memtable = Arc::new(std::array::from_fn(|_| SkipMap::new()));
+        let create_wal_if_missing = manifest.wal_path.is_none();
         let effective_wal_path = manifest.wal_path.as_deref().unwrap_or(wal_path);
         let wal_recovery = wal::WriteAheadLog::open_and_heal_since(
             effective_wal_path,
             &manifest.heap_path,
             Some(manifest.wal_checkpoint_seq),
+            create_wal_if_missing,
         )?;
         let mut observed_max_seq = manifest
             .wal_checkpoint_seq
@@ -3648,6 +3967,37 @@ impl OmniKV {
         Ok(offset)
     }
 
+    pub fn try_insert_replica_record(
+        &self,
+        key: Vec<u8>,
+        seq: u64,
+        offset: u64,
+        length: u64,
+        crc: u32,
+        expiry: u64,
+    ) -> Result<(), OmniError> {
+        let _topology_guard = self
+            .transition_guard
+            .read()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _guard = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("replica write mutex".into()))?;
+        self.ensure_writes_not_fenced()?;
+        validate_key_len(&key)?;
+        if seq == u64::MAX {
+            return Err(OmniError::IoError(
+                "MVCC sequence space exhausted: replica record seq cannot be u64::MAX".into(),
+            ));
+        }
+        let shard = shard_idx(&key);
+        let memtable = self.roots.load().memtable.clone();
+        memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
+        self.global_seq.fetch_max(seq + 1, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub fn insert_replica_record(
         &self,
         key: Vec<u8>,
@@ -3657,35 +4007,13 @@ impl OmniKV {
         crc: u32,
         expiry: u64,
     ) {
-        let _topology_guard = self
-            .transition_guard
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = self
-            .write_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.is_write_fenced() {
+        if let Err(err) = self.try_insert_replica_record(key, seq, offset, length, crc, expiry) {
             tracing::warn!(
                 seq,
-                "dropping replica memtable insert while storage is write-fenced"
+                error = %err,
+                "dropping rejected replica memtable insert"
             );
-            return;
         }
-        if key.len() > MAX_KEY_SIZE {
-            tracing::warn!(
-                seq,
-                key_len = key.len(),
-                max_key_size = MAX_KEY_SIZE,
-                "dropping replica memtable insert with unrepresentable key length"
-            );
-            return;
-        }
-        let shard = shard_idx(&key);
-        let memtable = self.roots.load().memtable.clone();
-        memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
-        self.global_seq
-            .fetch_max(seq.saturating_add(1), Ordering::SeqCst);
     }
 
     pub fn sync_all(&self) -> Result<(), OmniError> {

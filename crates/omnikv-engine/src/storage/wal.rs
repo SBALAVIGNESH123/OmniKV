@@ -245,14 +245,22 @@ impl WriteAheadLog {
         wal_path: &str,
         heap_path: &str,
         wal_checkpoint_seq: Option<u64>,
+        create_if_missing: bool,
     ) -> Result<WalRecovery, OmniError> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(wal_path)
-            .map_err(|e| OmniError::IoError(format!("WAL open_and_heal: {e}")))?;
+        let mut options = OpenOptions::new();
+        options.truncate(false).read(true).write(true);
+        if create_if_missing {
+            options.create(true);
+        }
+        let mut file = options.open(wal_path).map_err(|e| {
+            if !create_if_missing {
+                OmniError::IoError(format!(
+                    "missing or unreadable manifest-bound WAL '{wal_path}': {e}"
+                ))
+            } else {
+                OmniError::IoError(format!("WAL open_and_heal: {e}"))
+            }
+        })?;
 
         let mut all_data = Vec::new();
         file.read_to_end(&mut all_data)
