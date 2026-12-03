@@ -583,18 +583,20 @@ impl WriteAheadLog {
         Ok((records, valid_end, max_seen_seq))
     }
 
-    fn encode_batch(records: &[(OmniRecord, Option<Vec<u8>>)]) -> (Vec<u8>, u32) {
+    fn encode_batch(
+        records: &[(OmniRecord, Option<Vec<u8>>)],
+    ) -> Result<(Vec<u8>, u32), OmniError> {
         let mut batch_buf = Vec::new();
         let count = records.len() as u32;
         batch_buf.extend_from_slice(&count.to_le_bytes());
         for (rec, _) in records {
-            let encoded = rec.encode();
+            let encoded = rec.try_encode().map_err(|e| OmniError::IoError(e.into()))?;
             batch_buf.extend_from_slice(&encoded);
         }
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&batch_buf);
         let batch_crc = hasher.finalize();
-        (batch_buf, batch_crc)
+        Ok((batch_buf, batch_crc))
     }
 
     fn write_batch_payload(&mut self, batch_buf: &[u8], batch_crc: u32) -> Result<(), OmniError> {
@@ -711,13 +713,16 @@ impl WriteAheadLog {
         }
         for (rec, _) in records {
             crate::storage::core::validate_key_len(&rec.key)?;
+            if !rec.is_valid() {
+                return Err(OmniError::IoError("invalid WAL record CRC32".into()));
+            }
             if rec.seq == u64::MAX {
                 return Err(OmniError::IoError(
                     "MVCC sequence space exhausted: WAL cannot accept sequence u64::MAX".into(),
                 ));
             }
         }
-        let (batch_buf, batch_crc) = Self::encode_batch(records);
+        let (batch_buf, batch_crc) = Self::encode_batch(records)?;
         if let Err(err) = self.write_batch_payload(&batch_buf, batch_crc) {
             let complete_end = self.durable_offset + self.pending;
             let sync_truncation = self.pending == 0;

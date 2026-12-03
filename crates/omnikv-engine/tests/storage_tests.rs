@@ -84,7 +84,7 @@ fn test_database_lock_rejects_second_open_until_drop() {
 #[test]
 fn test_truncated_sstable_reader_fails_closed_without_panic() {
     let record = OmniRecord::new(1, b"safe-key".to_vec(), 0, 10, 123, 0);
-    let mut encoded = record.encode();
+    let mut encoded = record.try_encode().expect("encode record");
     encoded.truncate(encoded.len() - 3);
 
     let reader = SSTableReader::new(&encoded);
@@ -128,7 +128,7 @@ fn test_existing_mmap_reader_survives_compaction_root_swap() {
 fn test_sstable_iterator_owns_backing_data() {
     let mut iter = {
         let record = OmniRecord::new(1, b"owned-key".to_vec(), 0, 5, 99, 0);
-        let encoded = record.encode();
+        let encoded = record.try_encode().expect("encode record");
         let reader = SSTableReader::new(&encoded);
         reader.iter_from(b"owned")
     };

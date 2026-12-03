@@ -204,8 +204,12 @@ impl OmniRecord {
 
     /// Serializes this record into its canonical little-endian binary frame.
     ///
-    /// Prefer [`Self::try_encode`] when keys have not already been validated
-    /// against [`MAX_KEY_SIZE`].
+    /// Deprecated: prefer [`Self::try_encode`] so keys exceeding
+    /// [`MAX_KEY_SIZE`] fail closed instead of silently truncating the 16-bit
+    /// key length prefix.
+    #[deprecated(
+        note = "use try_encode() so keys exceeding MAX_KEY_SIZE fail closed instead of silently truncating"
+    )]
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn encode(&self) -> Vec<u8> {
@@ -544,8 +548,17 @@ pub const fn validate_heap_pointer_bounds(
     if !is_uncompressed && raw_len < 4 {
         return Err("corrupt heap record: missing LZ4 size prefix");
     }
-    if raw_len > MAX_ENCODED_VALUE_SIZE {
-        return Err("corrupt heap record: encoded length exceeds maximum");
+    let max_len = if is_uncompressed {
+        MAX_VALUE_SIZE as u64
+    } else {
+        MAX_ENCODED_VALUE_SIZE
+    };
+    if raw_len > max_len {
+        return Err(if is_uncompressed {
+            "corrupt heap record: uncompressed length exceeds maximum"
+        } else {
+            "corrupt heap record: encoded length exceeds maximum"
+        });
     }
     let Some(end) = offset.checked_add(raw_len) else {
         return Err("corrupt heap pointer: offset + length overflow");
@@ -641,7 +654,7 @@ mod tests {
             0x1234,
             999,
         );
-        let encoded = rec.encode();
+        let encoded = rec.try_encode().expect("valid test key");
         assert_eq!(OmniRecord::decode(&encoded), Some((rec, encoded.len())));
         for prefix in 0..encoded.len() {
             assert_eq!(OmniRecord::decode(&encoded[..prefix]), None);
@@ -658,7 +671,7 @@ mod tests {
             }
         }
         let empty_key = OmniRecord::new(1, Vec::new(), 0, UNCOMPRESSED_FLAG, 0, 0);
-        let empty_encoded = empty_key.encode();
+        let empty_encoded = empty_key.try_encode().expect("empty test key");
         assert_eq!(empty_encoded.len(), MIN_ENCODED_RECORD_BYTES);
         assert_eq!(
             OmniRecord::decode(&empty_encoded),
@@ -824,21 +837,25 @@ mod tests {
                 is_uncompressed: true,
             })
         );
+        let max_uncompressed = MAX_VALUE_SIZE as u64;
         assert!(
-            validate_heap_pointer_bounds(
-                0,
-                MAX_ENCODED_VALUE_SIZE | UNCOMPRESSED_FLAG,
-                MAX_ENCODED_VALUE_SIZE
-            )
-            .is_ok()
+            validate_heap_pointer_bounds(0, max_uncompressed | UNCOMPRESSED_FLAG, max_uncompressed)
+                .is_ok()
         );
         assert!(
             validate_heap_pointer_bounds(
                 0,
-                (MAX_ENCODED_VALUE_SIZE + 1) | UNCOMPRESSED_FLAG,
-                MAX_ENCODED_VALUE_SIZE + 1
+                (max_uncompressed + 1) | UNCOMPRESSED_FLAG,
+                max_uncompressed + 1
             )
             .is_err()
+        );
+        assert!(
+            validate_heap_pointer_bounds(0, MAX_ENCODED_VALUE_SIZE, MAX_ENCODED_VALUE_SIZE).is_ok()
+        );
+        assert!(
+            validate_heap_pointer_bounds(0, MAX_ENCODED_VALUE_SIZE + 1, MAX_ENCODED_VALUE_SIZE + 1)
+                .is_err()
         );
 
         // WAL batch header exact boundaries.
@@ -928,7 +945,9 @@ mod tests {
         let rec = OmniRecord::try_new(7, max_key, 64, 0x0C | UNCOMPRESSED_FLAG, 0xABCD, 0)
             .expect("MAX_KEY_SIZE key must be accepted");
         let checked = rec.try_encode().expect("MAX_KEY_SIZE try_encode succeeds");
-        assert_eq!(checked, rec.encode());
+        #[allow(deprecated)]
+        let legacy = rec.encode();
+        assert_eq!(checked, legacy);
         assert_eq!(OmniRecord::decode(&checked), Some((rec, checked.len())));
 
         let oversized_key = vec![b'y'; MAX_KEY_SIZE + 1];
@@ -1122,11 +1141,12 @@ mod kani_proofs {
                 is_uncompressed,
             }) => {
                 assert_eq!(out_off, offset);
-                assert!(raw_len <= MAX_ENCODED_VALUE_SIZE);
-                if !is_uncompressed {
-                    assert!(raw_len >= 4);
-                } else {
+                if is_uncompressed {
                     assert!(raw_len > 0);
+                    assert!(raw_len <= MAX_VALUE_SIZE as u64);
+                } else {
+                    assert!(raw_len >= 4);
+                    assert!(raw_len <= MAX_ENCODED_VALUE_SIZE);
                 }
                 let end = out_off.checked_add(raw_len);
                 assert!(end.is_some());
@@ -1189,7 +1209,7 @@ mod kani_proofs {
             0xDEAD_BEEF,
             0x0000_0001_0000_0000,
         );
-        let mut encoded = rec.encode();
+        let mut encoded = rec.try_encode().expect("4-byte key fits MAX_KEY_SIZE");
 
         let byte_idx: usize = kani::any();
         let bit_idx: u8 = kani::any();

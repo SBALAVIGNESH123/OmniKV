@@ -14,6 +14,7 @@ use common::{
     BatchItem, KEY_COUNT, apply_multi_batch, compressed_val, copy_isolated_db_dir, key_name,
     normalize_model, open_db, read_db_state, small_val,
 };
+use omni_engine::wal::WriteAheadLog;
 use omni_engine::{
     Manifest, OmniError, OmniKV, OmniRecord, SSTableReader, SSTableWriter, WriteBatch,
 };
@@ -1121,7 +1122,9 @@ fn corrupt_sstable_trailer_index_offset_in_trailer_window_never_panics() {
     // followed by a trailer whose `index_offset` lies in `(len - 23)..=len` or
     // `u64::MAX`. Malformed trailer offsets must fail closed (returning 0 data
     // bytes) rather than decoding across index/trailer bytes.
-    let valid_rec = OmniRecord::new(1, b"any_key".to_vec(), 0, 8, 42, 0).encode();
+    let valid_rec = OmniRecord::new(1, b"any_key".to_vec(), 0, 8, 42, 0)
+        .try_encode()
+        .expect("encode valid record");
     let blob_len = 80usize;
     assert!(valid_rec.len() <= blob_len - 24);
     for bad_offset in [57u64, 64, 65, 72, 79, 80, u64::MAX] {
@@ -1168,7 +1171,7 @@ fn sstable_decoder_never_reads_past_data_end_into_sparse_index() {
             .expect("trailer offset"),
     ))
     .expect("index offset fits in usize");
-    let rec1_len = rec1.encode().len();
+    let rec1_len = rec1.try_encode().expect("encode rec1").len();
     assert!(rec1_len < index_offset);
     // In `OmniRecord::encode`, `seq` is bytes 0..8, `key_len: u16` is bytes 8..10,
     // and total encoded length is `42 + key_len` (ending with a 4-byte CRC32).
@@ -1599,12 +1602,15 @@ fn corrupt_heap_payload_guards_reject_bad_empty_crc_oversized_and_short_lz4() {
         "expected CRC32 mismatch for bad empty payload, got {err1:?}"
     );
 
-    // 2. Encoded lengths above `2 * MAX_VALUE_SIZE` (both raw and compressed) must fail
-    //    upfront before allocating or seeking.
-    let oversized_len = MAX_VALUE_SIZE * 2 + 1;
-    for (idx, length_with_flag) in [UNCOMPRESSED_FLAG | oversized_len, oversized_len]
-        .into_iter()
-        .enumerate()
+    // 2. Uncompressed lengths above `MAX_VALUE_SIZE` (10 MiB + 1) and compressed
+    //    lengths above `2 * MAX_VALUE_SIZE` (20 MiB + 1) must fail upfront before
+    //    allocating or seeking.
+    for (idx, length_with_flag) in [
+        UNCOMPRESSED_FLAG | (MAX_VALUE_SIZE + 1),
+        MAX_VALUE_SIZE * 2 + 1,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let key = format!("oversized_{idx}");
         let seq = db.get_seq() + 1;
@@ -2236,12 +2242,15 @@ fn heap_gc_rejects_oversized_heap_length_before_allocating() {
     );
 
     // Inject a live record with a valid record checksum (flushed into L0 so
-    // `try_iter_all` yields it) whose encoded heap length exceeds
-    // `MAX_ENCODED_VALUE_SIZE` (20 MiB + 1, both uncompressed and compressed).
-    let huge_len = MAX_VALUE_SIZE * 2 + 1;
-    for (idx, flagged_len) in [UNCOMPRESSED_FLAG | huge_len, huge_len]
-        .into_iter()
-        .enumerate()
+    // `try_iter_all` yields it) whose heap length exceeds `MAX_VALUE_SIZE`
+    // (10 MiB + 1, uncompressed) or `MAX_ENCODED_VALUE_SIZE` (20 MiB + 1,
+    // compressed).
+    for (idx, flagged_len) in [
+        UNCOMPRESSED_FLAG | (MAX_VALUE_SIZE + 1),
+        MAX_VALUE_SIZE * 2 + 1,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let trial = TempDir::new().expect("gc oversized trial");
         let trial_db = open_db(trial.path());
@@ -2265,6 +2274,31 @@ fn heap_gc_rejects_oversized_heap_length_before_allocating() {
             "expected oversized GC length error, got {err:?}"
         );
     }
+
+    // Conversely, a compressed record at `MAX_VALUE_SIZE + 1` (10 MiB + 1) is
+    // within `MAX_ENCODED_VALUE_SIZE`, so GC reaches the heap-EOF bounds check
+    // rather than rejecting it as exceeding the encoded length cap.
+    let compressed_trial = TempDir::new().expect("gc compressed 10mib+1 trial");
+    let compressed_db = open_db(compressed_trial.path());
+    let c_seq = compressed_db.get_seq() + 1;
+    compressed_db.insert_replica_record(
+        b"compressed_10mib_plus_1".to_vec(),
+        c_seq,
+        0,
+        MAX_VALUE_SIZE + 1,
+        0,
+        0,
+    );
+    compressed_db
+        .compact_sstables()
+        .expect("flush compressed trial record");
+    let err = compressed_db
+        .run_garbage_collection()
+        .expect_err("missing heap bytes must fail bounds check");
+    assert!(
+        matches!(err, OmniError::IoError(ref msg) if msg.contains("exceeds heap size")),
+        "expected heap-size bounds error for valid compressed length, got {err:?}"
+    );
 }
 
 #[test]
@@ -2748,8 +2782,8 @@ fn legacy_persisted_u64_max_sstable_and_wal_records_open_read_only() {
     let r2 = OmniRecord::new(u64::MAX, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0);
     let mut batch_buf = Vec::new();
     batch_buf.extend_from_slice(&2u32.to_le_bytes());
-    batch_buf.extend_from_slice(&r1.encode());
-    batch_buf.extend_from_slice(&r2.encode());
+    batch_buf.extend_from_slice(&r1.try_encode().expect("encode r1"));
+    batch_buf.extend_from_slice(&r2.try_encode().expect("encode r2"));
     let batch_crc = crc32fast::hash(&batch_buf);
     batch_buf.extend_from_slice(&batch_crc.to_le_bytes());
     std::fs::write(&wal_file, &batch_buf).expect("write legacy u64::MAX WAL");
@@ -2848,4 +2882,69 @@ fn reopen_with_stale_manifest_max_seq_honors_sstable_record_sequences() {
         Some("new_after_stale_manifest".into()),
         "new write must not be shadowed by older SSTable record when manifest.max_seq was stale"
     );
+}
+
+#[test]
+fn low_level_writers_reject_corrupt_record_crc32_before_writing() {
+    let dir = TempDir::new().expect("bad crc writer dir");
+    let wal_path = dir.path().join("wal.bin");
+    let mut wal = WriteAheadLog::new(wal_path.to_str().expect("utf-8 wal path")).expect("open wal");
+
+    let valid_rec = OmniRecord::new(1, b"k1".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0);
+    let mut bad_rec = valid_rec.clone();
+    bad_rec.crc32 ^= 1;
+    let valid_commit = OmniRecord::new(2, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0);
+    let mut bad_commit = valid_commit.clone();
+    bad_commit.crc32 ^= 1;
+
+    let err_wal_data = wal
+        .append_batch(&[(bad_rec.clone(), None), (valid_commit.clone(), None)])
+        .expect_err("WAL must reject data record with corrupt CRC32");
+    assert!(
+        matches!(err_wal_data, OmniError::IoError(ref msg) if msg.contains("CRC32")),
+        "expected WAL CRC32 error, got {err_wal_data:?}"
+    );
+    assert_eq!(
+        fs::metadata(&wal_path).expect("wal meta").len(),
+        0,
+        "rejected WAL batch must write zero bytes"
+    );
+
+    let err_wal_commit = wal
+        .append_batch(&[(valid_rec.clone(), None), (bad_commit, None)])
+        .expect_err("WAL must reject commit marker with corrupt CRC32");
+    assert!(
+        matches!(err_wal_commit, OmniError::IoError(ref msg) if msg.contains("CRC32")),
+        "expected WAL commit CRC32 error, got {err_wal_commit:?}"
+    );
+    assert_eq!(fs::metadata(&wal_path).expect("wal meta").len(), 0);
+
+    // Valid CRC32 succeeds on the same WAL handle.
+    wal.append_batch(&[(valid_rec.clone(), None), (valid_commit, None)])
+        .expect("valid WAL batch must succeed after rejected corrupt batches");
+    assert!(fs::metadata(&wal_path).expect("wal meta").len() > 0);
+
+    // SSTableWriter::append must also reject corrupt record CRC32 before writing.
+    let sst_path = dir.path().join("crc_check.sst");
+    let sst_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(&sst_path)
+        .expect("open sst");
+    let mut writer = SSTableWriter::new(&sst_file);
+    let err_sst = writer
+        .append(&bad_rec)
+        .expect_err("SSTableWriter must reject record with corrupt CRC32");
+    assert!(
+        matches!(err_sst, OmniError::IoError(ref msg) if msg.contains("CRC32")),
+        "expected SSTable CRC32 error, got {err_sst:?}"
+    );
+    assert_eq!(fs::metadata(&sst_path).expect("sst meta").len(), 0);
+
+    writer
+        .append(&valid_rec)
+        .expect("valid SSTable record must succeed");
+    writer.finish().expect("finish sst");
 }

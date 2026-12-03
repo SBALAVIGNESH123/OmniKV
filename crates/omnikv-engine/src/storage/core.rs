@@ -2191,6 +2191,9 @@ impl<'a> SSTableWriter<'a> {
 
     pub fn append(&mut self, record: &OmniRecord) -> Result<(), OmniError> {
         validate_key_len(&record.key)?;
+        if !record.is_valid() {
+            return Err(OmniError::IoError("invalid SSTable record CRC32".into()));
+        }
         if let Some(prev_key) = self.last_key.as_deref()
             && record.key.as_slice() < prev_key
         {
@@ -2198,7 +2201,9 @@ impl<'a> SSTableWriter<'a> {
                 "SSTableWriter::append requires keys in non-decreasing order".into(),
             ));
         }
-        let bytes = record.encode();
+        let bytes = record
+            .try_encode()
+            .map_err(|e| OmniError::IoError(e.into()))?;
 
         if self.current_block_start_key.is_none() {
             self.current_block_start_key = Some(record.key.clone());
@@ -5287,9 +5292,14 @@ impl OmniKV {
             return Ok(String::new());
         }
 
-        if length > MAX_ENCODED_VALUE_SIZE {
+        let max_len = if is_uncompressed {
+            MAX_VALUE_SIZE as u64
+        } else {
+            MAX_ENCODED_VALUE_SIZE
+        };
+        if length > max_len {
             return Err(OmniError::IoError(format!(
-                "corrupt heap record length {length} exceeds maximum {MAX_ENCODED_VALUE_SIZE}"
+                "corrupt heap record length {length} exceeds maximum {max_len}"
             )));
         }
         if !is_uncompressed && length < 4 {
@@ -6513,9 +6523,14 @@ impl OmniKV {
                     continue;
                 }
 
-                if raw_len > MAX_ENCODED_VALUE_SIZE {
+                let max_len = if is_uncompressed {
+                    MAX_VALUE_SIZE as u64
+                } else {
+                    MAX_ENCODED_VALUE_SIZE
+                };
+                if raw_len > max_len {
                     return Err(OmniError::IoError(format!(
-                        "GC corrupt heap record length {raw_len} exceeds maximum {MAX_ENCODED_VALUE_SIZE}"
+                        "GC corrupt heap record length {raw_len} exceeds maximum {max_len}"
                     )));
                 }
                 if !is_uncompressed && raw_len < 4 {
@@ -8879,7 +8894,7 @@ mod tests {
                 current_block_start = Some(offset);
                 index.push((rec.key.clone(), offset));
             }
-            out.extend_from_slice(&rec.encode());
+            out.extend_from_slice(&rec.try_encode().expect("encode test SSTable record"));
             if let Some(block_start) = current_block_start
                 && (out.len() as u64) - block_start >= block_size as u64
             {

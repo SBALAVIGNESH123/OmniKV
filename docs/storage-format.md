@@ -34,23 +34,25 @@
 | `wal_path` | `string` | Manifest-bound WAL path (optional; requires `format_version >= 2`) |
 | `format_version` | `u32` | Missing field treated as `1`; written as `2` whenever `wal_path` is set |
 
-### Platform Durability & Containment Notes
+### Supported Platform Durability & Containment Contract
 
-- **Directory `fsync`**: On Unix targets (`#[cfg(unix)]`), OmniKV opens and
-  calls `sync_all()` on parent directories after creating, unlinking, or
-  atomically renaming manifests, WALs, SSTables, restore generations, and the
-  restore-generation ledger so directory entries survive power loss. Newly
-  created database/restore directories carry a `.omnikv_dir_sync_pending`
-  marker until their required parent directory sync completes, ensuring retries
-  fail closed rather than bypassing `PermissionDenied` on an unsynced parent.
-  On non-Unix targets (including Windows), directory `fsync` is currently a
-  no-op; file contents are synced with `File::sync_all()` / `File::sync_data()`.
-- **Restore path containment**: On Unix targets (`#[cfg(unix)]`), restore
-  promotion uses descriptor-relative `openat(O_DIRECTORY | O_NOFOLLOW)`,
-  `mkdirat`, `statat(AT_SYMLINK_NOFOLLOW)`, `renameat`, and `fsync(dirfd)` so
-  concurrent parent-directory symlink swaps cannot redirect promoted files
-  outside the restore root. On non-Unix targets (Windows), restore enforces
-  `DatabaseLock` plus pre-flight and leaf symlink containment checks.
+| Guarantee | Unix (Linux / macOS — Production Target) | Windows (Development / Trusted-Directory Target) |
+|---|---|---|
+| File durability (`File::sync_all` / `sync_data`) | Enforced | Enforced |
+| Directory entry durability (`fsync` on parent dirs + `.omnikv_dir_sync_pending` retry barrier) | Enforced | **Not supported** (directory `fsync` is a no-op on Windows) |
+| Single-writer exclusion (`LOCK`) | Enforced | Enforced |
+| Restore symlink containment against concurrent non-`LOCK`-honoring local writers | Enforced via descriptor-relative `openat(O_DIRECTORY \| O_NOFOLLOW)`, `mkdirat`, `statat(AT_SYMLINK_NOFOLLOW)`, `renameat`, `fsync(dirfd)` | **Not guaranteed** — Windows uses path-based pre-flight/leaf symlink checks + `DatabaseLock` and assumes a trusted local directory without concurrent adversarial symlink swappers |
+| Plain backup / restore memory bound | Bounded (streaming tar + read-only `mmap` validation) | Bounded (streaming tar + read-only `mmap` validation) |
+| Encrypted backup / restore memory bound | Buffers compressed archive in memory for whole-archive AEAD encryption/decryption | Buffers compressed archive in memory for whole-archive AEAD encryption/decryption |
+
+- **Directory `fsync` retry barrier (Unix)**: Newly created database and restore
+  directories carry a `.omnikv_dir_sync_pending` marker until their required
+  parent directory sync completes, ensuring retries fail closed rather than
+  bypassing `PermissionDenied` on an unsynced parent.
+- **Heap value bounds**: Uncompressed heap values (`UNCOMPRESSED_FLAG` set) are
+  capped at `MAX_VALUE_SIZE` (10 MiB = `10_485_760` bytes). LZ4-compressed heap
+  payloads (`UNCOMPRESSED_FLAG` clear) are capped at `MAX_ENCODED_VALUE_SIZE`
+  (20 MiB = `20_971_520` bytes) on disk and `MAX_VALUE_SIZE` (10 MiB) decoded.
 
 ## Database Directory Lock (`LOCK`)
 

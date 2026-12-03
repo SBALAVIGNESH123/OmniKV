@@ -530,6 +530,17 @@ fn build_backup_plan(
 }
 
 /// Restore a database from a compressed backup.
+///
+/// # Platform Contract
+/// - **Unix (`#[cfg(unix)]`, production target):** validates staged contents
+///   before promotion and promotes files via descriptor-relative
+///   `openat(O_DIRECTORY | O_NOFOLLOW)` / `mkdirat` / `statat(AT_SYMLINK_NOFOLLOW)`
+///   / `renameat` / `fsync(dirfd)` to prevent parent-directory symlink swaps
+///   and ensure directory entries survive power loss.
+/// - **Windows (`#[cfg(not(unix))]`, development / trusted-directory target):**
+///   enforces `DatabaseLock` plus pre-flight and leaf symlink checks; directory
+///   `fsync` and TOCTOU containment against concurrent local writers that do
+///   not honor `LOCK` are explicitly outside the Windows support contract.
 pub fn restore_backup(backup_path: &str, restore_dir: &str) -> Result<(), String> {
     let file = File::open(backup_path).map_err(|e| format!("Cannot open backup: {e}"))?;
     restore_backup_reader(file, restore_dir, false)
@@ -554,6 +565,10 @@ pub fn restore_legacy_backup_allowing_zero_base(
 /// This compatibility wrapper preserves the original API. Prefer
 /// [`create_encrypted_backup_with_wal`] when creating a restore point intended
 /// to be opened directly.
+///
+/// Note: Unlike plain backups (which stream/mmap with bounded memory),
+/// encrypted backups currently buffer the compressed archive in memory for
+/// whole-archive AEAD encryption.
 pub fn create_encrypted_backup(
     db: &Arc<OmniKV>,
     manifest_path: &str,
@@ -564,6 +579,9 @@ pub fn create_encrypted_backup(
 }
 
 /// Create an encrypted backup that includes the WAL file.
+///
+/// Note: Encrypted backups currently buffer the compressed archive in memory
+/// for whole-archive AEAD encryption.
 pub fn create_encrypted_backup_with_wal(
     db: &Arc<OmniKV>,
     manifest_path: &str,
@@ -1014,6 +1032,11 @@ fn create_contained_dir_checked(
 }
 
 /// Restore a database from an encrypted backup.
+///
+/// Note: Encrypted restore currently buffers the ciphertext and decrypted
+/// compressed archive in memory for whole-archive AEAD verification before
+/// streaming extraction, and follows the same platform durability/containment
+/// contract as [`restore_backup`].
 pub fn restore_encrypted_backup(
     encrypted_backup_path: &str,
     restore_dir: &str,
@@ -1030,6 +1053,9 @@ pub fn restore_encrypted_backup(
 
 /// Explicitly restores an encrypted pre-v2 backup whose untouched 4096-byte
 /// zero `base.bin` placeholder has no accompanying `base.bloom` sidecar.
+///
+/// Note: Buffers the encrypted/decrypted archive in memory for whole-archive
+/// AEAD verification and follows the platform contract of [`restore_backup`].
 pub fn restore_encrypted_legacy_backup_allowing_zero_base(
     encrypted_backup_path: &str,
     restore_dir: &str,
