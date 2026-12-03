@@ -352,6 +352,32 @@ fn append_streamed_heap<W: Write>(
     Ok(())
 }
 
+/// Opens an immutable regular file read-only and memory-maps it without copying
+/// the entire file into a heap `Vec<u8>`. Returns `Ok(None)` for 0-byte regular
+/// files because OS `mmap` rejects zero-length mappings.
+fn open_readonly_mmap(path: &Path, label: &str) -> Result<Option<memmap2::Mmap>, String> {
+    let file = File::open(path).map_err(|e| format!("Open {label} '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Stat {label} '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{label} '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Ok(None);
+    }
+    // SAFETY: Callers invoke this only on immutable files under exclusive
+    // ownership (`transition_guard.write()` + `DatabaseLock` during backup, or
+    // this restore's private `staging_root` before promotion), and drop the
+    // mapping before any rename or cleanup.
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }
+        .map_err(|e| format!("Map {label} '{}': {e}", path.display()))?;
+    Ok(Some(mmap))
+}
+
 fn append_validated_backup_entry<W: Write>(
     tar: &mut Builder<W>,
     source: &Path,
@@ -365,9 +391,9 @@ fn append_validated_backup_entry<W: Write>(
         return append_streamed_heap(tar, source, archive_path, heap_validator, metadata);
     }
     if archive_path == BASE_ENTRY {
-        let base_bytes = std::fs::read(source)
-            .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
-        SSTableReader::validate_all_records_with(&base_bytes, allow_legacy_base, |rec| {
+        let base_mmap = open_readonly_mmap(source, "backup source base SSTable")?;
+        let base_bytes: &[u8] = base_mmap.as_deref().unwrap_or(&[]);
+        SSTableReader::validate_all_records_with(base_bytes, allow_legacy_base, |rec| {
             verify_sstable_heap_record(rec, heap_validator)
         })
         .map_err(|e| {
@@ -380,16 +406,16 @@ fn append_validated_backup_entry<W: Write>(
             let empty_v2 = SSTableWriter::empty_table_bytes();
             return append_bytes(tar, archive_path, &empty_v2, metadata);
         }
-        return append_bytes(tar, archive_path, &base_bytes, metadata);
+        return append_bytes(tar, archive_path, base_bytes, metadata);
     }
     if archive_path.starts_with("sstables/")
         && Path::new(archive_path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("sst"))
     {
-        let sst_bytes = std::fs::read(source)
-            .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
-        SSTableReader::validate_all_records_with(&sst_bytes, false, |rec| {
+        let sst_mmap = open_readonly_mmap(source, "backup source SSTable")?;
+        let sst_bytes: &[u8] = sst_mmap.as_deref().unwrap_or(&[]);
+        SSTableReader::validate_all_records_with(sst_bytes, false, |rec| {
             verify_sstable_heap_record(rec, heap_validator)
         })
         .map_err(|e| {
@@ -398,18 +424,18 @@ fn append_validated_backup_entry<W: Write>(
                 source.display()
             )
         })?;
-        return append_bytes(tar, archive_path, &sst_bytes, metadata);
+        return append_bytes(tar, archive_path, sst_bytes, metadata);
     }
     if archive_path == WAL_ENTRY {
-        let wal_bytes = std::fs::read(source)
-            .map_err(|e| format!("Read backup source {}: {e}", source.display()))?;
+        let wal_mmap = open_readonly_mmap(source, "backup source WAL")?;
+        let wal_bytes: &[u8] = wal_mmap.as_deref().unwrap_or(&[]);
         crate::wal::WriteAheadLog::validate_complete_bytes(
-            &wal_bytes,
+            wal_bytes,
             heap_validator,
             Some(wal_checkpoint_seq),
         )
         .map_err(|e| format!("Validate source WAL {} for backup: {e}", source.display()))?;
-        return append_bytes(tar, archive_path, &wal_bytes, metadata);
+        return append_bytes(tar, archive_path, wal_bytes, metadata);
     }
     append_existing_file(tar, source, archive_path, metadata)
 }
@@ -725,6 +751,10 @@ fn is_reserved_ledger_path(relative: &Path) -> bool {
     is_reserved_top_level_component(relative, crate::storage::core::RESTORE_GENERATIONS_LEDGER)
 }
 
+fn is_reserved_dir_sync_marker_path(relative: &Path) -> bool {
+    is_reserved_top_level_component(relative, crate::storage::core::DIR_SYNC_PENDING_MARKER)
+}
+
 /// Read-only pre-flight containment and symlink check over every existing
 /// component of `relative` beneath canonicalized `root`. Prevents creating
 /// directories or promoting earlier files when a later entry collides with a
@@ -1014,6 +1044,29 @@ pub fn restore_encrypted_legacy_backup_allowing_zero_base(
     restore_backup_reader(Cursor::new(plaintext), restore_dir, true)
 }
 
+struct CreatedDirsRollbackGuard {
+    dirs: Vec<PathBuf>,
+    active: bool,
+}
+
+impl CreatedDirsRollbackGuard {
+    fn new(dirs: Vec<PathBuf>) -> Self {
+        Self { dirs, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CreatedDirsRollbackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            crate::storage::core::rollback_created_sync_dirs(&self.dirs);
+        }
+    }
+}
+
 fn restore_backup_reader<R: Read>(
     reader: R,
     restore_dir: &str,
@@ -1022,6 +1075,7 @@ fn restore_backup_reader<R: Read>(
     let created_root_sync_dirs =
         crate::storage::core::create_dir_all_collecting_sync_dirs(Path::new(restore_dir))
             .map_err(|e| format!("Cannot create restore directory: {e}"))?;
+    let mut created_dirs_guard = CreatedDirsRollbackGuard::new(created_root_sync_dirs.clone());
     let restore_root = Path::new(restore_dir)
         .canonicalize()
         .map_err(|e| format!("Canonicalize restore directory: {e}"))?;
@@ -1062,6 +1116,12 @@ fn restore_backup_reader<R: Read>(
         if is_reserved_ledger_path(&safe_path) {
             return Err(format!(
                 "Backup archive cannot contain reserved restore ledger path: {}",
+                entry_path.display()
+            ));
+        }
+        if is_reserved_dir_sync_marker_path(&safe_path) {
+            return Err(format!(
+                "Backup archive cannot contain reserved directory sync marker path: {}",
                 entry_path.display()
             ));
         }
@@ -1155,6 +1215,7 @@ fn restore_backup_reader<R: Read>(
         &extracted_files,
         &validated_manifest,
     )?;
+    created_dirs_guard.disarm();
 
     Ok(())
 }
@@ -1229,22 +1290,22 @@ fn validate_staged_sstable(
     heap_validator: &mut crate::wal::HeapValidator,
 ) -> Result<(), String> {
     let staged_path = staging_root.join(rel);
-    let bytes = std::fs::read(&staged_path)
-        .map_err(|e| format!("Read staged {label} '{}': {e}", rel.display()))?;
-    if bytes.is_empty() {
+    let Some(mmap) = open_readonly_mmap(&staged_path, &format!("staged {label}"))? else {
         return Err(format!("corrupt empty {label} '{}'", rel.display()));
-    }
-    crate::SSTableReader::validate_all_records_with(&bytes, false, |rec| {
+    };
+    crate::SSTableReader::validate_all_records_with(&mmap, false, |rec| {
         verify_sstable_heap_record(rec, heap_validator)
     })
     .map_err(|e| format!("corrupt {label} '{}': {e}", rel.display()))?;
+    drop(mmap);
     Ok(())
 }
 
 /// Validates the complete staged database storage layout (heap file, base
 /// SSTable, every L0/L1 SSTable and all referenced heap records, plus any
-/// included WAL) BEFORE promoting files into `restore_root` or retiring any
-/// existing working generation.
+/// included WAL) using bounded memory (streaming heap + read-only `mmap`)
+/// BEFORE promoting files into `restore_root` or retiring any existing working
+/// generation.
 fn validate_staged_storage_layout(
     staging_root: &Path,
     extracted_files: &HashMap<PathBuf, PathBuf>,
@@ -1267,14 +1328,16 @@ fn validate_staged_storage_layout(
         validate_staged_sstable(staging_root, rel, "L1 SSTable", &mut heap_validator)?;
     }
     if let Some(wal_rel) = extracted_files_get(extracted_files, Path::new(WAL_ENTRY)) {
-        let wal_bytes = std::fs::read(staging_root.join(wal_rel))
-            .map_err(|e| format!("Read staged WAL '{}': {e}", wal_rel.display()))?;
-        crate::wal::WriteAheadLog::validate_complete_bytes(
-            &wal_bytes,
-            &mut heap_validator,
-            Some(plan.template.wal_checkpoint_seq),
-        )
-        .map_err(|e| format!("corrupt WAL '{}': {e}", wal_rel.display()))?;
+        let wal_path = staging_root.join(wal_rel);
+        if let Some(wal_mmap) = open_readonly_mmap(&wal_path, "staged WAL")? {
+            crate::wal::WriteAheadLog::validate_complete_bytes(
+                &wal_mmap,
+                &mut heap_validator,
+                Some(plan.template.wal_checkpoint_seq),
+            )
+            .map_err(|e| format!("corrupt WAL '{}': {e}", wal_rel.display()))?;
+            drop(wal_mmap);
+        }
     }
     drop(heap_validator);
     Ok(())
@@ -1352,6 +1415,351 @@ fn write_rebased_staged_manifest(
         .map_err(|e| format!("Rewrite restored manifest: {e}"))
 }
 
+#[cfg(unix)]
+mod unix_fd_promote {
+    use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+    use rustix::fs::{
+        AtFlags, CWD, FileType, Mode, OFlags, fsync, mkdirat, openat, renameat, statat,
+    };
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::path::{Component, Path};
+
+    pub(super) enum DirHandle<'a> {
+        Borrowed(BorrowedFd<'a>),
+        Owned(OwnedFd),
+    }
+
+    impl DirHandle<'_> {
+        pub(super) fn as_fd(&self) -> BorrowedFd<'_> {
+            match self {
+                Self::Borrowed(fd) => *fd,
+                Self::Owned(fd) => fd.as_fd(),
+            }
+        }
+    }
+
+    pub(super) fn open_root_dir_nofollow(path: &Path, label: &str) -> Result<OwnedFd, String> {
+        openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("Open {label} '{}': {e}", path.display()))
+    }
+
+    pub(super) fn open_child_dir_nofollow(
+        parent: BorrowedFd<'_>,
+        name: &OsStr,
+        label: &str,
+    ) -> Result<OwnedFd, String> {
+        openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("Open {label} '{}': {e}", Path::new(name).display()))
+    }
+
+    fn open_existing_dir_rel<'a>(
+        root: BorrowedFd<'a>,
+        rel: &Path,
+        label: &str,
+    ) -> Result<DirHandle<'a>, String> {
+        let mut current = DirHandle::Borrowed(root);
+        for component in rel.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    let next = openat(
+                        current.as_fd(),
+                        part,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| format!("Open {label} '{}': {e}", rel.display()))?;
+                    current = DirHandle::Owned(next);
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("Unsafe relative {label} path: {}", rel.display()));
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    /// Walks `rel` relative to `root` component-by-component using
+    /// `openat(O_DIRECTORY | O_NOFOLLOW)` and `mkdirat`, returning the leaf
+    /// directory fd and every intermediate traversed fd so callers can perform
+    /// descriptor-relative `renameat` and `fsync` without path re-resolution.
+    pub(super) fn ensure_dir_rel_and_collect_sync_fds<'a>(
+        root: BorrowedFd<'a>,
+        rel: &Path,
+    ) -> Result<(DirHandle<'a>, Vec<OwnedFd>), String> {
+        let mut current = DirHandle::Borrowed(root);
+        let mut traversed: Vec<OwnedFd> = Vec::new();
+        let dir_mode = Mode::RUSR
+            | Mode::WUSR
+            | Mode::XUSR
+            | Mode::RGRP
+            | Mode::XGRP
+            | Mode::ROTH
+            | Mode::XOTH;
+        for component in rel.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    let next = match openat(
+                        current.as_fd(),
+                        part,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(fd) => fd,
+                        Err(Errno::NOENT) => {
+                            match mkdirat(current.as_fd(), part, dir_mode) {
+                                Ok(()) | Err(Errno::EXIST) => {}
+                                Err(e) => {
+                                    return Err(format!(
+                                        "Create restore directory '{}': {e}",
+                                        rel.display()
+                                    ));
+                                }
+                            }
+                            openat(
+                                current.as_fd(),
+                                part,
+                                OFlags::RDONLY
+                                    | OFlags::DIRECTORY
+                                    | OFlags::NOFOLLOW
+                                    | OFlags::CLOEXEC,
+                                Mode::empty(),
+                            )
+                            .map_err(|e| match e {
+                                Errno::LOOP | Errno::NOTDIR => format!(
+                                    "Restore target path component is a symlink or not a directory: {}",
+                                    rel.display()
+                                ),
+                                other => format!(
+                                    "Open created restore directory '{}': {other}",
+                                    rel.display()
+                                ),
+                            })?
+                        }
+                        Err(Errno::LOOP | Errno::NOTDIR) => {
+                            return Err(format!(
+                                "Restore target path component is a symlink or not a directory: {}",
+                                rel.display()
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "Inspect restore directory '{}': {e}",
+                                rel.display()
+                            ));
+                        }
+                    };
+                    if let DirHandle::Owned(prev) = current {
+                        traversed.push(prev);
+                    }
+                    current = DirHandle::Owned(next);
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "Unsafe relative restore target path: {}",
+                        rel.display()
+                    ));
+                }
+            }
+        }
+        Ok((current, traversed))
+    }
+
+    pub(super) fn ensure_dir_rel_synced(root: BorrowedFd<'_>, rel: &Path) -> Result<(), String> {
+        let (leaf, traversed) = ensure_dir_rel_and_collect_sync_fds(root, rel)?;
+        fsync(leaf.as_fd())
+            .map_err(|e| format!("Sync restore directory '{}': {e}", rel.display()))?;
+        for fd in traversed.iter().rev() {
+            fsync(fd.as_fd()).map_err(|e| format!("Sync restore parent directory: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn reject_symlink_or_dir_leaf(
+        parent: BorrowedFd<'_>,
+        leaf: &OsStr,
+        display_rel: &Path,
+    ) -> Result<(), String> {
+        match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                let ft = FileType::from_raw_mode(stat.st_mode);
+                if ft == FileType::Symlink {
+                    return Err(format!(
+                        "Restore target file path is a symlink: {}",
+                        display_rel.display()
+                    ));
+                }
+                if ft == FileType::Directory {
+                    return Err(format!(
+                        "Restore target file path is a directory: {}",
+                        display_rel.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(format!(
+                "Inspect restore target '{}': {e}",
+                display_rel.display()
+            )),
+        }
+    }
+
+    pub(super) fn promote_file_rel(
+        staging_root: BorrowedFd<'_>,
+        target_root: BorrowedFd<'_>,
+        rel: &Path,
+    ) -> Result<(), String> {
+        let leaf = rel
+            .file_name()
+            .ok_or_else(|| format!("Restore file path has no file name: {}", rel.display()))?;
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let src_parent = open_existing_dir_rel(staging_root, parent_rel, "staged directory")?;
+        let (dst_parent, traversed) = ensure_dir_rel_and_collect_sync_fds(target_root, parent_rel)?;
+        reject_symlink_or_dir_leaf(dst_parent.as_fd(), leaf, rel)?;
+        renameat(src_parent.as_fd(), leaf, dst_parent.as_fd(), leaf)
+            .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
+        fsync(dst_parent.as_fd())
+            .map_err(|e| format!("Sync restored directory for {}: {e}", rel.display()))?;
+        for fd in traversed.iter().rev() {
+            fsync(fd.as_fd()).map_err(|e| format!("Sync restored parent directory: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn promote_rel_to_named_child(
+        staging_root: BorrowedFd<'_>,
+        src_rel: &Path,
+        dst_dir: BorrowedFd<'_>,
+        dst_name: &OsStr,
+        label: &str,
+    ) -> Result<(), String> {
+        let src_leaf = src_rel.file_name().ok_or_else(|| {
+            format!(
+                "Restore source path has no file name: {}",
+                src_rel.display()
+            )
+        })?;
+        let src_parent_rel = src_rel.parent().unwrap_or_else(|| Path::new(""));
+        let src_parent = open_existing_dir_rel(staging_root, src_parent_rel, "staged directory")?;
+        reject_symlink_or_dir_leaf(dst_dir, dst_name, Path::new(dst_name))?;
+        renameat(src_parent.as_fd(), src_leaf, dst_dir, dst_name)
+            .map_err(|e| format!("Promote {label}: {e}"))?;
+        Ok(())
+    }
+
+    pub(super) fn promote_named_file(
+        src_dir: BorrowedFd<'_>,
+        src_name: &OsStr,
+        dst_dir: BorrowedFd<'_>,
+        dst_name: &OsStr,
+        label: &str,
+    ) -> Result<(), String> {
+        reject_symlink_or_dir_leaf(dst_dir, dst_name, Path::new(dst_name))?;
+        renameat(src_dir, src_name, dst_dir, dst_name)
+            .map_err(|e| format!("Promote {label}: {e}"))?;
+        Ok(())
+    }
+
+    pub(super) fn sync_dir_fd(fd: BorrowedFd<'_>, label: &str) -> Result<(), String> {
+        fsync(fd).map_err(|e| format!("Sync {label}: {e}"))
+    }
+}
+
+fn reject_reserved_promotion_paths(
+    extracted_dirs: &[PathBuf],
+    extracted_files: &HashMap<PathBuf, PathBuf>,
+) -> Result<(), String> {
+    for rel_dir in extracted_dirs {
+        if is_reserved_lock_path(rel_dir) {
+            return Err(format!(
+                "Backup archive cannot promote reserved database lock path: {}",
+                rel_dir.display()
+            ));
+        }
+        if is_reserved_ledger_path(rel_dir) {
+            return Err(format!(
+                "Backup archive cannot promote reserved restore ledger path: {}",
+                rel_dir.display()
+            ));
+        }
+        if is_reserved_dir_sync_marker_path(rel_dir) {
+            return Err(format!(
+                "Backup archive cannot promote reserved directory sync marker path: {}",
+                rel_dir.display()
+            ));
+        }
+    }
+    for rel in extracted_files.values() {
+        if is_reserved_lock_path(rel) {
+            return Err(format!(
+                "Backup archive cannot promote reserved database lock path: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_ledger_path(rel) {
+            return Err(format!(
+                "Backup archive cannot promote reserved restore ledger path: {}",
+                rel.display()
+            ));
+        }
+        if is_reserved_dir_sync_marker_path(rel) {
+            return Err(format!(
+                "Backup archive cannot promote reserved directory sync marker path: {}",
+                rel.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn promote_directory_and_files(
+    staging_root: &Path,
+    target_root: &Path,
+    extracted_dirs: &[PathBuf],
+    data_files: &[&PathBuf],
+    dirs_to_sync: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    for rel_dir in extracted_dirs {
+        let created = create_contained_dir_checked(target_root, rel_dir, dirs_to_sync)?;
+        dirs_to_sync.insert(created);
+    }
+    for rel in data_files {
+        if let Some(parent_rel) = rel.parent()
+            && !parent_rel.as_os_str().is_empty()
+        {
+            let parent_dir = create_contained_dir_checked(target_root, parent_rel, dirs_to_sync)?;
+            dirs_to_sync.insert(parent_dir);
+        }
+        let dst = target_root.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&dst)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "Restore target file path is a symlink: {}",
+                dst.display()
+            ));
+        }
+        let src = staging_root.join(rel);
+        std::fs::rename(&src, &dst)
+            .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
+    }
+    Ok(())
+}
+
 fn promote_staged_restore(
     staging_root: &Path,
     restore_root: &Path,
@@ -1375,36 +1783,7 @@ fn promote_staged_restore(
             )
         })?;
 
-    // Defense-in-depth: never let any promoted directory or file target `LOCK`
-    // or the database-owned restore-generation ledger.
-    for rel_dir in extracted_dirs {
-        if is_reserved_lock_path(rel_dir) {
-            return Err(format!(
-                "Backup archive cannot promote reserved database lock path: {}",
-                rel_dir.display()
-            ));
-        }
-        if is_reserved_ledger_path(rel_dir) {
-            return Err(format!(
-                "Backup archive cannot promote reserved restore ledger path: {}",
-                rel_dir.display()
-            ));
-        }
-    }
-    for rel in extracted_files.values() {
-        if is_reserved_lock_path(rel) {
-            return Err(format!(
-                "Backup archive cannot promote reserved database lock path: {}",
-                rel.display()
-            ));
-        }
-        if is_reserved_ledger_path(rel) {
-            return Err(format!(
-                "Backup archive cannot promote reserved restore ledger path: {}",
-                rel.display()
-            ));
-        }
-    }
+    reject_reserved_promotion_paths(extracted_dirs, extracted_files)?;
 
     let mut dirs_to_sync: HashSet<PathBuf> = HashSet::new();
     dirs_to_sync.insert(restore_root.to_path_buf());
@@ -1457,13 +1836,25 @@ fn promote_staged_restore(
         .collect();
     data_files.sort();
 
+    // Open root directory handles on Unix up front so every directory check,
+    // file rename, WAL promotion, and manifest publication stays descriptor-
+    // relative (`openat(O_NOFOLLOW | O_DIRECTORY)` + `renameat` + `fsync`).
+    #[cfg(unix)]
+    let (restore_root_fd, staging_root_fd, manifest_scratch_fd) = (
+        unix_fd_promote::open_root_dir_nofollow(restore_root, "restore root directory")?,
+        unix_fd_promote::open_root_dir_nofollow(staging_root, "restore staging directory")?,
+        unix_fd_promote::open_root_dir_nofollow(
+            &manifest_scratch_dir,
+            "restore manifest scratch directory",
+        )?,
+    );
+
     // When overwriting an existing closed database, promote every replacement
     // data file into a fresh non-conflicting generation directory and place
     // the replacement WAL under a non-conflicting filename in `restore_root`
     // referenced via `manifest.wal_path`. The previous `manifest.json`, data
     // files, and WAL remain 100% untouched and openable until the single
-    // atomic `rename(&staged_manifest, &live_manifest)` publishes the new
-    // generation.
+    // atomic manifest rename publishes the new generation.
     let mut overwrite_guard: Option<OverwriteRollbackGuard> = None;
     let mut empty_wal_guard: Option<FileRollbackGuard> = None;
     let active_gen_paths: Option<(
@@ -1492,37 +1883,68 @@ fn promote_staged_restore(
             Some(gen_wal_str),
         )?;
 
-        for rel_dir in extracted_dirs {
-            let created = create_contained_dir_checked(&gen_dir, rel_dir, &mut dirs_to_sync)?;
-            dirs_to_sync.insert(created);
-        }
-
         let mut promoted_wal = false;
+        let mut gen_files: Vec<&PathBuf> = Vec::with_capacity(data_files.len());
         for rel in &data_files {
-            let src = staging_root.join(rel);
             if extracted_path_key(rel) == wal_key {
-                std::fs::rename(&src, &gen_wal_path).map_err(|e| {
-                    format!(
-                        "Promote restored WAL {} to {}: {e}",
-                        rel.display(),
-                        gen_wal_path.display()
-                    )
-                })?;
+                #[cfg(unix)]
+                {
+                    use rustix::fd::AsFd;
+                    unix_fd_promote::promote_rel_to_named_child(
+                        staging_root_fd.as_fd(),
+                        rel,
+                        restore_root_fd.as_fd(),
+                        std::ffi::OsStr::new(&gen_record.wal_name),
+                        "restored WAL",
+                    )?;
+                }
+                #[cfg(not(unix))]
+                {
+                    let src = staging_root.join(rel);
+                    std::fs::rename(&src, &gen_wal_path).map_err(|e| {
+                        format!(
+                            "Promote restored WAL {} to {}: {e}",
+                            rel.display(),
+                            gen_wal_path.display()
+                        )
+                    })?;
+                }
                 dirs_to_sync.insert(restore_root.to_path_buf());
                 promoted_wal = true;
                 continue;
             }
-            if let Some(parent_rel) = rel.parent()
-                && !parent_rel.as_os_str().is_empty()
-            {
-                let parent_dir =
-                    create_contained_dir_checked(&gen_dir, parent_rel, &mut dirs_to_sync)?;
-                dirs_to_sync.insert(parent_dir);
-            }
-            let dst = gen_dir.join(rel);
-            std::fs::rename(&src, &dst)
-                .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
+            gen_files.push(rel);
         }
+
+        #[cfg(unix)]
+        {
+            use rustix::fd::AsFd;
+            let gen_dir_fd = unix_fd_promote::open_child_dir_nofollow(
+                restore_root_fd.as_fd(),
+                std::ffi::OsStr::new(&gen_record.dir_name),
+                "restore generation directory",
+            )?;
+            for rel_dir in extracted_dirs {
+                unix_fd_promote::ensure_dir_rel_synced(gen_dir_fd.as_fd(), rel_dir)?;
+            }
+            for rel in &gen_files {
+                unix_fd_promote::promote_file_rel(
+                    staging_root_fd.as_fd(),
+                    gen_dir_fd.as_fd(),
+                    rel,
+                )?;
+            }
+            unix_fd_promote::sync_dir_fd(gen_dir_fd.as_fd(), "restore generation directory")?;
+        }
+        #[cfg(not(unix))]
+        promote_directory_and_files(
+            staging_root,
+            &gen_dir,
+            extracted_dirs,
+            &gen_files,
+            &mut dirs_to_sync,
+        )?;
+
         if !promoted_wal {
             // For WAL-less overwrites, create and sync an empty generation WAL
             // file BEFORE publishing the manifest so `OmniKV::open` can require
@@ -1576,32 +1998,28 @@ fn promote_staged_restore(
             Some(bound_wal_str),
         )?;
 
-        for rel_dir in extracted_dirs {
-            let created = create_contained_dir_checked(restore_root, rel_dir, &mut dirs_to_sync)?;
-            dirs_to_sync.insert(created);
-        }
-
-        for rel in &data_files {
-            if let Some(parent_rel) = rel.parent()
-                && !parent_rel.as_os_str().is_empty()
-            {
-                let parent_dir =
-                    create_contained_dir_checked(restore_root, parent_rel, &mut dirs_to_sync)?;
-                dirs_to_sync.insert(parent_dir);
+        #[cfg(unix)]
+        {
+            use rustix::fd::AsFd;
+            for rel_dir in extracted_dirs {
+                unix_fd_promote::ensure_dir_rel_synced(restore_root_fd.as_fd(), rel_dir)?;
             }
-            let dst = restore_root.join(rel);
-            if let Ok(meta) = std::fs::symlink_metadata(&dst)
-                && meta.file_type().is_symlink()
-            {
-                return Err(format!(
-                    "Restore target file path is a symlink: {}",
-                    dst.display()
-                ));
+            for rel in &data_files {
+                unix_fd_promote::promote_file_rel(
+                    staging_root_fd.as_fd(),
+                    restore_root_fd.as_fd(),
+                    rel,
+                )?;
             }
-            let src = staging_root.join(rel);
-            std::fs::rename(&src, &dst)
-                .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
         }
+        #[cfg(not(unix))]
+        promote_directory_and_files(
+            staging_root,
+            restore_root,
+            extracted_dirs,
+            &data_files,
+            &mut dirs_to_sync,
+        )?;
         None
     };
 
@@ -1619,6 +2037,11 @@ fn promote_staged_restore(
         crate::storage::core::sync_dir_path(dir)
             .map_err(|e| format!("Sync restored directory {}: {e}", dir.display()))?;
     }
+    #[cfg(unix)]
+    {
+        use rustix::fd::AsFd;
+        unix_fd_promote::sync_dir_fd(restore_root_fd.as_fd(), "restore root directory")?;
+    }
     if !overwriting_existing_manifest || !created_root_sync_dirs.is_empty() {
         crate::storage::core::sync_dir_and_ancestors_until_durable(
             restore_root,
@@ -1635,23 +2058,52 @@ fn promote_staged_restore(
     crate::failpoints::maybe_fail("backup::restore_before_manifest_promote")
         .map_err(|e| format!("Restore failure point before manifest promote: {e}"))?;
 
-    if let Ok(meta) = std::fs::symlink_metadata(&live_manifest)
-        && meta.file_type().is_symlink()
+    #[cfg(unix)]
     {
-        return Err(format!(
-            "Restore target manifest path is a symlink: {}",
-            live_manifest.display()
-        ));
+        use rustix::fd::AsFd;
+        let manifest_leaf = manifest_rel.file_name().ok_or_else(|| {
+            format!(
+                "Restore manifest path has no file name: {}",
+                manifest_rel.display()
+            )
+        })?;
+        unix_fd_promote::promote_named_file(
+            manifest_scratch_fd.as_fd(),
+            std::ffi::OsStr::new(MANIFEST_ENTRY),
+            restore_root_fd.as_fd(),
+            manifest_leaf,
+            "restored manifest",
+        )?;
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(&live_manifest)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "Restore target manifest path is a symlink: {}",
+                live_manifest.display()
+            ));
+        }
+        std::fs::rename(&staged_manifest, &live_manifest)
+            .map_err(|e| format!("Promote restored manifest {}: {e}", manifest_rel.display()))?;
     }
 
-    std::fs::rename(&staged_manifest, &live_manifest)
-        .map_err(|e| format!("Promote restored manifest {}: {e}", manifest_rel.display()))?;
     if let Some(mut guard) = overwrite_guard {
         guard.disarm();
     }
     if let Some(mut guard) = empty_wal_guard {
         guard.disarm();
     }
+    #[cfg(unix)]
+    {
+        use rustix::fd::AsFd;
+        unix_fd_promote::sync_dir_fd(
+            restore_root_fd.as_fd(),
+            "restore root after manifest promote",
+        )?;
+    }
+    #[cfg(not(unix))]
     crate::storage::core::sync_dir_path(restore_root)
         .map_err(|e| format!("Sync restore root after manifest promote: {e}"))?;
 
@@ -1992,6 +2444,12 @@ fn validate_and_prepare_staged_manifest(
                 rel.display()
             ));
         }
+        if is_reserved_dir_sync_marker_path(&rel) {
+            return Err(format!(
+                "Backup manifest {label} must not reference reserved directory sync marker path: {}",
+                rel.display()
+            ));
+        }
         if !extracted_files_contains(extracted_files, &rel) {
             return Err(format!(
                 "Backup archive is missing {label} referenced by manifest: {}",
@@ -2188,4 +2646,83 @@ fn crc32(bytes: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(bytes);
     hasher.finalize()
+}
+
+#[cfg(all(test, unix))]
+mod unix_promote_tests {
+    use super::*;
+    use rustix::fd::AsFd;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn unix_fd_promote_blocks_parent_symlink_swap_escape() {
+        let root = tempfile::tempdir().expect("temp root");
+        let staging = root.path().join("staging");
+        let target = root.path().join("target");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(staging.join("sub")).expect("create staging/sub");
+        std::fs::create_dir_all(target.join("sub")).expect("create target/sub");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(staging.join("sub/a.bin"), b"payload-a").expect("write a");
+        std::fs::write(staging.join("sub/b.bin"), b"payload-b").expect("write b");
+
+        let staging_fd =
+            unix_fd_promote::open_root_dir_nofollow(&staging, "staging").expect("open staging fd");
+        let target_fd =
+            unix_fd_promote::open_root_dir_nofollow(&target, "target").expect("open target fd");
+
+        // 1. Capture verified directory fd for `target/sub`, then simulate an
+        //    uncooperative local racer swapping `target/sub` for a symlink to `outside`.
+        let (held_sub_fd, _) = unix_fd_promote::ensure_dir_rel_and_collect_sync_fds(
+            target_fd.as_fd(),
+            Path::new("sub"),
+        )
+        .expect("open target/sub fd");
+        let displaced = root.path().join("displaced_sub");
+        std::fs::rename(target.join("sub"), &displaced).expect("move genuine sub aside");
+        symlink(&outside, target.join("sub")).expect("swap target/sub with outside symlink");
+
+        // Descriptor-relative promotion against the held fd writes ONLY into the
+        // original verified directory inode (`displaced`), NEVER into `outside`.
+        let staging_sub_fd = unix_fd_promote::open_child_dir_nofollow(
+            staging_fd.as_fd(),
+            std::ffi::OsStr::new("sub"),
+            "staging/sub",
+        )
+        .expect("open staging/sub");
+        unix_fd_promote::promote_named_file(
+            staging_sub_fd.as_fd(),
+            std::ffi::OsStr::new("a.bin"),
+            held_sub_fd.as_fd(),
+            std::ffi::OsStr::new("a.bin"),
+            "held-fd file",
+        )
+        .expect("renameat against held directory fd succeeds on original inode");
+        assert!(
+            !outside.join("a.bin").exists(),
+            "held-fd renameat must never escape into swapped symlink target"
+        );
+        assert_eq!(
+            std::fs::read(displaced.join("a.bin")).expect("read original inode file"),
+            b"payload-a"
+        );
+
+        // 2. Subsequent promotion traversing `sub` through `target_fd` rejects
+        //    the swapped symlink via `O_NOFOLLOW | O_DIRECTORY` without writing
+        //    anything into `outside`.
+        let err = unix_fd_promote::promote_file_rel(
+            staging_fd.as_fd(),
+            target_fd.as_fd(),
+            Path::new("sub/b.bin"),
+        )
+        .expect_err("swapped parent symlink must be rejected by openat(O_NOFOLLOW|O_DIRECTORY)");
+        assert!(
+            err.contains("symlink or not a directory"),
+            "unexpected symlink rejection error: {err}"
+        );
+        assert!(
+            !outside.join("b.bin").exists(),
+            "rejected promotion must never touch outside directory"
+        );
+    }
 }

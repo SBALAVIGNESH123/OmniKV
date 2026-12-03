@@ -34,15 +34,23 @@
 | `wal_path` | `string` | Manifest-bound WAL path (optional; requires `format_version >= 2`) |
 | `format_version` | `u32` | Missing field treated as `1`; written as `2` whenever `wal_path` is set |
 
-### Platform Durability Note (Directory `fsync`)
+### Platform Durability & Containment Notes
 
-On Unix targets (`#[cfg(unix)]`), OmniKV opens and calls `sync_all()` on parent
-directories after creating, unlinking, or atomically renaming manifests, WALs,
-SSTables, restore generations, and the restore-generation ledger so directory
-entries survive power loss. On non-Unix targets (including Windows), directory
-`fsync` is currently a no-op; file contents are synced with `File::sync_all()` /
-`File::sync_data()`, while equivalent crash-durable directory-entry flushing is
-only enforced on Unix.
+- **Directory `fsync`**: On Unix targets (`#[cfg(unix)]`), OmniKV opens and
+  calls `sync_all()` on parent directories after creating, unlinking, or
+  atomically renaming manifests, WALs, SSTables, restore generations, and the
+  restore-generation ledger so directory entries survive power loss. Newly
+  created database/restore directories carry a `.omnikv_dir_sync_pending`
+  marker until their required parent directory sync completes, ensuring retries
+  fail closed rather than bypassing `PermissionDenied` on an unsynced parent.
+  On non-Unix targets (including Windows), directory `fsync` is currently a
+  no-op; file contents are synced with `File::sync_all()` / `File::sync_data()`.
+- **Restore path containment**: On Unix targets (`#[cfg(unix)]`), restore
+  promotion uses descriptor-relative `openat(O_DIRECTORY | O_NOFOLLOW)`,
+  `mkdirat`, `statat(AT_SYMLINK_NOFOLLOW)`, `renameat`, and `fsync(dirfd)` so
+  concurrent parent-directory symlink swaps cannot redirect promoted files
+  outside the restore root. On non-Unix targets (Windows), restore enforces
+  `DatabaseLock` plus pre-flight and leaf symlink containment checks.
 
 ## Database Directory Lock (`LOCK`)
 

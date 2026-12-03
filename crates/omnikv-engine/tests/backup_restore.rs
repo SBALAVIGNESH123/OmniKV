@@ -1345,6 +1345,16 @@ fn restore_rejects_archive_containing_reserved_lock_entry() {
             ".omnikv_restore_generations.json/foo.bin",
             "reserved restore ledger path",
         ),
+        (
+            "top_level_dir_sync_marker",
+            ".omnikv_dir_sync_pending",
+            "reserved directory sync marker path",
+        ),
+        (
+            "nested_under_dir_sync_marker",
+            ".omnikv_dir_sync_pending/foo.bin",
+            "reserved directory sync marker path",
+        ),
     ] {
         let crafted = source_dir.path().join(format!("with_{label}.tar.gz"));
         {

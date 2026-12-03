@@ -264,14 +264,16 @@ fn database_lock_path(manifest_path: &str) -> Result<PathBuf, OmniError> {
     let dir = manifest_path.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let created_sync_dirs = create_dir_all_collecting_sync_dirs(dir)?;
-    if (!created_sync_dirs.is_empty() || !manifest_exists)
+    let pending_marker_exists =
+        std::fs::symlink_metadata(dir.join(DIR_SYNC_PENDING_MARKER)).is_ok();
+    if (!created_sync_dirs.is_empty() || !manifest_exists || pending_marker_exists)
         && let Err(err) = sync_dir_and_ancestors_until_durable(dir, &created_sync_dirs)
     {
         // Roll back any empty directories created by this call so a retry
-        // starts cleanly rather than leaving unsynced empty directories.
-        for created in created_sync_dirs.iter().skip(1).rev() {
-            let _ = std::fs::remove_dir(created);
-        }
+        // starts cleanly, while preserving `.omnikv_dir_sync_pending` inside
+        // any directory that could not be removed so future retries still fail
+        // closed until its parent directory is durably synced.
+        rollback_created_sync_dirs(&created_sync_dirs);
         return Err(err);
     }
     Ok(std::fs::canonicalize(dir)?.join("LOCK"))
@@ -416,17 +418,84 @@ pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
         .map_err(|e| OmniError::IoError(format!("directory fsync '{}': {e}", dir.display())))
 }
 
+/// Marker written inside each newly created database/restore directory until
+/// its parent directory entry has been durably fsynced. If parent `fsync`
+/// fails and cleanup cannot remove the directory (or the process crashes),
+/// subsequent opens observe this marker and refuse to bypass `PermissionDenied`
+/// on the parent directory until durability is genuinely established.
+pub(crate) const DIR_SYNC_PENDING_MARKER: &str = ".omnikv_dir_sync_pending";
+
+fn write_dir_sync_pending_marker(dir: &Path) -> Result<(), OmniError> {
+    let marker = dir.join(DIR_SYNC_PENDING_MARKER);
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&marker).map_err(|e| {
+        OmniError::IoError(format!(
+            "create directory sync pending marker '{}': {e}",
+            marker.display()
+        ))
+    })?;
+    file.write_all(b"pending_parent_dir_sync\n")?;
+    file.sync_all()?;
+    drop(file);
+    sync_dir_path(dir)?;
+    Ok(())
+}
+
+fn dir_has_pending_sync_marker(dir: &Path) -> Result<bool, OmniError> {
+    let marker = dir.join(DIR_SYNC_PENDING_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(OmniError::IoError(format!(
+                    "invalid directory sync pending marker '{}': expected regular file",
+                    marker.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(OmniError::IoError(format!(
+            "inspect directory sync pending marker '{}': {err}",
+            marker.display()
+        ))),
+    }
+}
+
+pub(crate) fn rollback_created_sync_dirs(created_sync_dirs: &[PathBuf]) {
+    for created in created_sync_dirs.iter().skip(1).rev() {
+        let marker = created.join(DIR_SYNC_PENDING_MARKER);
+        let had_marker = std::fs::symlink_metadata(&marker).is_ok();
+        if had_marker {
+            let _ = std::fs::remove_file(&marker);
+        }
+        if std::fs::remove_dir(created).is_err() {
+            if had_marker {
+                let _ = write_dir_sync_pending_marker(created);
+            }
+            break;
+        }
+    }
+}
+
 /// Synchronizes `dir`, every directory in `must_sync`, and the containing
 /// ancestor directory chain on the same filesystem upward to establish
 /// durability for a newly created or not-yet-initialized database/restore
 /// directory (including retries after a previous attempt created directories
 /// and failed or crashed before syncing their parents).
 ///
-/// Propagates every I/O error on `must_sync` and `dir` itself; on pre-existing
-/// higher ancestors stops cleanly at filesystem mount boundaries (`st_dev`
-/// change on Unix) or when an ancestor directory is unreadable
-/// (`PermissionDenied`, e.g. a `0711` parent owned by another user), while
-/// still propagating all other I/O errors (`EIO`, `ENOSPC`, etc.).
+/// Propagates every I/O error (including `PermissionDenied`) on `must_sync`,
+/// `dir` itself, and any ancestor required by a `.omnikv_dir_sync_pending`
+/// marker; on pre-existing higher ancestors with no pending marker stops
+/// cleanly at filesystem mount boundaries (`st_dev` change on Unix) or when an
+/// ancestor directory is unreadable (`PermissionDenied`, e.g. a `0711` parent
+/// pre-created by another user), while still propagating all other I/O errors
+/// (`EIO`, `ENOSPC`, etc.).
 pub(crate) fn sync_dir_and_ancestors_until_durable(
     dir: &Path,
     must_sync: &[PathBuf],
@@ -449,16 +518,19 @@ pub(crate) fn sync_dir_and_ancestors_until_durable(
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(&canonical_target)?.dev()
     };
+    let mut mandatory_depth = must_sync.len().saturating_sub(1);
+    let mut markers_to_clear: Vec<PathBuf> = Vec::new();
     let mut cur = Some(canonical_target.as_path());
     let mut depth_above_target = 0usize;
     while let Some(ancestor) = cur {
+        let is_mandatory = depth_above_target <= mandatory_depth;
         #[cfg(unix)]
         if depth_above_target >= 1 {
             use std::os::unix::fs::MetadataExt;
             match std::fs::metadata(ancestor) {
-                Ok(meta) if meta.dev() != target_dev => break,
+                Ok(meta) if !is_mandatory && meta.dev() != target_dev => break,
                 Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::PermissionDenied => break,
+                Err(err) if !is_mandatory && err.kind() == ErrorKind::PermissionDenied => break,
                 Err(err) => {
                     return Err(OmniError::IoError(format!(
                         "directory metadata '{}': {err}",
@@ -467,13 +539,28 @@ pub(crate) fn sync_dir_and_ancestors_until_durable(
                 }
             }
         }
+        match dir_has_pending_sync_marker(ancestor) {
+            Ok(true) => {
+                mandatory_depth = mandatory_depth.max(depth_above_target + 1);
+                markers_to_clear.push(ancestor.to_path_buf());
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if is_mandatory {
+                    return Err(err);
+                }
+                break;
+            }
+        }
         if !synced.contains(ancestor) {
             match sync_dir_path_io(ancestor) {
                 Ok(()) => {
                     synced.insert(ancestor.to_path_buf());
                 }
                 Err(err)
-                    if depth_above_target >= 1 && err.kind() == ErrorKind::PermissionDenied =>
+                    if !is_mandatory
+                        && depth_above_target >= 1
+                        && err.kind() == ErrorKind::PermissionDenied =>
                 {
                     break;
                 }
@@ -488,13 +575,37 @@ pub(crate) fn sync_dir_and_ancestors_until_durable(
         depth_above_target += 1;
         cur = ancestor.parent();
     }
+
+    if depth_above_target <= mandatory_depth {
+        return Err(OmniError::IoError(format!(
+            "cannot establish required parent directory durability for '{}'",
+            canonical_target.display()
+        )));
+    }
+
+    for marked_dir in markers_to_clear {
+        let marker = marked_dir.join(DIR_SYNC_PENDING_MARKER);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(OmniError::IoError(format!(
+                    "remove directory sync pending marker '{}': {err}",
+                    marker.display()
+                )));
+            }
+        }
+        sync_dir_path(&marked_dir)?;
+    }
+
     Ok(())
 }
 
-/// Creates `dir` and any missing ancestor directories, returning every
-/// directory whose metadata must be fsynced to make all newly created
-/// directory entries durable — ordered from the deepest pre-existing ancestor
-/// down to `dir` itself.
+/// Creates `dir` and any missing ancestor directories, writing a durable
+/// `.omnikv_dir_sync_pending` marker inside each newly created directory and
+/// returning every directory whose metadata must be fsynced to make all newly
+/// created directory entries durable — ordered from the deepest pre-existing
+/// ancestor down to `dir` itself.
 ///
 /// Returns an empty vector if `dir` already existed.
 pub(crate) fn create_dir_all_collecting_sync_dirs(dir: &Path) -> Result<Vec<PathBuf>, OmniError> {
@@ -521,11 +632,24 @@ pub(crate) fn create_dir_all_collecting_sync_dirs(dir: &Path) -> Result<Vec<Path
     if missing_segments.is_empty() {
         return Ok(Vec::new());
     }
-    std::fs::create_dir_all(dir)?;
     let mut sync_dirs = Vec::with_capacity(missing_segments.len() + 1);
     sync_dirs.push(cursor);
     for created in missing_segments.into_iter().rev() {
-        sync_dirs.push(created);
+        match std::fs::create_dir(&created) {
+            Ok(()) => {
+                if let Err(err) = write_dir_sync_pending_marker(&created) {
+                    sync_dirs.push(created);
+                    rollback_created_sync_dirs(&sync_dirs);
+                    return Err(err);
+                }
+                sync_dirs.push(created);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                rollback_created_sync_dirs(&sync_dirs);
+                return Err(err.into());
+            }
+        }
     }
     Ok(sync_dirs)
 }
@@ -8929,5 +9053,93 @@ mod tests {
         assert_eq!(capped.bitset.len(), MAX_BLOOM_WORDS);
         assert_eq!(capped.num_bits, MAX_BLOOM_WORDS * 64);
         assert!((1..=MAX_BLOOM_HASHES).contains(&capped.num_hashes));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_dir_sync_marker_fails_closed_on_unreadable_parent_retry_and_clears_on_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ModeRestoreGuard(Vec<PathBuf>);
+        impl Drop for ModeRestoreGuard {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().expect("temp root");
+        let parent_dir = root.path().join("data");
+        std::fs::create_dir(&parent_dir).expect("create parent");
+        let restricted_parent = root.path().join("restricted");
+        let precreated_db = restricted_parent.join("precreated_db");
+        std::fs::create_dir_all(&precreated_db).expect("create precreated_db");
+
+        let _restore = ModeRestoreGuard(vec![parent_dir.clone(), restricted_parent.clone()]);
+
+        // Make `parent_dir` writable+searchable (`0o300`) so creating `new_db`
+        // succeeds, while opening `parent_dir` for `fsync` returns EACCES.
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod 0o300 parent_dir");
+        if File::open(&parent_dir).is_ok() {
+            // Running as root (CAP_DAC_OVERRIDE bypasses 0o300); skip DAC test.
+            return;
+        }
+
+        // 1. Simulate crash after creating `data/new_db` (with `.omnikv_dir_sync_pending`
+        //    written) and BEFORE syncing `data` or rolling back `new_db`.
+        let new_db = parent_dir.join("new_db");
+        let created =
+            create_dir_all_collecting_sync_dirs(&new_db).expect("create new_db under 0o300 parent");
+        assert_eq!(created.len(), 2);
+        assert!(
+            new_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            "newly created db dir must carry .omnikv_dir_sync_pending before parent sync"
+        );
+
+        let manifest = new_db.join("manifest.json");
+        let wal = new_db.join("wal.bin");
+        let manifest_str = manifest.to_str().expect("utf8 manifest path");
+        let wal_str = wal.to_str().expect("utf8 wal path");
+        // Retry sees `new_db` already exists (`must_sync == []`), but MUST still
+        // fail closed because `.omnikv_dir_sync_pending` requires `data` to sync.
+        let retry_err = OmniKV::open(manifest_str, wal_str)
+            .err()
+            .expect("retry with unsynced 0o300 parent must fail closed");
+        assert!(
+            retry_err.to_string().contains("Permission denied")
+                || retry_err.to_string().contains("directory fsync"),
+            "unexpected retry error: {retry_err}"
+        );
+        assert!(
+            new_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            "failed retry must keep .omnikv_dir_sync_pending intact"
+        );
+
+        // 2. Once parent permissions are repaired (`0o700`), retry syncs `data`,
+        //    clears `.omnikv_dir_sync_pending`, and opens cleanly.
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0o700 parent_dir");
+        let db = OmniKV::open(manifest_str, wal_str)
+            .expect("open must succeed once parent dir can be synced");
+        assert!(
+            !new_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            ".omnikv_dir_sync_pending must be removed after durable parent sync"
+        );
+        drop(db);
+
+        // 3. A pre-existing DB dir inside a `0o711` parent (no pending marker)
+        //    must still open cleanly for standard hardened Linux deployments.
+        std::fs::set_permissions(&restricted_parent, std::fs::Permissions::from_mode(0o711))
+            .expect("chmod 0o711 restricted_parent");
+        let pre_manifest = precreated_db.join("manifest.json");
+        let pre_wal = precreated_db.join("wal.bin");
+        let pre_db = OmniKV::open(
+            pre_manifest.to_str().expect("utf8 precreated manifest"),
+            pre_wal.to_str().expect("utf8 precreated wal"),
+        )
+        .expect("pre-existing DB inside 0o711 parent without pending marker must open");
+        drop(pre_db);
     }
 }
