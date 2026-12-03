@@ -41,10 +41,17 @@
 | File durability (`File::sync_all` / `sync_data`) | Enforced | Enforced |
 | Directory entry durability (`fsync` on parent dirs + `.omnikv_dir_sync_pending` retry barrier) | Enforced | **Not supported** (directory `fsync` is a no-op on Windows) |
 | Single-writer exclusion (`LOCK`) | Enforced | Enforced |
-| Restore symlink containment against concurrent non-`LOCK`-honoring local writers | Enforced via descriptor-relative `openat(O_DIRECTORY \| O_NOFOLLOW)`, `mkdirat`, `statat(AT_SYMLINK_NOFOLLOW)`, `renameat`, `fsync(dirfd)` | **Not guaranteed** — Windows uses path-based pre-flight/leaf symlink checks + `DatabaseLock` and assumes a trusted local directory without concurrent adversarial symlink swappers |
+| Restore symlink containment against concurrent non-`LOCK`-honoring local writers | Enforced via descriptor-relative `openat(O_DIRECTORY \| O_NOFOLLOW)`, `mkdirat`, `statat(AT_SYMLINK_NOFOLLOW)`, `linkat`+`unlinkat` (no-overwrite), `renameat` (overwrite manifest swap), `fsync(dirfd)` | **Not guaranteed** — Windows uses path-based pre-flight/leaf checks + `hard_link`/`remove_file` + `DatabaseLock` and assumes a trusted local directory without concurrent adversarial symlink swappers |
 | Plain backup / restore memory bound | Bounded (streaming tar + read-only `mmap` validation) | Bounded (streaming tar + read-only `mmap` validation) |
 | Encrypted backup / restore memory bound | Buffers compressed archive in memory for whole-archive AEAD encryption/decryption | Buffers compressed archive in memory for whole-archive AEAD encryption/decryption |
 
+- **Non-overwrite restore & retirement ownership**: When restoring into a
+  directory without an existing `manifest.json`, OmniKV refuses to overwrite
+  any pre-existing regular file colliding with an archive entry (preserving
+  pre-existing files byte-identical). During overwrite restores, retirement
+  deletes only paths explicitly referenced by the previous manifest (including
+  `wal_path` only when explicitly bound) or tracked in the restore-generation
+  ledger — it never guesses or deletes an unbound `wal.bin`.
 - **Directory `fsync` retry barrier (Unix)**: Newly created database and restore
   directories carry a `.omnikv_dir_sync_pending` marker until their required
   parent directory sync completes, ensuring retries fail closed rather than

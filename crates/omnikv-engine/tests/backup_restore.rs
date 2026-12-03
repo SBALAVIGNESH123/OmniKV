@@ -2011,20 +2011,30 @@ fn restore_refuses_active_open_database_and_wal_less_restore_clears_stale_wal() 
     verify_keys(&live_db, "live_only", 4);
     drop(live_db);
 
-    // 2. Once closed, restoring the WAL-less archive into `live_dir` must clear
-    //    the stale `wal.bin` so `live_only` keys do NOT replay onto the restored DB.
-    assert!(
-        live_dir.path().join("wal.bin").exists(),
-        "stale wal.bin must exist prior to WAL-less restore"
-    );
+    // 2. Once closed, restoring the WAL-less archive into `live_dir` binds a
+    //    fresh v2 empty generation WAL so `live_only` keys do NOT replay onto
+    //    the restored DB — without guessing or deleting the unbound `wal.bin`.
+    let old_wal_bytes = std::fs::read(live_dir.path().join("wal.bin"))
+        .expect("stale wal.bin must exist prior to WAL-less restore");
     restore_backup(
         wal_less_archive.to_str().unwrap(),
         live_dir.path().to_str().unwrap(),
     )
     .expect("restore WAL-less archive after closing target DB");
+    assert_eq!(
+        std::fs::read(live_dir.path().join("wal.bin")).expect("unbound wal.bin preserved"),
+        old_wal_bytes,
+        "overwrite restore replacing an unbound v1 manifest must not guess/delete wal.bin"
+    );
+    let restored_manifest =
+        omni_engine::Manifest::load(&live_manifest).expect("load restored manifest");
+    assert_eq!(restored_manifest.format_version, 2);
     assert!(
-        !live_dir.path().join("wal.bin").exists(),
-        "WAL-less restore must remove stale wal.bin"
+        restored_manifest
+            .wal_path
+            .as_deref()
+            .is_some_and(|p| p != live_wal),
+        "WAL-less overwrite restore must bind its own unique empty generation WAL"
     );
 
     let reopened = OmniKV::open(&live_manifest, &live_wal).expect("open restored WAL-less DB");
@@ -2432,4 +2442,155 @@ fn open_scavenging_protects_restore_generation_traversed_by_active_wal_path() {
     let db2 = OmniKV::open(&target_manifest, &target_wal)
         .expect("subsequent open must succeed because traversed directory survived");
     verify_keys(&db2, "trav", 3);
+}
+
+#[test]
+fn non_overwrite_restore_refuses_to_overwrite_existing_regular_files() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&db, "l0_data", 6);
+    db.compact_sstables().expect("flush L0 table");
+    let mut wb = WriteBatch::new();
+    wb.set("wal_tail", "wal_val".into()).expect("stage wal key");
+    db.commit_batch(&wb).expect("commit wal key");
+
+    let wal_less_archive = src_dir.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(&db, &src_manifest, wal_less_archive.to_str().unwrap())
+        .expect("create wal-less backup");
+    let with_wal_archive = src_dir.path().join("with_wal.tar.gz");
+    create_backup_with_wal(
+        &db,
+        &src_manifest,
+        &src_wal,
+        with_wal_archive.to_str().unwrap(),
+    )
+    .expect("create with-wal backup");
+    assert!(
+        !omni_engine::Manifest::load(&src_manifest)
+            .expect("load source manifest")
+            .sstables
+            .is_empty(),
+        "precondition: source backup must include sstables/l0_000000.sst"
+    );
+    drop(db);
+
+    let cases: [(&str, &std::path::Path, &str); 3] = [
+        ("heap_collision", &wal_less_archive, "heap.bin"),
+        ("wal_collision", &with_wal_archive, "wal.bin"),
+        (
+            "nested_l0_collision",
+            &wal_less_archive,
+            "sstables/l0_000000.sst",
+        ),
+    ];
+
+    for (label, archive, rel_conflict) in cases {
+        let dst_dir = tempfile::tempdir().expect("collision dst dir");
+        let conflict_path = dst_dir.path().join(rel_conflict);
+        if let Some(parent) = conflict_path.parent() {
+            std::fs::create_dir_all(parent).expect("create conflict parent");
+        }
+        let sentinel = format!("unrelated-user-payload-{label}-do-not-clobber").into_bytes();
+        std::fs::write(&conflict_path, &sentinel).expect("plant pre-existing file");
+
+        let err = restore_backup(archive.to_str().unwrap(), dst_dir.path().to_str().unwrap())
+            .expect_err("non-overwrite restore must refuse to clobber existing regular file");
+        assert!(
+            err.contains("already exists"),
+            "{label}: expected existing-file error, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&conflict_path).expect("read pre-existing file after rejection"),
+            sentinel,
+            "{label}: pre-existing regular file must remain byte-identical"
+        );
+        assert!(
+            !dst_dir.path().join("manifest.json").exists(),
+            "{label}: rejected restore must not create manifest.json"
+        );
+        if rel_conflict != "heap.bin" {
+            assert!(
+                !dst_dir.path().join("heap.bin").exists(),
+                "{label}: preflight rejection must not promote earlier files like heap.bin"
+            );
+        }
+    }
+}
+
+#[test]
+fn overwrite_restore_preserves_unrelated_wal_bin_when_old_manifest_has_no_wal_binding() {
+    let src_dir = tempfile::tempdir().expect("src dir");
+    let (src_db, src_manifest, src_wal) = open_db(&src_dir);
+    put_keys(&src_db, "restored", 4);
+    let wal_less = src_dir.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(&src_db, &src_manifest, wal_less.to_str().unwrap())
+        .expect("create wal-less backup");
+    let with_wal = src_dir.path().join("with_wal.tar.gz");
+    create_backup_with_wal(&src_db, &src_manifest, &src_wal, with_wal.to_str().unwrap())
+        .expect("create with-wal backup");
+    drop(src_db);
+
+    // Existing DB opened with a caller-supplied custom WAL (unbound v1 manifest)
+    // alongside an unrelated regular file sitting at `restore_root/wal.bin`.
+    let dst_dir = tempfile::tempdir().expect("custom wal target dir");
+    let dst_manifest = dst_dir.path().join("manifest.json");
+    let dst_custom_wal = dst_dir.path().join("custom.wal");
+    let unrelated_wal_bin = dst_dir.path().join("wal.bin");
+    {
+        let existing = OmniKV::open(
+            dst_manifest.to_str().unwrap(),
+            dst_custom_wal.to_str().unwrap(),
+        )
+        .expect("open existing DB with custom.wal");
+        put_keys(&existing, "old_db", 3);
+    }
+    assert!(
+        omni_engine::Manifest::load(dst_manifest.to_str().unwrap())
+            .expect("load v1 manifest")
+            .wal_path
+            .is_none(),
+        "precondition: existing DB manifest must have no explicit wal_path binding"
+    );
+    let unrelated_sentinel = b"UNRELATED_USER_FILE_NAMED_WAL_BIN_MUST_SURVIVE".to_vec();
+    std::fs::write(&unrelated_wal_bin, &unrelated_sentinel).expect("plant unrelated wal.bin");
+
+    // 1. WAL-less overwrite restore preserves unrelated `wal.bin` byte-identical.
+    restore_backup(wal_less.to_str().unwrap(), dst_dir.path().to_str().unwrap())
+        .expect("WAL-less overwrite restore into custom-WAL DB");
+    assert_eq!(
+        std::fs::read(&unrelated_wal_bin).expect("read unrelated wal.bin after WAL-less restore"),
+        unrelated_sentinel
+    );
+    let gen1_bound_wal = omni_engine::Manifest::load(dst_manifest.to_str().unwrap())
+        .expect("load gen1 manifest")
+        .wal_path
+        .expect("gen1 manifest must bind its own generation WAL");
+    assert!(std::path::Path::new(&gen1_bound_wal).exists());
+
+    // 2. Subsequent overwrite restore replaces the explicitly bound gen1 WAL
+    //    (retiring `gen1_bound_wal`) while STILL keeping unrelated `wal.bin` intact.
+    restore_backup(with_wal.to_str().unwrap(), dst_dir.path().to_str().unwrap())
+        .expect("WAL-included overwrite restore over gen1");
+    assert_eq!(
+        std::fs::read(&unrelated_wal_bin).expect("read unrelated wal.bin after gen2 restore"),
+        unrelated_sentinel
+    );
+    assert!(
+        !std::path::Path::new(&gen1_bound_wal).exists(),
+        "explicitly bound previous generation WAL must still be retired"
+    );
+
+    // 3. Opening with either `wal.bin` or `custom.wal` recovers the restored DB
+    //    cleanly without touching or replaying either unowned file.
+    for passed_wal in [&unrelated_wal_bin, &dst_custom_wal] {
+        let reopened = OmniKV::open(dst_manifest.to_str().unwrap(), passed_wal.to_str().unwrap())
+            .expect("open restored DB");
+        verify_keys(&reopened, "restored", 4);
+        assert_eq!(
+            reopened
+                .find("old_db:0000", reopened.get_seq())
+                .expect("old key absent"),
+            None
+        );
+    }
 }

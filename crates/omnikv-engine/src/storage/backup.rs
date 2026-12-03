@@ -535,12 +535,15 @@ fn build_backup_plan(
 /// - **Unix (`#[cfg(unix)]`, production target):** validates staged contents
 ///   before promotion and promotes files via descriptor-relative
 ///   `openat(O_DIRECTORY | O_NOFOLLOW)` / `mkdirat` / `statat(AT_SYMLINK_NOFOLLOW)`
-///   / `renameat` / `fsync(dirfd)` to prevent parent-directory symlink swaps
-///   and ensure directory entries survive power loss.
+///   / `linkat` + `unlinkat` (no-overwrite for data files and fresh manifests) /
+///   `renameat` (overwrite `manifest.json` publication) / `fsync(dirfd)` to
+///   prevent parent-directory symlink swaps, prevent overwriting pre-existing
+///   regular files, and ensure directory entries survive power loss.
 /// - **Windows (`#[cfg(not(unix))]`, development / trusted-directory target):**
-///   enforces `DatabaseLock` plus pre-flight and leaf symlink checks; directory
-///   `fsync` and TOCTOU containment against concurrent local writers that do
-///   not honor `LOCK` are explicitly outside the Windows support contract.
+///   enforces `DatabaseLock`, pre-flight/leaf symlink & existing-file checks,
+///   and `hard_link` + `remove_file` no-overwrite promotion; directory `fsync`
+///   and TOCTOU containment against concurrent local writers that do not honor
+///   `LOCK` are explicitly outside the Windows support contract.
 pub fn restore_backup(backup_path: &str, restore_dir: &str) -> Result<(), String> {
     let file = File::open(backup_path).map_err(|e| format!("Cannot open backup: {e}"))?;
     restore_backup_reader(file, restore_dir, false)
@@ -749,6 +752,57 @@ impl Drop for OverwriteRollbackGuard {
     }
 }
 
+/// Rolls back files newly promoted into `restore_root` during a non-overwrite
+/// restore if a subsequent step fails before `manifest.json` is published.
+/// Never touches pre-existing files because entries are recorded only after
+/// atomic no-overwrite promotion succeeds.
+struct NonOverwriteRollbackGuard {
+    restore_root: PathBuf,
+    promoted_rels: Vec<PathBuf>,
+    active: bool,
+}
+
+impl NonOverwriteRollbackGuard {
+    fn new(restore_root: PathBuf) -> Self {
+        Self {
+            restore_root,
+            promoted_rels: Vec::new(),
+            active: true,
+        }
+    }
+
+    fn record(&mut self, rel: PathBuf) {
+        self.promoted_rels.push(rel);
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for NonOverwriteRollbackGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        for rel in self.promoted_rels.iter().rev() {
+            #[cfg(unix)]
+            unix_fd_promote::unlink_regular_file_rel(&self.restore_root, rel);
+            #[cfg(not(unix))]
+            {
+                let path = self.restore_root.join(rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_file()
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let _ = crate::storage::core::sync_dir_path(&self.restore_root);
+    }
+}
+
 fn is_reserved_top_level_component(relative: &Path, reserved: &str) -> bool {
     relative
         .components()
@@ -805,9 +859,15 @@ fn precheck_contained_target_path(
                                 next.display()
                             ));
                         }
-                        if !must_be_dir && meta.is_dir() {
+                        if !must_be_dir {
+                            if meta.is_dir() {
+                                return Err(format!(
+                                    "Restore target file path is a directory: {}",
+                                    next.display()
+                                ));
+                            }
                             return Err(format!(
-                                "Restore target file path is a directory: {}",
+                                "Restore target file already exists: {}",
                                 next.display()
                             ));
                         }
@@ -1445,7 +1505,8 @@ fn write_rebased_staged_manifest(
 mod unix_fd_promote {
     use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
     use rustix::fs::{
-        AtFlags, CWD, FileType, Mode, OFlags, fsync, mkdirat, openat, renameat, statat,
+        AtFlags, CWD, FileType, Mode, OFlags, fsync, linkat, mkdirat, openat, renameat, statat,
+        unlinkat,
     };
     use rustix::io::Errno;
     use std::ffi::OsStr;
@@ -1643,6 +1704,61 @@ mod unix_fd_promote {
         }
     }
 
+    fn reject_existing_leaf(
+        parent: BorrowedFd<'_>,
+        leaf: &OsStr,
+        display_rel: &Path,
+    ) -> Result<(), String> {
+        match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                let ft = FileType::from_raw_mode(stat.st_mode);
+                if ft == FileType::Symlink {
+                    return Err(format!(
+                        "Restore target file path is a symlink: {}",
+                        display_rel.display()
+                    ));
+                }
+                if ft == FileType::Directory {
+                    return Err(format!(
+                        "Restore target file path is a directory: {}",
+                        display_rel.display()
+                    ));
+                }
+                Err(format!(
+                    "Restore target file already exists: {}",
+                    display_rel.display()
+                ))
+            }
+            Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(format!(
+                "Inspect restore target '{}': {e}",
+                display_rel.display()
+            )),
+        }
+    }
+
+    fn link_no_replace_and_unlink(
+        src_parent: BorrowedFd<'_>,
+        src_leaf: &OsStr,
+        dst_parent: BorrowedFd<'_>,
+        dst_leaf: &OsStr,
+        label: &str,
+    ) -> Result<(), String> {
+        linkat(src_parent, src_leaf, dst_parent, dst_leaf, AtFlags::empty()).map_err(|e| {
+            if e == Errno::EXIST {
+                format!("Restore target file already exists while promoting {label}")
+            } else {
+                format!("Promote {label}: {e}")
+            }
+        })?;
+        // Once `linkat` succeeds, the destination entry is live on disk.
+        // Removing the staging link is best-effort (and `TempDirCleanup` also
+        // removes the staging/scratch directory) so a transient unlink failure
+        // cannot trigger rollback of an already-published `manifest.json`.
+        let _ = unlinkat(src_parent, src_leaf, AtFlags::empty());
+        Ok(())
+    }
+
     pub(super) fn promote_file_rel(
         staging_root: BorrowedFd<'_>,
         target_root: BorrowedFd<'_>,
@@ -1654,13 +1770,21 @@ mod unix_fd_promote {
         let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
         let src_parent = open_existing_dir_rel(staging_root, parent_rel, "staged directory")?;
         let (dst_parent, traversed) = ensure_dir_rel_and_collect_sync_fds(target_root, parent_rel)?;
-        reject_symlink_or_dir_leaf(dst_parent.as_fd(), leaf, rel)?;
-        renameat(src_parent.as_fd(), leaf, dst_parent.as_fd(), leaf)
-            .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
-        fsync(dst_parent.as_fd())
-            .map_err(|e| format!("Sync restored directory for {}: {e}", rel.display()))?;
+        reject_existing_leaf(dst_parent.as_fd(), leaf, rel)?;
+        let label = format!("restored file {}", rel.display());
+        link_no_replace_and_unlink(src_parent.as_fd(), leaf, dst_parent.as_fd(), leaf, &label)?;
+        if let Err(e) = fsync(dst_parent.as_fd()) {
+            let _ = unlinkat(dst_parent.as_fd(), leaf, AtFlags::empty());
+            return Err(format!(
+                "Sync restored directory for {}: {e}",
+                rel.display()
+            ));
+        }
         for fd in traversed.iter().rev() {
-            fsync(fd.as_fd()).map_err(|e| format!("Sync restored parent directory: {e}"))?;
+            if let Err(e) = fsync(fd.as_fd()) {
+                let _ = unlinkat(dst_parent.as_fd(), leaf, AtFlags::empty());
+                return Err(format!("Sync restored parent directory: {e}"));
+            }
         }
         Ok(())
     }
@@ -1680,10 +1804,8 @@ mod unix_fd_promote {
         })?;
         let src_parent_rel = src_rel.parent().unwrap_or_else(|| Path::new(""));
         let src_parent = open_existing_dir_rel(staging_root, src_parent_rel, "staged directory")?;
-        reject_symlink_or_dir_leaf(dst_dir, dst_name, Path::new(dst_name))?;
-        renameat(src_parent.as_fd(), src_leaf, dst_dir, dst_name)
-            .map_err(|e| format!("Promote {label}: {e}"))?;
-        Ok(())
+        reject_existing_leaf(dst_dir, dst_name, Path::new(dst_name))?;
+        link_no_replace_and_unlink(src_parent.as_fd(), src_leaf, dst_dir, dst_name, label)
     }
 
     pub(super) fn promote_named_file(
@@ -1692,11 +1814,37 @@ mod unix_fd_promote {
         dst_dir: BorrowedFd<'_>,
         dst_name: &OsStr,
         label: &str,
+        allow_overwrite: bool,
     ) -> Result<(), String> {
-        reject_symlink_or_dir_leaf(dst_dir, dst_name, Path::new(dst_name))?;
-        renameat(src_dir, src_name, dst_dir, dst_name)
-            .map_err(|e| format!("Promote {label}: {e}"))?;
-        Ok(())
+        if allow_overwrite {
+            reject_symlink_or_dir_leaf(dst_dir, dst_name, Path::new(dst_name))?;
+            renameat(src_dir, src_name, dst_dir, dst_name)
+                .map_err(|e| format!("Promote {label}: {e}"))?;
+            Ok(())
+        } else {
+            reject_existing_leaf(dst_dir, dst_name, Path::new(dst_name))?;
+            link_no_replace_and_unlink(src_dir, src_name, dst_dir, dst_name, label)
+        }
+    }
+
+    pub(super) fn unlink_regular_file_rel(root_path: &Path, rel: &Path) {
+        let Some(leaf) = rel.file_name() else {
+            return;
+        };
+        let Ok(root_fd) = open_root_dir_nofollow(root_path, "restore root rollback") else {
+            return;
+        };
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let Ok(parent_fd) = open_existing_dir_rel(root_fd.as_fd(), parent_rel, "rollback dir")
+        else {
+            return;
+        };
+        if let Ok(stat) = statat(parent_fd.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        {
+            let _ = unlinkat(parent_fd.as_fd(), leaf, AtFlags::empty());
+            let _ = fsync(parent_fd.as_fd());
+        }
     }
 
     pub(super) fn sync_dir_fd(fd: BorrowedFd<'_>, label: &str) -> Result<(), String> {
@@ -1752,12 +1900,59 @@ fn reject_reserved_promotion_paths(
 }
 
 #[cfg(not(unix))]
+fn promote_file_no_overwrite_non_unix(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Restore target file path is a symlink: {}",
+                    dst.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "Restore target file path is a directory: {}",
+                    dst.display()
+                ));
+            }
+            return Err(format!(
+                "Restore target file already exists: {}",
+                dst.display()
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("Inspect restore target {}: {err}", dst.display()));
+        }
+    }
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            // Once `hard_link` succeeds, the destination file is live on disk.
+            // Removing the staging copy is best-effort (and `TempDirCleanup`
+            // removes the staging/scratch directory) so a transient sharing
+            // violation on Windows cannot trigger rollback of a published manifest.
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "Restore target file already exists: {}",
+            dst.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            std::fs::rename(src, dst).map_err(|e| format!("Promote {label}: {e}"))
+        }
+        Err(err) => Err(format!("Promote {label}: {err}")),
+    }
+}
+
+#[cfg(not(unix))]
 fn promote_directory_and_files(
     staging_root: &Path,
     target_root: &Path,
     extracted_dirs: &[PathBuf],
     data_files: &[&PathBuf],
     dirs_to_sync: &mut HashSet<PathBuf>,
+    mut rollback_guard: Option<&mut NonOverwriteRollbackGuard>,
 ) -> Result<(), String> {
     for rel_dir in extracted_dirs {
         let created = create_contained_dir_checked(target_root, rel_dir, dirs_to_sync)?;
@@ -1771,17 +1966,12 @@ fn promote_directory_and_files(
             dirs_to_sync.insert(parent_dir);
         }
         let dst = target_root.join(rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&dst)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "Restore target file path is a symlink: {}",
-                dst.display()
-            ));
-        }
         let src = staging_root.join(rel);
-        std::fs::rename(&src, &dst)
-            .map_err(|e| format!("Promote restored file {}: {e}", rel.display()))?;
+        let label = format!("restored file {}", rel.display());
+        promote_file_no_overwrite_non_unix(&src, &dst, &label)?;
+        if let Some(ref mut guard) = rollback_guard {
+            guard.record((*rel).clone());
+        }
     }
     Ok(())
 }
@@ -1882,6 +2072,7 @@ fn promote_staged_restore(
     // files, and WAL remain 100% untouched and openable until the single
     // atomic manifest rename publishes the new generation.
     let mut overwrite_guard: Option<OverwriteRollbackGuard> = None;
+    let mut non_overwrite_guard: Option<NonOverwriteRollbackGuard> = None;
     let mut empty_wal_guard: Option<FileRollbackGuard> = None;
     let active_gen_paths: Option<(
         PathBuf,
@@ -1927,13 +2118,8 @@ fn promote_staged_restore(
                 #[cfg(not(unix))]
                 {
                     let src = staging_root.join(rel);
-                    std::fs::rename(&src, &gen_wal_path).map_err(|e| {
-                        format!(
-                            "Promote restored WAL {} to {}: {e}",
-                            rel.display(),
-                            gen_wal_path.display()
-                        )
-                    })?;
+                    let label = format!("restored WAL {}", rel.display());
+                    promote_file_no_overwrite_non_unix(&src, &gen_wal_path, &label)?;
                 }
                 dirs_to_sync.insert(restore_root.to_path_buf());
                 promoted_wal = true;
@@ -1969,6 +2155,7 @@ fn promote_staged_restore(
             extracted_dirs,
             &gen_files,
             &mut dirs_to_sync,
+            None,
         )?;
 
         if !promoted_wal {
@@ -2024,6 +2211,7 @@ fn promote_staged_restore(
             Some(bound_wal_str),
         )?;
 
+        let mut promoted_guard = NonOverwriteRollbackGuard::new(restore_root.to_path_buf());
         #[cfg(unix)]
         {
             use rustix::fd::AsFd;
@@ -2036,6 +2224,7 @@ fn promote_staged_restore(
                     restore_root_fd.as_fd(),
                     rel,
                 )?;
+                promoted_guard.record((*rel).clone());
             }
         }
         #[cfg(not(unix))]
@@ -2045,7 +2234,9 @@ fn promote_staged_restore(
             extracted_dirs,
             &data_files,
             &mut dirs_to_sync,
+            Some(&mut promoted_guard),
         )?;
+        non_overwrite_guard = Some(promoted_guard);
         None
     };
 
@@ -2099,23 +2290,33 @@ fn promote_staged_restore(
             restore_root_fd.as_fd(),
             manifest_leaf,
             "restored manifest",
+            overwriting_existing_manifest,
         )?;
     }
     #[cfg(not(unix))]
     {
-        if let Ok(meta) = std::fs::symlink_metadata(&live_manifest)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "Restore target manifest path is a symlink: {}",
-                live_manifest.display()
-            ));
+        if overwriting_existing_manifest {
+            if let Ok(meta) = std::fs::symlink_metadata(&live_manifest)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "Restore target manifest path is a symlink: {}",
+                    live_manifest.display()
+                ));
+            }
+            std::fs::rename(&staged_manifest, &live_manifest).map_err(|e| {
+                format!("Promote restored manifest {}: {e}", manifest_rel.display())
+            })?;
+        } else {
+            let label = format!("restored manifest {}", manifest_rel.display());
+            promote_file_no_overwrite_non_unix(&staged_manifest, &live_manifest, &label)?;
         }
-        std::fs::rename(&staged_manifest, &live_manifest)
-            .map_err(|e| format!("Promote restored manifest {}: {e}", manifest_rel.display()))?;
     }
 
     if let Some(mut guard) = overwrite_guard {
+        guard.disarm();
+    }
+    if let Some(mut guard) = non_overwrite_guard {
         guard.disarm();
     }
     if let Some(mut guard) = empty_wal_guard {
@@ -2201,12 +2402,13 @@ fn retire_previous_generation(
             candidate_files.push(base_parent.join(METADATA_ENTRY));
         }
     }
-    // Retire a stale top-level `wal.bin` when replacing an unbound v1
-    // generation (or an unparseable manifest) whose fallback WAL lived at
-    // `restore_root/wal.bin`.
-    if old_manifest.is_none_or(|old| old.wal_path.is_none()) {
-        candidate_files.push(restore_root.join(WAL_ENTRY));
-    }
+    // Do NOT guess and delete an unbound top-level `wal.bin` when
+    // `old_manifest` has `wal_path: None` (or failed to parse): an unbound v1
+    // database may have used a caller-supplied custom WAL path while
+    // `restore_root/wal.bin` holds an unrelated regular file. Because the newly
+    // published v2 manifest always binds its own generation WAL, leaving an
+    // unowned `wal.bin` untouched preserves user data without contaminating
+    // recovery.
 
     for path in candidate_files {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -2722,11 +2924,12 @@ mod unix_promote_tests {
             held_sub_fd.as_fd(),
             std::ffi::OsStr::new("a.bin"),
             "held-fd file",
+            false,
         )
-        .expect("renameat against held directory fd succeeds on original inode");
+        .expect("linkat+unlinkat against held directory fd succeeds on original inode");
         assert!(
             !outside.join("a.bin").exists(),
-            "held-fd renameat must never escape into swapped symlink target"
+            "held-fd linkat must never escape into swapped symlink target"
         );
         assert_eq!(
             std::fs::read(displaced.join("a.bin")).expect("read original inode file"),
@@ -2749,6 +2952,79 @@ mod unix_promote_tests {
         assert!(
             !outside.join("b.bin").exists(),
             "rejected promotion must never touch outside directory"
+        );
+    }
+
+    #[test]
+    fn unix_fd_promote_refuses_to_overwrite_existing_regular_files_and_allows_manifest_swap() {
+        let root = tempfile::tempdir().expect("temp root");
+        let staging = root.path().join("staging");
+        let target = root.path().join("target");
+        std::fs::create_dir_all(staging.join("sub")).expect("create staging/sub");
+        std::fs::create_dir_all(target.join("sub")).expect("create target/sub");
+
+        let sentinel_data = b"pre-existing-unrelated-user-file-bytes";
+        let sentinel_manifest = b"{\"old\":\"manifest\"}";
+        std::fs::write(target.join("sub/existing.bin"), sentinel_data)
+            .expect("write existing data");
+        std::fs::write(target.join("manifest.json"), sentinel_manifest)
+            .expect("write existing manifest");
+        std::fs::write(staging.join("sub/existing.bin"), b"staged-replacement")
+            .expect("write staged data");
+        std::fs::write(staging.join("manifest.json"), b"{\"new\":\"manifest\"}")
+            .expect("write staged manifest");
+
+        let staging_fd =
+            unix_fd_promote::open_root_dir_nofollow(&staging, "staging").expect("open staging fd");
+        let target_fd =
+            unix_fd_promote::open_root_dir_nofollow(&target, "target").expect("open target fd");
+
+        let data_err = unix_fd_promote::promote_file_rel(
+            staging_fd.as_fd(),
+            target_fd.as_fd(),
+            Path::new("sub/existing.bin"),
+        )
+        .expect_err("promote_file_rel must refuse to overwrite an existing regular file");
+        assert!(
+            data_err.contains("already exists"),
+            "unexpected existing-file error: {data_err}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("sub/existing.bin")).expect("read existing data"),
+            sentinel_data,
+            "existing regular file must stay byte-identical after rejected promotion"
+        );
+
+        let manifest_no_overwrite_err = unix_fd_promote::promote_named_file(
+            staging_fd.as_fd(),
+            std::ffi::OsStr::new("manifest.json"),
+            target_fd.as_fd(),
+            std::ffi::OsStr::new("manifest.json"),
+            "fresh manifest",
+            false,
+        )
+        .expect_err("non-overwrite manifest promote must refuse existing manifest");
+        assert!(
+            manifest_no_overwrite_err.contains("already exists"),
+            "unexpected manifest existing error: {manifest_no_overwrite_err}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("manifest.json")).expect("read existing manifest"),
+            sentinel_manifest
+        );
+
+        unix_fd_promote::promote_named_file(
+            staging_fd.as_fd(),
+            std::ffi::OsStr::new("manifest.json"),
+            target_fd.as_fd(),
+            std::ffi::OsStr::new("manifest.json"),
+            "overwrite manifest",
+            true,
+        )
+        .expect("overwrite manifest swap must succeed via renameat");
+        assert_eq!(
+            std::fs::read(target.join("manifest.json")).expect("read swapped manifest"),
+            b"{\"new\":\"manifest\"}"
         );
     }
 }
