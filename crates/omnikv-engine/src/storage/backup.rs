@@ -1827,22 +1827,41 @@ mod unix_fd_promote {
         }
     }
 
-    pub(super) fn unlink_regular_file_rel(root_path: &Path, rel: &Path) {
+    pub(super) fn unlink_regular_file_rel_fd(root_fd: BorrowedFd<'_>, rel: &Path) {
         let Some(leaf) = rel.file_name() else {
             return;
         };
-        let Ok(root_fd) = open_root_dir_nofollow(root_path, "restore root rollback") else {
-            return;
-        };
         let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
-        let Ok(parent_fd) = open_existing_dir_rel(root_fd.as_fd(), parent_rel, "rollback dir")
-        else {
+        let Ok(parent_fd) = open_existing_dir_rel(root_fd, parent_rel, "unlink dir") else {
             return;
         };
         if let Ok(stat) = statat(parent_fd.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW)
             && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
         {
             let _ = unlinkat(parent_fd.as_fd(), leaf, AtFlags::empty());
+            let _ = fsync(parent_fd.as_fd());
+        }
+    }
+
+    pub(super) fn unlink_regular_file_rel(root_path: &Path, rel: &Path) {
+        let Ok(root_fd) = open_root_dir_nofollow(root_path, "restore root rollback") else {
+            return;
+        };
+        unlink_regular_file_rel_fd(root_fd.as_fd(), rel);
+    }
+
+    pub(super) fn rmdir_rel_fd(root_fd: BorrowedFd<'_>, rel: &Path) {
+        let Some(leaf) = rel.file_name() else {
+            return;
+        };
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+        let Ok(parent_fd) = open_existing_dir_rel(root_fd, parent_rel, "rmdir parent") else {
+            return;
+        };
+        if let Ok(stat) = statat(parent_fd.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        {
+            let _ = unlinkat(parent_fd.as_fd(), leaf, AtFlags::REMOVEDIR);
             let _ = fsync(parent_fd.as_fd());
         }
     }
@@ -2336,6 +2355,19 @@ fn promote_staged_restore(
 
     if let Some((ref active_gen_dir, ref active_gen_wal, ref active_gen_record)) = active_gen_paths
     {
+        #[cfg(unix)]
+        {
+            use rustix::fd::AsFd;
+            retire_previous_generation(
+                restore_root,
+                restore_root_fd.as_fd(),
+                &live_manifest,
+                active_gen_dir,
+                active_gen_wal,
+                old_manifest.as_ref(),
+            );
+        }
+        #[cfg(not(unix))]
         retire_previous_generation(
             restore_root,
             &live_manifest,
@@ -2353,6 +2385,7 @@ fn promote_staged_restore(
 /// replacement `manifest.json` has been atomically published and fsynced.
 fn retire_previous_generation(
     restore_root: &Path,
+    #[cfg(unix)] restore_root_fd: rustix::fd::BorrowedFd<'_>,
     live_manifest: &Path,
     active_gen_dir: &Path,
     active_gen_wal: &Path,
@@ -2429,6 +2462,11 @@ fn retire_previous_generation(
         {
             continue;
         }
+        #[cfg(unix)]
+        if let Ok(rel) = canonical.strip_prefix(restore_root) {
+            unix_fd_promote::unlink_regular_file_rel_fd(restore_root_fd, rel);
+        }
+        #[cfg(not(unix))]
         let _ = std::fs::remove_file(&canonical);
         let mut dir = canonical.parent();
         while let Some(parent) = dir {
@@ -2450,9 +2488,18 @@ fn retire_previous_generation(
             .then_with(|| a.cmp(b))
     });
     for dir in dirs_to_prune {
-        // `remove_dir` succeeds only when empty, never removing unrelated files.
+        // `unlinkat(REMOVEDIR)` / `remove_dir` succeeds only when empty, never
+        // removing unrelated files.
+        #[cfg(unix)]
+        if let Ok(rel_dir) = dir.strip_prefix(restore_root) {
+            unix_fd_promote::rmdir_rel_fd(restore_root_fd, rel_dir);
+        }
+        #[cfg(not(unix))]
         let _ = std::fs::remove_dir(&dir);
     }
+    #[cfg(unix)]
+    let _ = unix_fd_promote::sync_dir_fd(restore_root_fd, "restore root after retirement");
+    #[cfg(not(unix))]
     let _ = crate::storage::core::sync_dir_path(restore_root);
 }
 
@@ -2952,6 +2999,23 @@ mod unix_promote_tests {
         assert!(
             !outside.join("b.bin").exists(),
             "rejected promotion must never touch outside directory"
+        );
+
+        // 3. Descriptor-relative retirement cleanup (`unlink_regular_file_rel_fd`
+        //    and `rmdir_rel_fd`) must also refuse to traverse the swapped parent
+        //    symlink, leaving files/directories inside `outside` untouched.
+        std::fs::write(outside.join("victim.bin"), b"keep-outside")
+            .expect("write outside victim file");
+        std::fs::create_dir(outside.join("victim_dir")).expect("create outside victim dir");
+        unix_fd_promote::unlink_regular_file_rel_fd(target_fd.as_fd(), Path::new("sub/victim.bin"));
+        unix_fd_promote::rmdir_rel_fd(target_fd.as_fd(), Path::new("sub/victim_dir"));
+        assert_eq!(
+            std::fs::read(outside.join("victim.bin")).expect("outside victim file preserved"),
+            b"keep-outside"
+        );
+        assert!(
+            outside.join("victim_dir").is_dir(),
+            "outside victim dir must not be removed through swapped parent symlink"
         );
     }
 
