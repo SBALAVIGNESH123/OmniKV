@@ -1735,16 +1735,27 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             }
             if !rollback_ok {
                 // Preserve both `old_dir` and `tmp_dir` for recovery whenever
-                // any rollback rename fails; mark the rollback unresolved so
-                // future installs refuse to delete these recovery files.
+                // any rollback rename or directory sync fails; mark the rollback
+                // unresolved and trip the engine write fence BEFORE releasing
+                // `_exclusive` so no subsequent write can land on an unresolved
+                // database that will fail closed on restart.
                 let _ = write_durable_marker(
                     &old_dir.join(ROLLBACK_FAILED_MARKER),
                     b"rollback_incomplete",
                 );
                 tmp_cleanup.disarm();
-            } else if fs::remove_dir(&old_dir).is_err() {
-                let _ =
-                    write_durable_marker(&old_dir.join(INSTALL_COMPLETE_MARKER), b"rolled_back");
+                self.db.trip_write_fence(format!(
+                    "snapshot promotion rollback in '{}' did not complete cleanly; operator recovery required before restart",
+                    old_dir.display()
+                ));
+            } else if fs::remove_dir(&old_dir).is_err()
+                && write_durable_marker(&old_dir.join(INSTALL_COMPLETE_MARKER), b"rolled_back")
+                    .is_err()
+            {
+                self.db.trip_write_fence(format!(
+                    "snapshot rollback directory '{}' could not be removed or marked complete; operator recovery required before restart",
+                    old_dir.display()
+                ));
             }
         };
 
@@ -1972,11 +1983,16 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         if let Err(e) = crate::failpoints::maybe_fail("snapshot::write_install_complete")
             .and_then(|()| write_durable_marker(&old_dir.join(INSTALL_COMPLETE_MARKER), b"ok"))
         {
-            drop(_exclusive);
-            return Err(io_err(&format!(
+            let msg = format!(
                 "snapshot promoted live, but persisting completion marker in '{}' failed ({e}); rollback directory preserved — operator recovery required before restart or next snapshot install",
                 old_dir.display()
-            )));
+            );
+            // Trip the engine write fence BEFORE releasing `_exclusive` so no
+            // mutator can accept new writes while an unresolved rollback
+            // directory remains on disk (which fails closed on reopen).
+            self.db.trip_write_fence(msg.clone());
+            drop(_exclusive);
+            return Err(io_err(&msg));
         }
         let _ = retire_completed_rollback_dir(&old_dir);
 

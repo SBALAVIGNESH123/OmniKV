@@ -678,7 +678,7 @@ fn snapshot_promotion_rollback_on_rename_and_directory_sync_failures() {
                 let mut wb = WriteBatch::new();
                 wb.set("k", "original".into()).expect("set original");
                 dst_db.commit_batch(&wb).expect("commit original");
-                let mut dst_storage = OmniRaftStorage::new(dst_db);
+                let mut dst_storage = OmniRaftStorage::new(dst_db.clone());
 
                 registry.reset();
                 registry.arm(fp);
@@ -694,6 +694,10 @@ fn snapshot_promotion_rollback_on_rename_and_directory_sync_failures() {
                     err.to_string().contains(fp),
                     "expected error to identify armed failpoint '{fp}', got: {err}"
                 );
+                assert!(
+                    !dst_db.is_write_fenced(),
+                    "clean rollback at {fp} must not fence healthy database"
+                );
             }
             let reopened = OmniKV::open(&dst_m, &dst_w)
                 .unwrap_or_else(|e| panic!("reopen after rollback at {fp} failed: {e}"));
@@ -704,6 +708,46 @@ fn snapshot_promotion_rollback_on_rename_and_directory_sync_failures() {
             );
         }
     });
+}
+
+#[cfg(feature = "failpoints")]
+fn assert_all_mutators_fenced(db: &OmniKV, context: &str) {
+    assert!(
+        db.is_write_fenced(),
+        "{context}: engine must trip write fence"
+    );
+    let mut wb = WriteBatch::new();
+    wb.set("fenced_key", "fenced_val".into())
+        .expect("stage fenced write");
+    assert!(
+        db.commit_batch(&wb).is_err(),
+        "{context}: commit_batch must fail when write-fenced"
+    );
+    assert!(
+        db.append_to_heap(b"fenced_heap_val").is_err(),
+        "{context}: append_to_heap must fail when write-fenced"
+    );
+    assert!(
+        db.try_insert_replica_record(b"fenced_replica".to_vec(), db.get_seq() + 1, 0, 0, 0, 0)
+            .is_err(),
+        "{context}: try_insert_replica_record must fail when write-fenced"
+    );
+    assert!(
+        db.compact_sstables().is_err(),
+        "{context}: compact_sstables must fail when write-fenced"
+    );
+    assert!(
+        db.compact_l0_to_l1().is_err(),
+        "{context}: compact_l0_to_l1 must fail when write-fenced"
+    );
+    assert!(
+        db.compact_l1_to_l2().is_err(),
+        "{context}: compact_l1_to_l2 must fail when write-fenced"
+    );
+    assert!(
+        db.run_garbage_collection().is_err(),
+        "{context}: run_garbage_collection must fail when write-fenced"
+    );
 }
 
 #[cfg(feature = "failpoints")]
@@ -732,7 +776,7 @@ fn snapshot_promotion_fails_closed_when_rollback_sync_or_marker_fails() {
             let mut wb = WriteBatch::new();
             wb.set("k", "original".into()).expect("set");
             db1.commit_batch(&wb).expect("commit");
-            let mut storage1 = OmniRaftStorage::new(db1);
+            let mut storage1 = OmniRaftStorage::new(db1.clone());
             registry.arm("snapshot::sync_data_dir_post_promote");
             registry.arm("snapshot::rollback_sync_data_dir");
             let err = storage1
@@ -743,6 +787,7 @@ fn snapshot_promotion_fails_closed_when_rollback_sync_or_marker_fails() {
                 .await;
             registry.reset();
             assert!(err.is_err());
+            assert_all_mutators_fenced(&db1, "failed rollback sync");
         }
         assert!(
             OmniKV::open(&m1, &w1).is_err(),
@@ -770,6 +815,7 @@ fn snapshot_promotion_fails_closed_when_rollback_sync_or_marker_fails() {
                     .contains("snapshot::write_install_complete_after_create"),
                 "expected armed marker failpoint in error: {err}"
             );
+            assert_all_mutators_fenced(&db2, "Phase H .install_complete failure");
             assert_eq!(
                 db2.find_latest_internal("k").expect("read live k"),
                 Some("snap_new".into())
