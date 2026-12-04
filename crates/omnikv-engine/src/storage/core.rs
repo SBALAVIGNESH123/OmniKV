@@ -260,19 +260,32 @@ where
 
 fn database_lock_path(manifest_path: &str) -> Result<PathBuf, OmniError> {
     let manifest_path = Path::new(manifest_path);
+    let manifest_exists = manifest_path.exists();
     let dir = manifest_path.parent().filter(|p| !p.as_os_str().is_empty());
     let dir = dir.unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    let created_sync_dirs = create_dir_all_collecting_sync_dirs(dir)?;
+    let pending_marker_exists =
+        std::fs::symlink_metadata(dir.join(DIR_SYNC_PENDING_MARKER)).is_ok();
+    if (!created_sync_dirs.is_empty() || !manifest_exists || pending_marker_exists)
+        && let Err(err) = sync_dir_and_ancestors_until_durable(dir, &created_sync_dirs)
+    {
+        // Roll back any empty directories created by this call so a retry
+        // starts cleanly, while preserving `.omnikv_dir_sync_pending` inside
+        // any directory that could not be removed so future retries still fail
+        // closed until its parent directory is durably synced.
+        rollback_created_sync_dirs(&created_sync_dirs);
+        return Err(err);
+    }
     Ok(std::fs::canonicalize(dir)?.join("LOCK"))
 }
 
-struct DatabaseLock {
+pub(crate) struct DatabaseLock {
     file: File,
     path: PathBuf,
 }
 
 impl DatabaseLock {
-    fn acquire(manifest_path: &str) -> Result<Self, OmniError> {
+    pub(crate) fn acquire(manifest_path: &str) -> Result<Self, OmniError> {
         let path = database_lock_path(manifest_path)?;
         {
             let mut locks = process_db_locks()
@@ -339,130 +352,7 @@ pub fn key_to_string(key: &[u8]) -> String {
     String::from_utf8_lossy(key).to_string()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct OmniRecord {
-    pub seq: u64,
-    pub key: Vec<u8>,
-    pub offset: u64,
-    pub length: u64,
-    pub crc32: u32,
-    pub payload_crc32: u32,
-    pub expiry: u64,
-}
-
-impl OmniRecord {
-    pub fn new(
-        seq: u64,
-        key: Vec<u8>,
-        offset: u64,
-        length: u64,
-        payload_crc32: u32,
-        expiry: u64,
-    ) -> Self {
-        let mut rec = Self {
-            seq,
-            key,
-            offset,
-            length,
-            crc32: 0,
-            payload_crc32,
-            expiry,
-        };
-        rec.crc32 = rec.compute_crc();
-        rec
-    }
-
-    pub fn compute_crc(&self) -> u32 {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&self.seq.to_le_bytes());
-        hasher.update(&(self.key.len() as u16).to_le_bytes());
-        hasher.update(&self.key);
-        hasher.update(&self.offset.to_le_bytes());
-        hasher.update(&self.length.to_le_bytes());
-        hasher.update(&self.payload_crc32.to_le_bytes());
-        hasher.update(&self.expiry.to_le_bytes());
-        hasher.finalize()
-    }
-
-    pub fn is_valid(&self) -> bool {
-        self.crc32 == self.compute_crc()
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(42 + self.key.len());
-        buf.extend_from_slice(&self.seq.to_le_bytes());
-        buf.extend_from_slice(&(self.key.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&self.key);
-        buf.extend_from_slice(&self.offset.to_le_bytes());
-        buf.extend_from_slice(&self.length.to_le_bytes());
-        buf.extend_from_slice(&self.payload_crc32.to_le_bytes());
-        buf.extend_from_slice(&self.expiry.to_le_bytes());
-        buf.extend_from_slice(&self.crc32.to_le_bytes());
-        buf
-    }
-
-    pub fn decode(buf: &[u8]) -> Option<(Self, usize)> {
-        if buf.len() < 42 {
-            return None;
-        }
-        let key_len = u16::from_le_bytes(
-            buf[8..10]
-                .try_into()
-                .expect("record header length was prevalidated"),
-        ) as usize;
-        if buf.len() < 42 + key_len {
-            return None;
-        }
-
-        let seq = u64::from_le_bytes(
-            buf[0..8]
-                .try_into()
-                .expect("record sequence length was prevalidated"),
-        );
-        let key = buf[10..10 + key_len].to_vec();
-        let off = 10 + key_len;
-        let offset = u64::from_le_bytes(
-            buf[off..off + 8]
-                .try_into()
-                .expect("record offset length was prevalidated"),
-        );
-        let length = u64::from_le_bytes(
-            buf[off + 8..off + 16]
-                .try_into()
-                .expect("record value length field was prevalidated"),
-        );
-        let payload_crc32 = u32::from_le_bytes(
-            buf[off + 16..off + 20]
-                .try_into()
-                .expect("record payload checksum length was prevalidated"),
-        );
-        let expiry = u64::from_le_bytes(
-            buf[off + 20..off + 28]
-                .try_into()
-                .expect("record expiry length was prevalidated"),
-        );
-        let crc32 = u32::from_le_bytes(
-            buf[off + 28..off + 32]
-                .try_into()
-                .expect("record checksum length was prevalidated"),
-        );
-        let rec = Self {
-            seq,
-            key,
-            offset,
-            length,
-            crc32,
-            payload_crc32,
-            expiry,
-        };
-
-        if !rec.is_valid() {
-            return None; // Invalid CRC
-        }
-
-        Some((rec, 42 + key_len))
-    }
-}
+pub use omnikv_codec::OmniRecord;
 
 /// Platform-independent fixed-width little-endian FNV-1a key hash for Bloom
 /// filters so SHA-256-bound `.bloom` sidecars remain portable across 32-bit,
@@ -505,6 +395,444 @@ impl AtomicReplaceError {
     }
 }
 
+#[cfg(unix)]
+fn sync_dir_path_io(dir: &Path) -> std::io::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let handle = File::open(dir)?;
+    handle.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir_path_io(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Synchronizes a directory handle on Unix so file creations, truncations,
+/// and renames inside `dir` reach stable directory metadata.
+pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
+    sync_dir_path_io(dir)
+        .map_err(|e| OmniError::IoError(format!("directory fsync '{}': {e}", dir.display())))
+}
+
+/// Marker written inside each newly created database/restore directory until
+/// its parent directory entry has been durably fsynced. If parent `fsync`
+/// fails and cleanup cannot remove the directory (or the process crashes),
+/// subsequent opens observe this marker and refuse to bypass `PermissionDenied`
+/// on the parent directory until durability is genuinely established.
+pub(crate) const DIR_SYNC_PENDING_MARKER: &str = ".omnikv_dir_sync_pending";
+const DIR_INIT_STAGING_PREFIX: &str = ".omnikv_dir_init.";
+static NEXT_DIR_INIT_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+fn write_dir_sync_pending_marker(dir: &Path) -> Result<(), OmniError> {
+    crate::failpoints::maybe_fail("dir_sync::write_pending_marker")
+        .map_err(|e| OmniError::IoError(format!("directory sync pending marker failpoint: {e}")))?;
+    let marker = dir.join(DIR_SYNC_PENDING_MARKER);
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&marker).map_err(|e| {
+        OmniError::IoError(format!(
+            "create directory sync pending marker '{}': {e}",
+            marker.display()
+        ))
+    })?;
+    file.write_all(b"pending_parent_dir_sync\n")?;
+    file.sync_all()?;
+    drop(file);
+    sync_dir_path(dir)?;
+    Ok(())
+}
+
+fn cleanup_dir_init_staging(staging_dir: &Path) {
+    let _ = std::fs::remove_file(staging_dir.join(DIR_SYNC_PENDING_MARKER));
+    let _ = std::fs::remove_dir(staging_dir);
+}
+
+enum AtomicDirCreateOutcome {
+    Created,
+    AlreadyExists,
+}
+
+/// Atomically publishes a newly created directory `target` inside `parent` so
+/// `target` can NEVER exist on disk without a durably synced
+/// `.omnikv_dir_sync_pending` marker inside it — even if writing the marker
+/// fails or power is lost mid-initialization.
+fn create_dir_with_pending_marker_atomically(
+    parent: &Path,
+    target: &Path,
+) -> Result<AtomicDirCreateOutcome, OmniError> {
+    let pid = std::process::id();
+    let mut staging_dir: Option<PathBuf> = None;
+    for _ in 0..64 {
+        let token = NEXT_DIR_INIT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{DIR_INIT_STAGING_PREFIX}{pid}.{token}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                staging_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let staging_dir = staging_dir.ok_or_else(|| {
+        OmniError::IoError(format!(
+            "cannot allocate unique directory init staging dir in '{}'",
+            parent.display()
+        ))
+    })?;
+
+    if let Err(err) = write_dir_sync_pending_marker(&staging_dir) {
+        cleanup_dir_init_staging(&staging_dir);
+        return Err(err);
+    }
+
+    #[cfg(target_os = "linux")]
+    let publish_res = {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, &staging_dir, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(AtomicDirCreateOutcome::Created),
+            Err(Errno::EXIST) => Ok(AtomicDirCreateOutcome::AlreadyExists),
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                if std::fs::symlink_metadata(target).is_ok() {
+                    Ok(AtomicDirCreateOutcome::AlreadyExists)
+                } else {
+                    std::fs::rename(&staging_dir, target)
+                        .map(|()| AtomicDirCreateOutcome::Created)
+                        .or_else(|e| {
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                            ) {
+                                Ok(AtomicDirCreateOutcome::AlreadyExists)
+                            } else {
+                                Err(e)
+                            }
+                        })
+                }
+            }
+            Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let publish_res = if std::fs::symlink_metadata(target).is_ok() {
+        Ok(AtomicDirCreateOutcome::AlreadyExists)
+    } else {
+        std::fs::rename(&staging_dir, target)
+            .map(|()| AtomicDirCreateOutcome::Created)
+            .or_else(|e| {
+                if matches!(
+                    e.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                ) || std::fs::symlink_metadata(target).is_ok()
+                {
+                    Ok(AtomicDirCreateOutcome::AlreadyExists)
+                } else {
+                    Err(e)
+                }
+            })
+    };
+
+    match publish_res {
+        Ok(AtomicDirCreateOutcome::Created) => Ok(AtomicDirCreateOutcome::Created),
+        Ok(AtomicDirCreateOutcome::AlreadyExists) => {
+            cleanup_dir_init_staging(&staging_dir);
+            Ok(AtomicDirCreateOutcome::AlreadyExists)
+        }
+        Err(err) => {
+            cleanup_dir_init_staging(&staging_dir);
+            Err(err.into())
+        }
+    }
+}
+
+fn dir_has_pending_sync_marker(dir: &Path) -> Result<bool, OmniError> {
+    let marker = dir.join(DIR_SYNC_PENDING_MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(OmniError::IoError(format!(
+                    "invalid directory sync pending marker '{}': expected regular file",
+                    marker.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(OmniError::IoError(format!(
+            "inspect directory sync pending marker '{}': {err}",
+            marker.display()
+        ))),
+    }
+}
+
+pub(crate) fn rollback_created_sync_dirs(created_sync_dirs: &[PathBuf]) {
+    for idx in (1..created_sync_dirs.len()).rev() {
+        let created = &created_sync_dirs[idx];
+        let parent = created
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // Unconditionally require `parent` to sync BEFORE unlinking the
+        // pending marker or removing `created`. Even if the marker were
+        // somehow absent, never remove an unsynced directory without first
+        // proving `parent` can be durably synced; otherwise a crash after
+        // marker removal and before `rmdir` persists could leave `created`
+        // visible without durable parent sync or a pending marker.
+        if sync_dir_path(parent).is_err() {
+            break;
+        }
+        let marker = created.join(DIR_SYNC_PENDING_MARKER);
+        let had_marker = std::fs::symlink_metadata(&marker).is_ok();
+        if had_marker && std::fs::remove_file(&marker).is_err() {
+            break;
+        }
+        if std::fs::remove_dir(created).is_err() {
+            if had_marker {
+                let _ = write_dir_sync_pending_marker(created);
+            }
+            break;
+        }
+        if sync_dir_path(parent).is_err() {
+            break;
+        }
+    }
+}
+
+/// Synchronizes `dir`, every directory in `must_sync`, and the containing
+/// ancestor directory chain on the same filesystem upward to establish
+/// durability for a newly created or not-yet-initialized database/restore
+/// directory (including retries after a previous attempt created directories
+/// and failed or crashed before syncing their parents).
+///
+/// Propagates every I/O error (including `PermissionDenied`) on `must_sync`,
+/// `dir` itself, and any ancestor required by a `.omnikv_dir_sync_pending`
+/// marker; on pre-existing higher ancestors with no pending marker stops
+/// cleanly at filesystem mount boundaries (`st_dev` change on Unix) or when an
+/// ancestor directory is unreadable (`PermissionDenied`, e.g. a `0711` parent
+/// pre-created by another user), while still propagating all other I/O errors
+/// (`EIO`, `ENOSPC`, etc.).
+pub(crate) fn sync_dir_and_ancestors_until_durable(
+    dir: &Path,
+    must_sync: &[PathBuf],
+) -> Result<(), OmniError> {
+    let mut synced: HashSet<PathBuf> = HashSet::new();
+    for path in must_sync.iter().rev() {
+        sync_dir_path(path)?;
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        synced.insert(canonical);
+    }
+
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let canonical_target = std::fs::canonicalize(target)?;
+    #[cfg(unix)]
+    let target_dev = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&canonical_target)?.dev()
+    };
+    let mut mandatory_depth = must_sync.len().saturating_sub(1);
+    let mut markers_to_clear: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(canonical_target.as_path());
+    let mut depth_above_target = 0usize;
+    while let Some(ancestor) = cur {
+        let is_mandatory = depth_above_target <= mandatory_depth;
+        #[cfg(unix)]
+        if depth_above_target >= 1 {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(ancestor) {
+                Ok(meta) if !is_mandatory && meta.dev() != target_dev => break,
+                Ok(_) => {}
+                Err(err) if !is_mandatory && err.kind() == ErrorKind::PermissionDenied => break,
+                Err(err) => {
+                    return Err(OmniError::IoError(format!(
+                        "directory metadata '{}': {err}",
+                        ancestor.display()
+                    )));
+                }
+            }
+        }
+        match dir_has_pending_sync_marker(ancestor) {
+            Ok(true) => {
+                mandatory_depth = mandatory_depth.max(depth_above_target + 1);
+                markers_to_clear.push(ancestor.to_path_buf());
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if is_mandatory {
+                    return Err(err);
+                }
+                break;
+            }
+        }
+        if !synced.contains(ancestor) {
+            match sync_dir_path_io(ancestor) {
+                Ok(()) => {
+                    synced.insert(ancestor.to_path_buf());
+                }
+                Err(err)
+                    if !is_mandatory
+                        && depth_above_target >= 1
+                        && err.kind() == ErrorKind::PermissionDenied =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    return Err(OmniError::IoError(format!(
+                        "directory fsync '{}': {err}",
+                        ancestor.display()
+                    )));
+                }
+            }
+        }
+        depth_above_target += 1;
+        cur = ancestor.parent();
+    }
+
+    if depth_above_target <= mandatory_depth {
+        return Err(OmniError::IoError(format!(
+            "cannot establish required parent directory durability for '{}'",
+            canonical_target.display()
+        )));
+    }
+
+    for marked_dir in markers_to_clear {
+        let marker = marked_dir.join(DIR_SYNC_PENDING_MARKER);
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(OmniError::IoError(format!(
+                    "remove directory sync pending marker '{}': {err}",
+                    marker.display()
+                )));
+            }
+        }
+        sync_dir_path(&marked_dir)?;
+    }
+
+    Ok(())
+}
+
+/// Creates `dir` and any missing ancestor directories, writing a durable
+/// `.omnikv_dir_sync_pending` marker inside each newly created directory and
+/// returning every directory whose metadata must be fsynced to make all newly
+/// created directory entries durable — ordered from the deepest pre-existing
+/// ancestor down to `dir` itself.
+///
+/// Returns an empty vector if `dir` already existed.
+pub(crate) fn create_dir_all_collecting_sync_dirs(dir: &Path) -> Result<Vec<PathBuf>, OmniError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut missing_segments: Vec<PathBuf> = Vec::new();
+    let mut cursor = dir.to_path_buf();
+    while matches!(
+        std::fs::symlink_metadata(&cursor),
+        Err(ref err) if err.kind() == ErrorKind::NotFound
+    ) {
+        missing_segments.push(cursor.clone());
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                cursor = parent.to_path_buf();
+            }
+            _ => {
+                cursor = PathBuf::from(".");
+                break;
+            }
+        }
+    }
+    if missing_segments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sync_dirs = Vec::with_capacity(missing_segments.len() + 1);
+    sync_dirs.push(cursor);
+    for created in missing_segments.into_iter().rev() {
+        let parent = created
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match create_dir_with_pending_marker_atomically(parent, &created) {
+            Ok(AtomicDirCreateOutcome::Created) => {
+                sync_dirs.push(created);
+            }
+            Ok(AtomicDirCreateOutcome::AlreadyExists) => {
+                if sync_dirs.len() == 1 {
+                    sync_dirs[0] = created;
+                }
+            }
+            Err(err) => {
+                rollback_created_sync_dirs(&sync_dirs);
+                return Err(err);
+            }
+        }
+    }
+    Ok(sync_dirs)
+}
+
+/// Synchronizes the parent directory of `path` on Unix so file creations,
+/// truncations, and renames reach stable directory metadata before any
+/// manifest or WAL pointer referencing them is published.
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), OmniError> {
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_dir_path(dir)
+}
+
+static NEXT_ATOMIC_TMP_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_atomic_tmp(target_path: &str) -> Result<(PathBuf, File), OmniError> {
+    let target = Path::new(target_path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        OmniError::IoError(format!(
+            "atomic replace target has invalid file name: {target_path}"
+        ))
+    })?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let token = NEXT_ATOMIC_TMP_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.omnikv_tmp.{pid}.{token}"));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(OmniError::IoError(format!(
+                    "create atomic temp file '{}': {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(OmniError::IoError(format!(
+        "cannot allocate unique temporary file for '{target_path}'"
+    )))
+}
+
 /// Atomically publish a small metadata file after its contents have reached
 /// stable storage, distinguishing failures before `rename()` from failures in
 /// post-rename directory durability.
@@ -514,13 +842,9 @@ fn atomic_replace_checked(
     before_rename_failpoint: Option<&str>,
     after_rename_failpoint: Option<&str>,
 ) -> Result<(), AtomicReplaceError> {
-    let tmp_path = format!("{path}.tmp");
+    let (tmp_path, mut file) =
+        create_unique_atomic_tmp(path).map_err(AtomicReplaceError::BeforeRename)?;
     let before_rename = (|| {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
@@ -735,10 +1059,8 @@ impl BloomFilter {
 /// install can carry far more ops than a client batch, so they commit
 /// in chunks of this size (`WriteBatch::MAX_OPS`).
 pub const MAX_BATCH_SIZE: usize = 10_000;
-pub const MAX_KEY_SIZE: usize = u16::MAX as usize;
-pub(crate) const MAX_VALUE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
-pub(crate) const MAX_ENCODED_VALUE_SIZE: u64 = (MAX_VALUE_SIZE as u64).saturating_mul(2);
-pub(crate) const UNCOMPRESSED_FLAG: u64 = 1 << 63;
+pub use omnikv_codec::MAX_KEY_SIZE;
+pub(crate) use omnikv_codec::{MAX_ENCODED_VALUE_SIZE, MAX_VALUE_SIZE, UNCOMPRESSED_FLAG};
 const NUM_SHARDS: usize = 16;
 
 pub(crate) fn validate_key_len(key: &[u8]) -> Result<(), OmniError> {
@@ -897,11 +1219,151 @@ impl WriteBatch {
     pub const MAX_OPS: usize = MAX_BATCH_SIZE;
 }
 
-/// Current on-disk manifest format version. Increment for incompatible changes.
+/// Baseline on-disk manifest format version (caller-supplied WAL path).
 pub const MANIFEST_FORMAT_VERSION: u32 = 1;
+/// Manifest format version required whenever `wal_path` is explicitly bound in
+/// the manifest, ensuring older v1-only binaries fail closed instead of opening
+/// a stale fallback `wal.bin`.
+pub const MANIFEST_FORMAT_VERSION_WITH_WAL_PATH: u32 = 2;
 
 fn default_manifest_format_version() -> u32 {
     MANIFEST_FORMAT_VERSION
+}
+
+/// Database-owned ledger file recording restore generations created by OmniKV's
+/// crash-atomic overwrite restore so startup scavenging only reclaims
+/// positively owned generations and never deletes unrecognized user entries.
+pub(crate) const RESTORE_GENERATIONS_LEDGER: &str = ".omnikv_restore_generations.json";
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreGenerationLedger {
+    pub generations: Vec<RestoreGenerationRecord>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestoreGenerationRecord {
+    pub dir_name: String,
+    pub wal_name: String,
+}
+
+pub(crate) fn is_safe_restore_gen_dir_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && name.starts_with("restore_gen_")
+}
+
+pub(crate) fn is_safe_restore_gen_wal_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        && comps.next().is_none()
+        && name.starts_with("wal.restore_gen_")
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+}
+
+pub(crate) fn load_restore_generation_ledger_strict(
+    data_dir: &Path,
+) -> Result<Option<RestoreGenerationLedger>, OmniError> {
+    let ledger_path = data_dir.join(RESTORE_GENERATIONS_LEDGER);
+    let meta = match std::fs::symlink_metadata(&ledger_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(OmniError::IoError(format!(
+                "inspect restore generation ledger '{}': {err}",
+                ledger_path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(OmniError::IoError(format!(
+            "restore generation ledger '{}' is not a regular file",
+            ledger_path.display()
+        )));
+    }
+    let bytes = std::fs::read(&ledger_path).map_err(|e| {
+        OmniError::IoError(format!(
+            "read restore generation ledger '{}': {e}",
+            ledger_path.display()
+        ))
+    })?;
+    let ledger = serde_json::from_slice(&bytes).map_err(|e| {
+        OmniError::IoError(format!(
+            "parse restore generation ledger '{}': {e}",
+            ledger_path.display()
+        ))
+    })?;
+    Ok(Some(ledger))
+}
+
+pub(crate) fn save_restore_generation_ledger(
+    data_dir: &Path,
+    ledger: &RestoreGenerationLedger,
+) -> Result<(), OmniError> {
+    let ledger_path = data_dir.join(RESTORE_GENERATIONS_LEDGER);
+    match std::fs::symlink_metadata(&ledger_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(OmniError::IoError(format!(
+                "refusing to overwrite non-regular restore generation ledger '{}'",
+                ledger_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(OmniError::IoError(format!(
+                "inspect restore generation ledger '{}': {err}",
+                ledger_path.display()
+            )));
+        }
+    }
+    let ledger_path_str = ledger_path.to_str().ok_or_else(|| {
+        OmniError::IoError("restore generation ledger path is not valid UTF-8".into())
+    })?;
+    let bytes = serde_json::to_vec(ledger)
+        .map_err(|e| OmniError::IoError(format!("serialize restore generation ledger: {e}")))?;
+    atomic_replace_checked(ledger_path_str, &bytes, None, None)
+        .map_err(AtomicReplaceError::into_omni_error)
+}
+
+pub(crate) fn record_restore_generation_in_ledger(
+    data_dir: &Path,
+    record: RestoreGenerationRecord,
+) -> Result<(), OmniError> {
+    let mut ledger = load_restore_generation_ledger_strict(data_dir)?.unwrap_or_default();
+    if !ledger.generations.contains(&record) {
+        ledger.generations.push(record);
+    }
+    save_restore_generation_ledger(data_dir, &ledger)
+}
+
+pub(crate) fn remove_restore_generation_from_ledger(
+    data_dir: &Path,
+    record: &RestoreGenerationRecord,
+) {
+    let Ok(Some(mut ledger)) = load_restore_generation_ledger_strict(data_dir) else {
+        return;
+    };
+    let before = ledger.generations.len();
+    ledger.generations.retain(|existing| existing != record);
+    if ledger.generations.len() == before {
+        return;
+    }
+    if ledger.generations.is_empty() {
+        let ledger_path = data_dir.join(RESTORE_GENERATIONS_LEDGER);
+        if std::fs::symlink_metadata(&ledger_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        {
+            let _ = std::fs::remove_file(&ledger_path);
+            let _ = sync_dir_path(data_dir);
+        }
+    } else {
+        let _ = save_restore_generation_ledger(data_dir, &ledger);
+    }
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
@@ -924,6 +1386,12 @@ pub struct Manifest {
     /// stay rejected even after restart.
     #[serde(default)]
     pub read_seq_floor: u64,
+    /// Optional manifest-bound WAL path. When `Some`, `Manifest::save` writes
+    /// [`MANIFEST_FORMAT_VERSION_WITH_WAL_PATH`] (`2`) so older v1-only
+    /// binaries fail closed, and `OmniKV::open` requires this WAL file to
+    /// exist rather than recreating an empty fallback `wal.bin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_path: Option<String>,
     /// Format version. Missing in old manifests → treated as v1.
     #[serde(default = "default_manifest_format_version")]
     pub format_version: u32,
@@ -934,18 +1402,27 @@ impl Manifest {
         let content = std::fs::read_to_string(path)?;
         let m: Self =
             serde_json::from_str(&content).map_err(|e| OmniError::IoError(e.to_string()))?;
-        if m.format_version > MANIFEST_FORMAT_VERSION {
+        if m.format_version > MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
             return Err(OmniError::UnsupportedVersion {
                 found: m.format_version,
-                supported: MANIFEST_FORMAT_VERSION,
+                supported: MANIFEST_FORMAT_VERSION_WITH_WAL_PATH,
             });
+        }
+        if m.wal_path.is_some() && m.format_version < MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
+            return Err(OmniError::IoError(format!(
+                "corrupt manifest: wal_path requires format_version >= {MANIFEST_FORMAT_VERSION_WITH_WAL_PATH}, found {}",
+                m.format_version
+            )));
         }
         Ok(m)
     }
     fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
-        // Always write current format version.
         let mut to_save = self.clone();
-        to_save.format_version = MANIFEST_FORMAT_VERSION;
+        to_save.format_version = if to_save.wal_path.is_some() {
+            MANIFEST_FORMAT_VERSION_WITH_WAL_PATH
+        } else {
+            MANIFEST_FORMAT_VERSION
+        };
         let content = serde_json::to_string(&to_save).map_err(|e| {
             AtomicReplaceError::BeforeRename(OmniError::IoError(format!(
                 "Manifest serialize: {}",
@@ -1309,11 +1786,7 @@ impl SSTableData {
     }
 }
 
-struct ValidatedSstableLayout {
-    data_end: usize,
-    /// `(key_range_in_data, block_start_offset)` for each sparse-index entry.
-    index_entries: Vec<(std::ops::Range<usize>, usize)>,
-}
+use omnikv_codec::ValidatedSstableLayout;
 
 pub struct SSTableReader {
     data: SSTableData,
@@ -1322,6 +1795,7 @@ pub struct SSTableReader {
 #[derive(Clone, Copy)]
 pub(crate) struct ValidatedTableSummary {
     pub has_records: bool,
+    pub max_seq: u64,
     pub table_len: u64,
     pub table_sha256: [u8; 32],
 }
@@ -1363,149 +1837,8 @@ impl SSTableReader {
         data: &[u8],
         allow_legacy_zero_base: bool,
     ) -> Result<ValidatedSstableLayout, OmniError> {
-        if data.len() >= 16 && &data[data.len() - 8..] == b"OMNIV2**" {
-            if data.len() < 24 {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable trailer: OMNIV2 file shorter than 24-byte minimum".into(),
-                ));
-            }
-            let index_offset = usize::try_from(u64::from_le_bytes(
-                data[data.len() - 16..data.len() - 8]
-                    .try_into()
-                    .expect("SSTable trailer offset length was prevalidated"),
-            ))
-            .map_err(|_| {
-                OmniError::IoError("corrupt SSTable trailer: OMNIV2 index offset overflow".into())
-            })?;
-            if index_offset > data.len() - 24 {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable trailer: invalid OMNIV2 index offset".into(),
-                ));
-            }
-
-            let index_data = &data[index_offset..data.len() - 16];
-            let num_entries = usize::try_from(u64::from_le_bytes(
-                index_data[0..8]
-                    .try_into()
-                    .expect("SSTable index header length was prevalidated"),
-            ))
-            .map_err(|_| {
-                OmniError::IoError("corrupt SSTable sparse index: entry count overflow".into())
-            })?;
-
-            if index_offset == 0 {
-                if num_entries != 0 || data.len() != 24 {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable trailer: zero index offset on non-empty table".into(),
-                    ));
-                }
-                return Ok(ValidatedSstableLayout {
-                    data_end: 0,
-                    index_entries: Vec::new(),
-                });
-            }
-            if num_entries == 0 {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable sparse index: non-empty table has zero index entries".into(),
-                ));
-            }
-
-            // Each sparse index entry is at least 10 bytes (2-byte key_len + 8-byte offset).
-            let max_possible_entries = (index_data.len() - 8) / 10;
-            if num_entries > max_possible_entries {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable sparse index: declared entry count exceeds index bounds"
-                        .into(),
-                ));
-            }
-
-            let mut index_entries = Vec::with_capacity(num_entries);
-            let mut curr = 8usize;
-            let mut prev_offset: Option<usize> = None;
-            let mut prev_key: Option<&[u8]> = None;
-
-            for i in 0..num_entries {
-                if curr + 2 > index_data.len() {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable sparse index: truncated key length".into(),
-                    ));
-                }
-                let key_len = u16::from_le_bytes(
-                    index_data[curr..curr + 2]
-                        .try_into()
-                        .expect("SSTable index key length was prevalidated"),
-                ) as usize;
-                curr += 2;
-                if curr + key_len + 8 > index_data.len() {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable sparse index: truncated entry".into(),
-                    ));
-                }
-                let key_start = index_offset + curr;
-                let key_end = key_start + key_len;
-                let key = &data[key_start..key_end];
-                curr += key_len;
-                let entry_offset = usize::try_from(u64::from_le_bytes(
-                    index_data[curr..curr + 8]
-                        .try_into()
-                        .expect("SSTable index block offset was prevalidated"),
-                ))
-                .map_err(|_| {
-                    OmniError::IoError("corrupt SSTable sparse index: block offset overflow".into())
-                })?;
-                curr += 8;
-
-                if entry_offset >= index_offset {
-                    return Err(OmniError::IoError(
-                        "corrupt SSTable sparse index: block offset outside data section".into(),
-                    ));
-                }
-                if i == 0 {
-                    if entry_offset != 0 {
-                        return Err(OmniError::IoError(
-                            "corrupt SSTable sparse index: first block offset must be 0".into(),
-                        ));
-                    }
-                } else {
-                    if prev_offset.is_some_and(|prev| entry_offset <= prev) {
-                        return Err(OmniError::IoError(
-                            "corrupt SSTable sparse index: block offsets not strictly increasing"
-                                .into(),
-                        ));
-                    }
-                    if prev_key.is_some_and(|prev| key < prev) {
-                        return Err(OmniError::IoError(
-                            "corrupt SSTable sparse index: index keys out of order".into(),
-                        ));
-                    }
-                }
-                prev_offset = Some(entry_offset);
-                prev_key = Some(key);
-                index_entries.push((key_start..key_end, entry_offset));
-            }
-
-            if curr != index_data.len() {
-                return Err(OmniError::IoError(
-                    "corrupt SSTable sparse index: trailing unparsed bytes".into(),
-                ));
-            }
-
-            return Ok(ValidatedSstableLayout {
-                data_end: index_offset,
-                index_entries,
-            });
-        }
-
-        if allow_legacy_zero_base && data.len() == 4096 && data.iter().all(|&b| b == 0) {
-            return Ok(ValidatedSstableLayout {
-                data_end: 0,
-                index_entries: Vec::new(),
-            });
-        }
-
-        Err(OmniError::IoError(
-            "corrupt SSTable: missing OMNIV2** footer magic".into(),
-        ))
+        omnikv_codec::parse_strict_sstable_layout(data, allow_legacy_zero_base)
+            .map_err(|msg| OmniError::IoError(msg.into()))
     }
 
     /// Validates the `OMNIV2**` footer, sparse-index alignment, every record's
@@ -1522,9 +1855,16 @@ impl SSTableReader {
     ) -> Result<ValidatedTableSummary, OmniError> {
         use sha2::{Digest, Sha256};
 
-        let has_records = Self::validate_all_records(data, allow_legacy_zero_base)?;
+        let mut max_seq = 0u64;
+        let has_records = Self::validate_all_records_with(data, allow_legacy_zero_base, |rec| {
+            if rec.seq > max_seq {
+                max_seq = rec.seq;
+            }
+            Ok(())
+        })?;
         Ok(ValidatedTableSummary {
             has_records,
+            max_seq,
             table_len: data.len() as u64,
             table_sha256: Sha256::digest(data).into(),
         })
@@ -1539,6 +1879,20 @@ impl SSTableReader {
         data: &[u8],
         allow_legacy_zero_base: bool,
     ) -> Result<bool, OmniError> {
+        Self::validate_all_records_with(data, allow_legacy_zero_base, |_| Ok(()))
+    }
+
+    /// Same as [`Self::validate_all_records`], invoking `on_record` for every
+    /// validated record (used by backup creation to verify heap payloads
+    /// without parsing SSTables twice).
+    pub(crate) fn validate_all_records_with<F>(
+        data: &[u8],
+        allow_legacy_zero_base: bool,
+        mut on_record: F,
+    ) -> Result<bool, OmniError>
+    where
+        F: FnMut(&OmniRecord) -> Result<(), OmniError>,
+    {
         let layout = Self::parse_strict_sstable_layout(data, allow_legacy_zero_base)?;
         let mut offset = 0usize;
         let mut next_index_pos = 0usize;
@@ -1589,6 +1943,7 @@ impl SSTableReader {
                     "corrupt SSTable sparse index: block offset {next_off} falls inside record [{rec_start}..{rec_end})"
                 )));
             }
+            on_record(&rec)?;
             offset = rec_end;
         }
 
@@ -1948,9 +2303,7 @@ pub struct SSTableWriter<'a> {
 
 impl<'a> SSTableWriter<'a> {
     pub(crate) fn empty_table_bytes() -> [u8; 24] {
-        let mut bytes = [0u8; 24];
-        bytes[16..24].copy_from_slice(b"OMNIV2**");
-        bytes
+        omnikv_codec::empty_sstable_bytes()
     }
 
     pub fn new(file: &'a File) -> Self {
@@ -1966,6 +2319,9 @@ impl<'a> SSTableWriter<'a> {
 
     pub fn append(&mut self, record: &OmniRecord) -> Result<(), OmniError> {
         validate_key_len(&record.key)?;
+        if !record.is_valid() {
+            return Err(OmniError::IoError("invalid SSTable record CRC32".into()));
+        }
         if let Some(prev_key) = self.last_key.as_deref()
             && record.key.as_slice() < prev_key
         {
@@ -1973,7 +2329,9 @@ impl<'a> SSTableWriter<'a> {
                 "SSTableWriter::append requires keys in non-decreasing order".into(),
             ));
         }
-        let bytes = record.encode();
+        let bytes = record
+            .try_encode()
+            .map_err(|e| OmniError::IoError(e.into()))?;
 
         if self.current_block_start_key.is_none() {
             self.current_block_start_key = Some(record.key.clone());
@@ -2053,6 +2411,12 @@ pub(crate) struct RecoveredStorage {
     pub wal: wal::WriteAheadLog,
     pub memtable: SharedMemtable,
     pub max_seq: u64,
+    /// Highest MVCC sequence actually observed in persisted SSTable records,
+    /// WAL records/commit markers, `wal_checkpoint_seq`, or `read_seq_floor`
+    /// (excluding `manifest.max_seq`). Used to distinguish a legacy pre-PR-172
+    /// exhausted `manifest.max_seq == u64::MAX` (which stored the next sequence)
+    /// from an actually overflowed observed sequence.
+    pub observed_max_seq: u64,
 }
 
 #[derive(Default)]
@@ -2224,10 +2588,16 @@ pub struct OmniKV {
 
     // Fail-stop write fence tripped whenever on-disk durability or WAL state
     // becomes uncertain (post-rename manifest sync failure, group-commit fsync
-    // failure, failed WAL partial-append rollback, or post-truncation WAL
-    // rotation sync failure), halting all storage mutations until reopen.
+    // failure, failed WAL partial-append rollback, post-truncation WAL
+    // rotation sync failure, or read-only recovery at MVCC sequence u64::MAX),
+    // halting all storage mutations until reopen.
     write_fenced: AtomicBool,
     write_fence_reason: Mutex<Option<String>>,
+    // True only when opening a legacy database that already contains a
+    // persisted record or floor at `u64::MAX`. Such databases open in explicit
+    // read-only exhausted mode with `snapshot() == u64::MAX` so every record
+    // remains readable for export/migration while all writes fail closed.
+    sequence_exhausted: AtomicBool,
 
     // Must be declared last: Rust drops struct fields in declaration order, so
     // all mmap-bearing roots and files are released before the database LOCK
@@ -2344,6 +2714,228 @@ impl OmniKV {
         Ok(())
     }
 
+    /// Removes orphaned restore generations positively recorded in the
+    /// database-owned `.omnikv_restore_generations.json` ledger after an
+    /// interrupted overwrite restore.
+    ///
+    /// Must only be called AFTER `DatabaseLock` is acquired and
+    /// `recover_storage_roots` succeeds. Unrecognized files or directories not
+    /// recorded in the ledger are NEVER touched, and `manifest_path`, `LOCK`,
+    /// and every file/ancestor referenced by the live manifest or WAL are
+    /// always protected (failing closed if any active path cannot be
+    /// canonicalized).
+    fn scavenge_orphaned_restore_generations(
+        manifest_path: &str,
+        manifest: &Manifest,
+        effective_wal_path: &str,
+    ) {
+        let data_dir = Path::new(manifest_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let Ok(canonical_data_dir) = std::fs::canonicalize(data_dir) else {
+            return;
+        };
+
+        let mut protected: HashSet<PathBuf> = HashSet::new();
+        let insert_canonical_chain = |canonical: PathBuf, protected: &mut HashSet<PathBuf>| {
+            let mut cur = Some(canonical.as_path());
+            while let Some(path) = cur {
+                protected.insert(path.to_path_buf());
+                if path == canonical_data_dir || !path.starts_with(&canonical_data_dir) {
+                    break;
+                }
+                cur = path.parent();
+            }
+        };
+        let protect_traversed_components = |raw: &Path, protected: &mut HashSet<PathBuf>| {
+            let anchored = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else if let Ok(cwd) = std::env::current_dir() {
+                cwd.join(raw)
+            } else {
+                raw.to_path_buf()
+            };
+            let mut prefix = PathBuf::new();
+            for component in anchored.components() {
+                prefix.push(component.as_os_str());
+                if matches!(component, std::path::Component::Normal(_)) {
+                    if let Ok(canonical_step) = std::fs::canonicalize(&prefix) {
+                        insert_canonical_chain(canonical_step, protected);
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(&prefix)
+                        && meta.file_type().is_symlink()
+                        && let Ok(link_target) = std::fs::read_link(&prefix)
+                    {
+                        let link_base = prefix.parent().unwrap_or_else(|| Path::new("."));
+                        let mut link_prefix = if link_target.is_absolute() {
+                            PathBuf::new()
+                        } else {
+                            link_base.to_path_buf()
+                        };
+                        for link_comp in link_target.components() {
+                            link_prefix.push(link_comp.as_os_str());
+                            if matches!(link_comp, std::path::Component::Normal(_))
+                                && let Ok(canonical_link_step) = std::fs::canonicalize(&link_prefix)
+                            {
+                                insert_canonical_chain(canonical_link_step, protected);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let mut protect_path = |raw: &Path| -> Option<()> {
+            protect_traversed_components(raw, &mut protected);
+            let canonical = std::fs::canonicalize(raw).ok()?;
+            insert_canonical_chain(canonical, &mut protected);
+            Some(())
+        };
+        if protect_path(Path::new(manifest_path)).is_none()
+            || protect_path(&canonical_data_dir.join("LOCK")).is_none()
+            || protect_path(Path::new(&manifest.base_path)).is_none()
+            || protect_path(Path::new(&manifest.heap_path)).is_none()
+            || protect_path(Path::new(effective_wal_path)).is_none()
+        {
+            return;
+        }
+        for sst in &manifest.sstables {
+            if protect_path(Path::new(sst)).is_none() {
+                return;
+            }
+        }
+        for sst in &manifest.l1_sstables {
+            if protect_path(Path::new(sst)).is_none() {
+                return;
+            }
+        }
+
+        let ledger_path = canonical_data_dir.join(RESTORE_GENERATIONS_LEDGER);
+        let Ok(ledger_meta) = std::fs::symlink_metadata(&ledger_path) else {
+            return;
+        };
+        if ledger_meta.file_type().is_symlink() || !ledger_meta.is_file() {
+            return;
+        }
+        let Ok(canonical_ledger) = std::fs::canonicalize(&ledger_path) else {
+            return;
+        };
+        if protected.contains(&canonical_ledger) {
+            return;
+        }
+        let Ok(Some(ledger)) = load_restore_generation_ledger_strict(&canonical_data_dir) else {
+            return;
+        };
+        if ledger.generations.is_empty() {
+            let _ = std::fs::remove_file(&canonical_ledger);
+            let _ = sync_dir_path(&canonical_data_dir);
+            return;
+        }
+
+        let mut retained: Vec<RestoreGenerationRecord> = Vec::new();
+        let mut changed = false;
+
+        for record in ledger.generations {
+            if !is_safe_restore_gen_dir_name(&record.dir_name)
+                || !is_safe_restore_gen_wal_name(&record.wal_name)
+            {
+                retained.push(record);
+                continue;
+            }
+            let dir_path = canonical_data_dir.join(&record.dir_name);
+            let wal_path = canonical_data_dir.join(&record.wal_name);
+
+            let dir_meta = match std::fs::symlink_metadata(&dir_path) {
+                Ok(meta) => Some(meta),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(_) => {
+                    retained.push(record);
+                    continue;
+                }
+            };
+            let wal_meta = match std::fs::symlink_metadata(&wal_path) {
+                Ok(meta) => Some(meta),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(_) => {
+                    retained.push(record);
+                    continue;
+                }
+            };
+
+            if dir_meta
+                .as_ref()
+                .is_some_and(|m| m.file_type().is_symlink() || !m.is_dir())
+                || wal_meta
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_symlink() || !m.is_file())
+            {
+                retained.push(record);
+                continue;
+            }
+
+            let dir_protected = dir_meta.as_ref().is_some_and(|_| {
+                std::fs::canonicalize(&dir_path)
+                    .map(|p| protected.contains(&p))
+                    .unwrap_or(true)
+            });
+            let wal_protected = wal_meta.as_ref().is_some_and(|_| {
+                std::fs::canonicalize(&wal_path)
+                    .map(|p| protected.contains(&p))
+                    .unwrap_or(true)
+            });
+            if dir_protected || wal_protected {
+                retained.push(record);
+                continue;
+            }
+
+            let mut fully_removed = true;
+            if wal_meta.is_some() {
+                if let Ok(canonical_wal) = std::fs::canonicalize(&wal_path)
+                    && canonical_wal.starts_with(&canonical_data_dir)
+                    && !protected.contains(&canonical_wal)
+                {
+                    if std::fs::remove_file(&canonical_wal).is_err() {
+                        fully_removed = false;
+                    }
+                } else {
+                    fully_removed = false;
+                }
+            }
+            if dir_meta.is_some() {
+                if let Ok(canonical_dir) = std::fs::canonicalize(&dir_path)
+                    && canonical_dir.starts_with(&canonical_data_dir)
+                    && canonical_dir != canonical_data_dir
+                    && !protected.contains(&canonical_dir)
+                {
+                    if std::fs::remove_dir_all(&canonical_dir).is_err() {
+                        fully_removed = false;
+                    }
+                } else {
+                    fully_removed = false;
+                }
+            }
+            if fully_removed {
+                changed = true;
+            } else {
+                retained.push(record);
+            }
+        }
+
+        if changed && sync_dir_path(&canonical_data_dir).is_ok() {
+            if retained.is_empty() {
+                let _ = std::fs::remove_file(&canonical_ledger);
+            } else {
+                let _ = save_restore_generation_ledger(
+                    &canonical_data_dir,
+                    &RestoreGenerationLedger {
+                        generations: retained,
+                    },
+                );
+            }
+            let _ = sync_dir_path(&canonical_data_dir);
+        }
+    }
+
     /// Opens an OmniKV database from the given manifest and WAL paths.
     /// Recovers state from WAL and initializes the storage engine.
     pub fn open(manifest_path: &str, wal_path: &str) -> Result<Arc<Self>, OmniError> {
@@ -2352,7 +2944,52 @@ impl OmniKV {
         let recovered = Self::recover_storage_roots(manifest_path, wal_path)?;
 
         let persisted_read_seq_floor = recovered.manifest.read_seq_floor;
-        let recovered_max_seq = recovered.max_seq.max(persisted_read_seq_floor);
+        let observed_max_seq = recovered
+            .observed_max_seq
+            .max(recovered.manifest.wal_checkpoint_seq)
+            .max(persisted_read_seq_floor);
+        let recovered_max_seq = recovered.max_seq.max(observed_max_seq);
+        let (
+            initial_global_seq,
+            ssi_eviction_floor,
+            sequence_exhausted,
+            initial_write_fence_reason,
+        ) = if observed_max_seq == u64::MAX {
+            // Legacy databases written by older direct WAL or replica
+            // ingestion APIs could persist records or floors at `u64::MAX`.
+            // Open them in explicit read-only exhausted mode so every
+            // record remains readable for export/migration while all
+            // writes and compactions fail closed via the write fence.
+            (
+                u64::MAX,
+                u64::MAX,
+                true,
+                Some(
+                    "MVCC sequence space exhausted: database opened read-only at u64::MAX"
+                        .to_string(),
+                ),
+            )
+        } else if let Some(next_seq) = recovered_max_seq.checked_add(1) {
+            (next_seq, recovered_max_seq, false, None)
+        } else {
+            // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence
+            // to allocate) in `manifest.max_seq`. When the last valid write hit
+            // `u64::MAX - 1`, `manifest.max_seq` became `u64::MAX` while every
+            // observed record/checkpoint/floor remained `< u64::MAX`. Keep such
+            // exhausted legacy databases openable for reads at `global_seq =
+            // u64::MAX` while `allocate_seq_range` fails closed on new writes.
+            (u64::MAX, u64::MAX - 1, false, None)
+        };
+        let effective_wal_path = recovered
+            .manifest
+            .wal_path
+            .clone()
+            .unwrap_or_else(|| wal_path.to_string());
+        Self::scavenge_orphaned_restore_generations(
+            manifest_path,
+            &recovered.manifest,
+            &effective_wal_path,
+        );
         let initial_roots = StorageRoots {
             base_mmap: recovered.base_mmap,
             base_bloom: recovered.base_bloom,
@@ -2367,18 +3004,18 @@ impl OmniKV {
         };
 
         let ssi_history = std::sync::Arc::new(crate::transaction::SsiHistory::default());
-        ssi_history.advance_eviction_floor(recovered_max_seq);
+        ssi_history.advance_eviction_floor(ssi_eviction_floor);
 
         let db = Arc::new(Self {
             roots: ArcSwap::from_pointee(initial_roots),
-            global_seq: AtomicU64::new(recovered_max_seq.saturating_add(1)),
+            global_seq: AtomicU64::new(initial_global_seq),
             heap_file: Mutex::new(recovered.heap_file),
             heap_offset: AtomicU64::new(recovered.heap_offset),
             wal: Mutex::new(recovered.wal),
             sql_table_locks: Arc::new(SqlTableLockRegistry::default()),
             write_mutex: Mutex::new(()),
             manifest_path: manifest_path.to_string(),
-            wal_path: wal_path.to_string(),
+            wal_path: effective_wal_path,
             metrics: Arc::new(Metrics::new()),
             active_snapshots: Mutex::new(std::collections::BTreeMap::new()),
             replica_retention_floors: Mutex::new(BTreeMap::new()),
@@ -2400,8 +3037,9 @@ impl OmniKV {
             // Start from a process-unique seed so reopening a database does
             // not immediately reuse the previous instance's token sequence.
             file_seq: std::sync::atomic::AtomicU64::new(rand::random()),
-            write_fenced: AtomicBool::new(false),
-            write_fence_reason: Mutex::new(None),
+            write_fenced: AtomicBool::new(initial_write_fence_reason.is_some()),
+            write_fence_reason: Mutex::new(initial_write_fence_reason),
+            sequence_exhausted: AtomicBool::new(sequence_exhausted),
             db_lock,
         });
         db.sync_prepared_2pc_reservations()?;
@@ -2592,6 +3230,25 @@ impl OmniKV {
         base_path: &str,
         heap_path: &str,
     ) -> Result<(), OmniError> {
+        let base_parent = Path::new(base_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let heap_parent = Path::new(heap_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        let base_created_dirs = base_parent
+            .map(create_dir_all_collecting_sync_dirs)
+            .transpose()?
+            .unwrap_or_default();
+        let heap_created_dirs = if heap_parent != base_parent {
+            heap_parent
+                .map(create_dir_all_collecting_sync_dirs)
+                .transpose()?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let base_file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -2608,6 +3265,13 @@ impl OmniKV {
             .write(true)
             .open(heap_path)?;
         heap_file.sync_all()?;
+
+        let base_dir = base_parent.unwrap_or_else(|| Path::new("."));
+        sync_dir_and_ancestors_until_durable(base_dir, &base_created_dirs)?;
+        if heap_parent != base_parent {
+            let heap_dir = heap_parent.unwrap_or_else(|| Path::new("."));
+            sync_dir_and_ancestors_until_durable(heap_dir, &heap_created_dirs)?;
+        }
         Ok(())
     }
 
@@ -2704,6 +3368,7 @@ impl OmniKV {
                 max_seq: 0,
                 wal_checkpoint_seq: 0,
                 read_seq_floor: 0,
+                wal_path: None,
             };
             Self::init_empty_storage_files(&m.base_path, &m.heap_path)?;
             m.save(manifest_path)?;
@@ -2776,6 +3441,7 @@ impl OmniKV {
                     manifest.base_path
                 ))
             })?;
+        let mut sstable_max_seq = base_summary.max_seq;
         let base_bloom = match BloomFilter::load(&base_bloom_path) {
             Ok(b)
                 if b.matches_table(
@@ -2818,6 +3484,7 @@ impl OmniKV {
                     "corrupt L0 SSTable '{sst_path}' referenced by manifest: {e}"
                 ))
             })?;
+            sstable_max_seq = sstable_max_seq.max(l0_summary.max_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -2864,6 +3531,7 @@ impl OmniKV {
                     "corrupt L1 SSTable '{sst_path}' referenced by manifest: {e}"
                 ))
             })?;
+            sstable_max_seq = sstable_max_seq.max(l1_summary.max_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -2898,16 +3566,23 @@ impl OmniKV {
         let heap_offset = heap_file.metadata()?.len();
 
         let memtable = Arc::new(std::array::from_fn(|_| SkipMap::new()));
-        let mut global_seq = manifest.max_seq;
-
-        let (wal, recovered_records) = wal::WriteAheadLog::open_and_heal_since(
-            wal_path,
+        let create_wal_if_missing = manifest.wal_path.is_none();
+        let effective_wal_path = manifest.wal_path.as_deref().unwrap_or(wal_path);
+        let wal_recovery = wal::WriteAheadLog::open_and_heal_since(
+            effective_wal_path,
             &manifest.heap_path,
             Some(manifest.wal_checkpoint_seq),
+            create_wal_if_missing,
         )?;
+        let mut observed_max_seq = manifest
+            .wal_checkpoint_seq
+            .max(manifest.read_seq_floor)
+            .max(sstable_max_seq)
+            .max(wal_recovery.max_seq);
+
         let mut replayed_any = false;
-        if !recovered_records.is_empty() {
-            for rec in recovered_records {
+        if !wal_recovery.records.is_empty() {
+            for rec in wal_recovery.records {
                 if rec.seq <= manifest.wal_checkpoint_seq {
                     continue;
                 }
@@ -2917,11 +3592,12 @@ impl OmniKV {
                     (rec.offset, rec.length, rec.payload_crc32, rec.expiry),
                 );
                 replayed_any = true;
-                if rec.seq > global_seq {
-                    global_seq = rec.seq;
+                if rec.seq > observed_max_seq {
+                    observed_max_seq = rec.seq;
                 }
             }
         }
+        let global_seq = observed_max_seq.max(manifest.max_seq);
         if replayed_any {
             // Ensure any page-cache heap writes recovered after a process crash
             // (e.g. SIGKILL before fsync) are durable before exposing them.
@@ -2937,15 +3613,34 @@ impl OmniKV {
             manifest: Arc::new(manifest),
             heap_file,
             heap_offset,
-            wal,
+            wal: wal_recovery.wal,
             memtable,
             max_seq: global_seq,
+            observed_max_seq,
         })
     }
 
     /// Returns the current global sequence number.
     pub fn get_seq(&self) -> u64 {
         self.global_seq.load(Ordering::SeqCst)
+    }
+
+    /// Returns the latest committed MVCC sequence visible to readers.
+    ///
+    /// Normally `global_seq` stores the next sequence to allocate, so the
+    /// latest committed sequence is `global_seq.saturating_sub(1)` (including
+    /// the legacy pre-PR-172 case where `manifest.max_seq == u64::MAX` while
+    /// all observed records are `< u64::MAX`). When a legacy database was
+    /// opened read-only with an observed record/floor at `u64::MAX`,
+    /// `sequence_exhausted` is `true` and the latest visible sequence is
+    /// `u64::MAX`.
+    #[inline]
+    fn latest_committed_seq(&self) -> u64 {
+        if self.sequence_exhausted.load(Ordering::Acquire) {
+            u64::MAX
+        } else {
+            self.global_seq.load(Ordering::SeqCst).saturating_sub(1)
+        }
     }
 
     /// Returns the process-local SQL lock for one table. The caller keeps the
@@ -2976,7 +3671,7 @@ impl OmniKV {
             .transition_guard
             .write()
             .expect("FATAL: transition lock poisoned");
-        let seq = self.get_seq().saturating_sub(1);
+        let seq = self.latest_committed_seq();
         let mut snaps = self
             .active_snapshots
             .lock()
@@ -3005,7 +3700,7 @@ impl OmniKV {
             .keys()
             .next()
             .copied()
-            .unwrap_or_else(|| self.get_seq().saturating_sub(1))
+            .unwrap_or_else(|| self.latest_committed_seq())
     }
 
     fn oldest_active_snapshot(&self) -> Result<Option<u64>, OmniError> {
@@ -3533,6 +4228,51 @@ impl OmniKV {
         self.global_seq.store(seq, Ordering::SeqCst);
     }
 
+    fn allocate_seq_range(
+        &self,
+        num_records: u64,
+    ) -> Result<omnikv_codec::SeqAllocation, OmniError> {
+        let mut cur = self.global_seq.load(Ordering::SeqCst);
+        loop {
+            let Some(alloc) = omnikv_codec::checked_seq_allocation(cur, num_records) else {
+                return Err(OmniError::IoError(
+                    "MVCC sequence space exhausted: cannot allocate sequence range without u64 overflow"
+                        .into(),
+                ));
+            };
+            match self.global_seq.compare_exchange_weak(
+                cur,
+                alloc.next_seq,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(alloc),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn reserve_heap_offset(&self, bytes: u64) -> Result<u64, OmniError> {
+        let mut cur = self.heap_offset.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return Err(OmniError::IoError(
+                    "heap byte offset space exhausted: cannot reserve heap bytes without u64 overflow"
+                        .into(),
+                ));
+            };
+            match self.heap_offset.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(prev) => return Ok(prev),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
     pub fn total_records(&self) -> usize {
         self.memtable_size() // + other counts if needed
     }
@@ -3546,6 +4286,13 @@ impl OmniKV {
     }
 
     pub fn append_to_heap(&self, data: &[u8]) -> Result<u64, OmniError> {
+        // Acquire the exclusive transition guard so any in-flight `commit_batch`
+        // writers finish their WAL+group-commit cycle before a direct heap sync
+        // failure can fence and poison group commit.
+        let _topology_guard = self
+            .transition_guard
+            .write()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
         let _guard = self
             .write_mutex
             .lock()
@@ -3556,6 +4303,11 @@ impl OmniKV {
             .lock()
             .map_err(|_| OmniError::LockPoisoned("heap_file".into()))?;
         let offset = self.heap_offset.load(Ordering::SeqCst);
+        let next_offset = offset.checked_add(data.len() as u64).ok_or_else(|| {
+            OmniError::IoError(
+                "heap byte offset space exhausted: cannot append without u64 overflow".into(),
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt as _;
@@ -3574,12 +4326,51 @@ impl OmniKV {
                 pos += n as u64;
             }
         }
-        crate::failpoints::maybe_fail("heap::sync_data")
-            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))?;
-        heap.sync_data()?;
-        self.heap_offset
-            .store(offset + data.len() as u64, Ordering::SeqCst);
+        let sync_res = crate::failpoints::maybe_fail("heap::sync_data")
+            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))
+            .and_then(|()| {
+                heap.sync_data()
+                    .map_err(|e| OmniError::IoError(format!("heap fsync failed: {e}")))
+            });
+        if let Err(err) = sync_res {
+            let reason =
+                format!("heap append fsync failed ({err}); writes halted until database reopen");
+            self.fence_and_poison_group_commit(reason, Some(err.clone()));
+            return Err(err);
+        }
+        self.heap_offset.store(next_offset, Ordering::SeqCst);
         Ok(offset)
+    }
+
+    pub fn try_insert_replica_record(
+        &self,
+        key: Vec<u8>,
+        seq: u64,
+        offset: u64,
+        length: u64,
+        crc: u32,
+        expiry: u64,
+    ) -> Result<(), OmniError> {
+        let _topology_guard = self
+            .transition_guard
+            .read()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _guard = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("replica write mutex".into()))?;
+        self.ensure_writes_not_fenced()?;
+        validate_key_len(&key)?;
+        if seq == u64::MAX {
+            return Err(OmniError::IoError(
+                "MVCC sequence space exhausted: replica record seq cannot be u64::MAX".into(),
+            ));
+        }
+        let shard = shard_idx(&key);
+        let memtable = self.roots.load().memtable.clone();
+        memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
+        self.global_seq.fetch_max(seq + 1, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn insert_replica_record(
@@ -3591,49 +4382,58 @@ impl OmniKV {
         crc: u32,
         expiry: u64,
     ) {
-        let _topology_guard = self
-            .transition_guard
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _guard = self
-            .write_mutex
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.is_write_fenced() {
+        if let Err(err) = self.try_insert_replica_record(key, seq, offset, length, crc, expiry) {
             tracing::warn!(
                 seq,
-                "dropping replica memtable insert while storage is write-fenced"
+                error = %err,
+                "dropping rejected replica memtable insert"
             );
-            return;
         }
-        if key.len() > MAX_KEY_SIZE {
-            tracing::warn!(
-                seq,
-                key_len = key.len(),
-                max_key_size = MAX_KEY_SIZE,
-                "dropping replica memtable insert with unrepresentable key length"
-            );
-            return;
-        }
-        let shard = shard_idx(&key);
-        let memtable = self.roots.load().memtable.clone();
-        memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
-        self.global_seq
-            .fetch_max(seq.saturating_add(1), Ordering::SeqCst);
     }
 
     pub fn sync_all(&self) -> Result<(), OmniError> {
+        // Acquire the exclusive transition guard so active batch writers reach
+        // a definitive outcome before a standalone sync failure can poison
+        // group commit and fence future writes.
+        let topology_guard = self
+            .transition_guard
+            .write()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        self.sync_all_locked(&topology_guard)
+    }
+
+    pub(crate) fn sync_all_locked(
+        &self,
+        _exclusive_transition_guard: &std::sync::RwLockWriteGuard<'_, ()>,
+    ) -> Result<(), OmniError> {
         let _guard = self
             .write_mutex
             .lock()
             .map_err(|_| OmniError::LockPoisoned("sync write mutex".into()))?;
+        self.ensure_writes_not_fenced()?;
         let heap = self
             .heap_file
             .lock()
             .map_err(|_| OmniError::LockPoisoned("heap_file".into()))?;
-        crate::failpoints::maybe_fail("heap::sync_all")
-            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))?;
-        heap.sync_all()?;
+        let sync_res = crate::failpoints::maybe_fail("heap::sync_all")
+            .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))
+            .and_then(|()| {
+                heap.sync_all()
+                    .map_err(|e| OmniError::IoError(format!("heap sync_all failed: {e}")))
+            })
+            .and_then(|()| {
+                let mut wal = self
+                    .wal
+                    .lock()
+                    .map_err(|_| OmniError::LockPoisoned("wal".into()))?;
+                wal.sync_all()
+            });
+        if let Err(err) = sync_res {
+            let reason =
+                format!("storage sync_all failed ({err}); writes halted until database reopen");
+            self.fence_and_poison_group_commit(reason, Some(err.clone()));
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -3707,7 +4507,7 @@ impl OmniKV {
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let seq = self.global_seq.load(Ordering::SeqCst).saturating_sub(1);
+        let seq = self.latest_committed_seq();
         let mut snaps = self
             .active_snapshots
             .lock()
@@ -3729,7 +4529,7 @@ impl OmniKV {
         range_end: &str,
         after_seq: u64,
     ) -> Result<bool, OmniError> {
-        if self.global_seq.load(Ordering::SeqCst).saturating_sub(1) <= after_seq {
+        if self.latest_committed_seq() <= after_seq {
             return Ok(false);
         }
         let start_bytes = range_start.as_bytes().to_vec();
@@ -3788,8 +4588,7 @@ impl OmniKV {
     /// Returns `true` if any key in `keys` has a record (put or tombstone)
     /// with a sequence number `> after_seq`.
     fn has_any_key_after_seq(&self, keys: &[String], after_seq: u64) -> bool {
-        if keys.is_empty() || self.global_seq.load(Ordering::SeqCst).saturating_sub(1) <= after_seq
-        {
+        if keys.is_empty() || self.latest_committed_seq() <= after_seq {
             return false;
         }
         keys.iter()
@@ -4277,9 +5076,13 @@ impl OmniKV {
         // Calculate total byte size needed in the heap for offset reservation
         let total_heap_bytes: u64 = prepped_writes
             .iter()
-            .map(|(_, _, length, _, _)| length & !UNCOMPRESSED_FLAG)
-            .sum();
-        let num_records = prepped_writes.len() as u64 + tx.buffered_deletes.len() as u64;
+            .try_fold(0u64, |acc, (_, _, length, _, _)| {
+                acc.checked_add(length & !UNCOMPRESSED_FLAG)
+            })
+            .ok_or_else(|| OmniError::IoError("batch heap byte size overflowed u64".into()))?;
+        let num_records = (prepped_writes.len() as u64)
+            .checked_add(tx.buffered_deletes.len() as u64)
+            .ok_or_else(|| OmniError::IoError("batch record count overflowed u64".into()))?;
 
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         // PHASE 2: Sequence, heap-offset & in-flight key reservation — WRITE_MUTEX
@@ -4298,8 +5101,9 @@ impl OmniKV {
             {
                 return Err(OmniError::IoError(conflict));
             }
-            let seq = self.global_seq.fetch_add(num_records + 1, Ordering::SeqCst);
-            let commit_marker_seq = seq + num_records;
+            let alloc = self.allocate_seq_range(num_records)?;
+            let seq = alloc.base_seq;
+            let commit_marker_seq = alloc.commit_marker_seq;
             let mut in_flight_entries =
                 Vec::with_capacity(prepped_writes.len() + tx.buffered_deletes.len());
             let mut reserved_seq = seq;
@@ -4311,7 +5115,6 @@ impl OmniKV {
                 in_flight_entries.push((key.clone(), reserved_seq));
                 reserved_seq += 1;
             }
-            let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
             let mut stamped_any = false;
             if skip_prepared_check {
                 for ((key, value, _), prepped) in
@@ -4346,14 +5149,17 @@ impl OmniKV {
             let effective_heap_bytes = if stamped_any {
                 prepped_writes
                     .iter()
-                    .map(|(_, _, length, _, _)| length & !UNCOMPRESSED_FLAG)
-                    .sum()
+                    .try_fold(0u64, |acc, (_, _, length, _, _)| {
+                        acc.checked_add(length & !UNCOMPRESSED_FLAG)
+                    })
+                    .ok_or_else(|| {
+                        OmniError::IoError("stamped batch heap byte size overflowed u64".into())
+                    })?
             } else {
                 total_heap_bytes
             };
-            let offset = self
-                .heap_offset
-                .fetch_add(effective_heap_bytes, Ordering::SeqCst);
+            let offset = self.reserve_heap_offset(effective_heap_bytes)?;
+            let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
             self.ssi_history.record_plain_batch(tx, commit_marker_seq);
             (seq, offset, in_flight_guard)
         };
@@ -4621,9 +5427,14 @@ impl OmniKV {
             return Ok(String::new());
         }
 
-        if length > MAX_ENCODED_VALUE_SIZE {
+        let max_len = if is_uncompressed {
+            MAX_VALUE_SIZE as u64
+        } else {
+            MAX_ENCODED_VALUE_SIZE
+        };
+        if length > max_len {
             return Err(OmniError::IoError(format!(
-                "corrupt heap record length {length} exceeds maximum {MAX_ENCODED_VALUE_SIZE}"
+                "corrupt heap record length {length} exceeds maximum {max_len}"
             )));
         }
         if !is_uncompressed && length < 4 {
@@ -5276,6 +6087,7 @@ impl OmniKV {
             writer.finish()?;
 
             file.sync_all()?;
+            sync_parent_dir(Path::new(&sst_path))?;
 
             // SAFETY: The new L0 SSTable is fully written, flushed, and fsynced
             // before this read-only mapping is created. After publication, OmniKV
@@ -5293,7 +6105,9 @@ impl OmniKV {
 
             let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
             manifest.sstables.push(sst_path.clone());
-            manifest.max_seq = manifest.max_seq.max(self.global_seq.load(Ordering::SeqCst));
+            manifest.max_seq = manifest
+                .max_seq
+                .max(self.global_seq.load(Ordering::SeqCst).saturating_sub(1));
             self.publish_manifest_or_fence(&manifest, Some(&mut output_guard))?;
 
             // CRITICAL: Publish manifest + sstables + frozen removal in a SINGLE
@@ -5440,6 +6254,7 @@ impl OmniKV {
         }
         writer.finish()?;
         file.sync_all()?;
+        sync_parent_dir(Path::new(&sst_path))?;
 
         // SAFETY: The new L1 SSTable is fully materialized and synced before
         // mapping. Compaction installs the mapping via an atomic root swap and
@@ -5452,7 +6267,9 @@ impl OmniKV {
         let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
         manifest.sstables.clear();
         manifest.l1_sstables.push(sst_path.clone());
-        manifest.max_seq = manifest.max_seq.max(self.global_seq.load(Ordering::SeqCst));
+        manifest.max_seq = manifest
+            .max_seq
+            .max(self.global_seq.load(Ordering::SeqCst).saturating_sub(1));
         self.publish_manifest_or_fence(&manifest, Some(&mut output_guard))?;
 
         // CRITICAL: Publish manifest + l1_sstables + cleared L0 in a SINGLE atomic swap.
@@ -5615,6 +6432,7 @@ impl OmniKV {
         }
         writer.finish()?;
         file.sync_all()?;
+        sync_parent_dir(Path::new(&new_base_path))?;
 
         // SAFETY: The replacement base SSTable is complete and fsynced before
         // mapping. Existing readers retain Arc-owned mappings for old files,
@@ -5840,9 +6658,14 @@ impl OmniKV {
                     continue;
                 }
 
-                if raw_len > MAX_ENCODED_VALUE_SIZE {
+                let max_len = if is_uncompressed {
+                    MAX_VALUE_SIZE as u64
+                } else {
+                    MAX_ENCODED_VALUE_SIZE
+                };
+                if raw_len > max_len {
                     return Err(OmniError::IoError(format!(
-                        "GC corrupt heap record length {raw_len} exceeds maximum {MAX_ENCODED_VALUE_SIZE}"
+                        "GC corrupt heap record length {raw_len} exceeds maximum {max_len}"
                     )));
                 }
                 if !is_uncompressed && raw_len < 4 {
@@ -5904,6 +6727,10 @@ impl OmniKV {
         base_sst_writer.finish()?;
         new_heap_file.sync_all()?;
         new_base_file.sync_all()?;
+        sync_parent_dir(Path::new(&new_heap_path))?;
+        if Path::new(&new_base_path).parent() != Path::new(&new_heap_path).parent() {
+            sync_parent_dir(Path::new(&new_base_path))?;
+        }
 
         drop(new_heap_writer);
 
@@ -5925,7 +6752,7 @@ impl OmniKV {
         let checkpoint_seq = cur_next_seq.saturating_sub(1);
         manifest_for_roots.wal_checkpoint_seq =
             manifest_for_roots.wal_checkpoint_seq.max(checkpoint_seq);
-        manifest_for_roots.max_seq = manifest_for_roots.max_seq.max(cur_next_seq);
+        manifest_for_roots.max_seq = manifest_for_roots.max_seq.max(checkpoint_seq);
 
         // Acquire `heap_file` BEFORE persisting the replacement manifest so no
         // fallible lock acquisition remains between `publish_manifest_or_fence`
@@ -8202,7 +9029,7 @@ mod tests {
                 current_block_start = Some(offset);
                 index.push((rec.key.clone(), offset));
             }
-            out.extend_from_slice(&rec.encode());
+            out.extend_from_slice(&rec.try_encode().expect("encode test SSTable record"));
             if let Some(block_start) = current_block_start
                 && (out.len() as u64) - block_start >= block_size as u64
             {
@@ -8376,5 +9203,335 @@ mod tests {
         assert_eq!(capped.bitset.len(), MAX_BLOOM_WORDS);
         assert_eq!(capped.num_bits, MAX_BLOOM_WORDS * 64);
         assert!((1..=MAX_BLOOM_HASHES).contains(&capped.num_hashes));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_dir_sync_marker_fails_closed_on_unreadable_parent_retry_and_clears_on_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ModeRestoreGuard(Vec<PathBuf>);
+        impl Drop for ModeRestoreGuard {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().expect("temp root");
+        let parent_dir = root.path().join("data");
+        std::fs::create_dir(&parent_dir).expect("create parent");
+        let restricted_parent = root.path().join("restricted");
+        let precreated_db = restricted_parent.join("precreated_db");
+        std::fs::create_dir_all(&precreated_db).expect("create precreated_db");
+
+        let _restore = ModeRestoreGuard(vec![parent_dir.clone(), restricted_parent.clone()]);
+
+        // Make `parent_dir` writable+searchable (`0o300`) so creating `new_db`
+        // succeeds, while opening `parent_dir` for `fsync` returns EACCES.
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod 0o300 parent_dir");
+        if File::open(&parent_dir).is_ok() {
+            // Running as root (CAP_DAC_OVERRIDE bypasses 0o300); skip DAC test.
+            return;
+        }
+
+        // 1. Simulate crash after creating `data/new_db` (with `.omnikv_dir_sync_pending`
+        //    written) and BEFORE syncing `data` or rolling back `new_db`.
+        let new_db = parent_dir.join("new_db");
+        let created =
+            create_dir_all_collecting_sync_dirs(&new_db).expect("create new_db under 0o300 parent");
+        assert_eq!(created.len(), 2);
+        assert!(
+            new_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            "newly created db dir must carry .omnikv_dir_sync_pending before parent sync"
+        );
+
+        let manifest = new_db.join("manifest.json");
+        let wal = new_db.join("wal.bin");
+        let manifest_str = manifest.to_str().expect("utf8 manifest path");
+        let wal_str = wal.to_str().expect("utf8 wal path");
+        // Retry sees `new_db` already exists (`must_sync == []`), but MUST still
+        // fail closed because `.omnikv_dir_sync_pending` requires `data` to sync.
+        let retry_err = OmniKV::open(manifest_str, wal_str)
+            .err()
+            .expect("retry with unsynced 0o300 parent must fail closed");
+        assert!(
+            retry_err.to_string().contains("Permission denied")
+                || retry_err.to_string().contains("directory fsync"),
+            "unexpected retry error: {retry_err}"
+        );
+        assert!(
+            new_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            "failed retry must keep .omnikv_dir_sync_pending intact"
+        );
+
+        // 2. Once parent permissions are repaired (`0o700`), retry syncs `data`,
+        //    clears `.omnikv_dir_sync_pending`, and opens cleanly.
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0o700 parent_dir");
+        let db = OmniKV::open(manifest_str, wal_str)
+            .expect("open must succeed once parent dir can be synced");
+        assert!(
+            !new_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            ".omnikv_dir_sync_pending must be removed after durable parent sync"
+        );
+        drop(db);
+
+        // 3. A pre-existing DB dir inside a `0o711` parent (no pending marker)
+        //    must still open cleanly for standard hardened Linux deployments.
+        std::fs::set_permissions(&restricted_parent, std::fs::Permissions::from_mode(0o711))
+            .expect("chmod 0o711 restricted_parent");
+        let pre_manifest = precreated_db.join("manifest.json");
+        let pre_wal = precreated_db.join("wal.bin");
+        let pre_db = OmniKV::open(
+            pre_manifest.to_str().expect("utf8 precreated manifest"),
+            pre_wal.to_str().expect("utf8 precreated wal"),
+        )
+        .expect("pre-existing DB inside 0o711 parent without pending marker must open");
+        drop(pre_db);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_created_sync_dirs_preserves_pending_marker_when_parent_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ModeRestoreGuard(Vec<PathBuf>);
+        impl Drop for ModeRestoreGuard {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().expect("temp root");
+        let parent_dir = root.path().join("data");
+        std::fs::create_dir(&parent_dir).expect("create parent");
+        let _restore = ModeRestoreGuard(vec![parent_dir.clone()]);
+
+        // 1. Clean rollback under a readable `0o700` parent syncs `parent_dir`,
+        //    removes `.omnikv_dir_sync_pending`, and removes the empty directory.
+        let clean_child = parent_dir.join("clean_rollback");
+        let clean_created =
+            create_dir_all_collecting_sync_dirs(&clean_child).expect("create clean_child");
+        assert!(clean_child.join(DIR_SYNC_PENDING_MARKER).exists());
+        rollback_created_sync_dirs(&clean_created);
+        assert!(
+            !clean_child.exists(),
+            "clean rollback under syncable 0o700 parent must remove created directory"
+        );
+
+        // 2. Under an unreadable `0o300` parent, `OmniKV::open` fails parent
+        //    fsync and runs `rollback_created_sync_dirs`; rollback MUST NOT
+        //    strip `.omnikv_dir_sync_pending` when `parent_dir` cannot be synced.
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod 0o300 parent_dir");
+        if File::open(&parent_dir).is_ok() {
+            // Running as root (CAP_DAC_OVERRIDE bypasses 0o300); skip DAC test.
+            return;
+        }
+
+        let rollback_db = parent_dir.join("rollback_db");
+        let manifest = rollback_db.join("manifest.json");
+        let wal = rollback_db.join("wal.bin");
+        let manifest_str = manifest.to_str().expect("utf8 manifest");
+        let wal_str = wal.to_str().expect("utf8 wal");
+        assert!(
+            OmniKV::open(manifest_str, wal_str).is_err(),
+            "initial open under 0o300 parent must fail closed"
+        );
+        assert!(
+            rollback_db.join(DIR_SYNC_PENDING_MARKER).exists(),
+            "rollback must preserve .omnikv_dir_sync_pending when parent cannot be fsynced"
+        );
+
+        // Retry while parent is still 0o300 must continue failing closed.
+        assert!(
+            OmniKV::open(manifest_str, wal_str).is_err(),
+            "retry while 0o300 parent remains unsyncable must fail closed"
+        );
+        assert!(rollback_db.join(DIR_SYNC_PENDING_MARKER).exists());
+
+        // 3. Nested creation `data/nested_a/nested_b`: `nested_b` can roll back
+        //    against syncable `nested_a`, while `nested_a` preserves its marker
+        //    against unsyncable `data`, so retrying `nested_b` still fails closed.
+        let nested_a = parent_dir.join("nested_a");
+        let nested_b = nested_a.join("nested_b");
+        let nested_manifest = nested_b.join("manifest.json");
+        let nested_wal = nested_b.join("wal.bin");
+        assert!(
+            OmniKV::open(
+                nested_manifest.to_str().expect("utf8 nested manifest"),
+                nested_wal.to_str().expect("utf8 nested wal"),
+            )
+            .is_err()
+        );
+        assert!(
+            !nested_b.exists(),
+            "inner dir under syncable nested_a rolls back cleanly"
+        );
+        assert!(
+            nested_a.join(DIR_SYNC_PENDING_MARKER).exists(),
+            "outer dir under unsyncable 0o300 parent must keep .omnikv_dir_sync_pending"
+        );
+        assert!(
+            OmniKV::open(
+                nested_manifest.to_str().expect("utf8 nested manifest"),
+                nested_wal.to_str().expect("utf8 nested wal"),
+            )
+            .is_err(),
+            "retry of nested dir must still fail closed due to ancestor marker"
+        );
+
+        // 3b. Even if a directory somehow lacked `.omnikv_dir_sync_pending`,
+        //     `rollback_created_sync_dirs` must refuse to `rmdir` it without
+        //     first durably syncing `parent_dir`.
+        let markerless = parent_dir.join("markerless_rollback");
+        std::fs::create_dir(&markerless).expect("create markerless dir under 0o300");
+        rollback_created_sync_dirs(&[parent_dir.clone(), markerless.clone()]);
+        assert!(
+            markerless.exists(),
+            "rollback must not rmdir an unsynced directory when parent cannot be fsynced"
+        );
+
+        // 4. Repairing `parent_dir` to `0o700` allows open to sync `parent_dir`
+        //    and clear `.omnikv_dir_sync_pending`.
+        std::fs::set_permissions(&parent_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0o700 parent_dir");
+        let db = OmniKV::open(manifest_str, wal_str)
+            .expect("open must succeed once parent dir is readable/syncable");
+        assert!(!rollback_db.join(DIR_SYNC_PENDING_MARKER).exists());
+        drop(db);
+    }
+
+    #[test]
+    fn exhausted_u64_max_snapshot_and_consistent_guard_agree_and_preserve_legacy_next_seq() {
+        // Case A: Legacy fixture with a valid persisted SSTable record at `seq = u64::MAX`
+        // and `read_seq_floor = u64::MAX`. Both `snapshot()` and `consistent_snapshot_guard()`
+        // must agree on `u64::MAX`, and `find()` / `scan()` / conflict checks must see it.
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let manifest_a = dir_a.path().join("manifest.json");
+        let wal_a = dir_a.path().join("wal.bin");
+        let m_a = manifest_a.to_str().expect("utf8 m_a");
+        let w_a = wal_a.to_str().expect("utf8 w_a");
+        {
+            let init = OmniKV::open(m_a, w_a).expect("init db_a");
+            let val = b"val_at_u64_max";
+            let off = init.append_to_heap(val).expect("append heap val");
+            let crc = crc32fast::hash(val);
+            let len = (val.len() as u64) | UNCOMPRESSED_FLAG;
+            let l0_path = dir_a.path().join("l0_exhausted.sst");
+            let l0_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(&l0_path)
+                .expect("create l0_exhausted.sst");
+            let mut writer = SSTableWriter::new(&l0_file);
+            writer
+                .append(&OmniRecord::new(
+                    u64::MAX,
+                    b"k_max".to_vec(),
+                    off,
+                    len,
+                    crc,
+                    0,
+                ))
+                .expect("append u64::MAX record");
+            writer.finish().expect("finish l0_exhausted.sst");
+            let mut manifest = Manifest::load(m_a).expect("load manifest_a");
+            manifest.sstables = vec![l0_path.to_str().expect("utf8 l0").to_string()];
+            manifest.max_seq = u64::MAX;
+            manifest.read_seq_floor = u64::MAX;
+            manifest.save(m_a).expect("save manifest_a");
+        }
+        let db_a = OmniKV::open(m_a, w_a).expect("reopen exhausted u64::MAX db");
+        assert!(db_a.is_write_fenced());
+        let snap_a = db_a.snapshot();
+        let guard_a = db_a
+            .consistent_snapshot_guard()
+            .expect("consistent_snapshot_guard at u64::MAX");
+        assert_eq!(snap_a, u64::MAX);
+        assert_eq!(guard_a.sequence(), u64::MAX);
+        assert_eq!(db_a.min_active_snapshot(), u64::MAX);
+        assert_eq!(
+            db_a.find("k_max", guard_a.sequence()).expect("find k_max"),
+            Some("val_at_u64_max".to_string())
+        );
+        assert_eq!(
+            db_a.scan("k_", "k_z", guard_a.sequence())
+                .expect("scan k_max"),
+            vec![("k_max".to_string(), "val_at_u64_max".to_string())]
+        );
+        assert!(
+            db_a.has_key_in_range_after_seq("k_", "k_z", u64::MAX - 1)
+                .expect("range check after u64::MAX - 1")
+        );
+        assert!(db_a.has_any_key_after_seq(&["k_max".to_string()], u64::MAX - 1));
+        db_a.unregister_snapshot(snap_a);
+        drop(guard_a);
+
+        // Case B: Legacy pre-PR-172 fixture where `manifest.max_seq == u64::MAX`
+        // (next-to-allocate) while the observed committed record is `u64::MAX - 1`.
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        let manifest_b = dir_b.path().join("manifest.json");
+        let wal_b = dir_b.path().join("wal.bin");
+        let m_b = manifest_b.to_str().expect("utf8 m_b");
+        let w_b = wal_b.to_str().expect("utf8 w_b");
+        {
+            let init = OmniKV::open(m_b, w_b).expect("init db_b");
+            let val = b"val_at_u64_max_minus_1";
+            let off = init.append_to_heap(val).expect("append heap val");
+            let crc = crc32fast::hash(val);
+            let len = (val.len() as u64) | UNCOMPRESSED_FLAG;
+            let l0_path = dir_b.path().join("l0_legacy_next.sst");
+            let l0_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(&l0_path)
+                .expect("create l0_legacy_next.sst");
+            let mut writer = SSTableWriter::new(&l0_file);
+            writer
+                .append(&OmniRecord::new(
+                    u64::MAX - 1,
+                    b"k_prev".to_vec(),
+                    off,
+                    len,
+                    crc,
+                    0,
+                ))
+                .expect("append u64::MAX - 1 record");
+            writer.finish().expect("finish l0_legacy_next.sst");
+            let mut manifest = Manifest::load(m_b).expect("load manifest_b");
+            manifest.sstables = vec![l0_path.to_str().expect("utf8 l0").to_string()];
+            manifest.max_seq = u64::MAX;
+            manifest.save(m_b).expect("save manifest_b");
+        }
+        let db_b = OmniKV::open(m_b, w_b).expect("reopen legacy next-seq u64::MAX db");
+        assert!(!db_b.is_write_fenced());
+        let snap_b = db_b.snapshot();
+        let guard_b = db_b
+            .consistent_snapshot_guard()
+            .expect("consistent_snapshot_guard at u64::MAX - 1");
+        assert_eq!(snap_b, u64::MAX - 1);
+        assert_eq!(guard_b.sequence(), u64::MAX - 1);
+        assert_eq!(
+            db_b.find("k_prev", guard_b.sequence())
+                .expect("find k_prev"),
+            Some("val_at_u64_max_minus_1".to_string())
+        );
+        assert_eq!(
+            db_b.scan("k_", "k_z", guard_b.sequence())
+                .expect("scan k_prev"),
+            vec![("k_prev".to_string(), "val_at_u64_max_minus_1".to_string())]
+        );
+        db_b.unregister_snapshot(snap_b);
+        drop(guard_b);
     }
 }

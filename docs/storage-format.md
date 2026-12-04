@@ -2,20 +2,64 @@
 
 ## Manifest (`manifest.json`)
 
-**Version:** `MANIFEST_FORMAT_VERSION = 1`
+**Versions:**
+- `MANIFEST_FORMAT_VERSION = 1` (baseline schema; caller-supplied WAL path)
+- `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` (required whenever `wal_path` is explicitly bound in the manifest, e.g. crash-atomic overwrite restores, so older v1-only binaries fail closed instead of opening a stale fallback `wal.bin`)
 
-### Schema (v1)
+### Schema (v1 / v2)
 
 ```json
 {
-  "heap_path":      "<string> — path to heap/value log",
-  "base_path":      "<string> — directory containing SSTables",
-  "sstables":       ["<string>"] — L0 SSTable names",
-  "l1_sstables":    ["<string>"] — L1 SSTable names",
-  "max_seq":        <u64> — highest committed sequence number",
-  "format_version": <u32> — missing field treated as v1"
+  "heap_path": "/var/lib/omnikv/manifest.json_heap.bin",
+  "base_path": "/var/lib/omnikv/manifest.json_base.bin",
+  "sstables": ["/var/lib/omnikv/l0_0001.sst"],
+  "l1_sstables": ["/var/lib/omnikv/l1_0001.sst"],
+  "max_seq": 42,
+  "wal_checkpoint_seq": 40,
+  "read_seq_floor": 0,
+  "wal_path": "/var/lib/omnikv/wal.bin",
+  "format_version": 2
 }
 ```
+
+| Field | Type | Description |
+|---|---|---|
+| `heap_path` | `string` | Path to heap/value log |
+| `base_path` | `string` | Path to base SSTable |
+| `sstables` | `string[]` | L0 SSTable paths |
+| `l1_sstables` | `string[]` | L1 SSTable paths |
+| `max_seq` | `u64` | Highest committed sequence number |
+| `wal_checkpoint_seq` | `u64` | Highest sequence checkpointed into SSTables (optional, default `0`) |
+| `read_seq_floor` | `u64` | Minimum readable snapshot floor after snapshot install (optional, default `0`) |
+| `wal_path` | `string` | Manifest-bound WAL path (optional; requires `format_version >= 2`) |
+| `format_version` | `u32` | Missing field treated as `1`; written as `2` whenever `wal_path` is set |
+
+### Supported Platform Durability & Containment Contract
+
+| Guarantee | Unix (Linux / macOS — Production Target) | Windows (Development / Trusted-Directory Target) |
+|---|---|---|
+| File durability (`File::sync_all` / `sync_data`) | Enforced | Enforced |
+| Directory entry durability (`fsync` on parent dirs + `.omnikv_dir_sync_pending` retry barrier) | Enforced | **Not supported** (directory `fsync` is a no-op on Windows) |
+| Single-writer exclusion (`LOCK`) | Enforced | Enforced |
+| Restore symlink containment against concurrent non-`LOCK`-honoring local writers | Enforced via descriptor-relative `openat(O_DIRECTORY \| O_NOFOLLOW)`, `mkdirat`, `statat(AT_SYMLINK_NOFOLLOW)`, `linkat`+`unlinkat` (no-overwrite), `renameat` (overwrite manifest swap), `fsync(dirfd)` | **Not guaranteed** — Windows uses path-based pre-flight/leaf checks + `hard_link`/`remove_file` + `DatabaseLock` and assumes a trusted local directory without concurrent adversarial symlink swappers |
+| Plain backup / restore memory bound | Bounded (streaming tar + read-only `mmap` validation) | Bounded (streaming tar + read-only `mmap` validation) |
+| Encrypted backup / restore memory bound | Buffers compressed archive in memory for whole-archive AEAD encryption/decryption | Buffers compressed archive in memory for whole-archive AEAD encryption/decryption |
+
+- **Non-overwrite restore & retirement ownership**: When restoring into a
+  directory without an existing `manifest.json`, OmniKV refuses to overwrite
+  any pre-existing regular file colliding with an archive entry (preserving
+  pre-existing files byte-identical). During overwrite restores, retirement
+  deletes only paths explicitly referenced by the previous manifest (including
+  `wal_path` only when explicitly bound) or tracked in the restore-generation
+  ledger — it never guesses or deletes an unbound `wal.bin`.
+- **Directory `fsync` retry barrier (Unix)**: Newly created database and restore
+  directories carry a `.omnikv_dir_sync_pending` marker until their required
+  parent directory sync completes, ensuring retries fail closed rather than
+  bypassing `PermissionDenied` on an unsynced parent.
+- **Heap value bounds**: Uncompressed heap values (`UNCOMPRESSED_FLAG` set) are
+  capped at `MAX_VALUE_SIZE` (10 MiB = `10_485_760` bytes). LZ4-compressed heap
+  payloads (`UNCOMPRESSED_FLAG` clear) are capped at `MAX_ENCODED_VALUE_SIZE`
+  (20 MiB = `20_971_520` bytes) on disk and `MAX_VALUE_SIZE` (10 MiB) decoded.
 
 ## Database Directory Lock (`LOCK`)
 
@@ -39,9 +83,10 @@ handles are dropped.
 
 | `format_version` | Behaviour |
 |---|---|
-| Missing | Treated as v1 (backward compat) |
-| 1 | Loads normally |
-| > 1 | Hard failure: `OmniError::UnsupportedVersion` |
+| Missing | Treated as v1 (backward compat; `wal_path` must be absent) |
+| 1 | Loads normally when `wal_path` is absent; fails closed if `wal_path` is set |
+| 2 | Loads normally (supports manifest-bound `wal_path`, which must exist on open) |
+| > 2 | Hard failure: `OmniError::UnsupportedVersion` |
 
 ---
 

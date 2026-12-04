@@ -187,6 +187,14 @@ fn assert_all_mutators_fenced(db: &OmniKV, context: &str) {
         db.run_garbage_collection().is_err(),
         "{context}: run_garbage_collection must reject when fenced"
     );
+    assert!(
+        db.sync_all().is_err(),
+        "{context}: sync_all must reject when fenced (fsyncgate)"
+    );
+    assert!(
+        db.append_to_heap(b"blocked_heap").is_err(),
+        "{context}: append_to_heap must reject when fenced"
+    );
     let seq_before = db.get_seq();
     db.insert_replica_record(b"k09".to_vec(), seq_before + 10, 0, 1u64 << 63, 0, 0);
     assert_eq!(
@@ -472,4 +480,285 @@ fn wal_rotate_sync_failure_after_truncation_fences_wal_and_engine() {
             "{op}: post-recovery commit must survive a second restart"
         );
     }
+}
+
+#[test]
+fn sync_all_and_append_to_heap_trip_write_fence_on_fsync_failure() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    for (label, fp) in [
+        ("sync_all", "heap::sync_all"),
+        ("append_to_heap", "heap::sync_data"),
+    ] {
+        let dir = TempDir::new().expect("fsyncgate dir");
+        let db = open_db(dir.path());
+        let expected_before = seed_failpoint_state(&db);
+
+        registry.arm(fp);
+        let res = match label {
+            "sync_all" => db.sync_all(),
+            "append_to_heap" => db.append_to_heap(b"unsynced_payload").map(|_| ()),
+            _ => unreachable!(),
+        };
+        registry.reset();
+
+        assert!(res.is_err(), "{label}: armed {fp} must fail");
+        assert_all_mutators_fenced(&db, label);
+        drop(db);
+
+        let reopened = open_db(dir.path());
+        assert_eq!(
+            read_db_state(&reopened),
+            expected_before,
+            "{label}: committed state must survive fsyncgate failure and reopen"
+        );
+    }
+}
+
+#[test]
+fn restore_before_manifest_promote_failpoint_leaves_no_live_manifest() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    let src_dir = TempDir::new().expect("restore fp src");
+    let db = open_db(src_dir.path());
+    let expected = seed_failpoint_state(&db);
+    let archive = src_dir.path().join("snap.tar.gz");
+    omni_engine::backup::create_backup_with_wal(
+        &db,
+        src_dir.path().join("manifest.json").to_str().unwrap(),
+        src_dir.path().join("wal.bin").to_str().unwrap(),
+        archive.to_str().unwrap(),
+    )
+    .expect("create backup");
+    drop(db);
+
+    let dst_dir = TempDir::new().expect("restore fp dst");
+    registry.arm("backup::restore_before_manifest_promote");
+    let err = omni_engine::backup::restore_backup(
+        archive.to_str().unwrap(),
+        dst_dir.path().to_str().unwrap(),
+    )
+    .expect_err("restore must fail at manifest promote failpoint");
+    registry.reset();
+    assert!(
+        err.contains("backup::restore_before_manifest_promote"),
+        "unexpected restore failpoint error: {err}"
+    );
+    assert!(
+        !dst_dir.path().join("manifest.json").exists(),
+        "manifest.json must not be exposed before final promotion"
+    );
+    let staging_leftovers: Vec<String> = std::fs::read_dir(dst_dir.path())
+        .expect("read dst dir")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            name.starts_with(".omnikv_restore_staging.").then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        staging_leftovers,
+        Vec::<String>::new(),
+        "staging directory must be cleaned up on promote failure"
+    );
+
+    // Retry after disarming succeeds and recovers all keys intact.
+    omni_engine::backup::restore_backup(
+        archive.to_str().unwrap(),
+        dst_dir.path().to_str().unwrap(),
+    )
+    .expect("retry restore after disarming succeeds");
+    let restored = open_db(dst_dir.path());
+    assert_eq!(read_db_state(&restored), expected);
+}
+
+#[test]
+fn restore_before_manifest_promote_preserves_existing_closed_database_until_publish() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    // Build source database B and create both with-WAL and WAL-less backups.
+    let src_dir = TempDir::new().expect("restore overwrite src");
+    let src_db = open_db(src_dir.path());
+    let expected_b = seed_failpoint_state(&src_db);
+    let archive_with_wal = src_dir.path().join("with_wal.tar.gz");
+    omni_engine::backup::create_backup_with_wal(
+        &src_db,
+        src_dir.path().join("manifest.json").to_str().unwrap(),
+        src_dir.path().join("wal.bin").to_str().unwrap(),
+        archive_with_wal.to_str().unwrap(),
+    )
+    .expect("create with-wal backup");
+    let archive_wal_less = src_dir.path().join("wal_less.tar.gz");
+    omni_engine::backup::create_backup(
+        &src_db,
+        src_dir.path().join("manifest.json").to_str().unwrap(),
+        archive_wal_less.to_str().unwrap(),
+    )
+    .expect("create wal-less backup");
+    drop(src_db);
+
+    for (label, archive) in [
+        ("with_wal", &archive_with_wal),
+        ("wal_less", &archive_wal_less),
+    ] {
+        // Populate closed target database A with completely different committed
+        // keys (both flushed SSTable and live unflushed WAL entries).
+        let target_dir = TempDir::new().expect("restore overwrite target");
+        let target_db = open_db(target_dir.path());
+        let mut b1 = WriteBatch::new();
+        b1.set("k00", format!("target_flushed_{label}"))
+            .expect("stage flushed");
+        target_db.commit_batch(&b1).expect("commit flushed");
+        target_db.compact_sstables().expect("flush target A");
+        let mut b2 = WriteBatch::new();
+        b2.set("k07", format!("target_wal_only_{label}"))
+            .expect("stage wal-only");
+        target_db.commit_batch(&b2).expect("commit wal-only");
+        let expected_a = read_db_state(&target_db);
+        drop(target_db);
+
+        // Arm the pre-manifest-promote failpoint and attempt overwrite restore.
+        registry.arm("backup::restore_before_manifest_promote");
+        let err = omni_engine::backup::restore_backup(
+            archive.to_str().unwrap(),
+            target_dir.path().to_str().unwrap(),
+        )
+        .expect_err("overwrite restore must fail at pre-manifest-promote failpoint");
+        registry.reset();
+        assert!(
+            err.contains("backup::restore_before_manifest_promote"),
+            "{label}: unexpected restore failpoint error: {err}"
+        );
+        assert!(
+            !target_dir
+                .path()
+                .join(".omnikv_restore_generations.json")
+                .exists(),
+            "{label}: rolled-back overwrite restore on a clean DB must not leave a stale generation ledger"
+        );
+
+        // CRITICAL: Reopen the previous closed database A BEFORE retrying — its
+        // manifest, SSTables, heap, and WAL must remain 100% intact and openable!
+        let reopened_a = open_db(target_dir.path());
+        assert_eq!(
+            read_db_state(&reopened_a),
+            expected_a,
+            "{label}: failed restore before manifest publish must leave existing closed DB A intact and openable"
+        );
+        drop(reopened_a);
+
+        // Now retry restore with failpoint disarmed: must atomically publish B
+        // and retire A (including A's stale WAL on WAL-less restore).
+        omni_engine::backup::restore_backup(
+            archive.to_str().unwrap(),
+            target_dir.path().to_str().unwrap(),
+        )
+        .expect("retry overwrite restore after disarming succeeds");
+        let reopened_b = open_db(target_dir.path());
+        assert_eq!(
+            read_db_state(&reopened_b),
+            expected_b,
+            "{label}: retried restore must recover source DB B cleanly without A's keys"
+        );
+    }
+}
+
+#[test]
+fn dir_sync_pending_marker_creation_failure_leaves_no_markerless_dir_on_retry() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    let root = TempDir::new().expect("marker fail root");
+    let parent = root.path().join("data");
+    std::fs::create_dir(&parent).expect("create parent");
+    let target_dir = parent.join("new_db");
+    let manifest = target_dir.join("manifest.json");
+    let wal = target_dir.join("wal.bin");
+    let m_str = manifest.to_str().expect("utf8 manifest");
+    let w_str = wal.to_str().expect("utf8 wal");
+
+    // 1. Failing `.omnikv_dir_sync_pending` creation MUST NEVER expose `new_db`
+    //    without a marker (staged dir is cleaned up before any rename).
+    registry.arm("dir_sync::write_pending_marker");
+    let err = OmniKV::open(m_str, w_str)
+        .err()
+        .expect("marker creation failure must fail OmniKV::open");
+    registry.reset();
+    assert!(
+        err.to_string().contains("dir_sync::write_pending_marker"),
+        "unexpected marker failure error: {err}"
+    );
+    assert!(
+        !target_dir.exists(),
+        "failed marker creation must not expose a markerless target directory"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&parent)
+        .expect("read parent")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            name.starts_with(".omnikv_dir_init.").then_some(name)
+        })
+        .collect();
+    assert_eq!(leftovers, Vec::<String>::new());
+
+    // 2. On Unix with an unreadable `0o300` parent, failing marker creation
+    //    followed by a retry still cannot bypass parent durability.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ModeRestore(std::path::PathBuf);
+        impl Drop for ModeRestore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = ModeRestore(parent.clone());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod 0o300 parent");
+        if std::fs::File::open(&parent).is_err() {
+            registry.arm("dir_sync::write_pending_marker");
+            let err_0300 = OmniKV::open(m_str, w_str)
+                .err()
+                .expect("marker fail under 0o300 must fail");
+            registry.reset();
+            assert!(
+                err_0300
+                    .to_string()
+                    .contains("dir_sync::write_pending_marker")
+            );
+            assert!(
+                !target_dir.exists(),
+                "marker failure under 0o300 parent must not leave markerless target_dir"
+            );
+
+            // Next retry under 0o300 parent MUST still fail closed (parent fsync).
+            assert!(
+                OmniKV::open(m_str, w_str).is_err(),
+                "subsequent open under 0o300 parent must fail closed"
+            );
+            assert!(target_dir.join(".omnikv_dir_sync_pending").exists());
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 0o700 parent");
+        }
+    }
+
+    // 3. With failpoint cleared and parent syncable, open succeeds cleanly.
+    let db = OmniKV::open(m_str, w_str).expect("open after clearing marker failpoint succeeds");
+    assert!(!target_dir.join(".omnikv_dir_sync_pending").exists());
+    drop(db);
 }

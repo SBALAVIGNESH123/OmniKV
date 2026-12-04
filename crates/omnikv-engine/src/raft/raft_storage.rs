@@ -405,6 +405,105 @@ fn storage_read_err(e: impl std::fmt::Display) -> openraft::StorageError<u64> {
     )
 }
 
+/// Returns `true` if resolving `raw_dir` (including relative paths, `..`
+/// traversals, and multi-hop symlinks) steps through any child entry strictly
+/// inside `canonical_data_dir`.
+///
+/// Snapshot promotion moves every direct child of `canonical_data_dir` (other
+/// than `LOCK` and staging/rollback directories) into `old_dir`; any configured
+/// manifest/WAL directory path that traverses a child inside
+/// `canonical_data_dir` (e.g. `/db/alias`, relative `alias`, `sub/..`, or
+/// `/outside/link -> /db/alias -> /db`) would be invalidated mid-promotion or
+/// mid-rollback, whereas clean external symlinks (`/outside/link -> /db`) or
+/// `.` inside `/db` remain valid.
+fn depends_on_entry_inside_data_dir(
+    raw_dir: &std::path::Path,
+    canonical_data_dir: &std::path::Path,
+) -> std::io::Result<bool> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+
+    enum OwnedComponent {
+        Prefix(OsString),
+        RootDir,
+        CurDir,
+        ParentDir,
+        Normal(OsString),
+    }
+
+    fn to_owned_components(path: &std::path::Path) -> Vec<OwnedComponent> {
+        path.components()
+            .map(|c| match c {
+                Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_os_string()),
+                Component::RootDir => OwnedComponent::RootDir,
+                Component::CurDir => OwnedComponent::CurDir,
+                Component::ParentDir => OwnedComponent::ParentDir,
+                Component::Normal(n) => OwnedComponent::Normal(n.to_os_string()),
+            })
+            .collect()
+    }
+
+    let mut cur = if raw_dir.is_absolute() {
+        PathBuf::new()
+    } else {
+        let cwd = std::env::current_dir()?;
+        let canonical_cwd = std::fs::canonicalize(&cwd)?;
+        if canonical_cwd != canonical_data_dir && canonical_cwd.starts_with(canonical_data_dir) {
+            return Ok(true);
+        }
+        cwd
+    };
+    let mut pending: VecDeque<OwnedComponent> = to_owned_components(raw_dir).into();
+    let mut symlink_hops = 0usize;
+
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            OwnedComponent::Prefix(prefix) => cur.push(prefix),
+            OwnedComponent::RootDir => cur.push(std::path::MAIN_SEPARATOR.to_string()),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                if !cur.as_os_str().is_empty()
+                    && let Ok(canonical_cur) = std::fs::canonicalize(&cur)
+                    && canonical_cur != canonical_data_dir
+                    && canonical_cur.starts_with(canonical_data_dir)
+                {
+                    return Ok(true);
+                }
+                cur.push("..");
+            }
+            OwnedComponent::Normal(part) => {
+                if !cur.as_os_str().is_empty()
+                    && std::fs::canonicalize(&cur).ok().as_deref() == Some(canonical_data_dir)
+                {
+                    return Ok(true);
+                }
+                let next = cur.join(&part);
+                let meta = std::fs::symlink_metadata(&next)?;
+                if meta.file_type().is_symlink() {
+                    symlink_hops += 1;
+                    if symlink_hops > 40 {
+                        return Err(std::io::Error::other(
+                            "too many levels of symbolic links while checking snapshot path",
+                        ));
+                    }
+                    let target = std::fs::read_link(&next)?;
+                    if target.is_absolute() {
+                        cur.clear();
+                    }
+                    for target_comp in to_owned_components(&target).into_iter().rev() {
+                        pending.push_front(target_comp);
+                    }
+                } else {
+                    cur = next;
+                }
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 /// Flush directory metadata so renames and unlinks inside `dir` survive power
 /// loss.
 ///
@@ -1300,6 +1399,17 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         }
         let envelope: SnapshotEnvelope = serde_json::from_slice(&data)
             .map_err(|e| io_err(&format!("Snapshot deserialize: {}", e)))?;
+        if envelope.last_log_id != snap_meta.last_log_id {
+            return Err(io_err(&format!(
+                "Snapshot metadata mismatch: envelope last_log_id {:?} != Raft snap_meta last_log_id {:?}",
+                envelope.last_log_id, snap_meta.last_log_id
+            )));
+        }
+        if envelope.membership != snap_meta.last_membership {
+            return Err(io_err(
+                "Snapshot metadata mismatch: envelope membership != Raft snap_meta last_membership",
+            ));
+        }
 
         // ── Determine paths from current manifest ──
         let manifest_path = self.db.manifest_path.clone();
@@ -1315,19 +1425,67 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .ensure_writes_not_fenced()
             .map_err(|e| io_err(&format!("refusing snapshot install on fenced storage: {e}")))?;
 
-        let data_dir = std::path::Path::new(&manifest_path)
+        let raw_data_dir = std::path::Path::new(&manifest_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        let wal_dir = std::path::Path::new(&wal_path)
+        let raw_wal_dir = std::path::Path::new(&wal_path)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."))
             .to_path_buf();
-        if wal_dir != data_dir {
+        let canonical_data_dir = fs::canonicalize(&raw_data_dir)
+            .map_err(|e| io_err(&format!("canonicalize manifest directory: {e}")))?;
+        let canonical_wal_dir = fs::canonicalize(&raw_wal_dir)
+            .map_err(|e| io_err(&format!("canonicalize WAL directory: {e}")))?;
+        if canonical_wal_dir != canonical_data_dir {
             return Err(io_err(
                 "snapshot install requires manifest and WAL paths in the same directory",
+            ));
+        }
+        // Reject symlinks on the manifest/WAL files themselves or any alias
+        // (direct, relative, `..`-routed, or external-to-internal symlink
+        // chain) that steps through a child entry inside `canonical_data_dir`,
+        // because Phase D moves entries inside `canonical_data_dir` to
+        // `old_dir`, which would invalidate such paths mid-promotion or
+        // mid-rollback.
+        if fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.file_type().is_symlink())
+            || fs::symlink_metadata(&wal_path).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(io_err(
+                "snapshot install refuses symlinked manifest or WAL file path",
+            ));
+        }
+        if depends_on_entry_inside_data_dir(&raw_data_dir, &canonical_data_dir)
+            .map_err(|e| io_err(&format!("inspect manifest directory alias: {e}")))?
+            || depends_on_entry_inside_data_dir(&raw_wal_dir, &canonical_data_dir)
+                .map_err(|e| io_err(&format!("inspect WAL directory alias: {e}")))?
+        {
+            return Err(io_err(
+                "snapshot install refuses manifest or WAL path routed through an alias inside the data directory",
+            ));
+        }
+        let data_dir = canonical_data_dir;
+        if data_dir.to_str().is_none() {
+            return Err(io_err(
+                "snapshot install refuses canonical data directory path that is not valid UTF-8",
+            ));
+        }
+        let manifest_file_name = std::path::Path::new(&manifest_path)
+            .file_name()
+            .ok_or_else(|| io_err("manifest path has no file name"))?;
+        if manifest_file_name.to_str().is_none() {
+            return Err(io_err(
+                "snapshot install refuses manifest file name that is not valid UTF-8",
+            ));
+        }
+        let wal_file_name = std::path::Path::new(&wal_path)
+            .file_name()
+            .ok_or_else(|| io_err("WAL path has no file name"))?;
+        if wal_file_name.to_str().is_none() {
+            return Err(io_err(
+                "snapshot install refuses WAL file name that is not valid UTF-8",
             ));
         }
         let tmp_dir = data_dir.join(format!(
@@ -1363,19 +1521,19 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         };
 
         // ── Phase C: Write snapshot entries into a fresh WriteBatch in tmp engine ──
-        let manifest_file_name = std::path::Path::new(&manifest_path)
-            .file_name()
-            .ok_or_else(|| io_err("manifest path has no file name"))?;
-        let wal_file_name = std::path::Path::new(&wal_path)
-            .file_name()
-            .ok_or_else(|| io_err("WAL path has no file name"))?;
-        let tmp_manifest_path = tmp_dir
-            .join(manifest_file_name)
-            .to_string_lossy()
-            .to_string();
-        let tmp_wal_path = tmp_dir.join(wal_file_name).to_string_lossy().to_string();
-        let tmp_heap_path = tmp_dir.join("data_heap.bin").to_string_lossy().to_string();
-        let tmp_base_path = tmp_dir.join("data_base.bin").to_string_lossy().to_string();
+        let path_to_utf8 = |path: std::path::PathBuf, label: &str| -> Result<String, String> {
+            path.to_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("{label} is not valid UTF-8"))
+        };
+        let tmp_manifest_path = path_to_utf8(tmp_dir.join(manifest_file_name), "tmp manifest path")
+            .map_err(|e| io_err(&e))?;
+        let tmp_wal_path =
+            path_to_utf8(tmp_dir.join(wal_file_name), "tmp WAL path").map_err(|e| io_err(&e))?;
+        let tmp_heap_path =
+            path_to_utf8(tmp_dir.join("data_heap.bin"), "tmp heap path").map_err(|e| io_err(&e))?;
+        let tmp_base_path =
+            path_to_utf8(tmp_dir.join("data_base.bin"), "tmp base path").map_err(|e| io_err(&e))?;
 
         OmniKV::init_empty_storage_files(&tmp_base_path, &tmp_heap_path)
             .map_err(|e| io_err(&format!("init tmp storage files: {}", e)))?;
@@ -1388,6 +1546,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             max_seq: 0,
             wal_checkpoint_seq: 0,
             read_seq_floor: 0,
+            wal_path: None,
         };
         tmp_manifest
             .save(&tmp_manifest_path)
@@ -1457,48 +1616,47 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .map_err(|e| io_err(&format!("sync 2PC prepared reservations: {e}")))?;
         drop(tmp_db);
 
-        let rebase_snapshot_path = |path: &str| -> Option<String> {
-            let file_name = std::path::Path::new(path).file_name()?;
-            Some(data_dir.join(file_name).to_string_lossy().to_string())
+        let rebase_snapshot_path = |path: &str| -> Result<String, String> {
+            let file_name = std::path::Path::new(path)
+                .file_name()
+                .ok_or_else(|| format!("snapshot path has no file name: {path}"))?;
+            data_dir
+                .join(file_name)
+                .to_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("rebased snapshot path is not valid UTF-8: {path}"))
         };
         let mut installed_manifest = crate::Manifest::load(&tmp_manifest_path)
             .map_err(|e| io_err(&format!("load installed snapshot manifest: {e}")))?;
-        installed_manifest.heap_path = rebase_snapshot_path(&installed_manifest.heap_path)
-            .ok_or_else(|| {
-                io_err(&format!(
-                    "snapshot path has no file name: {}",
-                    installed_manifest.heap_path
-                ))
-            })?;
-        installed_manifest.base_path = rebase_snapshot_path(&installed_manifest.base_path)
-            .ok_or_else(|| {
-                io_err(&format!(
-                    "snapshot path has no file name: {}",
-                    installed_manifest.base_path
-                ))
-            })?;
+        installed_manifest.heap_path =
+            rebase_snapshot_path(&installed_manifest.heap_path).map_err(|e| io_err(&e))?;
+        installed_manifest.base_path =
+            rebase_snapshot_path(&installed_manifest.base_path).map_err(|e| io_err(&e))?;
         let mut rebased_sstables = Vec::with_capacity(installed_manifest.sstables.len());
         for path in &installed_manifest.sstables {
-            rebased_sstables.push(
-                rebase_snapshot_path(path)
-                    .ok_or_else(|| io_err(&format!("snapshot path has no file name: {path}")))?,
-            );
+            rebased_sstables.push(rebase_snapshot_path(path).map_err(|e| io_err(&e))?);
         }
         installed_manifest.sstables = rebased_sstables;
         let mut rebased_l1_sstables = Vec::with_capacity(installed_manifest.l1_sstables.len());
         for path in &installed_manifest.l1_sstables {
-            rebased_l1_sstables.push(
-                rebase_snapshot_path(path)
-                    .ok_or_else(|| io_err(&format!("snapshot path has no file name: {path}")))?,
-            );
+            rebased_l1_sstables.push(rebase_snapshot_path(path).map_err(|e| io_err(&e))?);
         }
         installed_manifest.l1_sstables = rebased_l1_sstables;
+        installed_manifest.wal_path = if self.db.load_roots().manifest.wal_path.is_some() {
+            Some(
+                path_to_utf8(data_dir.join(wal_file_name), "rebased snapshot WAL path")
+                    .map_err(|e| io_err(&e))?,
+            )
+        } else {
+            None
+        };
         let cur_seq = self.db.global_seq.load(Ordering::SeqCst);
         let prev_floor = self.db.ssi_history().eviction_floor();
         let prev_read_floor = self.db.load_roots().read_seq_floor;
         let snapshot_floor = envelope
             .max_seq
             .max(installed_manifest.max_seq)
+            .max(installed_manifest.wal_checkpoint_seq)
             .max(cur_seq.saturating_add(1))
             .max(prev_floor)
             .max(prev_read_floor)
@@ -1563,9 +1721,6 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .file_name()
             .ok_or_else(|| io_err("temporary snapshot directory has no file name"))?
             .to_os_string();
-        let manifest_file_name = std::path::Path::new(&manifest_path)
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("manifest.json"));
         let mut moved_to_old: Vec<std::ffi::OsString> = Vec::new();
         let mut promoted_from_tmp: Vec<std::ffi::OsString> = Vec::new();
         let rollback_promotion = |moved_to_old: &[std::ffi::OsString],
@@ -1591,16 +1746,27 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             }
             if !rollback_ok {
                 // Preserve both `old_dir` and `tmp_dir` for recovery whenever
-                // any rollback rename fails; mark the rollback unresolved so
-                // future installs refuse to delete these recovery files.
+                // any rollback rename or directory sync fails; mark the rollback
+                // unresolved and trip the engine write fence BEFORE releasing
+                // `_exclusive` so no subsequent write can land on an unresolved
+                // database that will fail closed on restart.
                 let _ = write_durable_marker(
                     &old_dir.join(ROLLBACK_FAILED_MARKER),
                     b"rollback_incomplete",
                 );
                 tmp_cleanup.disarm();
-            } else if fs::remove_dir(&old_dir).is_err() {
-                let _ =
-                    write_durable_marker(&old_dir.join(INSTALL_COMPLETE_MARKER), b"rolled_back");
+                self.db.trip_write_fence(format!(
+                    "snapshot promotion rollback in '{}' did not complete cleanly; operator recovery required before restart",
+                    old_dir.display()
+                ));
+            } else if fs::remove_dir(&old_dir).is_err()
+                && write_durable_marker(&old_dir.join(INSTALL_COMPLETE_MARKER), b"rolled_back")
+                    .is_err()
+            {
+                self.db.trip_write_fence(format!(
+                    "snapshot rollback directory '{}' could not be removed or marked complete; operator recovery required before restart",
+                    old_dir.display()
+                ));
             }
         };
 
@@ -1726,7 +1892,12 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         }
 
         // ── Phase E: Recover fresh storage from installed snapshot ──
-        let recovered = match OmniKV::recover_storage_roots(&manifest_path, &wal_path) {
+        let live_manifest_path = data_dir
+            .join(manifest_file_name)
+            .to_string_lossy()
+            .to_string();
+        let live_wal_path = data_dir.join(wal_file_name).to_string_lossy().to_string();
+        let recovered = match OmniKV::recover_storage_roots(&live_manifest_path, &live_wal_path) {
             Ok(recovered) => recovered,
             Err(e) => {
                 rollback_promotion(&moved_to_old, &promoted_from_tmp, &mut tmp_cleanup);
@@ -1823,11 +1994,16 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         if let Err(e) = crate::failpoints::maybe_fail("snapshot::write_install_complete")
             .and_then(|()| write_durable_marker(&old_dir.join(INSTALL_COMPLETE_MARKER), b"ok"))
         {
-            drop(_exclusive);
-            return Err(io_err(&format!(
+            let msg = format!(
                 "snapshot promoted live, but persisting completion marker in '{}' failed ({e}); rollback directory preserved — operator recovery required before restart or next snapshot install",
                 old_dir.display()
-            )));
+            );
+            // Trip the engine write fence BEFORE releasing `_exclusive` so no
+            // mutator can accept new writes while an unresolved rollback
+            // directory remains on disk (which fails closed on reopen).
+            self.db.trip_write_fence(msg.clone());
+            drop(_exclusive);
+            return Err(io_err(&msg));
         }
         let _ = retire_completed_rollback_dir(&old_dir);
 
@@ -3224,6 +3400,260 @@ mod tests {
                 .expect("read snap_k after rejected fenced install"),
             None,
             "rejected fenced snapshot install must leave storage state unchanged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn depends_on_entry_inside_data_dir_catches_all_internal_alias_shapes() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let db_dir = root.path().join("db");
+        std::fs::create_dir(&db_dir).expect("create db dir");
+        let canonical_db = std::fs::canonicalize(&db_dir).expect("canonical db");
+
+        let sub_dir = db_dir.join("sub");
+        std::fs::create_dir(&sub_dir).expect("create sub dir");
+
+        let internal_alias = db_dir.join("alias");
+        symlink(&db_dir, &internal_alias).expect("create internal alias");
+
+        let external_clean = root.path().join("ext_clean");
+        symlink(&db_dir, &external_clean).expect("create clean external symlink");
+
+        let external_to_internal = root.path().join("ext_to_internal");
+        symlink(&internal_alias, &external_to_internal)
+            .expect("create external-to-internal symlink");
+
+        assert!(
+            !depends_on_entry_inside_data_dir(&db_dir, &canonical_db).expect("plain dir"),
+            "plain data dir must be allowed"
+        );
+        assert!(
+            !depends_on_entry_inside_data_dir(&external_clean, &canonical_db)
+                .expect("clean external symlink"),
+            "clean external symlink pointing directly to data dir must be allowed"
+        );
+        assert!(
+            depends_on_entry_inside_data_dir(&internal_alias, &canonical_db)
+                .expect("direct internal alias"),
+            "direct internal alias /db/alias -> /db must be rejected"
+        );
+        assert!(
+            depends_on_entry_inside_data_dir(&sub_dir.join(".."), &canonical_db)
+                .expect("parent traversal through child subdir"),
+            "path stepping through /db/sub/.. must be rejected"
+        );
+        assert!(
+            depends_on_entry_inside_data_dir(&external_to_internal, &canonical_db)
+                .expect("external-to-internal symlink chain"),
+            "external symlink hopping through /db/alias must be rejected"
+        );
+
+        let loop_a = root.path().join("loop_a");
+        let loop_b = root.path().join("loop_b");
+        symlink(&loop_b, &loop_a).expect("create loop_a");
+        symlink(&loop_a, &loop_b).expect("create loop_b");
+        assert!(
+            depends_on_entry_inside_data_dir(&loop_a, &canonical_db).is_err(),
+            "cyclic symlinks must fail closed with hop limit error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_snapshot_rejects_non_utf8_canonical_data_dir_before_staging() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let non_utf8_dir = root.path().join(OsStr::from_bytes(b"db_\xff_nonutf8"));
+        std::fs::create_dir(&non_utf8_dir).expect("create non-utf8 dir");
+        let utf8_link = root.path().join("utf8_alias");
+        symlink(&non_utf8_dir, &utf8_link).expect("create utf8 symlink to non-utf8 dir");
+
+        let manifest_str = utf8_link
+            .join("manifest.json")
+            .to_str()
+            .expect("utf8 manifest path")
+            .to_string();
+        let wal_str = utf8_link
+            .join("wal.bin")
+            .to_str()
+            .expect("utf8 wal path")
+            .to_string();
+        let db = OmniKV::open(&manifest_str, &wal_str).expect("open db through utf8 alias");
+        let mut wb = WriteBatch::new();
+        wb.set("live_k", "keep_me".into()).expect("stage live_k");
+        db.commit_batch_local(&wb).expect("commit live_k");
+
+        let mut storage = OmniRaftStorage::new(db.clone());
+        let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 10);
+        let envelope = SnapshotEnvelope {
+            version: SNAPSHOT_VERSION,
+            last_log_id: Some(snap_log),
+            membership: StoredMembership::default(),
+            max_seq: 50,
+            entries: vec![("snap_k".into(), "snap_v".into())],
+            ssi_history: Vec::new(),
+            ssi_eviction_floor: 0,
+        };
+        let snap_meta = SnapshotMeta {
+            last_log_id: Some(snap_log),
+            last_membership: StoredMembership::default(),
+            snapshot_id: "non-utf8-canonical-reject".into(),
+        };
+        let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
+        let err = storage
+            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes)))
+            .await
+            .expect_err("install_snapshot must reject non-UTF-8 canonical data dir");
+        assert!(
+            err.to_string().contains("not valid UTF-8"),
+            "expected UTF-8 rejection error, got: {err}"
+        );
+        // Verify no staging/rollback directory was created and original data is intact.
+        for entry in std::fs::read_dir(&non_utf8_dir).expect("read target dir") {
+            let name = entry.expect("dir entry").file_name();
+            let lossy = name.to_string_lossy();
+            assert!(
+                !lossy.starts_with("omni_snapshot_") && !lossy.starts_with(OLD_SNAPSHOT_DIR_PREFIX),
+                "rejected snapshot install must not stage or move files, found: {lossy}"
+            );
+        }
+        assert_eq!(
+            db.find_latest_internal("live_k").expect("read live_k"),
+            Some("keep_me".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_rejects_mismatched_envelope_log_id_and_membership() {
+        use openraft::Membership;
+        use std::collections::BTreeSet;
+
+        let dst_dir = tempfile::tempdir().expect("dst tempdir");
+        let dst_db = OmniKV::open(
+            dst_dir
+                .path()
+                .join("manifest.json")
+                .to_str()
+                .expect("dst manifest"),
+            dst_dir.path().join("wal.bin").to_str().expect("dst wal"),
+        )
+        .expect("open dst db");
+        let mut init = WriteBatch::new();
+        init.set("live_k", "original".into()).expect("set original");
+        dst_db.commit_batch_local(&init).expect("commit original");
+
+        let mut storage = OmniRaftStorage::new(dst_db.clone());
+        let initial_log = LogId::new(CommittedLeaderId::new(1, 1), 5);
+        let voters_1: BTreeSet<u64> = BTreeSet::from([1u64]);
+        let membership_1 = StoredMembership::new(
+            Some(initial_log),
+            Membership::new(vec![voters_1], BTreeSet::new()),
+        );
+        {
+            let mut m = storage.meta.lock().expect("lock meta");
+            m.last_applied = Some(initial_log);
+            m.last_log_id = Some(initial_log);
+            m.membership = membership_1.clone();
+            m.last_purged_log_id = Some(initial_log);
+        }
+        let meta_before = storage.meta.lock().expect("lock meta before").clone();
+
+        let env_log = LogId::new(CommittedLeaderId::new(1, 1), 100);
+        let envelope = SnapshotEnvelope {
+            version: SNAPSHOT_VERSION,
+            last_log_id: Some(env_log),
+            membership: membership_1.clone(),
+            max_seq: 50,
+            entries: vec![("snap_k".into(), "from_snap".into())],
+            ssi_history: Vec::new(),
+            ssi_eviction_floor: 0,
+        };
+        let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
+
+        // 1. Mismatched `last_log_id` (payload index 100 vs Raft meta index 150).
+        let wrong_log_meta = SnapshotMeta {
+            last_log_id: Some(LogId::new(CommittedLeaderId::new(1, 1), 150)),
+            last_membership: membership_1.clone(),
+            snapshot_id: "mismatch-log-id".into(),
+        };
+        let err_log = storage
+            .install_snapshot(&wrong_log_meta, Box::new(Cursor::new(bytes.clone())))
+            .await
+            .expect_err("mismatched last_log_id must be rejected");
+        assert!(
+            err_log.to_string().contains("Snapshot metadata mismatch")
+                && err_log.to_string().contains("last_log_id"),
+            "unexpected log-id mismatch error: {err_log}"
+        );
+
+        // 2. Mismatched `membership` (payload voters {1} vs Raft meta voters {1, 2}).
+        let voters_12: BTreeSet<u64> = BTreeSet::from([1u64, 2u64]);
+        let membership_12 = StoredMembership::new(
+            Some(env_log),
+            Membership::new(vec![voters_12], BTreeSet::new()),
+        );
+        let wrong_member_meta = SnapshotMeta {
+            last_log_id: Some(env_log),
+            last_membership: membership_12,
+            snapshot_id: "mismatch-membership".into(),
+        };
+        let err_member = storage
+            .install_snapshot(&wrong_member_meta, Box::new(Cursor::new(bytes.clone())))
+            .await
+            .expect_err("mismatched membership must be rejected");
+        assert!(
+            err_member
+                .to_string()
+                .contains("Snapshot metadata mismatch")
+                && err_member.to_string().contains("membership"),
+            "unexpected membership mismatch error: {err_member}"
+        );
+
+        // Neither rejected install may touch DB data, Raft metadata, or create staging dirs.
+        assert_eq!(
+            dst_db.find_latest_internal("live_k").expect("read live_k"),
+            Some("original".into())
+        );
+        assert_eq!(
+            dst_db.find_latest_internal("snap_k").expect("read snap_k"),
+            None
+        );
+        let meta_after = storage.meta.lock().expect("lock meta after").clone();
+        assert_eq!(meta_after.last_applied, meta_before.last_applied);
+        assert_eq!(meta_after.last_log_id, meta_before.last_log_id);
+        assert_eq!(meta_after.membership, meta_before.membership);
+        assert_eq!(
+            meta_after.last_purged_log_id,
+            meta_before.last_purged_log_id
+        );
+        for entry in std::fs::read_dir(dst_dir.path()).expect("read dst_dir") {
+            let name = entry.expect("entry").file_name();
+            let lossy = name.to_string_lossy();
+            assert!(
+                !lossy.starts_with("omni_snapshot_") && !lossy.starts_with(OLD_SNAPSHOT_DIR_PREFIX),
+                "rejected mismatch must not stage snapshot files, found: {lossy}"
+            );
+        }
+
+        // 3. Matching metadata succeeds cleanly.
+        let matching_meta = SnapshotMeta {
+            last_log_id: Some(env_log),
+            last_membership: membership_1,
+            snapshot_id: "matching-meta".into(),
+        };
+        storage
+            .install_snapshot(&matching_meta, Box::new(Cursor::new(bytes)))
+            .await
+            .expect("matching snapshot metadata must install cleanly");
+        assert_eq!(
+            dst_db.find_latest_internal("snap_k").expect("read snap_k"),
+            Some("from_snap".into())
         );
     }
 }

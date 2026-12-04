@@ -14,6 +14,7 @@ use common::{
     BatchItem, KEY_COUNT, apply_multi_batch, compressed_val, copy_isolated_db_dir, key_name,
     normalize_model, open_db, read_db_state, small_val,
 };
+use omni_engine::wal::WriteAheadLog;
 use omni_engine::{
     Manifest, OmniError, OmniKV, OmniRecord, SSTableReader, SSTableWriter, WriteBatch,
 };
@@ -1121,7 +1122,9 @@ fn corrupt_sstable_trailer_index_offset_in_trailer_window_never_panics() {
     // followed by a trailer whose `index_offset` lies in `(len - 23)..=len` or
     // `u64::MAX`. Malformed trailer offsets must fail closed (returning 0 data
     // bytes) rather than decoding across index/trailer bytes.
-    let valid_rec = OmniRecord::new(1, b"any_key".to_vec(), 0, 8, 42, 0).encode();
+    let valid_rec = OmniRecord::new(1, b"any_key".to_vec(), 0, 8, 42, 0)
+        .try_encode()
+        .expect("encode valid record");
     let blob_len = 80usize;
     assert!(valid_rec.len() <= blob_len - 24);
     for bad_offset in [57u64, 64, 65, 72, 79, 80, u64::MAX] {
@@ -1168,7 +1171,7 @@ fn sstable_decoder_never_reads_past_data_end_into_sparse_index() {
             .expect("trailer offset"),
     ))
     .expect("index offset fits in usize");
-    let rec1_len = rec1.encode().len();
+    let rec1_len = rec1.try_encode().expect("encode rec1").len();
     assert!(rec1_len < index_offset);
     // In `OmniRecord::encode`, `seq` is bytes 0..8, `key_len: u16` is bytes 8..10,
     // and total encoded length is `42 + key_len` (ending with a 4-byte CRC32).
@@ -1599,12 +1602,15 @@ fn corrupt_heap_payload_guards_reject_bad_empty_crc_oversized_and_short_lz4() {
         "expected CRC32 mismatch for bad empty payload, got {err1:?}"
     );
 
-    // 2. Encoded lengths above `2 * MAX_VALUE_SIZE` (both raw and compressed) must fail
-    //    upfront before allocating or seeking.
-    let oversized_len = MAX_VALUE_SIZE * 2 + 1;
-    for (idx, length_with_flag) in [UNCOMPRESSED_FLAG | oversized_len, oversized_len]
-        .into_iter()
-        .enumerate()
+    // 2. Uncompressed lengths above `MAX_VALUE_SIZE` (10 MiB + 1) and compressed
+    //    lengths above `2 * MAX_VALUE_SIZE` (20 MiB + 1) must fail upfront before
+    //    allocating or seeking.
+    for (idx, length_with_flag) in [
+        UNCOMPRESSED_FLAG | (MAX_VALUE_SIZE + 1),
+        MAX_VALUE_SIZE * 2 + 1,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let key = format!("oversized_{idx}");
         let seq = db.get_seq() + 1;
@@ -2236,12 +2242,15 @@ fn heap_gc_rejects_oversized_heap_length_before_allocating() {
     );
 
     // Inject a live record with a valid record checksum (flushed into L0 so
-    // `try_iter_all` yields it) whose encoded heap length exceeds
-    // `MAX_ENCODED_VALUE_SIZE` (20 MiB + 1, both uncompressed and compressed).
-    let huge_len = MAX_VALUE_SIZE * 2 + 1;
-    for (idx, flagged_len) in [UNCOMPRESSED_FLAG | huge_len, huge_len]
-        .into_iter()
-        .enumerate()
+    // `try_iter_all` yields it) whose heap length exceeds `MAX_VALUE_SIZE`
+    // (10 MiB + 1, uncompressed) or `MAX_ENCODED_VALUE_SIZE` (20 MiB + 1,
+    // compressed).
+    for (idx, flagged_len) in [
+        UNCOMPRESSED_FLAG | (MAX_VALUE_SIZE + 1),
+        MAX_VALUE_SIZE * 2 + 1,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let trial = TempDir::new().expect("gc oversized trial");
         let trial_db = open_db(trial.path());
@@ -2265,6 +2274,31 @@ fn heap_gc_rejects_oversized_heap_length_before_allocating() {
             "expected oversized GC length error, got {err:?}"
         );
     }
+
+    // Conversely, a compressed record at `MAX_VALUE_SIZE + 1` (10 MiB + 1) is
+    // within `MAX_ENCODED_VALUE_SIZE`, so GC reaches the heap-EOF bounds check
+    // rather than rejecting it as exceeding the encoded length cap.
+    let compressed_trial = TempDir::new().expect("gc compressed 10mib+1 trial");
+    let compressed_db = open_db(compressed_trial.path());
+    let c_seq = compressed_db.get_seq() + 1;
+    compressed_db.insert_replica_record(
+        b"compressed_10mib_plus_1".to_vec(),
+        c_seq,
+        0,
+        MAX_VALUE_SIZE + 1,
+        0,
+        0,
+    );
+    compressed_db
+        .compact_sstables()
+        .expect("flush compressed trial record");
+    let err = compressed_db
+        .run_garbage_collection()
+        .expect_err("missing heap bytes must fail bounds check");
+    assert!(
+        matches!(err, OmniError::IoError(ref msg) if msg.contains("exceeds heap size")),
+        "expected heap-size bounds error for valid compressed length, got {err:?}"
+    );
 }
 
 #[test]
@@ -2393,4 +2427,524 @@ fn block_cache_key_includes_length_and_crc_to_prevent_corrupt_alias_hit() {
         Some("legi".into()),
         "shorter length at cached offset must not return full neighbor value from block_cache"
     );
+}
+
+#[test]
+fn wal_reopen_preserves_commit_marker_seq_and_checkpoint_floor() {
+    let dir = TempDir::new().expect("seq recovery dir");
+    let manifest_path = dir.path().join("manifest.json");
+    let wal_path = dir.path().join("wal.bin");
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let wal_str = wal_path.to_string_lossy().to_string();
+
+    // 1. WAL-only commit without flush: reopen must preserve `commit_marker_seq`
+    // so `snapshot()` never regresses and the next write never reuses it.
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open fresh db");
+    let mut b1 = WriteBatch::new();
+    b1.set("k1", "v1".into()).expect("stage k1");
+    let commit1 = db.commit_batch(&b1).expect("commit b1");
+    let snap1 = db.snapshot();
+    assert_eq!(snap1, commit1);
+    drop(db);
+
+    let db2 = OmniKV::open(&manifest_str, &wal_str).expect("reopen wal-only db");
+    assert!(
+        db2.snapshot() >= commit1,
+        "WAL reopen must not regress snapshot() below commit_marker_seq ({} < {})",
+        db2.snapshot(),
+        commit1
+    );
+    assert!(
+        db2.get_seq() > commit1,
+        "WAL reopen must advance next global_seq strictly past commit_marker_seq ({} <= {})",
+        db2.get_seq(),
+        commit1
+    );
+    let mut b2 = WriteBatch::new();
+    b2.set("k2", "v2".into()).expect("stage k2");
+    let commit2 = db2.commit_batch(&b2).expect("commit b2");
+    assert!(
+        commit2 > commit1 + 1,
+        "next batch record seq must not reuse previous commit_marker_seq ({commit2} vs {commit1})"
+    );
+    db2.compact_sstables().expect("flush L0");
+    let snap_after_flush = db2.snapshot();
+    drop(db2);
+
+    // 2. Reopen after flush must keep snapshot() stable and honor wal_checkpoint_seq
+    // even if a manifest carries wal_checkpoint_seq > max_seq.
+    let mut m = Manifest::load(&manifest_str).expect("load manifest");
+    let elevated_cp = snap_after_flush + 50;
+    m.wal_checkpoint_seq = elevated_cp;
+    m.save(&manifest_str).expect("save elevated checkpoint");
+
+    let db3 = OmniKV::open(&manifest_str, &wal_str).expect("reopen with checkpoint floor");
+    assert!(
+        db3.snapshot() >= elevated_cp,
+        "reopen must respect manifest.wal_checkpoint_seq floor ({} < {})",
+        db3.snapshot(),
+        elevated_cp
+    );
+    let mut b3 = WriteBatch::new();
+    b3.set("k3", "v3".into()).expect("stage k3");
+    let commit3 = db3.commit_batch(&b3).expect("commit b3");
+    assert!(commit3 > elevated_cp);
+}
+
+#[test]
+fn sequence_allocation_and_open_fail_closed_at_u64_max() {
+    let dir = TempDir::new().expect("seq max dir");
+    let manifest_path = dir.path().join("manifest.json");
+    let wal_path = dir.path().join("wal.bin");
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let wal_str = wal_path.to_string_lossy().to_string();
+
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open db");
+    // Only 1 sequence left before u64::MAX — a 1-write batch requires 2
+    // sequences (record + commit marker) and must fail closed without wrapping.
+    db.set_global_seq(u64::MAX - 1);
+    let mut b_fail = WriteBatch::new();
+    b_fail.set("overflow_k", "v".into()).expect("stage");
+    let err = db
+        .commit_batch(&b_fail)
+        .expect_err("sequence overflow must fail closed");
+    assert!(
+        err.to_string().contains("sequence space exhausted"),
+        "unexpected overflow error: {err}"
+    );
+    assert_eq!(db.get_seq(), u64::MAX - 1, "global_seq must not wrap");
+
+    // Exactly 2 sequences available (`u64::MAX - 2` for record, `u64::MAX - 1`
+    // for commit marker, advancing `global_seq` to `u64::MAX`): succeeds,
+    // flushes, and reopens readable while rejecting further writes.
+    db.set_global_seq(u64::MAX - 2);
+    let mut b_last = WriteBatch::new();
+    b_last.set("last_k", "last_v".into()).expect("stage last");
+    let last_commit = db.commit_batch(&b_last).expect("final valid batch commits");
+    assert_eq!(last_commit, u64::MAX - 1);
+    assert_eq!(db.get_seq(), u64::MAX);
+    db.compact_sstables().expect("flush at u64::MAX boundary");
+    drop(db);
+
+    let reopened = OmniKV::open(&manifest_str, &wal_str).expect("reopen at max_seq = u64::MAX - 1");
+    assert_eq!(reopened.get_seq(), u64::MAX);
+    assert_eq!(
+        reopened
+            .find("last_k", u64::MAX - 1)
+            .expect("read last key"),
+        Some("last_v".into())
+    );
+    assert!(
+        reopened.commit_batch(&b_fail).is_err(),
+        "further writes at u64::MAX must fail closed"
+    );
+    assert!(
+        reopened
+            .try_insert_replica_record(
+                b"replica_max".to_vec(),
+                u64::MAX,
+                0,
+                UNCOMPRESSED_FLAG,
+                0,
+                0
+            )
+            .is_err(),
+        "replica ingestion at u64::MAX must fail closed to stay aligned with recovery"
+    );
+    // Use `UNCOMPRESSED_FLAG` with CRC 0 (visible empty string `Some("")`)
+    // rather than a tombstone so `find == None` proves the wrapper dropped it.
+    reopened.insert_replica_record(
+        b"replica_max".to_vec(),
+        u64::MAX,
+        0,
+        UNCOMPRESSED_FLAG,
+        0,
+        0,
+    );
+    assert_eq!(
+        reopened
+            .find("replica_max", u64::MAX)
+            .expect("read rejected replica key"),
+        None,
+        "insert_replica_record must drop records at seq == u64::MAX"
+    );
+    drop(reopened);
+
+    assert_direct_wal_rejects_u64_max();
+
+    // Legacy pre-PR-172 L0 flushes stored `global_seq` (the next sequence) in
+    // `manifest.max_seq`, so a legacy DB that committed up to `u64::MAX - 1`
+    // wrote `manifest.max_seq = u64::MAX` while every SSTable/WAL record stayed
+    // `< u64::MAX`. Opening it must preserve read access while rejecting any
+    // further sequence allocation without wrapping.
+    let mut legacy_m = Manifest::load(&manifest_str).expect("load manifest");
+    legacy_m.max_seq = u64::MAX;
+    legacy_m
+        .save(&manifest_str)
+        .expect("save legacy exhausted manifest");
+    let legacy_db =
+        OmniKV::open(&manifest_str, &wal_str).expect("legacy exhausted DB must open for reads");
+    assert_eq!(legacy_db.get_seq(), u64::MAX);
+    assert_eq!(legacy_db.snapshot(), u64::MAX - 1);
+    assert_eq!(
+        legacy_db
+            .find("last_k", legacy_db.snapshot())
+            .expect("read last key from legacy exhausted DB"),
+        Some("last_v".into())
+    );
+    let write_err = legacy_db
+        .commit_batch(&b_fail)
+        .expect_err("legacy exhausted DB must reject new writes without wrapping");
+    assert!(
+        write_err.to_string().contains("sequence space exhausted"),
+        "unexpected legacy write overflow error: {write_err}"
+    );
+    assert_eq!(legacy_db.get_seq(), u64::MAX);
+    drop(legacy_db);
+
+    assert_u64_max_floors_open_read_only(&manifest_str, &wal_str, &b_fail);
+}
+
+fn assert_u64_max_floors_open_read_only(manifest_str: &str, wal_str: &str, b_fail: &WriteBatch) {
+    // Legacy databases that persisted an observed sequence floor or record at
+    // `u64::MAX` (via older replica ingestion or direct WAL writes) open in
+    // explicit read-only exhausted mode: reads at `snapshot() == u64::MAX`
+    // succeed while all writes, compactions, and replica inserts fail closed.
+    for field in ["wal_checkpoint_seq", "read_seq_floor"] {
+        let mut m = Manifest::load(manifest_str).expect("load manifest");
+        m.wal_checkpoint_seq = 0;
+        m.read_seq_floor = 0;
+        if field == "wal_checkpoint_seq" {
+            m.wal_checkpoint_seq = u64::MAX;
+        } else {
+            m.read_seq_floor = u64::MAX;
+        }
+        m.save(manifest_str)
+            .expect("save overflowed floor manifest");
+        let ro_db = OmniKV::open(manifest_str, wal_str)
+            .expect("observed u64::MAX floor must open in read-only exhausted mode");
+        assert!(ro_db.is_write_fenced(), "{field}: must fence writes");
+        assert_eq!(ro_db.snapshot(), u64::MAX, "{field}: snapshot at u64::MAX");
+        assert_eq!(
+            ro_db
+                .find("last_k", ro_db.snapshot())
+                .expect("read existing key in read-only exhausted mode"),
+            Some("last_v".into())
+        );
+        let commit_err = ro_db
+            .commit_batch(b_fail)
+            .expect_err("read-only exhausted DB must reject writes");
+        assert!(
+            commit_err.to_string().contains("sequence space exhausted"),
+            "{field}: unexpected write error: {commit_err}"
+        );
+        let compact_err = ro_db
+            .compact_sstables()
+            .expect_err("read-only exhausted DB must reject compaction");
+        assert!(
+            compact_err.to_string().contains("sequence space exhausted"),
+            "{field}: unexpected compact error: {compact_err}"
+        );
+        drop(ro_db);
+    }
+}
+
+fn assert_direct_wal_rejects_u64_max() {
+    // Direct WAL API must reject `seq == u64::MAX` on any data record or commit
+    // marker before writing, while still accepting `u64::MAX - 1`.
+    let direct_wal_dir = TempDir::new().expect("direct wal u64 max dir");
+    let direct_wal_path = direct_wal_dir.path().join("wal.bin");
+    let mut direct_wal = omni_engine::wal::WriteAheadLog::new(direct_wal_path.to_str().unwrap())
+        .expect("open direct wal");
+    let rec_max_err = direct_wal
+        .append_batch(&[
+            (
+                OmniRecord::new(u64::MAX, b"k_max".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0),
+                None,
+            ),
+            (
+                OmniRecord::new(u64::MAX - 1, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect_err("direct WAL must reject data record at u64::MAX");
+    assert!(rec_max_err.to_string().contains("u64::MAX"));
+    let marker_max_err = direct_wal
+        .append_batch(&[
+            (
+                OmniRecord::new(u64::MAX - 1, b"k_ok".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0),
+                None,
+            ),
+            (
+                OmniRecord::new(u64::MAX, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect_err("direct WAL must reject commit marker at u64::MAX");
+    assert!(marker_max_err.to_string().contains("u64::MAX"));
+    assert_eq!(
+        std::fs::metadata(&direct_wal_path).expect("wal meta").len(),
+        0,
+        "rejected u64::MAX WAL batches must not write any bytes"
+    );
+    direct_wal
+        .append_batch(&[
+            (
+                OmniRecord::new(u64::MAX - 2, b"k_ok".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0),
+                None,
+            ),
+            (
+                OmniRecord::new(u64::MAX - 1, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0),
+                None,
+            ),
+        ])
+        .expect("direct WAL must still accept u64::MAX - 1 as final commit marker");
+}
+
+#[test]
+fn legacy_persisted_u64_max_sstable_and_wal_records_open_read_only() {
+    // 1. Legacy SSTable containing a record persisted at `seq == u64::MAX`
+    //    (producible by pre-PR-172 `insert_replica_record` + compaction).
+    let sst_dir = TempDir::new().expect("legacy max sst dir");
+    let sst_manifest = sst_dir.path().join("manifest.json");
+    let sst_wal = sst_dir.path().join("wal.bin");
+    let db = OmniKV::open(sst_manifest.to_str().unwrap(), sst_wal.to_str().unwrap())
+        .expect("init legacy sst db");
+    let heap_val = b"legacy_max_sstable_val";
+    let offset = db.append_to_heap(heap_val).expect("append heap value");
+    let crc = crc32fast::hash(heap_val);
+    let length = (heap_val.len() as u64) | UNCOMPRESSED_FLAG;
+    drop(db);
+
+    let mut manifest = Manifest::load(sst_manifest.to_str().unwrap()).expect("load manifest");
+    let legacy_l0 = sst_dir.path().join("legacy_max_l0.sst");
+    {
+        let file = std::fs::File::create(&legacy_l0).expect("create legacy l0");
+        let mut writer = omni_engine::SSTableWriter::new(&file);
+        writer
+            .append(&OmniRecord::new(
+                u64::MAX,
+                b"legacy_sst_k".to_vec(),
+                offset,
+                length,
+                crc,
+                0,
+            ))
+            .expect("append u64::MAX record");
+        writer.finish().expect("finish legacy l0");
+        file.sync_all().expect("sync legacy l0");
+    }
+    manifest
+        .sstables
+        .push(legacy_l0.to_str().unwrap().to_string());
+    manifest.max_seq = u64::MAX;
+    manifest
+        .save(sst_manifest.to_str().unwrap())
+        .expect("save legacy sst manifest");
+
+    let ro_sst = OmniKV::open(sst_manifest.to_str().unwrap(), sst_wal.to_str().unwrap())
+        .expect("legacy u64::MAX SSTable DB must open read-only");
+    assert!(ro_sst.is_write_fenced());
+    assert_eq!(ro_sst.snapshot(), u64::MAX);
+    assert_eq!(
+        ro_sst
+            .find("legacy_sst_k", ro_sst.snapshot())
+            .expect("read legacy u64::MAX SSTable key"),
+        Some("legacy_max_sstable_val".into())
+    );
+    let mut wb = WriteBatch::new();
+    wb.set("new_k", "v".into()).expect("stage");
+    assert!(ro_sst.commit_batch(&wb).is_err());
+    assert!(ro_sst.compact_sstables().is_err());
+    drop(ro_sst);
+
+    // 2. Legacy WAL containing a batch with `seq == u64::MAX` commit marker
+    //    (producible by pre-PR-172 direct `WriteAheadLog::append_batch`).
+    let wal_dir = TempDir::new().expect("legacy max wal dir");
+    let wal_manifest = wal_dir.path().join("manifest.json");
+    let wal_file = wal_dir.path().join("wal.bin");
+    let db2 = OmniKV::open(wal_manifest.to_str().unwrap(), wal_file.to_str().unwrap())
+        .expect("init legacy wal db");
+    let wal_val = b"legacy_max_wal_val";
+    let w_off = db2.append_to_heap(wal_val).expect("append wal heap value");
+    let w_crc = crc32fast::hash(wal_val);
+    let w_len = (wal_val.len() as u64) | UNCOMPRESSED_FLAG;
+    drop(db2);
+
+    let r1 = OmniRecord::new(
+        u64::MAX - 1,
+        b"legacy_wal_k".to_vec(),
+        w_off,
+        w_len,
+        w_crc,
+        0,
+    );
+    let r2 = OmniRecord::new(u64::MAX, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0);
+    let mut batch_buf = Vec::new();
+    batch_buf.extend_from_slice(&2u32.to_le_bytes());
+    batch_buf.extend_from_slice(&r1.try_encode().expect("encode r1"));
+    batch_buf.extend_from_slice(&r2.try_encode().expect("encode r2"));
+    let batch_crc = crc32fast::hash(&batch_buf);
+    batch_buf.extend_from_slice(&batch_crc.to_le_bytes());
+    std::fs::write(&wal_file, &batch_buf).expect("write legacy u64::MAX WAL");
+
+    let ro_wal = OmniKV::open(wal_manifest.to_str().unwrap(), wal_file.to_str().unwrap())
+        .expect("legacy u64::MAX WAL DB must open read-only");
+    assert!(ro_wal.is_write_fenced());
+    assert_eq!(ro_wal.snapshot(), u64::MAX);
+    assert_eq!(
+        ro_wal
+            .find("legacy_wal_k", ro_wal.snapshot())
+            .expect("read legacy u64::MAX WAL key"),
+        Some("legacy_max_wal_val".into())
+    );
+    assert!(ro_wal.commit_batch(&wb).is_err());
+    assert!(ro_wal.compact_sstables().is_err());
+}
+
+#[test]
+fn try_insert_replica_record_advances_global_seq_by_one() {
+    let replica_dir = TempDir::new().expect("replica seq tempdir");
+    let replica_db = OmniKV::open(
+        replica_dir.path().join("manifest.json").to_str().unwrap(),
+        replica_dir.path().join("wal.bin").to_str().unwrap(),
+    )
+    .expect("open replica db");
+    replica_db
+        .try_insert_replica_record(b"r_k".to_vec(), 42, 0, 0, 0, 0)
+        .expect("valid replica insert");
+    assert_eq!(
+        replica_db.get_seq(),
+        43,
+        "try_insert_replica_record must advance global_seq to seq + 1"
+    );
+}
+
+#[test]
+fn open_creates_and_persists_nested_nonexistent_database_directory() {
+    let outer = TempDir::new().expect("outer dir");
+    let nested = outer.path().join("data").join("new_db");
+    assert!(!nested.exists());
+    let manifest_str = nested.join("manifest.json").to_string_lossy().to_string();
+    let wal_str = nested.join("wal.bin").to_string_lossy().to_string();
+
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open in nested nonexistent dir");
+    let mut b = WriteBatch::new();
+    b.set("k0", "nested_v0".into()).expect("stage");
+    db.commit_batch(&b).expect("commit in nested dir");
+    drop(db);
+
+    let reopened = OmniKV::open(&manifest_str, &wal_str).expect("reopen nested dir");
+    assert_eq!(
+        reopened.find("k0", reopened.get_seq()).expect("read"),
+        Some("nested_v0".into())
+    );
+}
+
+#[test]
+fn reopen_with_stale_manifest_max_seq_honors_sstable_record_sequences() {
+    let dir = TempDir::new().expect("stale max_seq dir");
+    let manifest_path = dir.path().join("manifest.json");
+    let wal_path = dir.path().join("wal.bin");
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let wal_str = wal_path.to_string_lossy().to_string();
+
+    let db = OmniKV::open(&manifest_str, &wal_str).expect("open db");
+    let mut b = WriteBatch::new();
+    for i in 0..8 {
+        b.set(&format!("k{i}"), format!("old_{i}")).expect("stage");
+    }
+    let commit1 = db.commit_batch(&b).expect("commit initial batch");
+    db.compact_sstables().expect("flush L0 and rotate WAL");
+    drop(db);
+
+    // Simulate a stale/downgraded `manifest.max_seq = 0` while L0 SSTable holds
+    // records up to `commit1 - 1` and WAL is empty.
+    let mut m = Manifest::load(&manifest_str).expect("load manifest");
+    m.max_seq = 0;
+    m.save(&manifest_str).expect("save stale manifest");
+
+    let reopened = OmniKV::open(&manifest_str, &wal_str).expect("reopen with stale max_seq");
+    assert!(
+        reopened.get_seq() >= commit1,
+        "reopen must advance global_seq past SSTable record seqs ({} < {commit1})",
+        reopened.get_seq()
+    );
+
+    // Overwriting an existing SSTable key MUST win over the older SSTable record!
+    let mut overwrite = WriteBatch::new();
+    overwrite
+        .set("k0", "new_after_stale_manifest".into())
+        .expect("stage overwrite");
+    let commit2 = reopened.commit_batch(&overwrite).expect("commit overwrite");
+    assert_eq!(
+        reopened.find("k0", commit2).expect("read overwritten key"),
+        Some("new_after_stale_manifest".into()),
+        "new write must not be shadowed by older SSTable record when manifest.max_seq was stale"
+    );
+}
+
+#[test]
+fn low_level_writers_reject_corrupt_record_crc32_before_writing() {
+    let dir = TempDir::new().expect("bad crc writer dir");
+    let wal_path = dir.path().join("wal.bin");
+    let mut wal = WriteAheadLog::new(wal_path.to_str().expect("utf-8 wal path")).expect("open wal");
+
+    let valid_rec = OmniRecord::new(1, b"k1".to_vec(), 0, UNCOMPRESSED_FLAG, 0, 0);
+    let mut bad_rec = valid_rec.clone();
+    bad_rec.crc32 ^= 1;
+    let valid_commit = OmniRecord::new(2, b"__COMMIT_MARKER__".to_vec(), 0, 0, 0, 0);
+    let mut bad_commit = valid_commit.clone();
+    bad_commit.crc32 ^= 1;
+
+    let err_wal_data = wal
+        .append_batch(&[(bad_rec.clone(), None), (valid_commit.clone(), None)])
+        .expect_err("WAL must reject data record with corrupt CRC32");
+    assert!(
+        matches!(err_wal_data, OmniError::IoError(ref msg) if msg.contains("CRC32")),
+        "expected WAL CRC32 error, got {err_wal_data:?}"
+    );
+    assert_eq!(
+        fs::metadata(&wal_path).expect("wal meta").len(),
+        0,
+        "rejected WAL batch must write zero bytes"
+    );
+
+    let err_wal_commit = wal
+        .append_batch(&[(valid_rec.clone(), None), (bad_commit, None)])
+        .expect_err("WAL must reject commit marker with corrupt CRC32");
+    assert!(
+        matches!(err_wal_commit, OmniError::IoError(ref msg) if msg.contains("CRC32")),
+        "expected WAL commit CRC32 error, got {err_wal_commit:?}"
+    );
+    assert_eq!(fs::metadata(&wal_path).expect("wal meta").len(), 0);
+
+    // Valid CRC32 succeeds on the same WAL handle.
+    wal.append_batch(&[(valid_rec.clone(), None), (valid_commit, None)])
+        .expect("valid WAL batch must succeed after rejected corrupt batches");
+    assert!(fs::metadata(&wal_path).expect("wal meta").len() > 0);
+
+    // SSTableWriter::append must also reject corrupt record CRC32 before writing.
+    let sst_path = dir.path().join("crc_check.sst");
+    let sst_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(&sst_path)
+        .expect("open sst");
+    let mut writer = SSTableWriter::new(&sst_file);
+    let err_sst = writer
+        .append(&bad_rec)
+        .expect_err("SSTableWriter must reject record with corrupt CRC32");
+    assert!(
+        matches!(err_sst, OmniError::IoError(ref msg) if msg.contains("CRC32")),
+        "expected SSTable CRC32 error, got {err_sst:?}"
+    );
+    assert_eq!(fs::metadata(&sst_path).expect("sst meta").len(), 0);
+
+    writer
+        .append(&valid_rec)
+        .expect("valid SSTable record must succeed");
+    writer.finish().expect("finish sst");
 }

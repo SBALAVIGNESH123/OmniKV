@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "bindings/python",
+    "crates/omnikv-codec",
     "crates/omnikv-engine",
     "crates/omnikv-server",
     "omni-client",
@@ -25,3 +26,4 @@ unused_imports = "warn"
 unused_mut = "warn"
 unused_variables = "warn"
 mismatched_lifetime_syntaxes = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -13,7 +13,9 @@ const PRODUCTION_FILES: &[&str] = &[
     "src/storage/transaction.rs",
     "src/storage/core.rs",
     "src/storage/wal.rs",
+    "src/storage/backup.rs",
     "src/raft/raft_network.rs",
+    "../omnikv-codec/src/lib.rs",
 ];
 
 /// Patterns that are allowed (preceded by a SAFETY comment or in an approved form).

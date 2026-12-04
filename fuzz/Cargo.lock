@@ -1782,6 +1782,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnikv-codec"
+version = "0.4.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
 name = "omnikv-engine"
 version = "0.4.0"
 dependencies = [
@@ -1799,6 +1806,7 @@ dependencies = [
  "lz4_flex",
  "memmap2",
  "moka",
+ "omnikv-codec",
  "openraft",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1808,6 +1816,7 @@ dependencies = [
  "rand 0.10.2",
  "regex",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -2049,9 +2058,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"

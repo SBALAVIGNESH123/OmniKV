@@ -1,0 +1,14 @@
+[package]
+name = "omnikv-codec"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust binary storage codec and framing parsers for OmniKV with bounded Kani proofs."
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1.4.2"

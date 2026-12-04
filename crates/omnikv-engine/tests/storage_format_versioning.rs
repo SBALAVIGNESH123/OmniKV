@@ -4,7 +4,9 @@
 
 use std::fs;
 
-use omni_engine::{MANIFEST_FORMAT_VERSION, Manifest, OmniError};
+use omni_engine::{
+    MANIFEST_FORMAT_VERSION, MANIFEST_FORMAT_VERSION_WITH_WAL_PATH, Manifest, OmniError,
+};
 use tempfile::TempDir;
 
 fn test_manifest(dir: &TempDir) -> Manifest {
@@ -16,6 +18,7 @@ fn test_manifest(dir: &TempDir) -> Manifest {
         max_seq: 0,
         wal_checkpoint_seq: 0,
         read_seq_floor: 0,
+        wal_path: None,
         format_version: MANIFEST_FORMAT_VERSION,
     }
 }
@@ -63,17 +66,44 @@ fn test_future_manifest_version_rejected() {
     let m = test_manifest(&dir);
     m.save(&path).expect("save");
     let raw = fs::read_to_string(&path).unwrap();
-    let patched = raw.replace("\"format_version\":1", "\"format_version\":2");
+    let patched = raw.replace("\"format_version\":1", "\"format_version\":3");
     fs::write(&path, patched).unwrap();
     let result = Manifest::load(&path);
     assert!(result.is_err(), "future version must be rejected");
     match result.unwrap_err() {
         OmniError::UnsupportedVersion { found, supported } => {
-            assert_eq!(found, 2);
-            assert_eq!(supported, MANIFEST_FORMAT_VERSION);
+            assert_eq!(found, 3);
+            assert_eq!(supported, MANIFEST_FORMAT_VERSION_WITH_WAL_PATH);
         }
         other => panic!("expected UnsupportedVersion, got {other}"),
     }
+}
+
+#[test]
+fn test_manifest_wal_path_requires_v2_and_rejects_v1_with_wal_path() {
+    let dir = TempDir::new().unwrap();
+    let path = manifest_path(&dir);
+    let mut m = test_manifest(&dir);
+    m.wal_path = Some("wal.restore_gen_1_1.bin".into());
+    m.save(&path).expect("save v2 manifest with wal_path");
+
+    let raw = fs::read_to_string(&path).expect("read saved v2 manifest");
+    assert!(
+        raw.contains("\"format_version\":2"),
+        "manifest requiring wal_path must serialize format_version:2 so v1 readers fail closed, got: {raw}"
+    );
+    let loaded = Manifest::load(&path).expect("load v2 manifest with wal_path");
+    assert_eq!(loaded.format_version, MANIFEST_FORMAT_VERSION_WITH_WAL_PATH);
+    assert_eq!(loaded.wal_path.as_deref(), Some("wal.restore_gen_1_1.bin"));
+
+    // A forged v1 manifest carrying wal_path must be rejected on load.
+    let downgraded = raw.replace("\"format_version\":2", "\"format_version\":1");
+    fs::write(&path, downgraded).unwrap();
+    let err = Manifest::load(&path).expect_err("v1 manifest with wal_path must fail closed");
+    assert!(
+        err.to_string().contains("wal_path requires format_version"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -102,6 +132,7 @@ fn test_manifest_round_trip() {
         max_seq: 12345,
         wal_checkpoint_seq: 42,
         read_seq_floor: 17,
+        wal_path: None,
         format_version: MANIFEST_FORMAT_VERSION,
     };
     original.save(&path).expect("save");
