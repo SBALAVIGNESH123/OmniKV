@@ -1399,6 +1399,17 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         }
         let envelope: SnapshotEnvelope = serde_json::from_slice(&data)
             .map_err(|e| io_err(&format!("Snapshot deserialize: {}", e)))?;
+        if envelope.last_log_id != snap_meta.last_log_id {
+            return Err(io_err(&format!(
+                "Snapshot metadata mismatch: envelope last_log_id {:?} != Raft snap_meta last_log_id {:?}",
+                envelope.last_log_id, snap_meta.last_log_id
+            )));
+        }
+        if envelope.membership != snap_meta.last_membership {
+            return Err(io_err(
+                "Snapshot metadata mismatch: envelope membership != Raft snap_meta last_membership",
+            ));
+        }
 
         // ── Determine paths from current manifest ──
         let manifest_path = self.db.manifest_path.clone();
@@ -3515,6 +3526,134 @@ mod tests {
         assert_eq!(
             db.find_latest_internal("live_k").expect("read live_k"),
             Some("keep_me".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_rejects_mismatched_envelope_log_id_and_membership() {
+        use openraft::Membership;
+        use std::collections::BTreeSet;
+
+        let dst_dir = tempfile::tempdir().expect("dst tempdir");
+        let dst_db = OmniKV::open(
+            dst_dir
+                .path()
+                .join("manifest.json")
+                .to_str()
+                .expect("dst manifest"),
+            dst_dir.path().join("wal.bin").to_str().expect("dst wal"),
+        )
+        .expect("open dst db");
+        let mut init = WriteBatch::new();
+        init.set("live_k", "original".into()).expect("set original");
+        dst_db.commit_batch_local(&init).expect("commit original");
+
+        let mut storage = OmniRaftStorage::new(dst_db.clone());
+        let initial_log = LogId::new(CommittedLeaderId::new(1, 1), 5);
+        let voters_1: BTreeSet<u64> = BTreeSet::from([1u64]);
+        let membership_1 = StoredMembership::new(
+            Some(initial_log),
+            Membership::new(vec![voters_1], BTreeSet::new()),
+        );
+        {
+            let mut m = storage.meta.lock().expect("lock meta");
+            m.last_applied = Some(initial_log);
+            m.last_log_id = Some(initial_log);
+            m.membership = membership_1.clone();
+            m.last_purged_log_id = Some(initial_log);
+        }
+        let meta_before = storage.meta.lock().expect("lock meta before").clone();
+
+        let env_log = LogId::new(CommittedLeaderId::new(1, 1), 100);
+        let envelope = SnapshotEnvelope {
+            version: SNAPSHOT_VERSION,
+            last_log_id: Some(env_log),
+            membership: membership_1.clone(),
+            max_seq: 50,
+            entries: vec![("snap_k".into(), "from_snap".into())],
+            ssi_history: Vec::new(),
+            ssi_eviction_floor: 0,
+        };
+        let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
+
+        // 1. Mismatched `last_log_id` (payload index 100 vs Raft meta index 150).
+        let wrong_log_meta = SnapshotMeta {
+            last_log_id: Some(LogId::new(CommittedLeaderId::new(1, 1), 150)),
+            last_membership: membership_1.clone(),
+            snapshot_id: "mismatch-log-id".into(),
+        };
+        let err_log = storage
+            .install_snapshot(&wrong_log_meta, Box::new(Cursor::new(bytes.clone())))
+            .await
+            .expect_err("mismatched last_log_id must be rejected");
+        assert!(
+            err_log.to_string().contains("Snapshot metadata mismatch")
+                && err_log.to_string().contains("last_log_id"),
+            "unexpected log-id mismatch error: {err_log}"
+        );
+
+        // 2. Mismatched `membership` (payload voters {1} vs Raft meta voters {1, 2}).
+        let voters_12: BTreeSet<u64> = BTreeSet::from([1u64, 2u64]);
+        let membership_12 = StoredMembership::new(
+            Some(env_log),
+            Membership::new(vec![voters_12], BTreeSet::new()),
+        );
+        let wrong_member_meta = SnapshotMeta {
+            last_log_id: Some(env_log),
+            last_membership: membership_12,
+            snapshot_id: "mismatch-membership".into(),
+        };
+        let err_member = storage
+            .install_snapshot(&wrong_member_meta, Box::new(Cursor::new(bytes.clone())))
+            .await
+            .expect_err("mismatched membership must be rejected");
+        assert!(
+            err_member
+                .to_string()
+                .contains("Snapshot metadata mismatch")
+                && err_member.to_string().contains("membership"),
+            "unexpected membership mismatch error: {err_member}"
+        );
+
+        // Neither rejected install may touch DB data, Raft metadata, or create staging dirs.
+        assert_eq!(
+            dst_db.find_latest_internal("live_k").expect("read live_k"),
+            Some("original".into())
+        );
+        assert_eq!(
+            dst_db.find_latest_internal("snap_k").expect("read snap_k"),
+            None
+        );
+        let meta_after = storage.meta.lock().expect("lock meta after").clone();
+        assert_eq!(meta_after.last_applied, meta_before.last_applied);
+        assert_eq!(meta_after.last_log_id, meta_before.last_log_id);
+        assert_eq!(meta_after.membership, meta_before.membership);
+        assert_eq!(
+            meta_after.last_purged_log_id,
+            meta_before.last_purged_log_id
+        );
+        for entry in std::fs::read_dir(dst_dir.path()).expect("read dst_dir") {
+            let name = entry.expect("entry").file_name();
+            let lossy = name.to_string_lossy();
+            assert!(
+                !lossy.starts_with("omni_snapshot_") && !lossy.starts_with(OLD_SNAPSHOT_DIR_PREFIX),
+                "rejected mismatch must not stage snapshot files, found: {lossy}"
+            );
+        }
+
+        // 3. Matching metadata succeeds cleanly.
+        let matching_meta = SnapshotMeta {
+            last_log_id: Some(env_log),
+            last_membership: membership_1,
+            snapshot_id: "matching-meta".into(),
+        };
+        storage
+            .install_snapshot(&matching_meta, Box::new(Cursor::new(bytes)))
+            .await
+            .expect("matching snapshot metadata must install cleanly");
+        assert_eq!(
+            dst_db.find_latest_internal("snap_k").expect("read snap_k"),
+            Some("from_snap".into())
         );
     }
 }

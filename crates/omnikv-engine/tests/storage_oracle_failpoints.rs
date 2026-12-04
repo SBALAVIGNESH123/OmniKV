@@ -673,3 +673,92 @@ fn restore_before_manifest_promote_preserves_existing_closed_database_until_publ
         );
     }
 }
+
+#[test]
+fn dir_sync_pending_marker_creation_failure_leaves_no_markerless_dir_on_retry() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+
+    let root = TempDir::new().expect("marker fail root");
+    let parent = root.path().join("data");
+    std::fs::create_dir(&parent).expect("create parent");
+    let target_dir = parent.join("new_db");
+    let manifest = target_dir.join("manifest.json");
+    let wal = target_dir.join("wal.bin");
+    let m_str = manifest.to_str().expect("utf8 manifest");
+    let w_str = wal.to_str().expect("utf8 wal");
+
+    // 1. Failing `.omnikv_dir_sync_pending` creation MUST NEVER expose `new_db`
+    //    without a marker (staged dir is cleaned up before any rename).
+    registry.arm("dir_sync::write_pending_marker");
+    let err = OmniKV::open(m_str, w_str)
+        .err()
+        .expect("marker creation failure must fail OmniKV::open");
+    registry.reset();
+    assert!(
+        err.to_string().contains("dir_sync::write_pending_marker"),
+        "unexpected marker failure error: {err}"
+    );
+    assert!(
+        !target_dir.exists(),
+        "failed marker creation must not expose a markerless target directory"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&parent)
+        .expect("read parent")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            name.starts_with(".omnikv_dir_init.").then_some(name)
+        })
+        .collect();
+    assert_eq!(leftovers, Vec::<String>::new());
+
+    // 2. On Unix with an unreadable `0o300` parent, failing marker creation
+    //    followed by a retry still cannot bypass parent durability.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ModeRestore(std::path::PathBuf);
+        impl Drop for ModeRestore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = ModeRestore(parent.clone());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300))
+            .expect("chmod 0o300 parent");
+        if std::fs::File::open(&parent).is_err() {
+            registry.arm("dir_sync::write_pending_marker");
+            let err_0300 = OmniKV::open(m_str, w_str)
+                .err()
+                .expect("marker fail under 0o300 must fail");
+            registry.reset();
+            assert!(
+                err_0300
+                    .to_string()
+                    .contains("dir_sync::write_pending_marker")
+            );
+            assert!(
+                !target_dir.exists(),
+                "marker failure under 0o300 parent must not leave markerless target_dir"
+            );
+
+            // Next retry under 0o300 parent MUST still fail closed (parent fsync).
+            assert!(
+                OmniKV::open(m_str, w_str).is_err(),
+                "subsequent open under 0o300 parent must fail closed"
+            );
+            assert!(target_dir.join(".omnikv_dir_sync_pending").exists());
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                .expect("restore 0o700 parent");
+        }
+    }
+
+    // 3. With failpoint cleared and parent syncable, open succeeds cleanly.
+    let db = OmniKV::open(m_str, w_str).expect("open after clearing marker failpoint succeeds");
+    assert!(!target_dir.join(".omnikv_dir_sync_pending").exists());
+    drop(db);
+}

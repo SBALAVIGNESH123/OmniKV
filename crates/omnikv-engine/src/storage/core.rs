@@ -424,8 +424,12 @@ pub(crate) fn sync_dir_path(dir: &Path) -> Result<(), OmniError> {
 /// subsequent opens observe this marker and refuse to bypass `PermissionDenied`
 /// on the parent directory until durability is genuinely established.
 pub(crate) const DIR_SYNC_PENDING_MARKER: &str = ".omnikv_dir_sync_pending";
+const DIR_INIT_STAGING_PREFIX: &str = ".omnikv_dir_init.";
+static NEXT_DIR_INIT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 fn write_dir_sync_pending_marker(dir: &Path) -> Result<(), OmniError> {
+    crate::failpoints::maybe_fail("dir_sync::write_pending_marker")
+        .map_err(|e| OmniError::IoError(format!("directory sync pending marker failpoint: {e}")))?;
     let marker = dir.join(DIR_SYNC_PENDING_MARKER);
     let mut options = OpenOptions::new();
     options.create(true).truncate(true).write(true);
@@ -445,6 +449,110 @@ fn write_dir_sync_pending_marker(dir: &Path) -> Result<(), OmniError> {
     drop(file);
     sync_dir_path(dir)?;
     Ok(())
+}
+
+fn cleanup_dir_init_staging(staging_dir: &Path) {
+    let _ = std::fs::remove_file(staging_dir.join(DIR_SYNC_PENDING_MARKER));
+    let _ = std::fs::remove_dir(staging_dir);
+}
+
+enum AtomicDirCreateOutcome {
+    Created,
+    AlreadyExists,
+}
+
+/// Atomically publishes a newly created directory `target` inside `parent` so
+/// `target` can NEVER exist on disk without a durably synced
+/// `.omnikv_dir_sync_pending` marker inside it — even if writing the marker
+/// fails or power is lost mid-initialization.
+fn create_dir_with_pending_marker_atomically(
+    parent: &Path,
+    target: &Path,
+) -> Result<AtomicDirCreateOutcome, OmniError> {
+    let pid = std::process::id();
+    let mut staging_dir: Option<PathBuf> = None;
+    for _ in 0..64 {
+        let token = NEXT_DIR_INIT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{DIR_INIT_STAGING_PREFIX}{pid}.{token}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                staging_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let staging_dir = staging_dir.ok_or_else(|| {
+        OmniError::IoError(format!(
+            "cannot allocate unique directory init staging dir in '{}'",
+            parent.display()
+        ))
+    })?;
+
+    if let Err(err) = write_dir_sync_pending_marker(&staging_dir) {
+        cleanup_dir_init_staging(&staging_dir);
+        return Err(err);
+    }
+
+    #[cfg(target_os = "linux")]
+    let publish_res = {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, &staging_dir, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(AtomicDirCreateOutcome::Created),
+            Err(Errno::EXIST) => Ok(AtomicDirCreateOutcome::AlreadyExists),
+            Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                if std::fs::symlink_metadata(target).is_ok() {
+                    Ok(AtomicDirCreateOutcome::AlreadyExists)
+                } else {
+                    std::fs::rename(&staging_dir, target)
+                        .map(|()| AtomicDirCreateOutcome::Created)
+                        .or_else(|e| {
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                            ) {
+                                Ok(AtomicDirCreateOutcome::AlreadyExists)
+                            } else {
+                                Err(e)
+                            }
+                        })
+                }
+            }
+            Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let publish_res = if std::fs::symlink_metadata(target).is_ok() {
+        Ok(AtomicDirCreateOutcome::AlreadyExists)
+    } else {
+        std::fs::rename(&staging_dir, target)
+            .map(|()| AtomicDirCreateOutcome::Created)
+            .or_else(|e| {
+                if matches!(
+                    e.kind(),
+                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                ) || std::fs::symlink_metadata(target).is_ok()
+                {
+                    Ok(AtomicDirCreateOutcome::AlreadyExists)
+                } else {
+                    Err(e)
+                }
+            })
+    };
+
+    match publish_res {
+        Ok(AtomicDirCreateOutcome::Created) => Ok(AtomicDirCreateOutcome::Created),
+        Ok(AtomicDirCreateOutcome::AlreadyExists) => {
+            cleanup_dir_init_staging(&staging_dir);
+            Ok(AtomicDirCreateOutcome::AlreadyExists)
+        }
+        Err(err) => {
+            cleanup_dir_init_staging(&staging_dir);
+            Err(err.into())
+        }
+    }
 }
 
 fn dir_has_pending_sync_marker(dir: &Path) -> Result<bool, OmniError> {
@@ -470,20 +578,21 @@ fn dir_has_pending_sync_marker(dir: &Path) -> Result<bool, OmniError> {
 pub(crate) fn rollback_created_sync_dirs(created_sync_dirs: &[PathBuf]) {
     for idx in (1..created_sync_dirs.len()).rev() {
         let created = &created_sync_dirs[idx];
-        let parent = &created_sync_dirs[idx - 1];
-        let marker = created.join(DIR_SYNC_PENDING_MARKER);
-        let had_marker = std::fs::symlink_metadata(&marker).is_ok();
-        // Never remove `.omnikv_dir_sync_pending` unless `parent` has been
-        // durably synced first. If `parent` cannot be synced (e.g., `0o300`
-        // PermissionDenied or EIO), unlinking the marker and calling `rmdir`
-        // cannot be made crash-atomic: a power loss after marker unlink and
-        // before `rmdir` persists would let `created` reappear without its
-        // marker. Syncing `parent` first guarantees that either `created`'s
-        // directory entry is already durable, or rollback stops with the
-        // marker preserved intact.
-        if had_marker && sync_dir_path(parent).is_err() {
+        let parent = created
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // Unconditionally require `parent` to sync BEFORE unlinking the
+        // pending marker or removing `created`. Even if the marker were
+        // somehow absent, never remove an unsynced directory without first
+        // proving `parent` can be durably synced; otherwise a crash after
+        // marker removal and before `rmdir` persists could leave `created`
+        // visible without durable parent sync or a pending marker.
+        if sync_dir_path(parent).is_err() {
             break;
         }
+        let marker = created.join(DIR_SYNC_PENDING_MARKER);
+        let had_marker = std::fs::symlink_metadata(&marker).is_ok();
         if had_marker && std::fs::remove_file(&marker).is_err() {
             break;
         }
@@ -651,19 +760,22 @@ pub(crate) fn create_dir_all_collecting_sync_dirs(dir: &Path) -> Result<Vec<Path
     let mut sync_dirs = Vec::with_capacity(missing_segments.len() + 1);
     sync_dirs.push(cursor);
     for created in missing_segments.into_iter().rev() {
-        match std::fs::create_dir(&created) {
-            Ok(()) => {
-                if let Err(err) = write_dir_sync_pending_marker(&created) {
-                    sync_dirs.push(created);
-                    rollback_created_sync_dirs(&sync_dirs);
-                    return Err(err);
-                }
+        let parent = created
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match create_dir_with_pending_marker_atomically(parent, &created) {
+            Ok(AtomicDirCreateOutcome::Created) => {
                 sync_dirs.push(created);
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Ok(AtomicDirCreateOutcome::AlreadyExists) => {
+                if sync_dirs.len() == 1 {
+                    sync_dirs[0] = created;
+                }
+            }
             Err(err) => {
                 rollback_created_sync_dirs(&sync_dirs);
-                return Err(err.into());
+                return Err(err);
             }
         }
     }
@@ -9272,6 +9384,17 @@ mod tests {
             )
             .is_err(),
             "retry of nested dir must still fail closed due to ancestor marker"
+        );
+
+        // 3b. Even if a directory somehow lacked `.omnikv_dir_sync_pending`,
+        //     `rollback_created_sync_dirs` must refuse to `rmdir` it without
+        //     first durably syncing `parent_dir`.
+        let markerless = parent_dir.join("markerless_rollback");
+        std::fs::create_dir(&markerless).expect("create markerless dir under 0o300");
+        rollback_created_sync_dirs(&[parent_dir.clone(), markerless.clone()]);
+        assert!(
+            markerless.exists(),
+            "rollback must not rmdir an unsynced directory when parent cannot be fsynced"
         );
 
         // 4. Repairing `parent_dir` to `0o700` allows open to sync `parent_dir`
