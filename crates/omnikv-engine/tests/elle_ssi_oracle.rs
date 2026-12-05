@@ -312,10 +312,24 @@ fn add_txn_read_and_scan_edges(
         }
     }
     for (start, end, rows) in &t.scans {
-        let observed_map: BTreeMap<&str, &[u64]> = rows
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_slice()))
-            .collect();
+        let mut observed_map: BTreeMap<&str, &[u64]> = BTreeMap::new();
+        for (k, v) in rows {
+            assert!(
+                k.as_str() >= start.as_str() && k.as_str() <= end.as_str(),
+                "scan [{start},{end}] in txn {} returned out-of-range key {k}",
+                t.id
+            );
+            assert!(
+                final_lists.contains_key(k),
+                "scan [{start},{end}] in txn {} returned unexpected foreign/aborted key {k}: {v:?}",
+                t.id
+            );
+            assert!(
+                observed_map.insert(k.as_str(), v.as_slice()).is_none(),
+                "scan [{start},{end}] in txn {} returned duplicate key {k}",
+                t.id
+            );
+        }
         for (k, final_list) in final_lists {
             if k.as_str() < start.as_str() || k.as_str() > end.as_str() {
                 continue;
@@ -388,45 +402,90 @@ fn dsg_oracle_catches_injected_g0_g1c_g2_item_3cycle_and_fekete() {
 #[test]
 fn elle_prevents_3txn_and_4txn_write_skew_rings_issue_132() {
     for ring_size in [3usize, 4usize] {
-        // Test every cyclic commit starting offset (0..ring_size).
-        for start_offset in 0..ring_size {
-            let (db, _dir) = create_test_db();
-            let tm = TransactionManager::new(db.clone());
+        // Test every cyclic commit starting offset (0..ring_size) in both forward
+        // and reverse commit orders. No pair in the ring forms a 2-cycle (every
+        // pair has at most one directed rw-edge). In reverse order
+        // `T_{n-1} -> ... -> T_1 -> T_0`, the first `n - 1` transactions have
+        // zero outgoing rw-edges to earlier committers and ALL commit; ONLY the
+        // cycle-closing transaction `T_0` must abort with `SSI CONFLICT (RW)`.
+        for reverse_order in [false, true] {
+            for start_offset in 0..ring_size {
+                let (db, _dir) = create_test_db();
+                let tm = TransactionManager::new(db.clone());
 
-            let mut seed = WriteBatch::new();
-            for i in 0..ring_size {
-                seed.set(&format!("ring:{i}"), "0".into()).expect("seed");
-            }
-            db.commit_batch(&seed).expect("commit seed");
-
-            // Transaction i reads ring:i and writes ring:(i + 1) % ring_size.
-            // If all `ring_size` commit, they form an rw-cycle of length `ring_size`.
-            let mut txns = Vec::new();
-            for i in 0..ring_size {
-                let mut t = tm.begin();
-                assert_eq!(
-                    tm.get(&mut t, &format!("ring:{i}"))
-                        .expect("read")
-                        .as_deref(),
-                    Some("0")
-                );
-                tm.set(&mut t, &format!("ring:{}", (i + 1) % ring_size), "1".into())
-                    .expect("write");
-                txns.push(t);
-            }
-
-            let mut committed = 0usize;
-            for step in 0..ring_size {
-                let idx = (start_offset + step) % ring_size;
-                if tm.commit(&mut txns[idx]).is_ok() {
-                    committed += 1;
+                let mut seed = WriteBatch::new();
+                for i in 0..ring_size {
+                    seed.set(&format!("ring:{i}"), "0".into()).expect("seed");
                 }
+                db.commit_batch(&seed).expect("commit seed");
+
+                let mut txns = Vec::new();
+                for i in 0..ring_size {
+                    let mut t = tm.begin();
+                    assert_eq!(
+                        tm.get(&mut t, &format!("ring:{i}"))
+                            .expect("read")
+                            .as_deref(),
+                        Some("0")
+                    );
+                    tm.set(&mut t, &format!("ring:{}", (i + 1) % ring_size), "1".into())
+                        .expect("write");
+                    txns.push(t);
+                }
+
+                let mut committed_indices = Vec::new();
+                let mut ssi_conflicts = 0usize;
+                for step in 0..ring_size {
+                    let idx = if reverse_order {
+                        (start_offset + ring_size - step) % ring_size
+                    } else {
+                        (start_offset + step) % ring_size
+                    };
+                    match tm.commit(&mut txns[idx]) {
+                        Ok(_) => committed_indices.push(idx),
+                        Err(err) => {
+                            assert!(
+                                err.to_string().contains("SSI CONFLICT (RW)"),
+                                "expected SSI CONFLICT (RW) breaking ring cycle, got: {err}"
+                            );
+                            ssi_conflicts += 1;
+                        }
+                    }
+                }
+                assert!(
+                    committed_indices.len() < ring_size && ssi_conflicts >= 1,
+                    "ISSUE #132 VIOLATION: ring_size={ring_size} reverse={reverse_order} offset={start_offset} committed={committed_indices:?}"
+                );
+                if reverse_order {
+                    assert_eq!(
+                        committed_indices.len(),
+                        ring_size - 1,
+                        "in reverse order, the first n-1 non-conflicting txns must all commit and only the closing txn must abort"
+                    );
+                    assert_eq!(ssi_conflicts, 1);
+                }
+
+                // Verify the committed subset's DSG is acyclic, whereas adding the
+                // aborted txn(s) would complete an exact `ring_size`-cycle.
+                let mut dsg_committed = DsgGraph::new();
+                let committed_set: HashSet<usize> = committed_indices.iter().copied().collect();
+                for &i in &committed_indices {
+                    dsg_committed.add_node(i as u64);
+                    let next = (i + 1) % ring_size;
+                    if committed_set.contains(&next) {
+                        dsg_committed.add_edge(
+                            next as u64,
+                            i as u64,
+                            EdgeKind::Rw,
+                            format!("ring:{next}"),
+                        );
+                    }
+                }
+                assert!(
+                    dsg_committed.find_cycle().is_none(),
+                    "committed ring subset must have zero DSG cycles"
+                );
             }
-            assert!(
-                committed < ring_size,
-                "ISSUE #132 VIOLATION: all {ring_size} txns committed in ring (offset={start_offset})!"
-            );
-            assert!(committed >= 1, "at least one txn in ring must commit");
         }
     }
 }
@@ -963,6 +1022,65 @@ fn elle_list_append_multithreaded_strict_serializable() {
 
 type RwObs = (u64, u64, Option<String>);
 
+fn run_mixed_ssi_worker(
+    worker: u64,
+    tm: &TransactionManager,
+    rw_obs: &Mutex<Vec<RwObs>>,
+    ww_obs: &Mutex<Vec<(u64, u64)>>,
+) {
+    for i in 0..18u64 {
+        let mut last_err: Option<String> = None;
+        for attempt in 0..512u32 {
+            let mut txn = tm.begin();
+            let read_seq = txn.read_seq;
+            let observed_a = tm.get(&mut txn, "shared:a").expect("get a");
+            let outcome = if i.is_multiple_of(3) {
+                tm.set(&mut txn, "shared:ww", format!("ssi_{worker}_{i}"))
+                    .expect("set ww");
+                tm.commit(&mut txn).map(|cseq| {
+                    ww_obs.lock().expect("ww obs").push((read_seq, cseq));
+                })
+            } else {
+                tm.set(
+                    &mut txn,
+                    &format!("shared:b:{worker}"),
+                    format!("ssi_{worker}_{i}"),
+                )
+                .expect("set private b");
+                tm.commit(&mut txn).map(|cseq| {
+                    rw_obs
+                        .lock()
+                        .expect("rw obs")
+                        .push((read_seq, cseq, observed_a));
+                })
+            };
+            match outcome {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains("SSI CONFLICT"),
+                        "unexpected non-SSI commit error in mixed workload: {msg}"
+                    );
+                    last_err = Some(msg);
+                    if attempt < 32 {
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        }
+        assert!(
+            last_err.is_none(),
+            "worker {worker} step {i} exhausted SSI retries: {last_err:?}"
+        );
+    }
+}
+
 #[test]
 fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     let (db, _dir) = create_test_db();
@@ -977,35 +1095,10 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     let plain_commits = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut handles = Vec::new();
 
-    for w in 0..4u64 {
+    for worker in 0..4u64 {
         let (tm, rw_obs, ww_obs) = (tm.clone(), rw_obs.clone(), ww_obs.clone());
         handles.push(thread::spawn(move || {
-            for i in 0..18u64 {
-                for _attempt in 0..64 {
-                    let mut txn = tm.begin();
-                    let read_seq = txn.read_seq;
-                    let observed_a = tm.get(&mut txn, "shared:a").expect("get a");
-                    if i.is_multiple_of(3) {
-                        tm.set(&mut txn, "shared:ww", format!("ssi_{w}_{i}"))
-                            .expect("set ww");
-                        if let Ok(cseq) = tm.commit(&mut txn) {
-                            ww_obs.lock().expect("ww obs").push((read_seq, cseq));
-                            break;
-                        }
-                    } else {
-                        tm.set(&mut txn, &format!("shared:b:{w}"), format!("ssi_{w}_{i}"))
-                            .expect("set private b");
-                        if let Ok(cseq) = tm.commit(&mut txn) {
-                            rw_obs
-                                .lock()
-                                .expect("rw obs")
-                                .push((read_seq, cseq, observed_a));
-                            break;
-                        }
-                    }
-                    thread::yield_now();
-                }
-            }
+            run_mixed_ssi_worker(worker, &tm, &rw_obs, &ww_obs);
         }));
     }
 
@@ -1034,7 +1127,7 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     assert_eq!(plain_commits.load(std::sync::atomic::Ordering::SeqCst), 80);
 
     let rw_list = rw_obs.lock().expect("rw obs");
-    assert!(!rw_list.is_empty(), "some SSI RW txns must commit");
+    assert_eq!(rw_list.len(), 48, "all 48 RW SSI operations must complete");
     for (read_seq, commit_seq, observed_a) in rw_list.iter() {
         let at_commit = db.find("shared:a", *commit_seq).expect("read at commit");
         assert_eq!(
@@ -1045,7 +1138,7 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     drop(rw_list);
 
     let ww_list = ww_obs.lock().expect("ww obs");
-    assert!(!ww_list.is_empty(), "some SSI WW txns must commit");
+    assert_eq!(ww_list.len(), 24, "all 24 WW SSI operations must complete");
     for (read_seq, commit_seq) in ww_list.iter() {
         let before = db
             .find("shared:ww", commit_seq.saturating_sub(2))
@@ -1087,8 +1180,9 @@ fn elle_raft_applied_plain_and_legacy_writes_abort_conflicting_ssi_txns() {
     tm.set(&mut txn_read_write, "rc:out", "ssi_rw".into())
         .expect("stage rw");
 
+    // Isolate the legacy SET to `rc:z` from the structured plain write to `rc:x`.
     let mut txn_range_scan = tm.begin();
-    let _ = tm.scan(&mut txn_range_scan, "rc:a", "rc:z").expect("scan");
+    let _ = tm.scan(&mut txn_range_scan, "rc:z", "rc:z").expect("scan");
     tm.set(&mut txn_range_scan, "rc:out2", "ssi_range".into())
         .expect("stage range");
 
@@ -1098,7 +1192,7 @@ fn elle_raft_applied_plain_and_legacy_writes_abort_conflicting_ssi_txns() {
         .expect("stage plain");
     let plain_cmd = RaftCommand::from_batch(&plain_batch);
 
-    let mut raft_storage = OmniRaftStorage::new(db);
+    let mut raft_storage = OmniRaftStorage::new(db.clone());
     let leader = CommittedLeaderId::new(1, 1);
     let entries = [
         Entry::<TypeConfig> {
@@ -1115,6 +1209,12 @@ fn elle_raft_applied_plain_and_legacy_writes_abort_conflicting_ssi_txns() {
         .expect("tokio rt");
     rt.block_on(raft_storage.apply_to_state_machine(&entries))
         .expect("raft apply");
+    assert_eq!(
+        db.find("rc:z", db.get_seq())
+            .expect("verify legacy SET applied")
+            .as_deref(),
+        Some("from_raft_legacy")
+    );
 
     let ww_conflict = tm
         .commit(&mut txn_write_write)

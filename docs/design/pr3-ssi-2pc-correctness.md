@@ -26,9 +26,9 @@ Therefore every directed cycle in $\mathrm{DSG}$ yields $\mathrm{eff}(C_0) < \ma
 
 **Consequences:**
 - **Zero cycles of any length**: 2-cycles (`G2-item`), 3-cycles (`#132`), $N$-cycles, predicate phantoms (`G2`), and **Fekete's Read-Only Anomaly** are all mathematically impossible.
-- **Zero read-only aborts**: RO transactions linearize at `read_seq` and never abort (except `StaleSnapshot`).
+- **Zero serialization-conflict aborts for read-only transactions**: RO transactions linearize at `read_seq` and never abort due to SSI conflicts (they may still fail on transaction timeout or `StaleSnapshot`).
 - **Strict Serializability (External Consistency)**: RW transactions linearize at `commit_seq` in real-time commit order (strictly stronger than PostgreSQL's CRF-SSI).
-- **Sound across untracked-read boundaries**: unlike pure CRF (which permits a single `T_ssi --rw--> T_2pc` or `T_ssi --rw--> plain` edge and therefore permits silent write skew when the remote 2PC shard or plain batch had external reads), Strict-SSI aborts `T_ssi` whenever any write after `T_ssi.read_seq` invalidates `T_ssi`'s read set or ranges.
+- **Sound for tracked SSI reads**: unlike pure CRF (which permits a single `T_ssi --rw--> T_2pc` or `T_ssi --rw--> plain` edge and therefore permits silent write skew when the remote 2PC shard or plain batch had external reads), Strict-SSI aborts `T_ssi` whenever any write after `T_ssi.read_seq` invalidates `T_ssi`'s read set or ranges. This does not cover external reads performed by a plain `commit_batch` that commits after `T_ssi` (plain `commit_batch` does not track or validate caller-side reads).
 
 Trade-off: A concurrent blind write to a key read by an RW transaction aborts the RW reader even without a return edge (same trade-off as FoundationDB / Silo OCC).
 

@@ -357,6 +357,8 @@ impl TwoPhaseCoordinator {
                 }
             };
             let seq = current.max(durable_seq);
+            let candidate = (self.node_id, seq);
+            two_phase_ssi_txn_id(candidate)?;
 
             let hwm_key = format!("__2PC_LOG__/NEXT_SEQ/{}", self.node_id);
             let mut hwm_batch = WriteBatch::new();
@@ -364,7 +366,7 @@ impl TwoPhaseCoordinator {
             self.db.commit_2pc_batch(&hwm_batch)?;
 
             self.next_seq.store(seq.saturating_add(1), Ordering::SeqCst);
-            (self.node_id, seq)
+            candidate
         };
 
         let mut active = self
@@ -1415,22 +1417,23 @@ fn is_illegal_participant_transition(prev_state: &str, next_state: &str) -> bool
     matches!(prev_state, "COMMITTED" | "ABORTED") && prev_state != next_state
 }
 
-/// Derives a deterministic `TxnId` in the high-bit 2PC namespace (`1 << 63`)
+/// Derives a strictly injective `TxnId` in the high-bit 2PC namespace (`1 << 63`)
 /// so distributed commits never collide with local `TransactionManager` IDs
-/// (which start at 1). Bit 62 partitions direct injective packing (`0`, for
-/// `node_id < 2^23` and `seq < 2^39`) from the SplitMix64 hash fallback (`1`),
-/// making the two namespaces strictly disjoint.
-fn two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> u64 {
+/// (which start at 1) and distinct `(coord_node_id, local_seq)` pairs can never
+/// share an SSI identity. Pairs outside the injective packed range
+/// (`coord_node_id < 2^24`, `local_seq < 2^39`) are rejected cleanly instead of
+/// falling back to a lossy hash.
+fn two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> Result<u64, OmniError> {
     const TWO_PHASE_TAG: u64 = 1u64 << 63;
-    const HASH_FALLBACK_TAG: u64 = 1u64 << 62;
-    if txn_id.0 < (1u64 << 23) && txn_id.1 < (1u64 << 39) {
-        TWO_PHASE_TAG | (txn_id.0 << 39) | txn_id.1
-    } else {
-        let mut z = txn_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ txn_id.1;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        TWO_PHASE_TAG | HASH_FALLBACK_TAG | ((z ^ (z >> 31)) & ((1u64 << 62) - 1))
+    const MAX_COORD_NODE_ID: u64 = 1u64 << 24;
+    const MAX_LOCAL_SEQ: u64 = 1u64 << 39;
+    if txn_id.0 >= MAX_COORD_NODE_ID || txn_id.1 >= MAX_LOCAL_SEQ {
+        return Err(OmniError::IoError(format!(
+            "2PC transaction ID {:?} exceeds injective SSI identity bounds (coord < {}, seq < {})",
+            txn_id, MAX_COORD_NODE_ID, MAX_LOCAL_SEQ
+        )));
     }
+    Ok(TWO_PHASE_TAG | (txn_id.0 << 39) | txn_id.1)
 }
 
 fn latest_participant_entry(
@@ -2061,6 +2064,7 @@ impl TwoPhaseParticipant {
                 });
             }
             build_write_batch(writes).map_err(OmniError::IoError)?;
+            two_phase_ssi_txn_id(txn_id)?;
             Ok(self.prepare_locked(txn_id, writes, read_seq))
         })();
         result.unwrap_or_else(|error| PrepareResult {
@@ -2601,7 +2605,7 @@ impl TwoPhaseParticipant {
                     self.cleanup_terminal_state(txn_id)?;
                     return Ok(CommitOutcome::AlreadyCommittedViaSnapshot);
                 }
-                let ssi_txn_id = two_phase_ssi_txn_id(txn_id);
+                let ssi_txn_id = two_phase_ssi_txn_id(txn_id)?;
                 let commit_seq = match state.commit_seq {
                     Some(seq) => seq,
                     None => {
@@ -2668,7 +2672,7 @@ impl TwoPhaseParticipant {
             &legacy_participant_prepare_key(txn_id),
             format!("COMMITTED:{}", self.node_id),
         )?;
-        let ssi_txn_id = two_phase_ssi_txn_id(txn_id);
+        let ssi_txn_id = two_phase_ssi_txn_id(txn_id)?;
         let commit_seq = self.db.commit_2pc_batch_with_ssi(
             &commit_batch,
             crate::transaction::SsiCommitRecord {
@@ -2934,7 +2938,7 @@ mod tests {
         let cmd1 = crate::raft_command::RaftCommand::from_batch_with_ssi(
             &commit_batch,
             crate::transaction::SsiCommitRecord {
-                txn_id: two_phase_ssi_txn_id(txn_id),
+                txn_id: two_phase_ssi_txn_id(txn_id).expect("valid 2PC SSI txn id"),
                 write_keys: vec!["k_keep".into(), "k_del".into()],
                 read_keys: Vec::new(),
                 read_ranges: Vec::new(),

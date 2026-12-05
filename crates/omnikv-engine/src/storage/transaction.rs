@@ -133,9 +133,19 @@ pub struct Transaction {
 }
 
 impl Transaction {
+    /// Constructs a detached transaction view (not pinned in any live
+    /// [`TransactionManager`] or MVCC snapshot table). Useful for downstream
+    /// callers or tests that build an [`SsiCommitRecord`] via
+    /// [`SsiCommitRecord::from_committed_view`] without starting a live
+    /// transaction.
+    #[must_use]
+    pub fn detached(id: TxnId, read_seq: u64) -> Self {
+        Self::new_with_cleanup(id, read_seq, Instant::now(), None)
+    }
+
     #[cfg(test)]
     fn new(id: TxnId, read_seq: u64) -> Self {
-        Self::new_with_cleanup(id, read_seq, Instant::now(), None)
+        Self::detached(id, read_seq)
     }
 
     fn new_with_cleanup(
@@ -218,6 +228,23 @@ impl From<&CommittedTxn> for SsiCommitRecord {
 }
 
 impl SsiCommitRecord {
+    /// Constructs a commit record directly without needing a live
+    /// [`Transaction`] handle.
+    #[must_use]
+    pub const fn new(
+        txn_id: TxnId,
+        write_keys: Vec<String>,
+        read_keys: Vec<String>,
+        read_ranges: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            txn_id,
+            write_keys,
+            read_keys,
+            read_ranges,
+        }
+    }
+
     /// Builds the record from a live transaction at COMMIT time — the
     /// shape that travels inside the replicated command so every node's
     /// apply can record it locally.

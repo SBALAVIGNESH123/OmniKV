@@ -482,14 +482,18 @@ fn two_phase_ssi_txn_id_never_collides_with_local_transaction_manager_ids() {
     let tm = TransactionManager::new(db.clone());
     let p = TwoPhaseParticipant::new(1, db.clone());
 
-    // Local txn_id = 1 commits first.
+    // Pin an active snapshot across both commits so SsiHistory::prune retains both
+    // the local and 2PC committed records for non-vacuous ID comparison.
+    let _pin = tm.begin();
+
+    // Local txn_id = 2 commits first (pin took txn_id = 1).
     let mut local = tm.begin();
-    assert_eq!(local.id, 1);
+    let local_id = local.id;
     tm.set(&mut local, "local_k", "lv".into()).expect("set");
     tm.commit(&mut local).expect("commit local");
 
-    // 2PC txn (0, 1) previously computed 0 * 1_000_000 + 1 == 1, colliding with local txn 1!
-    let tid = (0, 1);
+    // 2PC txn (0, local_id) previously computed 0 * 1_000_000 + local_id == local_id!
+    let tid = (0, local_id);
     let writes = vec![DistWrite {
         node_id: 1,
         key: "dist_k".into(),
@@ -503,13 +507,46 @@ fn two_phase_ssi_txn_id_never_collides_with_local_transaction_manager_ids() {
         CommitOutcome::CommittedAt(seq)
     );
     let snapshot = db.ssi_history().snapshot_entries();
+    assert_eq!(
+        snapshot.len(),
+        2,
+        "both local and 2PC records must remain retained while snapshot is pinned: {snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|(_, _, rec)| rec.write_keys.iter().any(|k| k == "local_k")),
+        "local commit record must be retained: {snapshot:?}"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|(_, _, rec)| rec.write_keys.iter().any(|k| k == "dist_k")),
+        "2PC commit record must be retained: {snapshot:?}"
+    );
     let distinct_ids: std::collections::HashSet<u64> =
         snapshot.iter().map(|(id, _, _)| *id).collect();
     assert_eq!(
         distinct_ids.len(),
-        snapshot.len(),
+        2,
         "2PC ssi_txn_id must not collide with local TransactionManager IDs: {snapshot:?}"
     );
+
+    // Out-of-range 2PC IDs outside the strictly injective packed space must fail closed.
+    for bad_tid in [(1u64 << 24, 1), (1, 1u64 << 39)] {
+        let bad_writes = vec![DistWrite {
+            node_id: 1,
+            key: "out_of_range_k".into(),
+            value: Some("no".into()),
+            ttl: 0,
+        }];
+        let prep = p.prepare(bad_tid, &bad_writes);
+        assert!(
+            matches!(&prep.vote, Vote::Abort(reason) if reason.contains("injective SSI identity bounds")),
+            "out-of-range 2PC ID {bad_tid:?} must fail closed on prepare, got: {:?}",
+            prep.vote
+        );
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
