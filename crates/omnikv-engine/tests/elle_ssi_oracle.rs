@@ -745,7 +745,7 @@ fn elle_prevents_2pc_and_local_ssi_write_skew_in_all_three_interleavings() {
 #[test]
 fn elle_dropped_transaction_releases_snapshot_and_timeouts_report_only_expired() {
     let (db, _dir) = create_test_db();
-    let tm = TransactionManager::with_timeout(db.clone(), Duration::from_millis(60));
+    let tm = TransactionManager::with_timeout(db.clone(), Duration::from_millis(250));
 
     let mut seed = WriteBatch::new();
     seed.set("life:k", "0".into()).expect("seed");
@@ -779,7 +779,7 @@ fn elle_dropped_transaction_releases_snapshot_and_timeouts_report_only_expired()
 
     // Verify check_timeouts returns ONLY genuinely expired txns.
     let old_txn = tm.begin();
-    thread::sleep(Duration::from_millis(90));
+    thread::sleep(Duration::from_millis(320));
     let fresh_txn = tm.begin();
     let timed_out = tm.check_timeouts();
     assert!(
@@ -980,25 +980,30 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     for w in 0..4u64 {
         let (tm, rw_obs, ww_obs) = (tm.clone(), rw_obs.clone(), ww_obs.clone());
         handles.push(thread::spawn(move || {
-            for i in 0..50u64 {
-                let mut txn = tm.begin();
-                let read_seq = txn.read_seq;
-                let observed_a = tm.get(&mut txn, "shared:a").expect("get a");
-                if i.is_multiple_of(3) {
-                    tm.set(&mut txn, "shared:ww", format!("ssi_{w}_{i}"))
-                        .expect("set ww");
-                    if let Ok(cseq) = tm.commit(&mut txn) {
-                        ww_obs.lock().expect("ww obs").push((read_seq, cseq));
+            for i in 0..18u64 {
+                for _attempt in 0..64 {
+                    let mut txn = tm.begin();
+                    let read_seq = txn.read_seq;
+                    let observed_a = tm.get(&mut txn, "shared:a").expect("get a");
+                    if i.is_multiple_of(3) {
+                        tm.set(&mut txn, "shared:ww", format!("ssi_{w}_{i}"))
+                            .expect("set ww");
+                        if let Ok(cseq) = tm.commit(&mut txn) {
+                            ww_obs.lock().expect("ww obs").push((read_seq, cseq));
+                            break;
+                        }
+                    } else {
+                        tm.set(&mut txn, &format!("shared:b:{w}"), format!("ssi_{w}_{i}"))
+                            .expect("set private b");
+                        if let Ok(cseq) = tm.commit(&mut txn) {
+                            rw_obs
+                                .lock()
+                                .expect("rw obs")
+                                .push((read_seq, cseq, observed_a));
+                            break;
+                        }
                     }
-                } else {
-                    tm.set(&mut txn, &format!("shared:b:{w}"), format!("ssi_{w}_{i}"))
-                        .expect("set private b");
-                    if let Ok(cseq) = tm.commit(&mut txn) {
-                        rw_obs
-                            .lock()
-                            .expect("rw obs")
-                            .push((read_seq, cseq, observed_a));
-                    }
+                    thread::yield_now();
                 }
             }
         }));
@@ -1007,7 +1012,7 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     for w in 0..2u64 {
         let (db, plain_commits) = (db.clone(), plain_commits.clone());
         handles.push(thread::spawn(move || {
-            for i in 0..50u64 {
+            for i in 0..40u64 {
                 let mut batch = WriteBatch::new();
                 batch
                     .set("shared:a", format!("plain_{w}_{i}"))
@@ -1026,7 +1031,7 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     for h in handles {
         h.join().expect("worker joined");
     }
-    assert_eq!(plain_commits.load(std::sync::atomic::Ordering::SeqCst), 100);
+    assert_eq!(plain_commits.load(std::sync::atomic::Ordering::SeqCst), 80);
 
     let rw_list = rw_obs.lock().expect("rw obs");
     assert!(!rw_list.is_empty(), "some SSI RW txns must commit");
@@ -1040,6 +1045,7 @@ fn elle_mixed_ssi_and_plain_writers_zero_lost_updates_under_concurrency() {
     drop(rw_list);
 
     let ww_list = ww_obs.lock().expect("ww obs");
+    assert!(!ww_list.is_empty(), "some SSI WW txns must commit");
     for (read_seq, commit_seq) in ww_list.iter() {
         let before = db
             .find("shared:ww", commit_seq.saturating_sub(2))

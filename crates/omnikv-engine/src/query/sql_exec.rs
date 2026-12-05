@@ -1285,6 +1285,10 @@ impl SqlExecutor {
         // Validate every inserted row (PK presence, PK uniqueness, serialization,
         // and for autocommit legacy migrations, unique indexes and batch caps)
         // before migration_batch can flush bounded chunks to storage.
+        let pk_is_float = table.columns.iter().any(|c| {
+            c.name.eq_ignore_ascii_case(&table.primary_key)
+                && matches!(c.col_type, crate::catalog::ColumnType::Float)
+        });
         let mut planned_inserts = Vec::with_capacity(values.len());
         for row_vals in values {
             let mut row_map = Row::new();
@@ -1317,23 +1321,27 @@ impl SqlExecutor {
             let canonical_pk = crate::volcano::canonicalize_pk_key(&table, &pk_val);
             let key = format!("{}{}", table.row_prefix(), canonical_pk);
             if table.row_format != crate::catalog::RowFormat::Legacy {
-                self.record_point_read(&key);
-                let exists = match typed_overlay.as_ref().and_then(|ov| ov.get(&key)) {
-                    Some(Some(_)) => true,
-                    Some(None) => false,
-                    None => self
-                        .db
-                        .find(&key, read_seq)
-                        .map_err(|e| {
-                            format!("storage lookup failed for table '{}': {e}", table.name)
-                        })?
-                        .is_some(),
-                };
-                if exists {
-                    return Err(format!(
-                        "duplicate key value violates primary key of table '{}'",
-                        table.name
-                    ));
+                let neg_zero_alias = (pk_is_float && canonical_pk == "0")
+                    .then(|| format!("{}-0", table.row_prefix()));
+                for probe_key in std::iter::once(&key).chain(neg_zero_alias.as_ref()) {
+                    self.record_point_read(probe_key);
+                    let exists = match typed_overlay.as_ref().and_then(|ov| ov.get(probe_key)) {
+                        Some(Some(_)) => true,
+                        Some(None) => false,
+                        None => self
+                            .db
+                            .find(probe_key, read_seq)
+                            .map_err(|e| {
+                                format!("storage lookup failed for table '{}': {e}", table.name)
+                            })?
+                            .is_some(),
+                    };
+                    if exists {
+                        return Err(format!(
+                            "duplicate key value violates primary key of table '{}'",
+                            table.name
+                        ));
+                    }
                 }
             }
             if !occupied_keys.insert(key.clone()) {

@@ -2290,7 +2290,7 @@ fn overlay_kv_scan(
     seq: u64,
 ) -> Vec<(String, String)> {
     // The range scan itself is an SSI read dependency — a committed
-    // write inside [start, end) after this transaction's snapshot
+    // write inside [start, end] after this transaction's snapshot
     // aborts its COMMIT.
     if let Some(txn) = conn.txn.as_mut() {
         let mut end_exclusive = String::with_capacity(end_key.len() + 1);
