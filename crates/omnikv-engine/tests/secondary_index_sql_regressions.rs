@@ -4245,6 +4245,44 @@ fn v0_single_signed_zero_composite_uses_two_exact_ranges_without_spurious_ssi_co
 }
 
 #[test]
+fn typed_float_pk_insert_rejects_preexisting_neg_zero_without_secondary_index() {
+    let (db, _dir, executor) = setup();
+    execute(
+        &executor,
+        "CREATE TABLE float_pk_only (x FLOAT PRIMARY KEY, label TEXT)",
+    );
+
+    // Pre-normalization typed row stored under suffix "-0" with NO secondary unique index.
+    let mut seed = WriteBatch::new();
+    seed.set(
+        "\u{0}T\u{0}float_pk_only\u{0}-0",
+        "{\"x\":\"-0\",\"label\":\"origin\"}".into(),
+    )
+    .unwrap();
+    db.commit_batch(&seed).unwrap();
+
+    for sql in [
+        "INSERT INTO float_pk_only (x, label) VALUES (0.0, 'dup_pos')",
+        "INSERT INTO float_pk_only (x, label) VALUES (-0.0, 'dup_neg')",
+    ] {
+        let stmt = parse_sql(sql).unwrap();
+        let Err(err) = executor.execute(&stmt) else {
+            panic!("typed FLOAT PK insert must reject collision with pre-existing -0 key");
+        };
+        assert!(
+            err.contains("duplicate key value violates primary key"),
+            "expected primary key violation for `{sql}`, got: {err}"
+        );
+    }
+    assert_eq!(
+        db.find("\u{0}T\u{0}float_pk_only\u{0}0", db.get_seq())
+            .unwrap(),
+        None,
+        "rejected insert must not persist a duplicate canonical 0 key"
+    );
+}
+
+#[test]
 fn namespace_isolation_covers_list_indexes_drop_table_with_catalog_wrappers_and_v0_dedup() {
     let (db, _dir, executor) = setup();
     let idx_mgr = IndexManager::new(db.clone());

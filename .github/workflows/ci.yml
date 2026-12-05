@@ -133,6 +133,8 @@ jobs:
       run: cargo test -p omnikv-engine --test storage_simulator_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: External OS process-kill crash oracle with deterministic mid-operation pause hooks
       run: cargo test -p omnikv-engine --test storage_os_crash --features failpoints --locked -- --test-threads=1 --nocapture
+    - name: 2PC crash matrix with failure injection enabled
+      run: cargo test -p omnikv-engine --test dist_txn_crash_matrix --features failpoints --locked -- --test-threads=1 --nocapture
 
   test-transactions:
     name: Transaction & Concurrency Tests
@@ -150,8 +152,12 @@ jobs:
           ~/.cargo/git
           target
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-    - name: SSI anomaly demonstration tests (4 tests)
+    - name: SSI anomaly demonstration tests (5 tests)
       run: cargo test -p omnikv-engine --test anomaly_demos --locked -- --test-threads=1
+    - name: Elle DSG serializability oracle & Strict-SSI suite
+      run: cargo test -p omnikv-engine --test elle_ssi_oracle --locked -- --test-threads=1 --nocapture
+    - name: 2PC crash matrix & state-machine oracle
+      run: cargo test -p omnikv-engine --test dist_txn_crash_matrix --locked -- --test-threads=1 --nocapture
     - name: Concurrent stress tests (6 tests)
       run: cargo test -p omnikv-engine --test concurrent_stress --locked -- --test-threads=1 --nocapture
     - name: Operations (25 tests)

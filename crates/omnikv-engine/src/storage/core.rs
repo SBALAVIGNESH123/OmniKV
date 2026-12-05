@@ -1132,12 +1132,24 @@ impl WriteBatch {
         value: String,
         ttl_secs: u64,
     ) -> Result<(), OmniError> {
-        if self.buffered_writes.len() + self.buffered_deletes.len() >= MAX_BATCH_SIZE {
-            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
-        }
         validate_key_len(key.as_bytes())?;
         if value.len() > MAX_VALUE_SIZE {
             return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        let key_bytes = string_to_key(key);
+        let removed = if self.buffered_deletes.is_empty() {
+            0
+        } else {
+            self.buffered_deletes
+                .iter()
+                .filter(|k| *k == &key_bytes)
+                .count()
+        };
+        if self.op_count().saturating_sub(removed) >= MAX_BATCH_SIZE {
+            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
+        }
+        if removed > 0 {
+            self.buffered_deletes.retain(|k| k != &key_bytes);
         }
         let expiry = if ttl_secs > 0 {
             std::time::SystemTime::now()
@@ -1148,8 +1160,7 @@ impl WriteBatch {
         } else {
             0
         };
-        self.buffered_writes
-            .push((string_to_key(key), value, expiry));
+        self.buffered_writes.push((key_bytes, value, expiry));
         Ok(())
     }
     /// Writes a key with an ABSOLUTE unix-expiry timestamp (0 = never),
@@ -1164,15 +1175,26 @@ impl WriteBatch {
         value: String,
         expiry: u64,
     ) -> Result<(), OmniError> {
-        if self.buffered_writes.len() + self.buffered_deletes.len() >= MAX_BATCH_SIZE {
-            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
-        }
         validate_key_len(key.as_bytes())?;
         if value.len() > MAX_VALUE_SIZE {
             return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
         }
-        self.buffered_writes
-            .push((string_to_key(key), value, expiry));
+        let key_bytes = string_to_key(key);
+        let removed = if self.buffered_deletes.is_empty() {
+            0
+        } else {
+            self.buffered_deletes
+                .iter()
+                .filter(|k| *k == &key_bytes)
+                .count()
+        };
+        if self.op_count().saturating_sub(removed) >= MAX_BATCH_SIZE {
+            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
+        }
+        if removed > 0 {
+            self.buffered_deletes.retain(|k| k != &key_bytes);
+        }
+        self.buffered_writes.push((key_bytes, value, expiry));
         Ok(())
     }
 
@@ -1185,16 +1207,32 @@ impl WriteBatch {
         if value.len() > MAX_VALUE_SIZE {
             return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
         }
-        self.buffered_writes.push((string_to_key(key), value, 0));
+        let key_bytes = string_to_key(key);
+        if !self.buffered_deletes.is_empty() {
+            self.buffered_deletes.retain(|k| k != &key_bytes);
+        }
+        self.buffered_writes.push((key_bytes, value, 0));
         Ok(())
     }
 
     pub fn delete(&mut self, key: &str) -> Result<(), OmniError> {
-        if self.buffered_writes.len() + self.buffered_deletes.len() >= MAX_BATCH_SIZE {
+        validate_key_len(key.as_bytes())?;
+        let key_bytes = string_to_key(key);
+        let removed = if self.buffered_writes.is_empty() {
+            0
+        } else {
+            self.buffered_writes
+                .iter()
+                .filter(|(k, _, _)| k == &key_bytes)
+                .count()
+        };
+        if self.op_count().saturating_sub(removed) >= MAX_BATCH_SIZE {
             return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
         }
-        validate_key_len(key.as_bytes())?;
-        self.buffered_deletes.push(string_to_key(key));
+        if removed > 0 {
+            self.buffered_writes.retain(|(k, _, _)| k != &key_bytes);
+        }
+        self.buffered_deletes.push(key_bytes);
         Ok(())
     }
     pub fn is_empty(&self) -> bool {
@@ -4964,20 +5002,30 @@ impl OmniKV {
     /// record missing (or the reverse), and pairing them under the shared lock
     /// is what matches build_snapshot's exclusive capture window.
     pub(crate) fn commit_batch_local_locked(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, false)
+        self.commit_batch_local_locked_inner(tx, false, true, None)
+    }
+
+    pub(crate) fn commit_ssi_batch_local_locked(
+        &self,
+        tx: &WriteBatch,
+        txn: &crate::transaction::Transaction,
+    ) -> Result<u64, OmniError> {
+        self.commit_batch_local_locked_inner(tx, false, false, Some(txn))
     }
 
     pub(crate) fn commit_batch_local_locked_skip_prepared(
         &self,
         tx: &WriteBatch,
     ) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, true)
+        self.commit_batch_local_locked_inner(tx, true, false, None)
     }
 
     fn commit_batch_local_locked_inner(
         &self,
         tx: &WriteBatch,
         skip_prepared_check: bool,
+        record_as_plain: bool,
+        ssi_recheck: Option<&crate::transaction::Transaction>,
     ) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
         // Validate batch size, every key, and every value at the shared commit
@@ -5096,7 +5144,14 @@ impl OmniKV {
                 .lock()
                 .map_err(|_| OmniError::LockPoisoned("commit_seq".into()))?;
             self.ensure_writes_not_fenced()?;
-            if !skip_prepared_check
+            if let Some(ssi_txn) = ssi_recheck {
+                if let Some(conflict) = self.ssi_history.check_prepared_txn_conflicts(ssi_txn) {
+                    return Err(OmniError::IoError(conflict));
+                }
+                if let Some(conflict) = self.ssi_history.check_plain_write_conflicts(ssi_txn) {
+                    return Err(OmniError::IoError(conflict));
+                }
+            } else if !skip_prepared_check
                 && let Some(conflict) = self.ssi_history.check_batch_prepared_conflicts(tx)
             {
                 return Err(OmniError::IoError(conflict));
@@ -5160,7 +5215,9 @@ impl OmniKV {
             };
             let offset = self.reserve_heap_offset(effective_heap_bytes)?;
             let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
-            self.ssi_history.record_plain_batch(tx, commit_marker_seq);
+            if record_as_plain {
+                self.ssi_history.record_plain_batch(tx, commit_marker_seq);
+            }
             (seq, offset, in_flight_guard)
         };
         // write_mutex is RELEASED here â€” other batches can now reserve their sequences

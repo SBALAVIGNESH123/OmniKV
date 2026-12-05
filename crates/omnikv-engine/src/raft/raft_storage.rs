@@ -1094,6 +1094,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         // node's committed history at that same marker.
         let mut staged_slots: Vec<(usize, Option<SsiCommitRecord>)> = Vec::new();
         let mut staged_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut staged_plain_keys: Vec<Vec<u8>> = Vec::new();
         // Flushes the staged batch (if non-empty) and stamps every entry
         // staged in it with the batch's COMMIT MARKER, which the proposer
         // reads back through client_write's response as the sequence its
@@ -1128,6 +1129,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let flush_staged = |batch: &mut WriteBatch,
                             slots: &mut Vec<(usize, Option<SsiCommitRecord>)>,
                             keys: &mut std::collections::HashSet<Vec<u8>>,
+                            plain_keys: &mut Vec<Vec<u8>>,
                             res: &mut Vec<String>,
                             pending_applied: &mut Option<LogId<u64>>,
                             pending_membership: &mut Option<StoredMembership<u64, OmniNode>>|
@@ -1193,6 +1195,9 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                     );
                 }
             }
+            if !plain_keys.is_empty() {
+                history.record_plain_keys(plain_keys, marker);
+            }
             drop(committed_guard);
             if let Some(next_meta) = next_meta {
                 *self
@@ -1206,6 +1211,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             history.prune(self.db.min_active_snapshot());
             slots.clear();
             keys.clear();
+            plain_keys.clear();
             batch.clear();
             *pending_applied = None;
             *pending_membership = None;
@@ -1262,26 +1268,36 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                                 &mut batch,
                                 &mut staged_slots,
                                 &mut staged_keys,
+                                &mut staged_plain_keys,
                                 &mut res,
                                 &mut last_applied,
                                 &mut new_membership,
                             )
                             .map_err(io_err)?;
                         }
+                        let is_plain_cmd = cmd.ssi.is_none();
                         for op in cmd.sets {
                             // The entry carries the ABSOLUTE expiry the
                             // originating node computed — apply it verbatim.
                             // Re-deriving `now + ttl` here would drift the
                             // expiry forward by the replication delay on
                             // every follower hop.
-                            staged_keys.insert(op.key.as_bytes().to_vec());
+                            let key_bytes = op.key.as_bytes().to_vec();
+                            if is_plain_cmd {
+                                staged_plain_keys.push(key_bytes.clone());
+                            }
+                            staged_keys.insert(key_bytes);
                             batch
                                 .set_with_expiry(&op.key, op.value, op.ttl)
                                 .map_err(|e| storage_write_err(&e))?;
                         }
                         for key in &cmd.dels {
                             batch.delete(key).map_err(|e| storage_write_err(&e))?;
-                            staged_keys.insert(key.as_bytes().to_vec());
+                            let key_bytes = key.as_bytes().to_vec();
+                            if is_plain_cmd {
+                                staged_plain_keys.push(key_bytes.clone());
+                            }
+                            staged_keys.insert(key_bytes);
                         }
                         // Placeholder: stamped with the batch's commit
                         // marker when it flushes. Empty until then.
@@ -1307,13 +1323,16 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                                     &mut batch,
                                     &mut staged_slots,
                                     &mut staged_keys,
+                                    &mut staged_plain_keys,
                                     &mut res,
                                     &mut last_applied,
                                     &mut new_membership,
                                 )
                                 .map_err(io_err)?;
                             }
-                            staged_keys.insert(parts[0].as_bytes().to_vec());
+                            let key_bytes = parts[0].as_bytes().to_vec();
+                            staged_plain_keys.push(key_bytes.clone());
+                            staged_keys.insert(key_bytes);
                             batch
                                 .set(parts[0], parts[1].to_string())
                                 .map_err(|e| storage_write_err(&e))?;
@@ -1341,6 +1360,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             &mut batch,
             &mut staged_slots,
             &mut staged_keys,
+            &mut staged_plain_keys,
             &mut res,
             &mut last_applied,
             &mut new_membership,
