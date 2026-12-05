@@ -87,8 +87,10 @@ pub struct DistTransaction {
     pub writes_by_node: HashMap<u64, Vec<DistWrite>>,
     /// Votes received from participants.
     pub votes: HashMap<u64, Vote>,
-    /// When the transaction was created.
+    /// Wall-clock unix timestamp (ms) when the transaction was created (observability).
     pub created_at: u64,
+    /// Monotonic start instant used for timeout checks (immune to wall-clock jumps).
+    started_at: Instant,
     /// Timeout for vote collection (milliseconds).
     pub timeout_ms: u64,
 }
@@ -379,6 +381,7 @@ impl TwoPhaseCoordinator {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
+            started_at: Instant::now(),
             timeout_ms: self.default_timeout_ms,
         };
 
@@ -440,6 +443,12 @@ impl TwoPhaseCoordinator {
         if txn.state != DistTxnState::Preparing {
             return Err(OmniError::IoError(
                 "Transaction is not in PREPARING state".into(),
+            ));
+        }
+
+        if txn.writes_by_node.is_empty() {
+            return Err(OmniError::IoError(
+                "Cannot prepare a distributed transaction with no participants".into(),
             ));
         }
 
@@ -530,30 +539,33 @@ impl TwoPhaseCoordinator {
             return Err(OmniError::IoError("Not waiting for votes".into()));
         }
 
-        txn.votes.insert(result.node_id, result.vote);
+        if result.txn_id != txn_id {
+            return Err(OmniError::IoError(format!(
+                "Vote txn_id {:?} does not match target {:?}",
+                result.txn_id, txn_id
+            )));
+        }
 
         let all_participants: HashSet<u64> = txn.writes_by_node.keys().copied().collect();
-        let voted: HashSet<u64> = txn.votes.keys().copied().collect();
+        if !all_participants.contains(&result.node_id) {
+            return Err(OmniError::IoError(format!(
+                "Vote from unknown participant node {} for txn {:?}",
+                result.node_id, txn_id
+            )));
+        }
 
-        if voted == all_participants {
-            let all_commit = txn.votes.values().all(|v| *v == Vote::Commit);
+        // Never overwrite an already-recorded `Vote::Abort` with a retried or
+        // reordered `Vote::Commit` (e.g. if the prior durable `ABORT` write
+        // failed and is being retried).
+        let is_abort_vote = matches!(result.vote, Vote::Abort(_));
+        let already_aborted = txn.votes.values().any(|v| matches!(v, Vote::Abort(_)));
+        if is_abort_vote || !matches!(txn.votes.get(&result.node_id), Some(Vote::Abort(_))) {
+            txn.votes.insert(result.node_id, result.vote);
+        }
 
-            if all_commit {
-                txn.state = DistTxnState::InDoubt;
-                self.unmark_live_in_flight(txn_id);
-                let participants: Vec<u64> = all_participants.into_iter().collect();
-                if let Err(err) = self.log_state(txn_id, "COMMIT", &participants) {
-                    let _ = self.db.ensure_cluster_linearizable();
-                    if matches!(self.has_durable_state(txn_id, "COMMIT"), Ok(true)) {
-                        txn.state = DistTxnState::Committing;
-                        return Ok(DistTxnState::Committing);
-                    }
-                    return Err(err);
-                }
-                txn.state = DistTxnState::Committing;
-                return Ok(DistTxnState::Committing);
-            }
-
+        // Short-circuit immediately on any Abort vote instead of blocking on
+        // remaining (potentially partitioned or crashed) participants.
+        if is_abort_vote || already_aborted {
             let abort_reasons: Vec<String> = txn
                 .votes
                 .values()
@@ -571,6 +583,23 @@ impl TwoPhaseCoordinator {
                 "Distributed transaction aborted: {}",
                 abort_reasons.join("; ")
             )));
+        }
+
+        let voted: HashSet<u64> = txn.votes.keys().copied().collect();
+        if voted == all_participants {
+            txn.state = DistTxnState::InDoubt;
+            self.unmark_live_in_flight(txn_id);
+            let participants: Vec<u64> = all_participants.into_iter().collect();
+            if let Err(err) = self.log_state(txn_id, "COMMIT", &participants) {
+                let _ = self.db.ensure_cluster_linearizable();
+                if matches!(self.has_durable_state(txn_id, "COMMIT"), Ok(true)) {
+                    txn.state = DistTxnState::Committing;
+                    return Ok(DistTxnState::Committing);
+                }
+                return Err(err);
+            }
+            txn.state = DistTxnState::Committing;
+            return Ok(DistTxnState::Committing);
         }
 
         Ok(DistTxnState::WaitingForVotes)
@@ -791,13 +820,8 @@ impl TwoPhaseCoordinator {
         Ok(participants)
     }
 
-    /// Check for timed-out transactions.
+    /// Check for timed-out transactions using monotonic elapsed time.
     pub fn check_timeouts(&self) -> Vec<GlobalTxnId> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
         let active = self.active_txns.lock().unwrap_or_else(|e| e.into_inner());
         let mut timed_out = Vec::new();
 
@@ -812,7 +836,7 @@ impl TwoPhaseCoordinator {
                 _ => false,
             };
             if can_timeout {
-                let elapsed_ms = now.saturating_sub(txn.created_at);
+                let elapsed_ms = txn.started_at.elapsed().as_millis() as u64;
                 if elapsed_ms > txn.timeout_ms {
                     timed_out.push(*id);
                 }
@@ -1389,6 +1413,24 @@ fn commit_entry_exceeds_storage_limit(
 
 fn is_illegal_participant_transition(prev_state: &str, next_state: &str) -> bool {
     matches!(prev_state, "COMMITTED" | "ABORTED") && prev_state != next_state
+}
+
+/// Derives a deterministic `TxnId` in the high-bit 2PC namespace (`1 << 63`)
+/// so distributed commits never collide with local `TransactionManager` IDs
+/// (which start at 1). Bit 62 partitions direct injective packing (`0`, for
+/// `node_id < 2^23` and `seq < 2^39`) from the SplitMix64 hash fallback (`1`),
+/// making the two namespaces strictly disjoint.
+fn two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> u64 {
+    const TWO_PHASE_TAG: u64 = 1u64 << 63;
+    const HASH_FALLBACK_TAG: u64 = 1u64 << 62;
+    if txn_id.0 < (1u64 << 23) && txn_id.1 < (1u64 << 39) {
+        TWO_PHASE_TAG | (txn_id.0 << 39) | txn_id.1
+    } else {
+        let mut z = txn_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ txn_id.1;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        TWO_PHASE_TAG | HASH_FALLBACK_TAG | ((z ^ (z >> 31)) & ((1u64 << 62) - 1))
+    }
 }
 
 fn latest_participant_entry(
@@ -2559,7 +2601,7 @@ impl TwoPhaseParticipant {
                     self.cleanup_terminal_state(txn_id)?;
                     return Ok(CommitOutcome::AlreadyCommittedViaSnapshot);
                 }
-                let ssi_txn_id = txn_id.0.wrapping_mul(1_000_000).wrapping_add(txn_id.1);
+                let ssi_txn_id = two_phase_ssi_txn_id(txn_id);
                 let commit_seq = match state.commit_seq {
                     Some(seq) => seq,
                     None => {
@@ -2626,7 +2668,7 @@ impl TwoPhaseParticipant {
             &legacy_participant_prepare_key(txn_id),
             format!("COMMITTED:{}", self.node_id),
         )?;
-        let ssi_txn_id = txn_id.0.wrapping_mul(1_000_000).wrapping_add(txn_id.1);
+        let ssi_txn_id = two_phase_ssi_txn_id(txn_id);
         let commit_seq = self.db.commit_2pc_batch_with_ssi(
             &commit_batch,
             crate::transaction::SsiCommitRecord {
@@ -2892,7 +2934,7 @@ mod tests {
         let cmd1 = crate::raft_command::RaftCommand::from_batch_with_ssi(
             &commit_batch,
             crate::transaction::SsiCommitRecord {
-                txn_id: 1_000_055,
+                txn_id: two_phase_ssi_txn_id(txn_id),
                 write_keys: vec!["k_keep".into(), "k_del".into()],
                 read_keys: Vec::new(),
                 read_ranges: Vec::new(),

@@ -1249,22 +1249,30 @@ impl SqlExecutor {
             }
         }
 
-        // Check canonical primary keys before building the batch. Numeric
-        // aliases such as `7` and `'007'` address the same typed key, and a
-        // multi-row INSERT must reject duplicates within the statement as
-        // well as conflicts with rows already visible to this executor.
-        let existing_rows = self.load_table_rows_at(&table, read_seq)?;
+        // Check canonical primary keys before building the batch. Legacy tables
+        // can hold non-canonical keys such as `'007'` for `7` and may also need
+        // full-table rows for autocommit legacy migration preflight, so they scan
+        // the table. Typed tables store every row under its canonical PK key, so
+        // point lookups suffice and avoid taking a spurious full-table SSI range
+        // lock on every INSERT.
+        let mut existing_rows = Vec::new();
         let mut occupied_keys = std::collections::HashSet::new();
-        for row in &existing_rows {
-            let Some(pk) = row.get(&table.primary_key).cloned().flatten() else {
-                return Err(format!(
-                    "table '{}' contains a row without a primary key; refusing to insert",
-                    table.name
-                ));
-            };
-            let canonical = crate::volcano::canonicalize_pk_key(&table, &pk);
-            occupied_keys.insert(format!("{}{}", table.row_prefix(), canonical));
-        }
+        let typed_overlay = if table.row_format == crate::catalog::RowFormat::Legacy {
+            existing_rows = self.load_table_rows_at(&table, read_seq)?;
+            for row in &existing_rows {
+                let Some(pk) = row.get(&table.primary_key).cloned().flatten() else {
+                    return Err(format!(
+                        "table '{}' contains a row without a primary key; refusing to insert",
+                        table.name
+                    ));
+                };
+                let canonical = crate::volcano::canonicalize_pk_key(&table, &pk);
+                occupied_keys.insert(format!("{}{}", table.row_prefix(), canonical));
+            }
+            None
+        } else {
+            self.pending_overlay()
+        };
 
         let index_manager = self.catalog.index_manager();
         let index_catalog = self.dml_index_catalog(read_seq)?;
@@ -1308,6 +1316,26 @@ impl SqlExecutor {
 
             let canonical_pk = crate::volcano::canonicalize_pk_key(&table, &pk_val);
             let key = format!("{}{}", table.row_prefix(), canonical_pk);
+            if table.row_format != crate::catalog::RowFormat::Legacy {
+                self.record_point_read(&key);
+                let exists = match typed_overlay.as_ref().and_then(|ov| ov.get(&key)) {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => self
+                        .db
+                        .find(&key, read_seq)
+                        .map_err(|e| {
+                            format!("storage lookup failed for table '{}': {e}", table.name)
+                        })?
+                        .is_some(),
+                };
+                if exists {
+                    return Err(format!(
+                        "duplicate key value violates primary key of table '{}'",
+                        table.name
+                    ));
+                }
+            }
             if !occupied_keys.insert(key.clone()) {
                 return Err(format!(
                     "duplicate key value violates primary key of table '{}'",

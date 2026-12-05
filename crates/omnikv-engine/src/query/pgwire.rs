@@ -2293,15 +2293,17 @@ fn overlay_kv_scan(
     // write inside [start, end) after this transaction's snapshot
     // aborts its COMMIT.
     if let Some(txn) = conn.txn.as_mut() {
-        txn.read_ranges
-            .push((start_key.to_string(), end_key.to_string()));
+        let mut end_exclusive = String::with_capacity(end_key.len() + 1);
+        end_exclusive.push_str(end_key);
+        end_exclusive.push('\0');
+        txn.read_ranges.push((start_key.to_string(), end_exclusive));
     }
     let mut results = db.scan(start_key, end_key, seq).unwrap_or_default();
     if let Some(txn) = conn.txn.as_ref() {
         results.retain(|(key, _)| !txn.write_set.contains_key(key));
         for (key, (value, _ttl)) in &txn.write_set {
             if key.as_str() >= start_key
-                && key.as_str() < end_key
+                && key.as_str() <= end_key
                 && let Some(value) = value
             {
                 results.push((key.clone(), value.clone()));

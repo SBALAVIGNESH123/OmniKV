@@ -32,8 +32,9 @@
 //! - **Dangerous structure detection**: PostgreSQL-compatible SSI cycle detection.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{OmniError, OmniKV, WriteBatch};
@@ -49,18 +50,57 @@ pub enum TxnState {
     Aborted,
 }
 
-/// A savepoint within a transaction — captures the write_set and read_set
-/// at a specific point so the transaction can partially roll back.
+/// A savepoint within a transaction — captures the `write_set` at a specific
+/// point so the transaction can partially roll back writes while preserving
+/// accumulated SSI read dependencies (`read_set` and `read_ranges`).
 #[derive(Debug, Clone)]
 pub struct Savepoint {
     /// Name of the savepoint.
     pub name: String,
     /// Snapshot of the write_set at the time of the savepoint.
     write_set_snapshot: HashMap<String, (Option<String>, u64)>,
-    /// Snapshot of the read_set at the time of the savepoint.
-    read_set_snapshot: HashSet<String>,
-    /// Snapshot of the read ranges at the time of the savepoint.
-    read_ranges_snapshot: Vec<(String, String)>,
+}
+
+/// Releases a transaction's active-table slot and MVCC snapshot pin if the
+/// handle is dropped without an explicit `commit()` or `abort()`.
+struct TxnCleanupGuard {
+    db: Weak<OmniKV>,
+    active_txns: Weak<Mutex<HashMap<TxnId, Instant>>>,
+    txn_id: TxnId,
+    read_seq: u64,
+    released: bool,
+}
+
+impl TxnCleanupGuard {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(active_txns) = self.active_txns.upgrade() {
+            let mut active = active_txns.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&self.txn_id);
+        }
+        if let Some(db) = self.db.upgrade() {
+            db.unregister_snapshot(self.read_seq);
+        }
+    }
+}
+
+impl Drop for TxnCleanupGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl fmt::Debug for TxnCleanupGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TxnCleanupGuard")
+            .field("txn_id", &self.txn_id)
+            .field("read_seq", &self.read_seq)
+            .field("released", &self.released)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A single in-flight transaction with read/write tracking.
@@ -74,10 +114,11 @@ pub struct Transaction {
     pub state: TxnState,
     /// Keys read during this transaction (for SSI conflict detection).
     pub read_set: HashSet<String>,
-    /// Ranges (start, end) scanned during this transaction — predicate
-    /// locks. A key written by a concurrently committed transaction
-    /// that falls in one of our read ranges aborts our COMMIT exactly
-    /// like a point-read conflict: this is what stops phantom writes
+    /// Ranges `[start, end)` scanned during this transaction — predicate
+    /// locks. Inclusive scans `[start, end]` are represented equivalently as
+    /// `[start, format!("{end}\0"))`. A key written by a concurrently committed
+    /// transaction that falls in one of our read ranges aborts our COMMIT
+    /// exactly like a point-read conflict: this is what stops phantom writes
     /// from sneaking past a scan — and a concurrently inserted row from
     /// surviving a DROP TABLE that scanned the same range earlier.
     pub read_ranges: Vec<(String, String)>,
@@ -87,10 +128,22 @@ pub struct Transaction {
     pub started_at: Instant,
     /// Stack of savepoints for partial rollback.
     pub savepoints: Vec<Savepoint>,
+    /// Automatic cleanup guard on drop if the caller abandons an active handle.
+    cleanup: Option<TxnCleanupGuard>,
 }
 
 impl Transaction {
+    #[cfg(test)]
     fn new(id: TxnId, read_seq: u64) -> Self {
+        Self::new_with_cleanup(id, read_seq, Instant::now(), None)
+    }
+
+    fn new_with_cleanup(
+        id: TxnId,
+        read_seq: u64,
+        started_at: Instant,
+        cleanup: Option<TxnCleanupGuard>,
+    ) -> Self {
         Self {
             id,
             read_seq,
@@ -98,8 +151,9 @@ impl Transaction {
             read_set: HashSet::new(),
             read_ranges: Vec::new(),
             write_set: HashMap::new(),
-            started_at: Instant::now(),
+            started_at,
             savepoints: Vec::new(),
+            cleanup,
         }
     }
 }
@@ -497,29 +551,121 @@ impl SsiHistory {
             })
     }
 
-    fn check_prepared_txn_write_conflicts(&self, txn: &Transaction) -> Option<String> {
+    pub(crate) fn check_prepared_txn_conflicts(&self, txn: &Transaction) -> Option<String> {
         let prepared = self.prepared_keys.lock().unwrap_or_else(|e| e.into_inner());
-        txn.write_set.keys().find_map(|key| {
+        if prepared.is_empty() {
+            return None;
+        }
+        if let Some(conflict) = txn.write_set.keys().find_map(|key| {
             prepared.effective_owner(key).map(|(node_id, txn_id)| {
                 format!(
                     "SSI CONFLICT (2PC): prepared key '{}' is reserved by node {} txn {:?}",
                     key, node_id, txn_id
                 )
             })
-        })
+        }) {
+            return Some(conflict);
+        }
+        if let Some(conflict) = txn.read_set.iter().find_map(|key| {
+            prepared.effective_owner(key).map(|(node_id, txn_id)| {
+                format!(
+                    "SSI CONFLICT (2PC): read key '{}' is reserved by prepared node {} txn {:?}",
+                    key, node_id, txn_id
+                )
+            })
+        }) {
+            return Some(conflict);
+        }
+        if !txn.read_ranges.is_empty() {
+            for (key, &(node_id, txn_id)) in
+                prepared.durable.iter().chain(prepared.tentative.iter())
+            {
+                for (start, end) in &txn.read_ranges {
+                    if key.as_str() >= start.as_str() && key.as_str() < end.as_str() {
+                        return Some(format!(
+                            "SSI CONFLICT (2PC): prepared key '{}' reserved by node {} txn {:?} falls in our read range [{}, {})",
+                            key, node_id, txn_id, start, end
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn check_plain_write_conflicts(&self, txn: &Transaction) -> Option<String> {
+        let plain = self
+            .plain_write_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let plain_evicted = self.plain_evicted_max_seq.load(Ordering::SeqCst);
+        if txn.read_seq < plain_evicted {
+            return Some(format!(
+                "SSI CONFLICT: snapshot {} predates pruned plain-write history at seq {}",
+                txn.read_seq, plain_evicted
+            ));
+        }
+        if plain.is_empty() {
+            return None;
+        }
+        for key in txn.write_set.keys() {
+            if let Some(&seq) = plain.get(key)
+                && seq > txn.read_seq
+            {
+                return Some(format!(
+                    "SSI CONFLICT (WW): key '{}' written by plain batch at seq {}",
+                    key, seq
+                ));
+            }
+        }
+        for key in &txn.read_set {
+            if let Some(&seq) = plain.get(key)
+                && seq > txn.read_seq
+            {
+                return Some(format!(
+                    "SSI CONFLICT (RW): key '{}' read by us, written by plain batch at seq {}",
+                    key, seq
+                ));
+            }
+        }
+        if !txn.read_ranges.is_empty() {
+            for (key, &seq) in plain.iter() {
+                if seq <= txn.read_seq {
+                    continue;
+                }
+                for (start, end) in &txn.read_ranges {
+                    if key.as_str() >= start.as_str() && key.as_str() < end.as_str() {
+                        return Some(format!(
+                            "SSI CONFLICT (RANGE): key '{}' written by plain batch at seq {} inside our read range [{}, {})",
+                            key, seq, start, end
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn record_plain_batch(&self, tx: &crate::WriteBatch, commit_seq: u64) {
+        self.record_plain_key_slices(
+            tx.buffered_writes
+                .iter()
+                .map(|(k, _, _)| k.as_slice())
+                .chain(tx.buffered_deletes.iter().map(Vec::as_slice)),
+            commit_seq,
+        );
+    }
+
+    pub(crate) fn record_plain_keys(&self, keys: &[Vec<u8>], commit_seq: u64) {
+        self.record_plain_key_slices(keys.iter().map(Vec::as_slice), commit_seq);
+    }
+
+    fn record_plain_key_slices<'a>(&self, keys: impl Iterator<Item = &'a [u8]>, commit_seq: u64) {
         let mut plain = self
             .plain_write_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for key in tx
-            .buffered_writes
-            .iter()
-            .map(|(k, _, _)| k.as_slice())
-            .chain(tx.buffered_deletes.iter().map(Vec::as_slice))
-        {
+        for key in keys {
             if key.starts_with(b"__sys__/raft/") || key.starts_with(b"__2PC_") {
                 continue;
             }
@@ -542,12 +688,12 @@ impl SsiHistory {
 
     pub(crate) fn advance_eviction_floor(&self, seq: u64) {
         self.evicted_max_seq.fetch_max(seq, Ordering::SeqCst);
+        self.plain_evicted_max_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
-    /// Checks whether a distributed prepare would conflict with a committed
-    /// write that became visible after its snapshot. Distributed transactions
-    /// currently carry writes only (no predicate/read-set payload), so this
-    /// deliberately performs the write-write portion of SSI at prepare time.
+    /// Checks whether a distributed prepare would conflict with any committed
+    /// transaction (WW, RW point read, or predicate range read) or plain write
+    /// that became visible after its snapshot.
     pub(crate) fn check_write_conflicts(
         &self,
         read_seq: u64,
@@ -577,23 +723,29 @@ impl SsiHistory {
                 read_seq, evicted_max
             ));
         }
-        if let Some(conflict) = committed
-            .iter()
-            .filter(|entry| entry.commit_seq > read_seq)
-            .flat_map(|entry| {
-                write_keys
-                    .iter()
-                    .filter(|key| entry.write_keys.contains(*key))
-                    .map(move |key| {
-                        format!(
-                            "SSI CONFLICT (WW): key '{}' written by txn {} at seq {}",
-                            key, entry.txn_id, entry.commit_seq
-                        )
-                    })
-            })
-            .next()
-        {
-            return Some(conflict);
+        for entry in committed.iter().filter(|entry| entry.commit_seq > read_seq) {
+            for key in write_keys {
+                if entry.write_keys.contains(key) {
+                    return Some(format!(
+                        "SSI CONFLICT (WW): key '{}' written by txn {} at seq {}",
+                        key, entry.txn_id, entry.commit_seq
+                    ));
+                }
+                if entry.read_keys.contains(key) {
+                    return Some(format!(
+                        "SSI CONFLICT (RW): key '{}' read by txn {} at seq {}",
+                        key, entry.txn_id, entry.commit_seq
+                    ));
+                }
+                for (start, end) in &entry.read_ranges {
+                    if key.as_str() >= start.as_str() && key.as_str() < end.as_str() {
+                        return Some(format!(
+                            "SSI CONFLICT (RANGE): key '{}' falls in txn {}'s read range [{}, {}) (seq {})",
+                            key, entry.txn_id, start, end, entry.commit_seq
+                        ));
+                    }
+                }
+            }
         }
         write_keys.iter().find_map(|key| {
             plain
@@ -632,7 +784,9 @@ impl SsiHistory {
 
     /// Returns the current eviction floor for snapshot serialization.
     pub fn eviction_floor(&self) -> u64 {
-        self.evicted_max_seq.load(Ordering::SeqCst)
+        self.evicted_max_seq
+            .load(Ordering::SeqCst)
+            .max(self.plain_evicted_max_seq.load(Ordering::SeqCst))
     }
 
     /// Replaces the whole history, used by snapshot install: the data was
@@ -688,11 +842,15 @@ impl SsiHistory {
             .committed_txns
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let prepared_conflict = self.check_prepared_txn_write_conflicts(txn);
+        let prepared_conflict = self.check_prepared_txn_conflicts(txn);
+        let plain_conflict = prepared_conflict
+            .as_ref()
+            .map_or_else(|| self.check_plain_write_conflicts(txn), |_| None);
         let evicted_max = self.evicted_max_seq.load(Ordering::SeqCst);
 
-        let found =
-            prepared_conflict.or_else(|| Self::scan_conflicts(txn, &committed, evicted_max));
+        let found = prepared_conflict
+            .or(plain_conflict)
+            .or_else(|| Self::scan_conflicts(txn, &committed, evicted_max));
         (found, committed)
     }
 
@@ -794,20 +952,23 @@ impl SsiHistory {
             .committed_txns
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(conflict) = self.check_prepared_txn_write_conflicts(txn) {
+        if let Some(conflict) = self.check_prepared_txn_conflicts(txn) {
+            return Some(conflict);
+        }
+        if let Some(conflict) = self.check_plain_write_conflicts(txn) {
             return Some(conflict);
         }
         let evicted_max = self.evicted_max_seq.load(Ordering::SeqCst);
         Self::scan_conflicts(txn, &committed, evicted_max)
     }
 
-    /// Removes committed transaction records that are no longer needed
-    /// for conflict detection (all active transactions started after
-    /// them). Called after every commit on every node — without it, a
-    /// follower that never runs a local COMMIT would grow its history
-    /// without bound. The floor is the caller's oldest in-play snapshot:
-    /// a record whose commit_seq is at or below it is already visible to
-    /// every live transaction and can never again be a conflict.
+    /// Removes committed transaction records and plain-batch write records
+    /// that are no longer needed for conflict detection (all active
+    /// transactions started after them). Called after every commit on every
+    /// node — without it, a follower that never runs a local COMMIT would grow
+    /// its history without bound. The floor is the caller's oldest in-play
+    /// snapshot: a record whose commit_seq is strictly below it is already
+    /// visible to every live transaction and can never again be a conflict.
     pub(crate) fn prune(&self, min_active_seq: u64) {
         let mut committed = self
             .committed_txns
@@ -822,6 +983,20 @@ impl SsiHistory {
             self.evicted_max_seq.fetch_max(max_pruned, Ordering::SeqCst);
         }
         committed.retain(|c| c.commit_seq >= min_active_seq);
+        let mut plain = self
+            .plain_write_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(max_plain_pruned) = plain
+            .values()
+            .copied()
+            .filter(|&seq| seq < min_active_seq)
+            .max()
+        {
+            self.plain_evicted_max_seq
+                .fetch_max(max_plain_pruned, Ordering::SeqCst);
+        }
+        plain.retain(|_, seq| *seq >= min_active_seq);
     }
 }
 
@@ -850,8 +1025,8 @@ pub struct TransactionManager {
     /// their write keys, allowing non-overlapping transactions to commit in
     /// parallel.
     commit_stripes: Vec<Mutex<()>>,
-    /// Active transactions, indexed by TxnId.
-    active_txns: Mutex<HashMap<TxnId, u64>>,
+    /// Active transactions, indexed by TxnId → start Instant.
+    active_txns: Arc<Mutex<HashMap<TxnId, Instant>>>,
     /// Transaction timeout duration. Transactions older than this are
     /// rejected at commit time and can be detected via check_timeouts().
     txn_timeout: Duration,
@@ -874,7 +1049,7 @@ impl TransactionManager {
             db,
             next_txn_id: AtomicU64::new(1),
             commit_stripes: stripes,
-            active_txns: Mutex::new(HashMap::new()),
+            active_txns: Arc::new(Mutex::new(HashMap::new())),
             txn_timeout: timeout,
             metrics: Arc::new(TxnMetrics::new()),
         }
@@ -891,13 +1066,21 @@ impl TransactionManager {
     pub fn begin(&self) -> Transaction {
         let txn_id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
         let read_seq = self.db.snapshot();
+        let started_at = Instant::now();
 
-        let mut active = self.active_txns.lock().expect("active_txns lock");
-        active.insert(txn_id, read_seq);
+        let mut active = self.active_txns.lock().unwrap_or_else(|e| e.into_inner());
+        active.insert(txn_id, started_at);
 
         self.metrics.txns_started.fetch_add(1, Ordering::Relaxed);
 
-        Transaction::new(txn_id, read_seq)
+        let cleanup = TxnCleanupGuard {
+            db: Arc::downgrade(&self.db),
+            active_txns: Arc::downgrade(&self.active_txns),
+            txn_id,
+            read_seq,
+            released: false,
+        };
+        Transaction::new_with_cleanup(txn_id, read_seq, started_at, Some(cleanup))
     }
 
     /// GET — reads a key within a transaction's snapshot.
@@ -912,7 +1095,7 @@ impl TransactionManager {
         if txn.started_at.elapsed() > self.txn_timeout {
             self.metrics.txns_timed_out.fetch_add(1, Ordering::Relaxed);
             txn.state = TxnState::Aborted;
-            self.cleanup_txn(txn.id, txn.read_seq);
+            self.cleanup_txn(txn);
             return Err(OmniError::IoError(format!(
                 "Transaction {} timed out after {:?}",
                 txn.id, self.txn_timeout
@@ -923,7 +1106,7 @@ impl TransactionManager {
         if txn.read_seq < floor {
             self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
             txn.state = TxnState::Aborted;
-            self.cleanup_txn(txn.id, txn.read_seq);
+            self.cleanup_txn(txn);
             return Err(OmniError::StaleSnapshot {
                 read_seq: txn.read_seq,
                 floor,
@@ -943,19 +1126,17 @@ impl TransactionManager {
             Err(err @ OmniError::StaleSnapshot { .. }) => {
                 self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
                 txn.state = TxnState::Aborted;
-                self.cleanup_txn(txn.id, txn.read_seq);
+                self.cleanup_txn(txn);
                 Err(err)
             }
             Err(err) => Err(err),
         }
     }
 
-    /// Records a range read ([start, end)) for SSI conflict detection —
-    /// a predicate lock. Called for every scan serving a statement in an
-    /// explicit transaction (SQL table scans, legacy KV range selects,
-    /// DROP TABLE's row collection), so a write committed inside the
-    /// range after this transaction's snapshot aborts its COMMIT:
-    /// phantom-write protection, the range counterpart of read_set.
+    /// Records a half-open range read (`[start, end)`) for SSI conflict
+    /// detection — a predicate lock. Called for scans serving a statement in
+    /// an explicit transaction so a write committed inside `[start, end)`
+    /// after this transaction's snapshot aborts its COMMIT.
     pub fn record_read_range(
         &self,
         txn: &mut Transaction,
@@ -968,6 +1149,87 @@ impl TransactionManager {
         txn.read_ranges
             .push((start_key.to_string(), end_key.to_string()));
         Ok(())
+    }
+
+    /// Records an inclusive range read (`[start, end]`) for SSI conflict
+    /// detection by encoding it as the mathematically equivalent half-open
+    /// range `[start, format!("{end}\0"))`.
+    pub fn record_read_range_inclusive(
+        &self,
+        txn: &mut Transaction,
+        start_key: &str,
+        end_key: &str,
+    ) -> Result<(), OmniError> {
+        if txn.state != TxnState::Active {
+            return Err(OmniError::IoError("Transaction is not active".into()));
+        }
+        let mut end_exclusive = String::with_capacity(end_key.len() + 1);
+        end_exclusive.push_str(end_key);
+        end_exclusive.push('\0');
+        txn.read_ranges.push((start_key.to_string(), end_exclusive));
+        Ok(())
+    }
+
+    /// SCAN — performs an inclusive range scan `[start_key, end_key]` at the
+    /// transaction's MVCC snapshot with read-your-own-writes overlay and
+    /// inclusive SSI predicate-lock tracking (`[start_key, end_key\0)`).
+    pub fn scan(
+        &self,
+        txn: &mut Transaction,
+        start_key: &str,
+        end_key: &str,
+    ) -> Result<Vec<(String, String)>, OmniError> {
+        if txn.state != TxnState::Active {
+            return Err(OmniError::IoError("Transaction is not active".into()));
+        }
+
+        if txn.started_at.elapsed() > self.txn_timeout {
+            self.metrics.txns_timed_out.fetch_add(1, Ordering::Relaxed);
+            txn.state = TxnState::Aborted;
+            self.cleanup_txn(txn);
+            return Err(OmniError::IoError(format!(
+                "Transaction {} timed out after {:?}",
+                txn.id, self.txn_timeout
+            )));
+        }
+
+        let floor = self.db.load_roots().read_seq_floor;
+        if txn.read_seq < floor {
+            self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
+            txn.state = TxnState::Aborted;
+            self.cleanup_txn(txn);
+            return Err(OmniError::StaleSnapshot {
+                read_seq: txn.read_seq,
+                floor,
+            });
+        }
+
+        self.record_read_range_inclusive(txn, start_key, end_key)?;
+        let mut results = match self.db.scan(start_key, end_key, txn.read_seq) {
+            Ok(rows) => rows,
+            Err(err @ OmniError::StaleSnapshot { .. }) => {
+                self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
+                txn.state = TxnState::Aborted;
+                self.cleanup_txn(txn);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+
+        if !txn.write_set.is_empty() {
+            results.retain(|(key, _)| !txn.write_set.contains_key(key));
+            for (key, (value, _ttl)) in &txn.write_set {
+                if key.as_str() >= start_key
+                    && key.as_str() <= end_key
+                    && let Some(value) = value
+                {
+                    results.push((key.clone(), value.clone()));
+                }
+            }
+            results.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+
+        Ok(results)
     }
 
     /// SET — buffers a write in the transaction (not yet committed).
@@ -1014,8 +1276,6 @@ impl TransactionManager {
         txn.savepoints.push(Savepoint {
             name: name.to_string(),
             write_set_snapshot: txn.write_set.clone(),
-            read_set_snapshot: txn.read_set.clone(),
-            read_ranges_snapshot: txn.read_ranges.clone(),
         });
 
         self.metrics
@@ -1024,8 +1284,11 @@ impl TransactionManager {
         Ok(())
     }
 
-    /// ROLLBACK TO SAVEPOINT — rolls back the transaction's write_set
-    /// and read_set to the state captured at the named savepoint.
+    /// ROLLBACK TO SAVEPOINT — rolls back the transaction's `write_set` to the
+    /// state captured at the named savepoint while preserving `read_set` and
+    /// `read_ranges` (PostgreSQL SSI invariant: reads performed before a
+    /// subtransaction rollback may still have influenced control flow and must
+    /// remain tracked for serialization conflict detection).
     /// Savepoints created after the target are discarded.
     pub fn rollback_to_savepoint(
         &self,
@@ -1043,11 +1306,9 @@ impl TransactionManager {
             .rposition(|sp| sp.name == name)
             .ok_or_else(|| OmniError::IoError(format!("Savepoint '{}' not found", name)))?;
 
-        // Restore write_set and read_set from the savepoint
+        // Restore write_set ONLY; keep all accumulated SSI read dependencies.
         let savepoint = txn.savepoints[pos].clone();
         txn.write_set = savepoint.write_set_snapshot;
-        txn.read_set = savepoint.read_set_snapshot;
-        txn.read_ranges = savepoint.read_ranges_snapshot;
 
         // Discard all savepoints after (and including) the target
         txn.savepoints.truncate(pos);
@@ -1102,7 +1363,7 @@ impl TransactionManager {
             self.metrics.txns_timed_out.fetch_add(1, Ordering::Relaxed);
             self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
             txn.state = TxnState::Aborted;
-            self.cleanup_txn(txn.id, txn.read_seq);
+            self.cleanup_txn(txn);
             return Err(OmniError::IoError(format!(
                 "Transaction {} timed out after {:?}",
                 txn.id, self.txn_timeout
@@ -1116,14 +1377,14 @@ impl TransactionManager {
             if txn.read_seq < floor {
                 self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
                 txn.state = TxnState::Aborted;
-                self.cleanup_txn(txn.id, txn.read_seq);
+                self.cleanup_txn(txn);
                 return Err(OmniError::StaleSnapshot {
                     read_seq: txn.read_seq,
                     floor,
                 });
             }
             txn.state = TxnState::Committed;
-            self.cleanup_txn(txn.id, txn.read_seq);
+            self.cleanup_txn(txn);
             self.metrics.txns_committed.fetch_add(1, Ordering::Relaxed);
             return Ok(txn.read_seq);
         }
@@ -1172,13 +1433,13 @@ impl TransactionManager {
             return match outcome {
                 Ok(commit_seq) => {
                     txn.state = TxnState::Committed;
-                    self.cleanup_txn(txn.id, txn.read_seq);
+                    self.cleanup_txn(txn);
                     self.metrics.txns_committed.fetch_add(1, Ordering::Relaxed);
                     Ok(commit_seq)
                 }
                 Err(msg) => {
                     txn.state = TxnState::Aborted;
-                    self.cleanup_txn(txn.id, txn.read_seq);
+                    self.cleanup_txn(txn);
                     if msg.starts_with("SSI CONFLICT") {
                         self.metrics
                             .conflicts_detected
@@ -1234,7 +1495,7 @@ impl TransactionManager {
         if let Some(conflict_msg) = conflict {
             drop(committed_guard);
             txn.state = TxnState::Aborted;
-            self.cleanup_txn(txn.id, txn.read_seq);
+            self.cleanup_txn(txn);
             self.metrics
                 .conflicts_detected
                 .fetch_add(1, Ordering::Relaxed);
@@ -1248,17 +1509,17 @@ impl TransactionManager {
             Err(error) => {
                 drop(committed_guard);
                 txn.state = TxnState::Aborted;
-                self.cleanup_txn(txn.id, txn.read_seq);
+                self.cleanup_txn(txn);
                 self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
                 return Err(error);
             }
         };
-        let commit_seq = match self.db.commit_batch_local_locked(&batch) {
+        let commit_seq = match self.db.commit_ssi_batch_local_locked(&batch, txn) {
             Ok(seq) => seq,
             Err(error) => {
                 drop(committed_guard);
                 txn.state = TxnState::Aborted;
-                self.cleanup_txn(txn.id, txn.read_seq);
+                self.cleanup_txn(txn);
                 if matches!(&error, OmniError::IoError(msg) if msg.starts_with("SSI CONFLICT")) {
                     self.metrics
                         .conflicts_detected
@@ -1285,7 +1546,7 @@ impl TransactionManager {
         drop(committed_guard);
 
         txn.state = TxnState::Committed;
-        self.cleanup_txn(txn.id, txn.read_seq);
+        self.cleanup_txn(txn);
 
         // Prune records that no live snapshot can conflict with. The floor
         // is the db-wide oldest snapshot: a record below it can never
@@ -1305,21 +1566,22 @@ impl TransactionManager {
         txn.read_set.clear();
         txn.read_ranges.clear();
         txn.savepoints.clear();
-        self.cleanup_txn(txn.id, txn.read_seq);
+        self.cleanup_txn(txn);
         self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// CHECK_TIMEOUTS — returns a list of timed-out active transaction IDs.
-    /// Production systems should call this periodically to detect and log
-    /// stuck transactions. The transactions are NOT automatically aborted;
-    /// they will be rejected at the next get() or commit() call.
+    /// CHECK_TIMEOUTS — returns the list of active transaction IDs whose
+    /// elapsed lifetime exceeds `txn_timeout`. Transactions are NOT
+    /// automatically aborted here; they will be rejected at the next
+    /// `get()`, `scan()`, or `commit()` call.
     pub fn check_timeouts(&self) -> Vec<TxnId> {
-        let active = self.active_txns.lock().expect("active_txns lock");
-        // We can't check started_at from here (it's on the Transaction struct),
-        // but we track active txn IDs. The timeout enforcement happens in
-        // get() and commit() which have access to the Transaction.
-        // This method returns all active txn IDs for external monitoring.
-        active.keys().copied().collect()
+        let active = self.active_txns.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .iter()
+            .filter_map(|(&txn_id, &started_at)| {
+                (started_at.elapsed() > self.txn_timeout).then_some(txn_id)
+            })
+            .collect()
     }
 
     /// Returns the number of currently active transactions.
@@ -1395,10 +1657,14 @@ impl TransactionManager {
     }
 
     /// Removes a transaction from the active set and unregisters its snapshot.
-    fn cleanup_txn(&self, txn_id: TxnId, read_seq: u64) {
-        let mut active = self.active_txns.lock().expect("active_txns");
-        active.remove(&txn_id);
-        self.db.unregister_snapshot(read_seq);
+    fn cleanup_txn(&self, txn: &mut Transaction) {
+        if let Some(guard) = txn.cleanup.as_mut() {
+            guard.release();
+        } else {
+            let mut active = self.active_txns.lock().unwrap_or_else(|e| e.into_inner());
+            active.remove(&txn.id);
+            self.db.unregister_snapshot(txn.read_seq);
+        }
     }
 }
 
@@ -1535,7 +1801,7 @@ mod commit_seq_number_space {
     }
 
     #[test]
-    fn plain_write_eviction_does_not_abort_local_ssi_transactions() {
+    fn plain_write_visibility_and_eviction_fail_closed_for_ssi_and_2pc() {
         let history = SsiHistory {
             max_entries: 4,
             ..Default::default()
@@ -1551,17 +1817,57 @@ mod commit_seq_number_space {
 
         assert_eq!(
             history.eviction_floor(),
-            0,
-            "plain-write eviction must not advance the local SSI eviction floor"
+            20,
+            "plain-write eviction must advance eviction_floor so snapshots and SSI fail closed"
         );
 
-        let mut local_txn = Transaction::new(1, 5);
-        local_txn
+        let mut stale_local_txn = Transaction::new(1, 5);
+        stale_local_txn
+            .write_set
+            .insert("local_only".into(), (Some("ok".into()), 0));
+        let stale_local_err = history.detect_conflicts(&stale_local_txn);
+        assert!(
+            stale_local_err
+                .as_deref()
+                .is_some_and(|msg| msg.contains("predates pruned plain-write history")),
+            "stale local SSI transaction must fail closed after plain-write eviction, got: {stale_local_err:?}"
+        );
+
+        let mut fresh_unrelated = Transaction::new(2, 20);
+        fresh_unrelated
             .write_set
             .insert("local_only".into(), (Some("ok".into()), 0));
         assert!(
-            history.detect_conflicts(&local_txn).is_none(),
-            "local SSI transaction must not fail closed because of plain-write eviction"
+            history.detect_conflicts(&fresh_unrelated).is_none(),
+            "local SSI transaction at eviction cutoff must pass for unaffected keys"
+        );
+
+        let mut fresh_rw_conflict = Transaction::new(3, 20);
+        fresh_rw_conflict.read_set.insert("plain_5".into());
+        fresh_rw_conflict
+            .write_set
+            .insert("other".into(), (Some("v".into()), 0));
+        assert!(
+            history
+                .detect_conflicts(&fresh_rw_conflict)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSI CONFLICT (RW)")),
+            "local SSI transaction must detect RW conflict against surviving plain write"
+        );
+
+        let mut fresh_range_conflict = Transaction::new(4, 20);
+        fresh_range_conflict
+            .read_ranges
+            .push(("plain_4".into(), "plain_5\0".into()));
+        fresh_range_conflict
+            .write_set
+            .insert("other".into(), (Some("v".into()), 0));
+        assert!(
+            history
+                .detect_conflicts(&fresh_range_conflict)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSI CONFLICT (RANGE)")),
+            "local SSI transaction must detect range conflict against surviving plain write"
         );
 
         let stale_prepare = history.check_write_conflicts(5, &["other".to_string()]);

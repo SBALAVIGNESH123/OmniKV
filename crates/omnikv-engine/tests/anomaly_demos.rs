@@ -179,26 +179,85 @@ fn demo_snapshot_consistency() {
     tm.set(&mut t2, "var:y", "30".to_string()).unwrap();
     assert!(tm.commit(&mut t2).is_ok());
 
-    // T1 reads y — should see snapshot value (20)
-    // NOTE: In the current memtable implementation, concurrent committed writes
-    // may be visible because the skipmap range scan sees all versions.
-    // This is a known MVCC granularity limitation being tracked for improvement.
+    // T1 reads y — must see snapshot value (20), never T2's committed 30
     let y = tm.get(&mut t1, "var:y").unwrap().unwrap();
     let y_val: i64 = y.parse().unwrap();
-
-    // The key property we verify: T1's reads are self-consistent
-    // (it reads values that existed at SOME consistent point in time)
     let x_val: i64 = x.parse().unwrap();
     let sum = x_val + y_val;
+
+    assert_eq!(
+        y_val, 20,
+        "MVCC snapshot isolation violation (read skew): T1 saw y={y_val} after reading x={x_val}"
+    );
+    assert_eq!(
+        sum, 30,
+        "Reads must preserve x + y = 30 invariant, got x={x_val}, y={y_val}, sum={sum}"
+    );
     assert!(
-        sum == 30 || sum == 40,
-        "Reads should be from a consistent state, got x={x_val}, y={y_val}, sum={sum}"
+        tm.commit(&mut t1).is_ok(),
+        "Read-only snapshot transaction must commit cleanly"
     );
 
-    println!("✅ SNAPSHOT READ: T1 saw x={x_val}, y={y_val}, sum={sum}");
+    println!("✅ SNAPSHOT READ: T1 saw exact snapshot x={x_val}, y={y_val}, sum={sum}");
 }
 
-/// DEMO 4: Concurrent Counter Correctness
+/// DEMO 4: Fekete et al. (TODS 2005) Read-Only Transaction Anomaly Prevention
+///
+/// Classic 3-transaction non-serializable Snapshot Isolation schedule:
+///   - Initial: x = 0, y = 0
+///   - T2 (RW) starts at s0, reads x = 0, y = 0, buffers y = 20
+///   - T1 (RW) starts at s0, reads x = 0, writes x = -11, COMMITS at s1
+///   - T3 (RO) starts at s1, reads x = -11 (sees T1), reads y = 0 (misses T2), COMMITS
+///   - T2 tries to COMMIT → under SI it commits, producing cycle T1 -wr-> T3 -rw-> T2 -rw-> T1!
+///   - Under `OmniKV` Strict-SSI: T3 (RO) commits without aborting, and T2 MUST abort!
+#[test]
+fn demo_fekete_read_only_anomaly_prevention() {
+    let (db, _dir) = create_test_db();
+    let tm = TransactionManager::new(db.clone());
+
+    let mut setup = WriteBatch::new();
+    setup.set("acct:x", "0".into()).unwrap();
+    setup.set("acct:y", "0".into()).unwrap();
+    db.commit_batch(&setup).unwrap();
+
+    // T2 begins before T1 commits and reads both accounts.
+    let mut t2 = tm.begin();
+    assert_eq!(tm.get(&mut t2, "acct:x").unwrap().as_deref(), Some("0"));
+    assert_eq!(tm.get(&mut t2, "acct:y").unwrap().as_deref(), Some("0"));
+    tm.set(&mut t2, "acct:y", "20".into()).unwrap();
+
+    // T1 begins concurrently, updates x, and commits first.
+    let mut t1 = tm.begin();
+    assert_eq!(tm.get(&mut t1, "acct:x").unwrap().as_deref(), Some("0"));
+    tm.set(&mut t1, "acct:x", "-11".into()).unwrap();
+    assert!(tm.commit(&mut t1).is_ok(), "T1 should commit");
+
+    // T3 (read-only) begins after T1 commits: sees T1's x=-11 and pre-T2 y=0.
+    let mut t3 = tm.begin();
+    assert_eq!(tm.get(&mut t3, "acct:x").unwrap().as_deref(), Some("-11"));
+    assert_eq!(tm.get(&mut t3, "acct:y").unwrap().as_deref(), Some("0"));
+    assert!(
+        tm.commit(&mut t3).is_ok(),
+        "Read-only T3 must commit cleanly under Strict-SSI"
+    );
+
+    // T2 MUST abort because T1 modified acct:x after T2's snapshot, breaking the
+    // Fekete cycle T1 -wr-> T3 -rw-> T2 -rw-> T1.
+    let t2_err = tm
+        .commit(&mut t2)
+        .expect_err("T2 must abort to prevent Fekete's Read-Only Anomaly");
+    assert!(
+        t2_err.to_string().contains("SSI CONFLICT"),
+        "expected SSI CONFLICT, got: {t2_err}"
+    );
+    assert_eq!(
+        db.find("acct:y", db.get_seq()).unwrap().as_deref(),
+        Some("0"),
+        "Aborted T2 write must not be visible"
+    );
+}
+
+/// DEMO 5: Concurrent Counter Correctness
 ///
 /// Multiple threads each increment a counter using SSI transactions with
 /// proper serialization. Final counter value MUST be exactly correct.
@@ -213,26 +272,40 @@ fn demo_concurrent_counter() {
     setup.set("counter", "0".to_string()).unwrap();
     db.commit_batch(&setup).unwrap();
 
-    let total_increments = 200i64;
-    let retry_count = std::sync::atomic::AtomicU64::new(0);
+    let threads = 4i64;
+    let increments_per_thread = 50i64;
+    let total_increments = threads * increments_per_thread;
+    let retry_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-    for _ in 0..total_increments {
-        loop {
-            let mut txn = tm.begin();
-            let val = tm
-                .get(&mut txn, "counter")
-                .unwrap()
-                .unwrap_or_else(|| "0".into());
-            let current: i64 = val.parse().unwrap();
-            let new_val = current + 1;
-            tm.set(&mut txn, "counter", new_val.to_string()).unwrap();
-            match tm.commit(&mut txn) {
-                Ok(_) => break,
-                Err(_) => {
-                    retry_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let tm = tm.clone();
+            let retry_count = retry_count.clone();
+            std::thread::spawn(move || {
+                for _ in 0..increments_per_thread {
+                    loop {
+                        let mut txn = tm.begin();
+                        let val = tm
+                            .get(&mut txn, "counter")
+                            .unwrap()
+                            .unwrap_or_else(|| "0".into());
+                        let current: i64 = val.parse().unwrap();
+                        let new_val = current + 1;
+                        tm.set(&mut txn, "counter", new_val.to_string()).unwrap();
+                        match tm.commit(&mut txn) {
+                            Ok(_) => break,
+                            Err(_) => {
+                                retry_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                    }
                 }
-            }
-        }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().unwrap();
     }
 
     let final_val_str = db.find("counter", db.get_seq()).unwrap().unwrap();
@@ -245,6 +318,6 @@ fn demo_concurrent_counter() {
     );
 
     println!(
-        "✅ CONCURRENT COUNTER CORRECT: {final_val} == {total_increments} ({retries} SSI retries)"
+        "✅ CONCURRENT COUNTER CORRECT ({threads} threads): {final_val} == {total_increments} ({retries} SSI retries)"
     );
 }
