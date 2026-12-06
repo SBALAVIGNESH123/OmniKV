@@ -154,6 +154,12 @@ pub enum CommitOutcome {
     /// is durable locally, but the source node's historical MVCC commit marker
     /// cannot be mapped onto this replica's rebuilt sequence history.
     AlreadyCommittedViaSnapshot,
+    /// Already committed durably under a pre-upgrade record that did not persist
+    /// `commit_seq` and whose volatile in-memory SSI history is no longer
+    /// retained (for example after a cold upgrade restart). The committed writes
+    /// are durable locally and terminal reservations are released, while the
+    /// historical local MVCC commit marker is explicitly unavailable.
+    AlreadyCommittedLegacyWithoutSeq,
 }
 
 /// An in-doubt transaction that could not be marked `COMPLETE` because one or
@@ -2638,6 +2644,10 @@ impl TwoPhaseParticipant {
                 "Transaction {txn_id:?} already committed before snapshot install; \
                  historical local commit sequence is unavailable"
             ))),
+            CommitOutcome::AlreadyCommittedLegacyWithoutSeq => Err(OmniError::IoError(format!(
+                "Transaction {txn_id:?} already committed under a legacy record without \
+                 a persisted commit_seq; historical local commit sequence is unavailable"
+            ))),
         }
     }
 
@@ -2700,12 +2710,17 @@ impl TwoPhaseParticipant {
                                 &write_keys,
                                 min_commit_seq,
                             )
-                        })
-                        .ok_or_else(|| {
-                            OmniError::IoError(format!(
-                                "Missing commit sequence for committed transaction {txn_id:?}"
-                            ))
-                        })?;
+                        });
+                        let Some(recovered_seq) = recovered_seq else {
+                            // Durable pre-upgrade `COMMITTED` record whose `commit_seq`
+                            // was never persisted and whose volatile SSI history is no
+                            // longer present (e.g. after a cold restart). The writes
+                            // already committed atomically with this record; release
+                            // terminal reservations and report the explicit legacy
+                            // outcome so coordinator recovery converges cleanly.
+                            self.cleanup_terminal_state(txn_id)?;
+                            return Ok(CommitOutcome::AlreadyCommittedLegacyWithoutSeq);
+                        };
                         let prep_key = participant_prepare_key(self.node_id, txn_id);
                         let mut final_log = WriteBatch::new();
                         final_log.set(
@@ -2718,7 +2733,9 @@ impl TwoPhaseParticipant {
                                 OmniError::IoError(format!("commit log update: {error}"))
                             })?,
                         )?;
-                        let _ = self.db.commit_2pc_batch(&final_log);
+                        // Propagate persistence failure: never acknowledge `CommittedAt`
+                        // until the backfilled `commit_seq` is durable on disk.
+                        self.db.commit_2pc_batch(&final_log)?;
                         recovered_seq
                     }
                 };

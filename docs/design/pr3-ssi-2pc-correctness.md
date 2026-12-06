@@ -58,7 +58,7 @@ Trade-off: A concurrent blind write to a key read by an RW transaction aborts th
    - `TwoPhaseCoordinator::prepare` rejects empty transactions (zero participants).
    - `TwoPhaseCoordinator::receive_vote` rejects mismatched `result.txn_id` and stray unknown `result.node_id`, and short-circuits immediately to durable `ABORT` on the first `Vote::Abort` rather than blocking on crashed participants.
    - `TwoPhaseCoordinator::check_timeouts` uses monotonic `Instant` (`started_at`) rather than wall-clock `SystemTime`. (API note: `DistTransaction` gained private `started_at: Instant` — breaking external struct literals; external callers should use `DistTransaction::new(...)` and `DistTransaction::started_at()`.)
-   - `TwoPhaseParticipant` derives strictly injective high-bit (`1 << 63`) `ssi_txn_id` values (`coord < 2^24`, `seq < 2^39`) for fresh transactions so they never collide with local `TransactionManager` IDs, while preserving upgrade compatibility for pre-existing `PREPARED` records (disjoint `1 << 62` migration subspace + atomic `commit_seq` stamping) and pre-upgrade `COMMITTED` retries (validated legacy-ID lookup excluding local transactions).
+   - `TwoPhaseParticipant` derives strictly injective high-bit (`1 << 63`) `ssi_txn_id` values (`coord < 2^24`, `seq < 2^39`) for fresh transactions so they never collide with local `TransactionManager` IDs, while preserving upgrade compatibility for pre-existing `PREPARED` records (disjoint `1 << 62` migration subspace + atomic `commit_seq` stamping) and pre-upgrade `COMMITTED` retries (strict `is_2pc` provenance lookup with error-propagating durable `commit_seq` backfill when retained, and `CommitOutcome::AlreadyCommittedLegacyWithoutSeq` on cold restarts where volatile history is absent).
 
 ---
 

@@ -929,6 +929,157 @@ fn apply_clustered_blind_write_ssi(db: &Arc<OmniKV>, txn_id: u64, key: &str, val
     });
 }
 
+fn legacy_coord_log_json(tid: (u64, u64), state: &str, participants: &[u64], ts: u64) -> String {
+    serde_json::json!({
+        "txn_id": [tid.0, tid.1],
+        "state": state,
+        "participants": participants,
+        "timestamp": ts
+    })
+    .to_string()
+}
+
+fn seed_cold_legacy_committed_pair(cdir: &Path, pdir: &Path) {
+    let colliding_tid = (0u64, 1u64);
+    let oor_tid = (1u64 << 24, 1u64);
+    append_legacy_wal_batch(
+        cdir,
+        1,
+        &[
+            (
+                "__2PC_LOG__/0_1/PREPARE",
+                legacy_coord_log_json(colliding_tid, "PREPARE", &[10], 1_700_000_000),
+            ),
+            (
+                "__2PC_LOG__/0_1/COMMIT",
+                legacy_coord_log_json(colliding_tid, "COMMIT", &[10], 1_700_000_001),
+            ),
+            (
+                "__2PC_LOG__/16777216_1/PREPARE",
+                legacy_coord_log_json(oor_tid, "PREPARE", &[10], 1_700_000_002),
+            ),
+            (
+                "__2PC_LOG__/16777216_1/COMMIT",
+                legacy_coord_log_json(oor_tid, "COMMIT", &[10], 1_700_000_003),
+            ),
+        ],
+    );
+    append_legacy_wal_batch(
+        pdir,
+        1,
+        &[
+            ("leg:cold_1", "committed_v1".into()),
+            (
+                "__2PC_PREPARE__/10/0_1",
+                legacy_participant_json_with_prepare_seq(
+                    colliding_tid,
+                    10,
+                    "COMMITTED",
+                    "leg:cold_1",
+                    "committed_v1",
+                    1,
+                    None,
+                ),
+            ),
+            ("leg:cold_2", "committed_v2".into()),
+            (
+                "__2PC_PREPARE__/10/16777216_1",
+                legacy_participant_json_with_prepare_seq(
+                    oor_tid,
+                    10,
+                    "COMMITTED",
+                    "leg:cold_2",
+                    "committed_v2",
+                    1,
+                    None,
+                ),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn upgrade_cold_restart_recovers_legacy_committed_without_volatile_ssi_history() {
+    let _fp_guard = shared_failpoint_guard();
+    let cdir = tempfile::tempdir().expect("cdir");
+    let pdir = tempfile::tempdir().expect("pdir");
+    drop(open_db(cdir.path()));
+    drop(open_db(pdir.path()));
+
+    let colliding_tid = (0u64, 1u64);
+    let oor_tid = (1u64 << 24, 1u64);
+    seed_cold_legacy_committed_pair(cdir.path(), pdir.path());
+
+    // Cold reopen under new code WITHOUT manually inserting any SsiHistory record.
+    // Even if colliding local/clustered/non-2PC commits with txn_id == 1 exist,
+    // first retry must NOT fabricate their commit_seq and must converge cleanly.
+    let cdb = open_db(cdir.path());
+    let pdb = open_db(pdir.path());
+    let coord = TwoPhaseCoordinator::new(1, cdb, 5_000);
+    let tm = TransactionManager::new(pdb.clone());
+    let p = TwoPhaseParticipant::new(10, pdb.clone());
+
+    let mut local = tm.begin();
+    assert_eq!(local.id, 1);
+    let pin = tm.begin();
+    tm.set(&mut local, "leg:cold_1", "local_val".into())
+        .expect("set local");
+    assert!(tm.commit(&mut local).expect("commit local") > 1);
+    apply_clustered_blind_write_ssi(&pdb, 1, "leg:cold_1", "clustered_local_val");
+    pdb.ssi_history().record_committed(
+        1,
+        99,
+        &SsiCommitRecord::new(1, vec!["leg:cold_1".into()], vec![], vec![]),
+    );
+
+    assert_eq!(
+        p.commit_outcome(colliding_tid)
+            .expect("cold-restart legacy colliding retry"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+    );
+    assert_eq!(
+        p.commit_outcome(oor_tid)
+            .expect("cold-restart legacy out-of-range retry"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+    );
+    let err = p
+        .commit(colliding_tid)
+        .expect_err("commit() must not fabricate a sequence when legacy commit_seq is absent");
+    assert!(
+        err.to_string().contains("persisted commit_seq"),
+        "unexpected commit() error: {err}"
+    );
+
+    let report = coord
+        .recover_participants(&[&p])
+        .expect("recover_participants");
+    assert!(
+        report.pending.is_empty(),
+        "coordinator recovery must converge on cold-restarted legacy COMMITTED records: {report:?}"
+    );
+    assert!(
+        coord.recover().expect("post-recovery scan").is_empty(),
+        "both legacy COMMITTED txns must be marked COMPLETE"
+    );
+
+    // A subsequent cold reopen remains idempotent.
+    drop(pin);
+    drop(tm);
+    drop(p);
+    drop(pdb);
+    let pdb2 = open_db(pdir.path());
+    let p2 = TwoPhaseParticipant::new(10, pdb2);
+    assert_eq!(
+        p2.commit_outcome(colliding_tid)
+            .expect("repeated cold retry"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+    );
+    assert_eq!(
+        p2.commit_outcome(oor_tid).expect("repeated cold oor retry"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+    );
+}
+
 #[test]
 fn upgrade_retry_recovers_legacy_committed_2pc_seq_without_local_txn_collision() {
     let _fp_guard = shared_failpoint_guard();
@@ -959,17 +1110,17 @@ fn upgrade_retry_recovers_legacy_committed_2pc_seq_without_local_txn_collision()
         &SsiCommitRecord::new(1, vec!["leg:colliding".into()], vec![], vec![]),
     );
 
-    // None of those non-2PC commits may satisfy legacy 2PC retry recovery.
-    let miss_err = p
-        .commit_outcome(colliding_tid)
-        .expect_err("legacy retry must never match local, clustered, or non-2PC commits");
-    assert!(
-        miss_err.to_string().contains("Missing commit sequence"),
-        "unexpected error: {miss_err}"
+    // None of those non-2PC commits may satisfy legacy 2PC commit_seq recovery;
+    // without a genuine 2PC SSI entry, retry falls back to AlreadyCommittedLegacyWithoutSeq.
+    assert_eq!(
+        p.commit_outcome(colliding_tid)
+            .expect("non-2PC commits must be excluded from commit_seq recovery"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
     );
 
-    // Seed genuine pre-upgrade 2PC SSI records (including follower commit_seq 25/35
-    // strictly below the leader's prepare_seq 500 on this Raft-backed database).
+    // When genuine pre-upgrade 2PC SSI history IS retained (e.g. Raft replay where
+    // follower commit_seq 25/35 <= leader prepare_seq 500), retry recovers and
+    // durably backfills the exact original commit_seq.
     let history = pdb.ssi_history();
     history.record_2pc_committed(
         1,
@@ -1025,8 +1176,10 @@ fn upgrade_retry_recovers_legacy_committed_2pc_seq_without_local_txn_collision()
 #[cfg(feature = "failpoints")]
 mod failpoint_crash_matrix {
     use super::{
-        DistTxnState, DistWrite, FAILPOINT_TEST_LOCK, PrepareResult, TransactionManager,
-        TwoPhaseCoordinator, TwoPhaseParticipant, Vote, WriteBatch, open_db,
+        CommitOutcome, DistTxnState, DistWrite, FAILPOINT_TEST_LOCK, PrepareResult,
+        SsiCommitRecord, TransactionManager, TwoPhaseCoordinator, TwoPhaseParticipant, Vote,
+        WriteBatch, append_legacy_wal_batch, legacy_coord_log_json,
+        legacy_participant_json_with_prepare_seq, open_db,
     };
     use omni_engine::failpoints::FailRegistry;
 
@@ -1586,6 +1739,144 @@ mod failpoint_crash_matrix {
                     .as_deref(),
                 Some("committed")
             );
+        });
+    }
+
+    #[test]
+    fn failpoint_legacy_committed_backfill_append_failure_propagates_and_retries() {
+        with_failpoint_lock(|reg| {
+            let pdir = tempfile::tempdir().expect("pdir");
+            drop(open_db(pdir.path()));
+            let tid = (0u64, 1u64);
+            append_legacy_wal_batch(
+                pdir.path(),
+                1,
+                &[(
+                    "__2PC_PREPARE__/10/0_1",
+                    legacy_participant_json_with_prepare_seq(
+                        tid,
+                        10,
+                        "COMMITTED",
+                        "fp:bf1",
+                        "v1",
+                        1,
+                        None,
+                    ),
+                )],
+            );
+
+            let pdb = open_db(pdir.path());
+            let p = TwoPhaseParticipant::new(10, pdb.clone());
+            pdb.ssi_history().record_2pc_committed(
+                1,
+                25,
+                &SsiCommitRecord::new(1, vec!["fp:bf1".into()], vec![], vec![]),
+            );
+
+            // Unfenced WAL append failure during durable backfill must propagate Err
+            // rather than silently acknowledging `CommittedAt(25)`.
+            reg.arm("wal::append_batch");
+            let err = p
+                .commit_outcome(tid)
+                .expect_err("backfill WAL append failure must propagate instead of returning Ok");
+            reg.reset();
+            assert!(
+                err.to_string().contains("WAL append failure point"),
+                "unexpected backfill error: {err}"
+            );
+
+            // Once the fault clears, retry persists `commit_seq: Some(25)` durably.
+            assert_eq!(
+                p.commit_outcome(tid)
+                    .expect("retry after unfenced fault clears"),
+                CommitOutcome::CommittedAt(25)
+            );
+            drop(p);
+            drop(pdb);
+            let pdb2 = open_db(pdir.path());
+            let p2 = TwoPhaseParticipant::new(10, pdb2);
+            assert_eq!(
+                p2.commit_outcome(tid)
+                    .expect("backfilled seq persists after reopen"),
+                CommitOutcome::CommittedAt(25)
+            );
+        });
+    }
+
+    #[test]
+    fn failpoint_legacy_committed_backfill_sync_failure_propagates_and_recovers_after_restart() {
+        with_failpoint_lock(|reg| {
+            let cdir = tempfile::tempdir().expect("cdir");
+            let pdir = tempfile::tempdir().expect("pdir");
+            drop(open_db(cdir.path()));
+            drop(open_db(pdir.path()));
+            let tid = (1u64 << 24, 1u64);
+            append_legacy_wal_batch(
+                cdir.path(),
+                1,
+                &[
+                    (
+                        "__2PC_LOG__/16777216_1/PREPARE",
+                        legacy_coord_log_json(tid, "PREPARE", &[10], 1_700_000_000),
+                    ),
+                    (
+                        "__2PC_LOG__/16777216_1/COMMIT",
+                        legacy_coord_log_json(tid, "COMMIT", &[10], 1_700_000_001),
+                    ),
+                ],
+            );
+            append_legacy_wal_batch(
+                pdir.path(),
+                1,
+                &[(
+                    "__2PC_PREPARE__/10/16777216_1",
+                    legacy_participant_json_with_prepare_seq(
+                        tid,
+                        10,
+                        "COMMITTED",
+                        "fp:bf2",
+                        "v2",
+                        1,
+                        None,
+                    ),
+                )],
+            );
+
+            let pdb = open_db(pdir.path());
+            let p = TwoPhaseParticipant::new(10, pdb.clone());
+            let legacy_id = (1u64 << 24).wrapping_mul(1_000_000).wrapping_add(1);
+            pdb.ssi_history().record_2pc_committed(
+                legacy_id,
+                35,
+                &SsiCommitRecord::new(legacy_id, vec!["fp:bf2".into()], vec![], vec![]),
+            );
+            reg.arm("wal::sync");
+            let err = p
+                .commit_outcome(tid)
+                .expect_err("backfill WAL sync failure must propagate");
+            reg.reset();
+            assert!(
+                err.to_string().contains("WAL failure point"),
+                "unexpected backfill sync error: {err}"
+            );
+            drop(p);
+            drop(pdb);
+
+            // Cold restart with empty SsiHistory and unbackfilled commit_seq = null:
+            // recovery remains safe, idempotent, and converges cleanly.
+            let cdb2 = open_db(cdir.path());
+            let pdb2 = open_db(pdir.path());
+            let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
+            let p2 = TwoPhaseParticipant::new(10, pdb2);
+            assert_eq!(
+                p2.commit_outcome(tid)
+                    .expect("post-restart recovery after failed backfill"),
+                CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+            );
+            let report = coord2
+                .recover_participants(&[&p2])
+                .expect("coordinator recovery after failed backfill");
+            assert!(report.pending.is_empty(), "pending: {report:?}");
         });
     }
 }
