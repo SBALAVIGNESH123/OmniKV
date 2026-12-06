@@ -325,6 +325,11 @@ fn add_txn_read_and_scan_edges(
                 t.id
             );
             assert!(
+                !v.is_empty(),
+                "scan [{start},{end}] in txn {} returned empty list for key {k}",
+                t.id
+            );
+            assert!(
                 observed_map.insert(k.as_str(), v.as_slice()).is_none(),
                 "scan [{start},{end}] in txn {} returned duplicate key {k}",
                 t.id

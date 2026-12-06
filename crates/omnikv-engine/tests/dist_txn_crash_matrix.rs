@@ -147,6 +147,79 @@ fn coordinator_rejects_empty_prepare_stray_participant_and_mismatched_txn_id() {
 }
 
 #[test]
+fn coordinator_rejects_mismatched_and_unknown_votes_after_durable_commit() {
+    let _fp_guard = shared_failpoint_guard();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open_db(dir.path());
+    let coord = TwoPhaseCoordinator::new(1, db, 5_000);
+
+    let txn = coord.begin().expect("begin");
+    coord
+        .add_write(txn, 10, "k:p10".into(), Some("v1".into()), 0)
+        .expect("add p10");
+    coord
+        .add_write(txn, 20, "k:p20".into(), Some("v2".into()), 0)
+        .expect("add p20");
+    coord.prepare(txn).expect("prepare");
+    for node_id in [10, 20] {
+        coord
+            .receive_vote(
+                txn,
+                PrepareResult {
+                    node_id,
+                    txn_id: txn,
+                    vote: Vote::Commit,
+                    prepare_seq: 1,
+                },
+            )
+            .expect("valid commit vote");
+    }
+
+    assert!(
+        coord
+            .receive_vote(
+                txn,
+                PrepareResult {
+                    node_id: 10,
+                    txn_id: (1, txn.1 + 99),
+                    vote: Vote::Commit,
+                    prepare_seq: 1,
+                }
+            )
+            .is_err(),
+        "mismatched txn_id must be rejected even after durable COMMIT"
+    );
+    assert!(
+        coord
+            .receive_vote(
+                txn,
+                PrepareResult {
+                    node_id: 99,
+                    txn_id: txn,
+                    vote: Vote::Commit,
+                    prepare_seq: 1,
+                }
+            )
+            .is_err(),
+        "unknown participant must be rejected even after durable COMMIT"
+    );
+    assert_eq!(
+        coord
+            .receive_vote(
+                txn,
+                PrepareResult {
+                    node_id: 10,
+                    txn_id: txn,
+                    vote: Vote::Commit,
+                    prepare_seq: 1,
+                }
+            )
+            .expect("valid replay after durable COMMIT"),
+        DistTxnState::Committing
+    );
+}
+
+#[test]
 fn coordinator_early_abort_short_circuits_without_waiting_for_crashed_participant() {
     let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -674,26 +747,19 @@ mod failpoint_crash_matrix {
                 )
                 .expect_err("early abort must return Err when WAL sync fails");
             reg.reset();
-            assert_ne!(err.to_string(), "");
+            assert!(
+                err.to_string().contains("WAL failure point"),
+                "first abort vote must fail with injected wal::sync fault, got: {err}"
+            );
+            assert_eq!(
+                coord.get_state(txn),
+                Some(DistTxnState::InDoubt),
+                "coordinator must remain InDoubt when ABORT WAL sync fails"
+            );
 
-            // Even if node 10 subsequently retries with Vote::Commit, the coordinator
-            // must NEVER overwrite the recorded Vote::Abort or flip to COMMIT.
-            let retry_err = coord
-                .receive_vote(
-                    txn,
-                    PrepareResult {
-                        node_id: 10,
-                        txn_id: txn,
-                        vote: Vote::Commit,
-                        prepare_seq: 1,
-                    },
-                )
-                .expect_err("retried Commit vote must never overwrite a prior Abort vote");
-            assert_ne!(retry_err.to_string(), "");
-
-            // Cold restart: either WAL rollback preserved `PREPARE` (presumed-abort)
-            // or the `ABORT` record survived; never `COMMIT`. Driving recovery must
-            // dispatch `ABORT` to both participants and mark the txn `COMPLETE`.
+            // Cold restart without retrying: WAL rollback preserved `PREPARE`
+            // (presumed-abort), never `COMMIT`. Recovery must dispatch `ABORT`
+            // to both participants and mark the txn `COMPLETE`.
             drop(coord);
             drop(cdb);
             let cdb2 = open_db(cdir.path());
@@ -703,10 +769,9 @@ mod failpoint_crash_matrix {
                 .iter()
                 .find(|(id, _, _)| *id == txn)
                 .expect("in-doubt txn must be recovered after failed ABORT sync");
-            assert!(
-                matches!(entry.1.as_str(), "PREPARE" | "ABORT"),
-                "failed early-abort WAL sync must recover as PREPARE or ABORT, got: {}",
-                entry.1
+            assert_eq!(
+                entry.1, "PREPARE",
+                "rolled-back early-abort WAL sync must recover via presumed-abort PREPARE"
             );
             let mut dispatched = Vec::new();
             let report = coord2
@@ -728,6 +793,92 @@ mod failpoint_crash_matrix {
                         .any(|(id, d, pid)| *id == txn && d == "ABORT" && *pid == 20),
                 "presumed-abort must dispatch ABORT to both participants: {dispatched:?}"
             );
+        });
+    }
+
+    #[test]
+    fn failpoint_coordinator_early_abort_unfenced_retry_persists_abort_without_flipping() {
+        with_failpoint_lock(|reg| {
+            let cdir = tempfile::tempdir().expect("cdir");
+            let cdb = open_db(cdir.path());
+            let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+
+            let txn = coord.begin().expect("begin");
+            coord
+                .add_write(txn, 10, "fp:ear1".into(), Some("v1".into()), 0)
+                .expect("add p10");
+            coord
+                .add_write(txn, 20, "fp:ear2".into(), Some("v2".into()), 0)
+                .expect("add p20");
+            coord.prepare(txn).expect("prepare");
+
+            // Fail WAL append with clean rollback (store stays unfenced).
+            reg.arm("wal::append_batch");
+            let err = coord
+                .receive_vote(
+                    txn,
+                    PrepareResult {
+                        node_id: 10,
+                        txn_id: txn,
+                        vote: Vote::Abort("conflict".into()),
+                        prepare_seq: 0,
+                    },
+                )
+                .expect_err("early abort must fail when WAL append fails");
+            reg.reset();
+            assert!(
+                err.to_string().contains("WAL append failure point"),
+                "expected injected wal::append_batch error, got: {err}"
+            );
+            assert_eq!(
+                coord.get_state(txn),
+                Some(DistTxnState::InDoubt),
+                "coordinator must stay InDoubt after rolled-back ABORT write"
+            );
+
+            // Retrying node 10 with Vote::Commit after the fault clears must NOT
+            // overwrite the recorded Vote::Abort; it must durably persist ABORT
+            // and transition the live coordinator to Aborted before drop.
+            let retry_err = coord
+                .receive_vote(
+                    txn,
+                    PrepareResult {
+                        node_id: 10,
+                        txn_id: txn,
+                        vote: Vote::Commit,
+                        prepare_seq: 1,
+                    },
+                )
+                .expect_err("retried Commit vote must never overwrite a prior Abort vote");
+            assert!(
+                retry_err
+                    .to_string()
+                    .contains("Distributed transaction aborted: conflict"),
+                "retry must persist the prior Abort vote, got: {retry_err}"
+            );
+            assert_eq!(
+                coord.get_state(txn),
+                Some(DistTxnState::Aborted),
+                "live coordinator must transition to Aborted after retry persists ABORT"
+            );
+            let abort_key = format!("__2PC_LOG__/{}_{}/ABORT", txn.0, txn.1);
+            assert!(
+                cdb.find(&abort_key, cdb.get_seq())
+                    .expect("find durable ABORT")
+                    .is_some(),
+                "retry must durably write coordinator ABORT log record before drop"
+            );
+
+            drop(coord);
+            drop(cdb);
+            let cdb2 = open_db(cdir.path());
+            let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
+            let recovered = coord2.recover().expect("recover");
+            let entry = recovered
+                .iter()
+                .find(|(id, _, _)| *id == txn)
+                .expect("persisted ABORT txn must be recovered");
+            assert_eq!(entry.1, "ABORT");
         });
     }
 

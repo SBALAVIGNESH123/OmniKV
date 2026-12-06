@@ -500,6 +500,21 @@ impl TwoPhaseCoordinator {
             .get_mut(&txn_id)
             .ok_or_else(|| OmniError::IoError("Transaction not found".into()))?;
 
+        if result.txn_id != txn_id {
+            return Err(OmniError::IoError(format!(
+                "Vote txn_id {:?} does not match target {:?}",
+                result.txn_id, txn_id
+            )));
+        }
+
+        let all_participants: HashSet<u64> = txn.writes_by_node.keys().copied().collect();
+        if !all_participants.contains(&result.node_id) {
+            return Err(OmniError::IoError(format!(
+                "Vote from unknown participant node {} for txn {:?}",
+                result.node_id, txn_id
+            )));
+        }
+
         if durable_complete {
             self.unmark_live_in_flight(txn_id);
             if durable_abort {
@@ -539,21 +554,6 @@ impl TwoPhaseCoordinator {
             DistTxnState::WaitingForVotes | DistTxnState::InDoubt | DistTxnState::Committing
         ) {
             return Err(OmniError::IoError("Not waiting for votes".into()));
-        }
-
-        if result.txn_id != txn_id {
-            return Err(OmniError::IoError(format!(
-                "Vote txn_id {:?} does not match target {:?}",
-                result.txn_id, txn_id
-            )));
-        }
-
-        let all_participants: HashSet<u64> = txn.writes_by_node.keys().copied().collect();
-        if !all_participants.contains(&result.node_id) {
-            return Err(OmniError::IoError(format!(
-                "Vote from unknown participant node {} for txn {:?}",
-                result.node_id, txn_id
-            )));
         }
 
         // Never overwrite an already-recorded `Vote::Abort` with a retried or
@@ -2605,10 +2605,10 @@ impl TwoPhaseParticipant {
                     self.cleanup_terminal_state(txn_id)?;
                     return Ok(CommitOutcome::AlreadyCommittedViaSnapshot);
                 }
-                let ssi_txn_id = two_phase_ssi_txn_id(txn_id)?;
                 let commit_seq = match state.commit_seq {
                     Some(seq) => seq,
                     None => {
+                        let ssi_txn_id = two_phase_ssi_txn_id(txn_id)?;
                         let recovered_seq = self
                             .db
                             .ssi_history()

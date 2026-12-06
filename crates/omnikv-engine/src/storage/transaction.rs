@@ -388,14 +388,15 @@ impl PreparedKeyState {
 
 #[derive(Default)]
 struct PlainWriteState {
-    /// Durable/published plain-batch write sequences by key.
-    committed: HashMap<String, u64>,
+    /// Durable/published plain-batch write sequences by raw key bytes.
+    committed: HashMap<Vec<u8>, u64>,
     /// In-flight plain batches registered during Phase 2 sequence reservation
     /// (keyed by unique `commit_marker_seq`) so concurrent SSI / 2PC checks
-    /// cannot slip past them during Phase 3 I/O. Promoted into `committed` on
-    /// successful publication or removed individually on any error via
-    /// [`PlainWriteGuard`].
-    pending: HashMap<u64, Vec<String>>,
+    /// cannot slip past them during Phase 3 I/O — even when a racing reader
+    /// samples `read_seq >= commit_marker_seq` before memtable publication.
+    /// Promoted into `committed` on successful publication or removed
+    /// individually on any error via [`PlainWriteGuard`].
+    pending: HashMap<u64, Vec<Vec<u8>>>,
 }
 
 impl PlainWriteState {
@@ -403,14 +404,15 @@ impl PlainWriteState {
         self.committed.is_empty() && self.pending.is_empty()
     }
 
-    fn max_seq_for_key(&self, key: &str) -> Option<u64> {
-        let mut max_seq = self.committed.get(key).copied();
-        for (&seq, keys) in &self.pending {
-            if keys.iter().any(|k| k == key) {
-                max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
-            }
-        }
-        max_seq
+    fn pending_seq_for_key(&self, key: &[u8]) -> Option<u64> {
+        self.pending
+            .iter()
+            .filter_map(|(&seq, keys)| keys.iter().any(|k| k.as_slice() == key).then_some(seq))
+            .max()
+    }
+
+    fn committed_seq_for_key(&self, key: &[u8]) -> Option<u64> {
+        self.committed.get(key).copied()
     }
 }
 
@@ -721,7 +723,13 @@ impl SsiHistory {
             return None;
         }
         for key in txn.write_set.keys() {
-            if let Some(seq) = plain.max_seq_for_key(key)
+            if let Some(seq) = plain.pending_seq_for_key(key.as_bytes()) {
+                return Some(format!(
+                    "SSI CONFLICT (WW): key '{}' has an in-flight plain batch at seq {}",
+                    key, seq
+                ));
+            }
+            if let Some(seq) = plain.committed_seq_for_key(key.as_bytes())
                 && seq > txn.read_seq
             {
                 return Some(format!(
@@ -731,7 +739,13 @@ impl SsiHistory {
             }
         }
         for key in &txn.read_set {
-            if let Some(seq) = plain.max_seq_for_key(key)
+            if let Some(seq) = plain.pending_seq_for_key(key.as_bytes()) {
+                return Some(format!(
+                    "SSI CONFLICT (RW): key '{}' read by us, has an in-flight plain batch at seq {}",
+                    key, seq
+                ));
+            }
+            if let Some(seq) = plain.committed_seq_for_key(key.as_bytes())
                 && seq > txn.read_seq
             {
                 return Some(format!(
@@ -741,20 +755,33 @@ impl SsiHistory {
             }
         }
         if !txn.read_ranges.is_empty() {
-            for (key, seq) in plain.committed.iter().map(|(k, &s)| (k.as_str(), s)).chain(
-                plain
-                    .pending
-                    .iter()
-                    .flat_map(|(&s, keys)| keys.iter().map(move |k| (k.as_str(), s))),
-            ) {
+            for (&seq, keys) in &plain.pending {
+                for key in keys {
+                    for (start, end) in &txn.read_ranges {
+                        if key.as_slice() >= start.as_bytes() && key.as_slice() < end.as_bytes() {
+                            return Some(format!(
+                                "SSI CONFLICT (RANGE): key '{}' has an in-flight plain batch at seq {} inside our read range [{}, {})",
+                                String::from_utf8_lossy(key),
+                                seq,
+                                start,
+                                end
+                            ));
+                        }
+                    }
+                }
+            }
+            for (key, &seq) in &plain.committed {
                 if seq <= txn.read_seq {
                     continue;
                 }
                 for (start, end) in &txn.read_ranges {
-                    if key >= start.as_str() && key < end.as_str() {
+                    if key.as_slice() >= start.as_bytes() && key.as_slice() < end.as_bytes() {
                         return Some(format!(
                             "SSI CONFLICT (RANGE): key '{}' written by plain batch at seq {} inside our read range [{}, {})",
-                            key, seq, start, end
+                            String::from_utf8_lossy(key),
+                            seq,
+                            start,
+                            end
                         ));
                     }
                 }
@@ -769,13 +796,13 @@ impl SsiHistory {
         tx: &crate::WriteBatch,
         commit_seq: u64,
     ) -> Option<PlainWriteGuard> {
-        let keys: Vec<String> = tx
+        let keys: Vec<Vec<u8>> = tx
             .buffered_writes
             .iter()
             .map(|(k, _, _)| k.as_slice())
             .chain(tx.buffered_deletes.iter().map(Vec::as_slice))
             .filter(|key| !key.starts_with(b"__sys__/raft/") && !key.starts_with(b"__2PC_"))
-            .filter_map(|key| std::str::from_utf8(key).ok().map(str::to_string))
+            .map(<[u8]>::to_vec)
             .collect();
         if keys.is_empty() {
             return None;
@@ -807,9 +834,9 @@ impl SsiHistory {
     }
 
     fn record_plain_key_slices<'a>(&self, keys: impl Iterator<Item = &'a [u8]>, commit_seq: u64) {
-        let filtered: Vec<String> = keys
+        let filtered: Vec<Vec<u8>> = keys
             .filter(|key| !key.starts_with(b"__sys__/raft/") && !key.starts_with(b"__2PC_"))
-            .filter_map(|key| std::str::from_utf8(key).ok().map(str::to_string))
+            .map(<[u8]>::to_vec)
             .collect();
         if filtered.is_empty() {
             return;
@@ -823,8 +850,8 @@ impl SsiHistory {
 
     fn insert_committed_plain_keys_locked(
         &self,
-        committed: &mut HashMap<String, u64>,
-        keys: impl IntoIterator<Item = String>,
+        committed: &mut HashMap<Vec<u8>, u64>,
+        keys: impl IntoIterator<Item = Vec<u8>>,
         commit_seq: u64,
     ) {
         for key in keys {
@@ -905,8 +932,14 @@ impl SsiHistory {
             }
         }
         write_keys.iter().find_map(|key| {
+            if let Some(seq) = plain.pending_seq_for_key(key.as_bytes()) {
+                return Some(format!(
+                    "SSI CONFLICT (WW): key '{}' has an in-flight plain batch at seq {}",
+                    key, seq
+                ));
+            }
             plain
-                .max_seq_for_key(key)
+                .committed_seq_for_key(key.as_bytes())
                 .filter(|&seq| seq > read_seq)
                 .map(|seq| format!("SSI CONFLICT (WW): key '{}' written at seq {}", key, seq))
         })
@@ -2257,6 +2290,86 @@ mod commit_seq_number_space {
         assert!(
             history.detect_conflicts(&txn_at_40).is_none(),
             "failed seq 50 must not cause phantom conflicts for snapshots at seq 40"
+        );
+    }
+
+    #[test]
+    fn pending_plain_write_blocks_at_equal_snapshot_and_tracks_non_utf8_keys() {
+        let history = std::sync::Arc::new(SsiHistory::default());
+
+        // 1. An unpublished pending plain write at marker M must block both 2PC
+        //    prepare and SSI commits even when read_seq >= M; once committed,
+        //    read_seq == M passes cleanly.
+        let mut batch_k = WriteBatch::new();
+        batch_k.set("k", "v".into()).expect("stage k");
+        let guard_10 = history
+            .begin_plain_batch(&batch_k, 10)
+            .expect("pending guard at seq 10");
+
+        assert!(
+            history
+                .check_write_conflicts(10, &["k".to_string()])
+                .is_some(),
+            "pending plain write at marker 10 must block 2PC prepare at read_seq == 10"
+        );
+        assert!(
+            history
+                .check_write_conflicts(12, &["k".to_string()])
+                .is_some(),
+            "pending plain write at marker 10 must block 2PC prepare at read_seq > 10 while unpublished"
+        );
+        let mut ssi_at_10 = Transaction::detached(1, 10);
+        ssi_at_10.read_set.insert("k".into());
+        ssi_at_10
+            .write_set
+            .insert("out".into(), (Some("1".into()), 0));
+        assert!(
+            history.detect_conflicts(&ssi_at_10).is_some(),
+            "pending plain write at marker 10 must block SSI commit at read_seq == 10"
+        );
+
+        guard_10.commit();
+        assert!(
+            history
+                .check_write_conflicts(10, &["k".to_string()])
+                .is_none(),
+            "committed plain write at marker 10 must pass 2PC prepare at read_seq == 10"
+        );
+        assert!(
+            history.detect_conflicts(&ssi_at_10).is_none(),
+            "committed plain write at marker 10 must pass SSI commit at read_seq == 10"
+        );
+
+        // 2. Non-UTF-8 raw byte keys inside a WriteBatch must participate in SSI
+        //    byte-range conflict checks both while pending and after commit.
+        let mut raw_batch = WriteBatch::new();
+        raw_batch
+            .buffered_writes
+            .push((b"m\xff".to_vec(), "raw".into(), 0));
+        let raw_guard = history
+            .begin_plain_batch(&raw_batch, 20)
+            .expect("raw non-UTF-8 key must register pending guard");
+
+        let mut scanner = Transaction::detached(2, 15);
+        scanner.read_ranges.push(("a".into(), "z\0".into()));
+        scanner
+            .write_set
+            .insert("out".into(), (Some("2".into()), 0));
+        assert!(
+            history
+                .detect_conflicts(&scanner)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSI CONFLICT (RANGE)")),
+            "pending non-UTF-8 key b\"m\\xff\" must trigger SSI range conflict"
+        );
+
+        raw_guard.commit();
+        assert!(
+            history
+                .detect_conflicts(&scanner)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSI CONFLICT (RANGE)")),
+            "committed non-UTF-8 key b\"m\\xff\" must trigger SSI range conflict"
         );
     }
 }
