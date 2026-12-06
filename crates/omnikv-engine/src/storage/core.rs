@@ -4948,7 +4948,7 @@ impl OmniKV {
         let mut committed_guard = self.ssi_history.lock_committed();
         let commit_seq = self.commit_batch_local_locked_skip_prepared(tx)?;
         self.sync_prepared_2pc_from_batch(tx)?;
-        self.ssi_history.record_committed_locked(
+        self.ssi_history.record_2pc_committed_locked(
             &mut committed_guard,
             ssi.txn_id,
             commit_seq,

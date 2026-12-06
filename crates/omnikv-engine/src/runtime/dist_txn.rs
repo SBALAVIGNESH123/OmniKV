@@ -95,6 +95,36 @@ pub struct DistTransaction {
     pub timeout_ms: u64,
 }
 
+impl DistTransaction {
+    /// Constructs a [`DistTransaction`] with a monotonic start instant captured
+    /// at creation time for timeout enforcement.
+    #[must_use]
+    pub fn new(
+        id: GlobalTxnId,
+        state: DistTxnState,
+        writes_by_node: HashMap<u64, Vec<DistWrite>>,
+        votes: HashMap<u64, Vote>,
+        created_at: u64,
+        timeout_ms: u64,
+    ) -> Self {
+        Self {
+            id,
+            state,
+            writes_by_node,
+            votes,
+            created_at,
+            started_at: Instant::now(),
+            timeout_ms,
+        }
+    }
+
+    /// Returns the monotonic [`Instant`] captured when this transaction was created.
+    #[must_use]
+    pub const fn started_at(&self) -> Instant {
+        self.started_at
+    }
+}
+
 /// A participant's vote in the 2PC protocol.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Vote {
@@ -374,18 +404,17 @@ impl TwoPhaseCoordinator {
             .lock()
             .map_err(|_| OmniError::LockPoisoned("coordinator".into()))?;
 
-        let txn = DistTransaction {
-            id: txn_id,
-            state: DistTxnState::Preparing,
-            writes_by_node: HashMap::new(),
-            votes: HashMap::new(),
-            created_at: SystemTime::now()
+        let txn = DistTransaction::new(
+            txn_id,
+            DistTxnState::Preparing,
+            HashMap::new(),
+            HashMap::new(),
+            SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
-            started_at: Instant::now(),
-            timeout_ms: self.default_timeout_ms,
-        };
+            self.default_timeout_ms,
+        );
 
         active.insert(txn_id, txn);
         self.mark_live_handle(txn_id);
@@ -1434,6 +1463,43 @@ fn two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> Result<u64, OmniError> {
         )));
     }
     Ok(TWO_PHASE_TAG | (txn_id.0 << 39) | txn_id.1)
+}
+
+/// Legacy pre-upgrade SSI transaction identity formula (`coord * 1_000_000 + seq`),
+/// retained strictly for read-only commit-sequence recovery of pre-upgrade
+/// `COMMITTED` participant records that have `commit_seq: None`.
+const fn legacy_two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> u64 {
+    txn_id.0.wrapping_mul(1_000_000).wrapping_add(txn_id.1)
+}
+
+/// Resolves the `SsiCommitRecord.txn_id` used when committing an already-durable
+/// `PREPARED` participant record.
+///
+/// Fresh transactions are validated up-front by [`two_phase_ssi_txn_id`] during
+/// `begin()` and `prepare_with_snapshot()`. If an already-`PREPARED` record from
+/// a pre-upgrade database has a coordinator ID or sequence outside the new
+/// injective packed range, we must still execute its durable `COMMIT` decision
+/// and release its prepared reservations. Those legacy commits map deterministically
+/// into the dedicated `01` (`1 << 62`) migration subspace — disjoint from both
+/// local `TransactionManager` IDs (`00`, starting at 1) and new packed 2PC IDs
+/// (`bit 63 = 1`).
+fn two_phase_commit_ssi_txn_id(txn_id: GlobalTxnId) -> u64 {
+    const LEGACY_MIGRATION_TAG: u64 = 1u64 << 62;
+    const LEGACY_MIGRATION_MASK: u64 = (1u64 << 62) - 1;
+    if let Ok(packed) = two_phase_ssi_txn_id(txn_id) {
+        return packed;
+    }
+    let mut h = txn_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ txn_id.1.rotate_left(32);
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    LEGACY_MIGRATION_TAG | (h & LEGACY_MIGRATION_MASK)
+}
+
+pub(crate) fn command_is_2pc_commit(cmd: &crate::raft_command::RaftCommand) -> bool {
+    cmd.sets.iter().any(|op| {
+        parse_participant_entry(&op.key, &op.value).is_some_and(|entry| entry.state == "COMMITTED")
+    })
 }
 
 fn latest_participant_entry(
@@ -2608,16 +2674,38 @@ impl TwoPhaseParticipant {
                 let commit_seq = match state.commit_seq {
                     Some(seq) => seq,
                     None => {
-                        let ssi_txn_id = two_phase_ssi_txn_id(txn_id)?;
-                        let recovered_seq = self
-                            .db
-                            .ssi_history()
-                            .committed_seq_for_txn(ssi_txn_id)
-                            .ok_or_else(|| {
-                                OmniError::IoError(format!(
-                                    "Missing commit sequence for committed transaction {txn_id:?}"
-                                ))
-                            })?;
+                        let history = self.db.ssi_history();
+                        // In single-node mode `prepare_seq` and `commit_seq` share one
+                        // monotonic counter (`commit_seq > prepare_seq`). In clustered
+                        // mode `state.prepare_seq` comes from the proposing leader's
+                        // counter while `SsiHistory` records this replica's local
+                        // apply marker, which can legitimately be `<= state.prepare_seq`.
+                        let is_raft_backed = self.db.is_clustered()
+                            || self
+                                .db
+                                .find("__sys__/raft/meta", self.db.get_seq())?
+                                .is_some();
+                        let min_commit_seq = if is_raft_backed { 0 } else { state.prepare_seq };
+                        let recovered_seq = match two_phase_ssi_txn_id(txn_id) {
+                            Ok(packed_id) => history.committed_seq_for_txn(packed_id),
+                            Err(_) => history.committed_seq_for_legacy_2pc_txn(
+                                two_phase_commit_ssi_txn_id(txn_id),
+                                &write_keys,
+                                min_commit_seq,
+                            ),
+                        }
+                        .or_else(|| {
+                            history.committed_seq_for_legacy_2pc_txn(
+                                legacy_two_phase_ssi_txn_id(txn_id),
+                                &write_keys,
+                                min_commit_seq,
+                            )
+                        })
+                        .ok_or_else(|| {
+                            OmniError::IoError(format!(
+                                "Missing commit sequence for committed transaction {txn_id:?}"
+                            ))
+                        })?;
                         let prep_key = participant_prepare_key(self.node_id, txn_id);
                         let mut final_log = WriteBatch::new();
                         final_log.set(
@@ -2672,7 +2760,7 @@ impl TwoPhaseParticipant {
             &legacy_participant_prepare_key(txn_id),
             format!("COMMITTED:{}", self.node_id),
         )?;
-        let ssi_txn_id = two_phase_ssi_txn_id(txn_id)?;
+        let ssi_txn_id = two_phase_commit_ssi_txn_id(txn_id);
         let commit_seq = self.db.commit_2pc_batch_with_ssi(
             &commit_batch,
             crate::transaction::SsiCommitRecord {

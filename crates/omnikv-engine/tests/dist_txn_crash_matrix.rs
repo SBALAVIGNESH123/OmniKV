@@ -11,11 +11,19 @@
 //! - Deterministic `wal::sync` failpoint injection (under `--features failpoints`)
 
 use omni_engine::dist_txn::{
-    CommitOutcome, DistTxnState, DistWrite, PrepareResult, TwoPhaseCoordinator,
+    CommitOutcome, DistTransaction, DistTxnState, DistWrite, PrepareResult, TwoPhaseCoordinator,
     TwoPhaseParticipant, Vote,
 };
-use omni_engine::transaction::TransactionManager;
-use omni_engine::{OmniKV, WriteBatch};
+use omni_engine::raft_command::RaftCommand;
+use omni_engine::raft_impl::OmniTypeConfig;
+use omni_engine::raft_storage::OmniRaftStorage;
+use omni_engine::transaction::{SsiCommitRecord, TransactionManager};
+use omni_engine::wal::WriteAheadLog;
+use omni_engine::{OmniKV, OmniRecord, WriteBatch, string_to_key};
+use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftStorage};
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
@@ -652,6 +660,362 @@ fn two_phase_ssi_txn_id_never_collides_with_local_transaction_manager_ids() {
             prep.vote
         );
     }
+
+    // External callers can construct `DistTransaction` via its supported constructor.
+    let constructed = DistTransaction::new(
+        (1, 42),
+        DistTxnState::Preparing,
+        HashMap::new(),
+        HashMap::new(),
+        1_700_000_000_000,
+        5_000,
+    );
+    assert_eq!(constructed.id, (1, 42));
+    assert!(constructed.started_at().elapsed() < Duration::from_secs(10));
+}
+
+/// Appends raw pre-upgrade records directly to `heap.bin` + `wal.bin` on a
+/// closed database directory, bypassing newer commit-time stamping so reopen
+/// exercises genuine legacy on-disk recovery.
+fn append_legacy_wal_batch(dir: &Path, base_seq: u64, kvs: &[(&str, String)]) -> u64 {
+    const UNCOMPRESSED_FLAG: u64 = 1u64 << 63;
+    let mut heap = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("manifest.json_heap.bin"))
+        .expect("open manifest.json_heap.bin");
+    let mut offset = heap.metadata().expect("heap meta").len();
+    let mut seq = base_seq;
+    let mut records = Vec::with_capacity(kvs.len() + 1);
+    for (key, value) in kvs {
+        let bytes = value.as_bytes();
+        heap.write_all(bytes).expect("write heap");
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(bytes);
+        let crc = hasher.finalize();
+        records.push((
+            OmniRecord::new(
+                seq,
+                string_to_key(key),
+                offset,
+                (bytes.len() as u64) | UNCOMPRESSED_FLAG,
+                crc,
+                0,
+            ),
+            None,
+        ));
+        offset += bytes.len() as u64;
+        seq += 1;
+    }
+    heap.sync_all().expect("sync heap");
+    drop(heap);
+
+    records.push((
+        OmniRecord::new(
+            seq,
+            string_to_key("__COMMIT_MARKER__"),
+            kvs.len() as u64,
+            0,
+            0,
+            0,
+        ),
+        None,
+    ));
+    let mut wal =
+        WriteAheadLog::new(dir.join("wal.bin").to_str().expect("wal path")).expect("open wal");
+    wal.append_batch(&records).expect("append legacy wal batch");
+    seq
+}
+
+#[test]
+fn upgrade_recovery_executes_preexisting_out_of_range_prepared_commit_and_releases_locks() {
+    let _fp_guard = shared_failpoint_guard();
+    let cdir = tempfile::tempdir().expect("cdir");
+    let pdir = tempfile::tempdir().expect("pdir");
+    drop(open_db(cdir.path()));
+    drop(open_db(pdir.path()));
+
+    let legacy_coord = 1u64 << 24;
+    let legacy_tid = (legacy_coord, 1);
+
+    // Seed old-format durable coordinator PREPARE + COMMIT on cdir.
+    let coord_prepare = serde_json::json!({
+        "txn_id": [legacy_coord, 1],
+        "state": "PREPARE",
+        "participants": [10],
+        "timestamp": 1_700_000_000u64
+    })
+    .to_string();
+    let coord_commit = serde_json::json!({
+        "txn_id": [legacy_coord, 1],
+        "state": "COMMIT",
+        "participants": [10],
+        "timestamp": 1_700_000_001u64
+    })
+    .to_string();
+    append_legacy_wal_batch(
+        cdir.path(),
+        1,
+        &[
+            ("__2PC_LOG__/16777216_1/PREPARE", coord_prepare),
+            ("__2PC_LOG__/16777216_1/COMMIT", coord_commit),
+        ],
+    );
+
+    // Seed old-format durable participant PREPARED record on pdir.
+    let participant_prepare = serde_json::json!({
+        "txn_id": [legacy_coord, 1],
+        "node_id": 10,
+        "state": "PREPARED",
+        "writes": [{"node_id": 10, "key": "legacy:upgraded_k", "value": "from_pre_upgrade", "ttl": 0}],
+        "prepare_seq": 1,
+        "commit_seq": null
+    })
+    .to_string();
+    append_legacy_wal_batch(
+        pdir.path(),
+        1,
+        &[("__2PC_PREPARE__/10/16777216_1", participant_prepare)],
+    );
+
+    // Reopen under the new code: fresh out-of-range transactions are still rejected,
+    // while the already-prepared key stays reserved until COMMIT recovery executes.
+    let cdb = open_db(cdir.path());
+    let pdb = open_db(pdir.path());
+    let coord = TwoPhaseCoordinator::new(legacy_coord, cdb.clone(), 5_000);
+    let participant = TwoPhaseParticipant::new(10, pdb.clone());
+
+    assert!(
+        coord.begin().is_err(),
+        "fresh coordinator transaction outside injective bounds must still fail closed"
+    );
+    let mut blocked = WriteBatch::new();
+    blocked
+        .set("legacy:upgraded_k", "blocked".into())
+        .expect("set blocked");
+    assert!(
+        pdb.commit_batch(&blocked).is_err(),
+        "pre-upgrade prepared reservation must block concurrent writes before recovery"
+    );
+
+    assert_eq!(participant.recover().expect("participant recover"), 1);
+    let report = coord
+        .recover_participants(&[&participant])
+        .expect("recover_participants");
+    assert!(
+        report.pending.is_empty(),
+        "pre-upgrade durable COMMIT must converge cleanly: {report:?}"
+    );
+    assert_eq!(
+        pdb.find("legacy:upgraded_k", pdb.get_seq())
+            .expect("find upgraded key")
+            .as_deref(),
+        Some("from_pre_upgrade")
+    );
+
+    // Prepared lock must be released and retry must stay idempotent across restart.
+    let mut after = WriteBatch::new();
+    after
+        .set("legacy:upgraded_k", "post_upgrade".into())
+        .expect("set post_upgrade");
+    pdb.commit_batch(&after)
+        .expect("prepared reservation must be released after legacy COMMIT recovery");
+    let first_retry = participant
+        .commit_outcome(legacy_tid)
+        .expect("idempotent retry after legacy COMMIT");
+    assert!(matches!(first_retry, CommitOutcome::CommittedAt(_)));
+
+    drop(coord);
+    drop(participant);
+    drop(cdb);
+    drop(pdb);
+
+    let pdb2 = open_db(pdir.path());
+    let participant2 = TwoPhaseParticipant::new(10, pdb2);
+    assert_eq!(
+        participant2
+            .commit_outcome(legacy_tid)
+            .expect("idempotent retry after second reopen"),
+        first_retry
+    );
+}
+
+fn legacy_participant_json_with_prepare_seq(
+    tid: (u64, u64),
+    node_id: u64,
+    state: &str,
+    key: &str,
+    value: &str,
+    prepare_seq: u64,
+    commit_seq: Option<u64>,
+) -> String {
+    serde_json::json!({
+        "txn_id": [tid.0, tid.1],
+        "node_id": node_id,
+        "state": state,
+        "writes": [{"node_id": node_id, "key": key, "value": value, "ttl": 0}],
+        "prepare_seq": prepare_seq,
+        "commit_seq": commit_seq
+    })
+    .to_string()
+}
+
+fn seed_legacy_committed_records(dir: &Path) {
+    append_legacy_wal_batch(
+        dir,
+        1,
+        &[
+            (
+                "__2PC_PREPARE__/10/0_1",
+                legacy_participant_json_with_prepare_seq(
+                    (0, 1),
+                    10,
+                    "COMMITTED",
+                    "leg:colliding",
+                    "v1",
+                    500, // leader prepare_seq > follower local commit_seq (25)
+                    None,
+                ),
+            ),
+            (
+                "__2PC_PREPARE__/10/16777216_1",
+                legacy_participant_json_with_prepare_seq(
+                    (1u64 << 24, 1),
+                    10,
+                    "COMMITTED",
+                    "leg:oor_none",
+                    "v2",
+                    500,
+                    None,
+                ),
+            ),
+            (
+                "__2PC_PREPARE__/10/16777216_2",
+                legacy_participant_json_with_prepare_seq(
+                    (1u64 << 24, 2),
+                    10,
+                    "COMMITTED",
+                    "leg:oor_some",
+                    "v3",
+                    1,
+                    Some(77),
+                ),
+            ),
+        ],
+    );
+}
+
+fn apply_clustered_blind_write_ssi(db: &Arc<OmniKV>, txn_id: u64, key: &str, value: &str) {
+    let mut batch = WriteBatch::new();
+    batch.set(key, value.into()).expect("set clustered blind");
+    let cmd = RaftCommand::from_batch_with_ssi(
+        &batch,
+        SsiCommitRecord::new(txn_id, vec![key.into()], vec![], vec![]),
+    );
+    let mut storage = OmniRaftStorage::new(db.clone());
+    let entry: Entry<OmniTypeConfig> = Entry {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+        payload: EntryPayload::Normal(cmd.encode()),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    rt.block_on(async {
+        storage
+            .apply_to_state_machine(std::slice::from_ref(&entry))
+            .await
+            .expect("apply clustered blind write");
+    });
+}
+
+#[test]
+fn upgrade_retry_recovers_legacy_committed_2pc_seq_without_local_txn_collision() {
+    let _fp_guard = shared_failpoint_guard();
+    let pdir = tempfile::tempdir().expect("pdir");
+    drop(open_db(pdir.path()));
+
+    let colliding_tid = (0u64, 1u64); // legacy ID = 0 * 1_000_000 + 1 == 1
+    let oor_none_tid = (1u64 << 24, 1u64);
+    let oor_some_tid = (1u64 << 24, 2u64);
+    seed_legacy_committed_records(pdir.path());
+
+    // Reopen database: commit BOTH a single-node local TransactionManager txn AND
+    // a clustered Raft-applied blind-write TransactionManager command with txn_id == 1
+    // writing the exact same key `"leg:colliding"`, plus a generic non-2PC record.
+    let pdb = open_db(pdir.path());
+    let tm = TransactionManager::new(pdb.clone());
+    let p = TwoPhaseParticipant::new(10, pdb.clone());
+    let mut local = tm.begin();
+    assert_eq!(local.id, 1);
+    let pin = tm.begin();
+    tm.set(&mut local, "leg:colliding", "local_val".into())
+        .expect("set local");
+    assert!(tm.commit(&mut local).expect("commit local") > 1);
+    apply_clustered_blind_write_ssi(&pdb, 1, "leg:colliding", "clustered_local_val");
+    pdb.ssi_history().record_committed(
+        1,
+        99,
+        &SsiCommitRecord::new(1, vec!["leg:colliding".into()], vec![], vec![]),
+    );
+
+    // None of those non-2PC commits may satisfy legacy 2PC retry recovery.
+    let miss_err = p
+        .commit_outcome(colliding_tid)
+        .expect_err("legacy retry must never match local, clustered, or non-2PC commits");
+    assert!(
+        miss_err.to_string().contains("Missing commit sequence"),
+        "unexpected error: {miss_err}"
+    );
+
+    // Seed genuine pre-upgrade 2PC SSI records (including follower commit_seq 25/35
+    // strictly below the leader's prepare_seq 500 on this Raft-backed database).
+    let history = pdb.ssi_history();
+    history.record_2pc_committed(
+        1,
+        25,
+        &SsiCommitRecord::new(1, vec!["leg:colliding".into()], vec![], vec![]),
+    );
+    let legacy_oor_id = (1u64 << 24).wrapping_mul(1_000_000).wrapping_add(1);
+    history.record_2pc_committed(
+        legacy_oor_id,
+        35,
+        &SsiCommitRecord::new(legacy_oor_id, vec!["leg:oor_none".into()], vec![], vec![]),
+    );
+
+    assert_eq!(
+        p.commit_outcome(colliding_tid)
+            .expect("legacy colliding retry"),
+        CommitOutcome::CommittedAt(25)
+    );
+    assert_eq!(
+        p.commit_outcome(oor_none_tid)
+            .expect("legacy out-of-range None retry"),
+        CommitOutcome::CommittedAt(35)
+    );
+    assert_eq!(
+        p.commit_outcome(oor_some_tid)
+            .expect("legacy out-of-range Some retry"),
+        CommitOutcome::CommittedAt(77)
+    );
+
+    // Cold restart with empty SsiHistory: backfilled commit_seq persists on disk.
+    drop(pin);
+    drop(tm);
+    drop(p);
+    drop(pdb);
+    let pdb2 = open_db(pdir.path());
+    let p2 = TwoPhaseParticipant::new(10, pdb2);
+    assert_eq!(
+        p2.commit_outcome(colliding_tid)
+            .expect("post-restart backfilled colliding retry"),
+        CommitOutcome::CommittedAt(25)
+    );
+    assert_eq!(
+        p2.commit_outcome(oor_none_tid)
+            .expect("post-restart backfilled oor retry"),
+        CommitOutcome::CommittedAt(35)
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
