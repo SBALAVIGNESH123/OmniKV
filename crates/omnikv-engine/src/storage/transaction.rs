@@ -61,9 +61,14 @@ pub struct Savepoint {
     write_set_snapshot: HashMap<String, (Option<String>, u64)>,
 }
 
+/// Process-unique identifier generator for [`TransactionManager`] instances so
+/// each [`Transaction`]'s cleanup guard binds strictly to its creating manager.
+static NEXT_TXN_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Releases a transaction's active-table slot and MVCC snapshot pin if the
 /// handle is dropped without an explicit `commit()` or `abort()`.
 struct TxnCleanupGuard {
+    manager_id: u64,
     db: Weak<OmniKV>,
     active_txns: Weak<Mutex<HashMap<TxnId, Instant>>>,
     txn_id: TxnId,
@@ -96,6 +101,7 @@ impl Drop for TxnCleanupGuard {
 impl fmt::Debug for TxnCleanupGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TxnCleanupGuard")
+            .field("manager_id", &self.manager_id)
             .field("txn_id", &self.txn_id)
             .field("read_seq", &self.read_seq)
             .field("released", &self.released)
@@ -138,6 +144,11 @@ impl Transaction {
     /// callers or tests that build an [`SsiCommitRecord`] via
     /// [`SsiCommitRecord::from_committed_view`] without starting a live
     /// transaction.
+    ///
+    /// Detached views are not owned by any [`TransactionManager`]: manager
+    /// lifecycle operations (`get`, `scan`, `set`, `delete`, savepoints, and
+    /// `commit`) reject them with an error and `abort` ignores them so they
+    /// can never release a live transaction's snapshot or active-table slot.
     #[must_use]
     pub fn detached(id: TxnId, read_seq: u64) -> Self {
         Self::new_with_cleanup(id, read_seq, Instant::now(), None)
@@ -375,11 +386,85 @@ impl PreparedKeyState {
     }
 }
 
+#[derive(Default)]
+struct PlainWriteState {
+    /// Durable/published plain-batch write sequences by key.
+    committed: HashMap<String, u64>,
+    /// In-flight plain batches registered during Phase 2 sequence reservation
+    /// (keyed by unique `commit_marker_seq`) so concurrent SSI / 2PC checks
+    /// cannot slip past them during Phase 3 I/O. Promoted into `committed` on
+    /// successful publication or removed individually on any error via
+    /// [`PlainWriteGuard`].
+    pending: HashMap<u64, Vec<String>>,
+}
+
+impl PlainWriteState {
+    fn is_empty(&self) -> bool {
+        self.committed.is_empty() && self.pending.is_empty()
+    }
+
+    fn max_seq_for_key(&self, key: &str) -> Option<u64> {
+        let mut max_seq = self.committed.get(key).copied();
+        for (&seq, keys) in &self.pending {
+            if keys.iter().any(|k| k == key) {
+                max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
+            }
+        }
+        max_seq
+    }
+}
+
+/// RAII guard for a plain (non-SSI) batch registered in [`SsiHistory`] during
+/// Phase 2 sequence reservation.
+///
+/// While live, the batch's keys remain visible to concurrent SSI / 2PC
+/// conflict checks so no racing transaction can slip past the in-flight write.
+/// Calling [`Self::commit`] atomically promotes the pending entry into
+/// committed plain-write history on memtable publication; dropping the guard
+/// on any earlier failure removes ONLY this batch's pending entry without
+/// affecting other concurrent or already-committed plain writes.
+pub(crate) struct PlainWriteGuard {
+    history: Arc<SsiHistory>,
+    commit_seq: u64,
+    disarmed: bool,
+}
+
+impl PlainWriteGuard {
+    pub(crate) fn commit(mut self) {
+        self.disarmed = true;
+        let mut plain = self
+            .history
+            .plain_write_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(keys) = plain.pending.remove(&self.commit_seq) {
+            self.history.insert_committed_plain_keys_locked(
+                &mut plain.committed,
+                keys,
+                self.commit_seq,
+            );
+        }
+    }
+}
+
+impl Drop for PlainWriteGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut plain = self
+                .history
+                .plain_write_seqs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            plain.pending.remove(&self.commit_seq);
+        }
+    }
+}
+
 pub struct SsiHistory {
     /// Recently committed transactions, kept for conflict detection.
     committed_txns: Mutex<Vec<CommittedTxn>>,
     prepared_keys: Mutex<PreparedKeyState>,
-    plain_write_seqs: Mutex<HashMap<String, u64>>,
+    plain_write_seqs: Mutex<PlainWriteState>,
     evicted_max_seq: AtomicU64,
     plain_evicted_max_seq: AtomicU64,
     /// Hard ceiling to prevent unbounded growth between prunes.
@@ -636,7 +721,7 @@ impl SsiHistory {
             return None;
         }
         for key in txn.write_set.keys() {
-            if let Some(&seq) = plain.get(key)
+            if let Some(seq) = plain.max_seq_for_key(key)
                 && seq > txn.read_seq
             {
                 return Some(format!(
@@ -646,7 +731,7 @@ impl SsiHistory {
             }
         }
         for key in &txn.read_set {
-            if let Some(&seq) = plain.get(key)
+            if let Some(seq) = plain.max_seq_for_key(key)
                 && seq > txn.read_seq
             {
                 return Some(format!(
@@ -656,12 +741,17 @@ impl SsiHistory {
             }
         }
         if !txn.read_ranges.is_empty() {
-            for (key, &seq) in plain.iter() {
+            for (key, seq) in plain.committed.iter().map(|(k, &s)| (k.as_str(), s)).chain(
+                plain
+                    .pending
+                    .iter()
+                    .flat_map(|(&s, keys)| keys.iter().map(move |k| (k.as_str(), s))),
+            ) {
                 if seq <= txn.read_seq {
                     continue;
                 }
                 for (start, end) in &txn.read_ranges {
-                    if key.as_str() >= start.as_str() && key.as_str() < end.as_str() {
+                    if key >= start.as_str() && key < end.as_str() {
                         return Some(format!(
                             "SSI CONFLICT (RANGE): key '{}' written by plain batch at seq {} inside our read range [{}, {})",
                             key, seq, start, end
@@ -671,6 +761,35 @@ impl SsiHistory {
             }
         }
         None
+    }
+
+    #[must_use]
+    pub(crate) fn begin_plain_batch(
+        self: &Arc<Self>,
+        tx: &crate::WriteBatch,
+        commit_seq: u64,
+    ) -> Option<PlainWriteGuard> {
+        let keys: Vec<String> = tx
+            .buffered_writes
+            .iter()
+            .map(|(k, _, _)| k.as_slice())
+            .chain(tx.buffered_deletes.iter().map(Vec::as_slice))
+            .filter(|key| !key.starts_with(b"__sys__/raft/") && !key.starts_with(b"__2PC_"))
+            .filter_map(|key| std::str::from_utf8(key).ok().map(str::to_string))
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let mut plain = self
+            .plain_write_seqs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        plain.pending.insert(commit_seq, keys);
+        Some(PlainWriteGuard {
+            history: Arc::clone(self),
+            commit_seq,
+            disarmed: false,
+        })
     }
 
     pub(crate) fn record_plain_batch(&self, tx: &crate::WriteBatch, commit_seq: u64) {
@@ -688,26 +807,37 @@ impl SsiHistory {
     }
 
     fn record_plain_key_slices<'a>(&self, keys: impl Iterator<Item = &'a [u8]>, commit_seq: u64) {
+        let filtered: Vec<String> = keys
+            .filter(|key| !key.starts_with(b"__sys__/raft/") && !key.starts_with(b"__2PC_"))
+            .filter_map(|key| std::str::from_utf8(key).ok().map(str::to_string))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
         let mut plain = self
             .plain_write_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.insert_committed_plain_keys_locked(&mut plain.committed, filtered, commit_seq);
+    }
+
+    fn insert_committed_plain_keys_locked(
+        &self,
+        committed: &mut HashMap<String, u64>,
+        keys: impl IntoIterator<Item = String>,
+        commit_seq: u64,
+    ) {
         for key in keys {
-            if key.starts_with(b"__sys__/raft/") || key.starts_with(b"__2PC_") {
-                continue;
-            }
-            if let Ok(key_str) = std::str::from_utf8(key) {
-                plain
-                    .entry(key_str.to_string())
-                    .and_modify(|seq| *seq = (*seq).max(commit_seq))
-                    .or_insert(commit_seq);
-            }
+            committed
+                .entry(key)
+                .and_modify(|seq| *seq = (*seq).max(commit_seq))
+                .or_insert(commit_seq);
         }
-        if plain.len() > self.max_entries {
-            let mut seqs: Vec<u64> = plain.values().copied().collect();
+        if committed.len() > self.max_entries {
+            let mut seqs: Vec<u64> = committed.values().copied().collect();
             seqs.sort_unstable();
             let cutoff = seqs[seqs.len() / 4];
-            plain.retain(|_, seq| *seq > cutoff);
+            committed.retain(|_, seq| *seq > cutoff);
             self.plain_evicted_max_seq
                 .fetch_max(cutoff, Ordering::SeqCst);
         }
@@ -776,8 +906,7 @@ impl SsiHistory {
         }
         write_keys.iter().find_map(|key| {
             plain
-                .get(key)
-                .copied()
+                .max_seq_for_key(key)
                 .filter(|&seq| seq > read_seq)
                 .map(|seq| format!("SSI CONFLICT (WW): key '{}' written at seq {}", key, seq))
         })
@@ -832,7 +961,8 @@ impl SsiHistory {
         self.plain_evicted_max_seq
             .store(eviction_floor, Ordering::SeqCst);
         committed.clear();
-        plain.clear();
+        plain.committed.clear();
+        plain.pending.clear();
         for (txn_id, commit_seq, record) in entries {
             committed.push(CommittedTxn {
                 txn_id,
@@ -1015,6 +1145,7 @@ impl SsiHistory {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(max_plain_pruned) = plain
+            .committed
             .values()
             .copied()
             .filter(|&seq| seq < min_active_seq)
@@ -1023,7 +1154,7 @@ impl SsiHistory {
             self.plain_evicted_max_seq
                 .fetch_max(max_plain_pruned, Ordering::SeqCst);
         }
-        plain.retain(|_, seq| *seq >= min_active_seq);
+        plain.committed.retain(|_, seq| *seq >= min_active_seq);
     }
 }
 
@@ -1032,7 +1163,7 @@ impl Default for SsiHistory {
         Self {
             committed_txns: Mutex::new(Vec::new()),
             prepared_keys: Mutex::new(PreparedKeyState::default()),
-            plain_write_seqs: Mutex::new(HashMap::new()),
+            plain_write_seqs: Mutex::new(PlainWriteState::default()),
             evicted_max_seq: AtomicU64::new(0),
             plain_evicted_max_seq: AtomicU64::new(0),
             max_entries: 100_000,
@@ -1041,6 +1172,8 @@ impl Default for SsiHistory {
 }
 
 pub struct TransactionManager {
+    /// Process-unique manager instance ID used to verify transaction ownership.
+    manager_id: u64,
     db: Arc<OmniKV>,
     /// The shared committed-transaction history. Held by reference so the
     /// raft apply path (recording replicated SSI records) and this
@@ -1072,6 +1205,7 @@ impl TransactionManager {
     pub fn with_timeout(db: Arc<OmniKV>, timeout: Duration) -> Self {
         let stripes = (0..COMMIT_STRIPE_COUNT).map(|_| Mutex::new(())).collect();
         Self {
+            manager_id: NEXT_TXN_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
             history: db.ssi_history(),
             db,
             next_txn_id: AtomicU64::new(1),
@@ -1080,6 +1214,34 @@ impl TransactionManager {
             txn_timeout: timeout,
             metrics: Arc::new(TxnMetrics::new()),
         }
+    }
+
+    fn owns_live_guard(&self, txn: &Transaction) -> bool {
+        txn.cleanup
+            .as_ref()
+            .is_some_and(|guard| guard.manager_id == self.manager_id && !guard.released)
+    }
+
+    fn ensure_owned_active(&self, txn: &Transaction) -> Result<(), OmniError> {
+        let Some(guard) = txn.cleanup.as_ref() else {
+            return Err(OmniError::IoError(
+                "Transaction is detached or belongs to a different TransactionManager".into(),
+            ));
+        };
+        if guard.manager_id != self.manager_id {
+            return Err(OmniError::IoError(
+                "Transaction is detached or belongs to a different TransactionManager".into(),
+            ));
+        }
+        if txn.state != TxnState::Active || guard.released {
+            return Err(OmniError::IoError("Transaction is not active".into()));
+        }
+        if (guard.txn_id, guard.read_seq) != (txn.id, txn.read_seq) {
+            return Err(OmniError::IoError(
+                "Transaction metadata no longer matches its active manager guard".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The shared SSI history — the raft apply path uses this to record
@@ -1101,6 +1263,7 @@ impl TransactionManager {
         self.metrics.txns_started.fetch_add(1, Ordering::Relaxed);
 
         let cleanup = TxnCleanupGuard {
+            manager_id: self.manager_id,
             db: Arc::downgrade(&self.db),
             active_txns: Arc::downgrade(&self.active_txns),
             txn_id,
@@ -1114,9 +1277,7 @@ impl TransactionManager {
     /// Checks the write_set first (read-your-own-writes), then falls through
     /// to the storage engine at the transaction's snapshot seq.
     pub fn get(&self, txn: &mut Transaction, key: &str) -> Result<Option<String>, OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
 
         // Enforce transaction timeout on read operations
         if txn.started_at.elapsed() > self.txn_timeout {
@@ -1170,9 +1331,7 @@ impl TransactionManager {
         start_key: &str,
         end_key: &str,
     ) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
         txn.read_ranges
             .push((start_key.to_string(), end_key.to_string()));
         Ok(())
@@ -1187,9 +1346,7 @@ impl TransactionManager {
         start_key: &str,
         end_key: &str,
     ) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
         let mut end_exclusive = String::with_capacity(end_key.len() + 1);
         end_exclusive.push_str(end_key);
         end_exclusive.push('\0');
@@ -1206,9 +1363,7 @@ impl TransactionManager {
         start_key: &str,
         end_key: &str,
     ) -> Result<Vec<(String, String)>, OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
 
         if txn.started_at.elapsed() > self.txn_timeout {
             self.metrics.txns_timed_out.fetch_add(1, Ordering::Relaxed);
@@ -1261,9 +1416,7 @@ impl TransactionManager {
 
     /// SET — buffers a write in the transaction (not yet committed).
     pub fn set(&self, txn: &mut Transaction, key: &str, value: String) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
         txn.write_set.insert(key.to_string(), (Some(value), 0));
         Ok(())
     }
@@ -1276,18 +1429,14 @@ impl TransactionManager {
         value: String,
         ttl: u64,
     ) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
         txn.write_set.insert(key.to_string(), (Some(value), ttl));
         Ok(())
     }
 
     /// DELETE — buffers a deletion in the transaction.
     pub fn delete(&self, txn: &mut Transaction, key: &str) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
         txn.write_set.insert(key.to_string(), (None, 0));
         Ok(())
     }
@@ -1296,9 +1445,7 @@ impl TransactionManager {
     /// transaction state. You can later rollback to this savepoint to
     /// undo writes made after it, without aborting the entire transaction.
     pub fn savepoint(&self, txn: &mut Transaction, name: &str) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
 
         txn.savepoints.push(Savepoint {
             name: name.to_string(),
@@ -1322,9 +1469,7 @@ impl TransactionManager {
         txn: &mut Transaction,
         name: &str,
     ) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
 
         // Find the savepoint by name (search from most recent)
         let pos = txn
@@ -1349,9 +1494,7 @@ impl TransactionManager {
     /// RELEASE SAVEPOINT — removes a savepoint without rolling back.
     /// This is an optimization — the savepoint's state is no longer needed.
     pub fn release_savepoint(&self, txn: &mut Transaction, name: &str) -> Result<(), OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
 
         let pos = txn
             .savepoints
@@ -1381,9 +1524,7 @@ impl TransactionManager {
     /// return value; it is the number space the read_seq the conflict
     /// checks compare against lives in.
     pub fn commit(&self, txn: &mut Transaction) -> Result<u64, OmniError> {
-        if txn.state != TxnState::Active {
-            return Err(OmniError::IoError("Transaction is not active".into()));
-        }
+        self.ensure_owned_active(txn)?;
 
         // Enforce transaction timeout
         if txn.started_at.elapsed() > self.txn_timeout {
@@ -1587,7 +1728,14 @@ impl TransactionManager {
     }
 
     /// ABORT — discards all buffered writes without applying them.
+    ///
+    /// Detached transactions and transactions created by a different
+    /// [`TransactionManager`] are ignored so they can never release another
+    /// live transaction's snapshot or active-table entry.
     pub fn abort(&self, txn: &mut Transaction) {
+        if !self.owns_live_guard(txn) || txn.state != TxnState::Active {
+            return;
+        }
         txn.state = TxnState::Aborted;
         txn.write_set.clear();
         txn.read_set.clear();
@@ -1683,14 +1831,13 @@ impl TransactionManager {
         Ok(batch)
     }
 
-    /// Removes a transaction from the active set and unregisters its snapshot.
+    /// Removes a manager-owned transaction from the active set and unregisters
+    /// its snapshot via its cleanup guard.
     fn cleanup_txn(&self, txn: &mut Transaction) {
-        if let Some(guard) = txn.cleanup.as_mut() {
+        if let Some(guard) = txn.cleanup.as_mut()
+            && guard.manager_id == self.manager_id
+        {
             guard.release();
-        } else {
-            let mut active = self.active_txns.lock().unwrap_or_else(|e| e.into_inner());
-            active.remove(&txn.id);
-            self.db.unregister_snapshot(txn.read_seq);
         }
     }
 }
@@ -1930,6 +2077,186 @@ mod commit_seq_number_space {
                 .check_write_conflicts(15, &["other".to_string()])
                 .is_none(),
             "read_seq at the installed floor must pass"
+        );
+    }
+
+    #[test]
+    fn detached_and_foreign_transactions_cannot_release_live_snapshots() {
+        let db = temp_db();
+        let tm1 = TransactionManager::new(db.clone());
+        let tm2 = TransactionManager::new(db.clone());
+
+        let mut live = tm1.begin();
+        let live_seq = live.read_seq;
+        assert_eq!(tm1.active_count(), 1);
+        assert_eq!(db.min_active_snapshot(), live_seq);
+
+        // Detached view carrying the live transaction's exact id and read_seq.
+        let mut detached = Transaction::detached(live.id, live.read_seq);
+        assert!(tm1.get(&mut detached, "k").is_err());
+        assert!(tm1.scan(&mut detached, "a", "z").is_err());
+        assert!(tm1.record_read_range(&mut detached, "a", "z").is_err());
+        assert!(
+            tm1.record_read_range_inclusive(&mut detached, "a", "z")
+                .is_err()
+        );
+        assert!(tm1.set(&mut detached, "k", "v".into()).is_err());
+        assert!(
+            tm1.set_with_ttl(&mut detached, "k", "v".into(), 60)
+                .is_err()
+        );
+        assert!(tm1.delete(&mut detached, "k").is_err());
+        assert!(tm1.savepoint(&mut detached, "sp").is_err());
+        assert!(tm1.rollback_to_savepoint(&mut detached, "sp").is_err());
+        assert!(tm1.release_savepoint(&mut detached, "sp").is_err());
+        assert!(tm1.commit(&mut detached).is_err());
+
+        // Aborting a detached view must be a complete no-op for live snapshots and metrics.
+        tm1.abort(&mut detached);
+        assert_eq!(detached.state, super::TxnState::Active);
+        assert_eq!(tm1.active_count(), 1);
+        assert_eq!(db.min_active_snapshot(), live_seq);
+        assert_eq!(
+            tm1.metrics
+                .txns_aborted
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // Downstream commit-record construction from detached views still works.
+        detached.write_set.insert("k".into(), (Some("v".into()), 0));
+        let rec = super::SsiCommitRecord::from_committed_view(&detached);
+        assert_eq!(rec.txn_id, live.id);
+        assert_eq!(rec.write_keys, vec!["k".to_string()]);
+        let direct = super::SsiCommitRecord::new(live.id, vec!["k".into()], vec![], vec![]);
+        assert_eq!(direct.write_keys, vec!["k".to_string()]);
+
+        // A live transaction owned by another TransactionManager must also be rejected/ignored.
+        let mut foreign = tm2.begin();
+        assert_eq!(tm2.active_count(), 1);
+        assert!(tm1.get(&mut foreign, "k").is_err());
+        assert!(tm1.set(&mut foreign, "k", "v".into()).is_err());
+        assert!(tm1.commit(&mut foreign).is_err());
+        tm1.abort(&mut foreign);
+        assert_eq!(foreign.state, super::TxnState::Active);
+        assert_eq!(tm2.active_count(), 1);
+        assert_eq!(tm1.active_count(), 1);
+        assert_eq!(db.min_active_snapshot(), live_seq);
+
+        // Both real transactions remain healthy and commit cleanly on their own managers.
+        tm1.set(&mut live, "live_k", "ok".into()).expect("set live");
+        tm1.commit(&mut live).expect("commit live");
+        assert_eq!(tm1.active_count(), 0);
+
+        // Manually resetting state after commit must not resurrect a released guard.
+        live.state = super::TxnState::Active;
+        assert!(tm1.set(&mut live, "x", "y".into()).is_err());
+        assert!(tm1.commit(&mut live).is_err());
+
+        tm2.set(&mut foreign, "foreign_k", "ok".into())
+            .expect("set foreign");
+        tm2.commit(&mut foreign).expect("commit foreign");
+        assert_eq!(tm2.active_count(), 0);
+    }
+
+    #[test]
+    fn plain_write_guard_blocks_while_pending_and_rolls_back_cleanly_under_overlap() {
+        let history = std::sync::Arc::new(SsiHistory::default());
+
+        let mut batch_k = WriteBatch::new();
+        batch_k.set("k", "v1".into()).expect("stage k");
+        let guard_10 = history
+            .begin_plain_batch(&batch_k, 10)
+            .expect("pending guard at seq 10");
+
+        let mut rw_txn = Transaction::detached(1, 5);
+        rw_txn.read_set.insert("k".into());
+        rw_txn.write_set.insert("out".into(), (Some("1".into()), 0));
+        assert!(
+            history
+                .detect_conflicts(&rw_txn)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSI CONFLICT (RW)")),
+            "in-flight pending plain write must block concurrent SSI RW commit"
+        );
+
+        let mut range_txn = Transaction::detached(2, 5);
+        range_txn.read_ranges.push(("j".into(), "l".into()));
+        range_txn
+            .write_set
+            .insert("out".into(), (Some("2".into()), 0));
+        assert!(
+            history
+                .detect_conflicts(&range_txn)
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SSI CONFLICT (RANGE)")),
+            "in-flight pending plain write must block concurrent SSI range commit"
+        );
+        assert!(
+            history
+                .check_write_conflicts(5, &["k".to_string()])
+                .is_some(),
+            "in-flight pending plain write must block concurrent 2PC prepare"
+        );
+
+        // Rolling back the failed batch clears its pending conflict with zero phantom state.
+        drop(guard_10);
+        assert!(history.detect_conflicts(&rw_txn).is_none());
+        assert!(history.detect_conflicts(&range_txn).is_none());
+        assert!(
+            history
+                .check_write_conflicts(5, &["k".to_string()])
+                .is_none()
+        );
+        assert_eq!(history.eviction_floor(), 0);
+
+        // Concurrent overlap case 1: newer seq 30 commits while older seq 20 fails.
+        let guard_20 = history.begin_plain_batch(&batch_k, 20).expect("guard 20");
+        let guard_30 = history.begin_plain_batch(&batch_k, 30).expect("guard 30");
+        guard_30.commit();
+        drop(guard_20);
+
+        let mut txn_at_25 = Transaction::detached(3, 25);
+        txn_at_25.read_set.insert("k".into());
+        txn_at_25
+            .write_set
+            .insert("out".into(), (Some("3".into()), 0));
+        assert!(
+            history.detect_conflicts(&txn_at_25).is_some(),
+            "rolling back older seq 20 must not erase committed seq 30"
+        );
+        let mut txn_at_30 = Transaction::detached(4, 30);
+        txn_at_30.read_set.insert("k".into());
+        txn_at_30
+            .write_set
+            .insert("out".into(), (Some("4".into()), 0));
+        assert!(history.detect_conflicts(&txn_at_30).is_none());
+
+        // Concurrent overlap case 2: older seq 40 commits while newer seq 50 fails.
+        let mut batch_k2 = WriteBatch::new();
+        batch_k2.set("k2", "v".into()).expect("stage k2");
+        let guard_40 = history.begin_plain_batch(&batch_k2, 40).expect("guard 40");
+        let guard_50 = history.begin_plain_batch(&batch_k2, 50).expect("guard 50");
+        guard_40.commit();
+        drop(guard_50);
+
+        let mut txn_at_35 = Transaction::detached(5, 35);
+        txn_at_35.read_set.insert("k2".into());
+        txn_at_35
+            .write_set
+            .insert("out".into(), (Some("5".into()), 0));
+        assert!(
+            history.detect_conflicts(&txn_at_35).is_some(),
+            "rolling back newer seq 50 must preserve committed seq 40"
+        );
+        let mut txn_at_40 = Transaction::detached(6, 40);
+        txn_at_40.read_set.insert("k2".into());
+        txn_at_40
+            .write_set
+            .insert("out".into(), (Some("6".into()), 0));
+        assert!(
+            history.detect_conflicts(&txn_at_40).is_none(),
+            "failed seq 50 must not cause phantom conflicts for snapshots at seq 40"
         );
     }
 }

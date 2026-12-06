@@ -5135,10 +5135,11 @@ impl OmniKV {
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         // PHASE 2: Sequence, heap-offset & in-flight key reservation — WRITE_MUTEX
         // Assigns monotonic sequences, registers keys in `in_flight_write_keys`,
-        // reserves contiguous heap bytes, and records SSI plain-batch history.
+        // reserves contiguous heap bytes, and registers a rollback-safe pending
+        // SSI plain-batch guard.
         // No disk I/O happens here.
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-        let (base_seq, reserved_offset, in_flight_guard) = {
+        let (base_seq, reserved_offset, in_flight_guard, plain_write_guard) = {
             let _guard = self
                 .write_mutex
                 .lock()
@@ -5215,10 +5216,12 @@ impl OmniKV {
             };
             let offset = self.reserve_heap_offset(effective_heap_bytes)?;
             let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
-            if record_as_plain {
-                self.ssi_history.record_plain_batch(tx, commit_marker_seq);
-            }
-            (seq, offset, in_flight_guard)
+            let plain_write_guard = if record_as_plain {
+                self.ssi_history.begin_plain_batch(tx, commit_marker_seq)
+            } else {
+                None
+            };
+            (seq, offset, in_flight_guard, plain_write_guard)
         };
         // write_mutex is RELEASED here â€” other batches can now reserve their sequences
 
@@ -5364,6 +5367,12 @@ impl OmniKV {
                         (rec.offset, rec.length, rec.payload_crc32, rec.expiry),
                     );
                 }
+            }
+            // Promote pending plain-write SSI history atomically with memtable
+            // publication; any earlier I/O failure drops the guard and rolls
+            // back only this batch's pending entry.
+            if let Some(guard) = plain_write_guard {
+                guard.commit();
             }
             // Remove per-key in-flight registrations only after every record is
             // visible in the active memtable while still holding `write_mutex`.

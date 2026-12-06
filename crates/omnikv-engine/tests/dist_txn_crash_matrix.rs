@@ -21,6 +21,31 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(feature = "failpoints")]
+static FAILPOINT_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(feature = "failpoints")]
+struct SharedFailpointGuard {
+    _guard: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+#[cfg(not(feature = "failpoints"))]
+struct SharedFailpointGuard;
+
+#[cfg(feature = "failpoints")]
+fn shared_failpoint_guard() -> SharedFailpointGuard {
+    SharedFailpointGuard {
+        _guard: FAILPOINT_TEST_LOCK
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    }
+}
+
+#[cfg(not(feature = "failpoints"))]
+const fn shared_failpoint_guard() -> SharedFailpointGuard {
+    SharedFailpointGuard
+}
+
 fn open_db(dir: &Path) -> Arc<OmniKV> {
     let manifest = dir.join("manifest.json");
     let wal = dir.join("wal.bin");
@@ -33,6 +58,7 @@ fn open_db(dir: &Path) -> Arc<OmniKV> {
 
 #[test]
 fn coordinator_rejects_empty_prepare_stray_participant_and_mismatched_txn_id() {
+    let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = open_db(dir.path());
     let coord = TwoPhaseCoordinator::new(1, db, 5_000);
@@ -122,6 +148,7 @@ fn coordinator_rejects_empty_prepare_stray_participant_and_mismatched_txn_id() {
 
 #[test]
 fn coordinator_early_abort_short_circuits_without_waiting_for_crashed_participant() {
+    let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = open_db(dir.path());
     let coord = TwoPhaseCoordinator::new(1, db.clone(), 5_000);
@@ -188,6 +215,7 @@ fn coordinator_early_abort_short_circuits_without_waiting_for_crashed_participan
 
 #[test]
 fn write_batch_same_key_delete_then_set_and_set_then_delete_across_2pc_and_restart() {
+    let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = open_db(dir.path());
 
@@ -256,6 +284,7 @@ fn write_batch_same_key_delete_then_set_and_set_then_delete_across_2pc_and_resta
 
 #[test]
 fn participant_idempotent_lifecycle_and_late_prepare_after_abort_across_cold_restarts() {
+    let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = open_db(dir.path());
     let p = TwoPhaseParticipant::new(10, db.clone());
@@ -324,6 +353,7 @@ fn participant_idempotent_lifecycle_and_late_prepare_after_abort_across_cold_res
 
 #[test]
 fn two_phase_prepared_reservation_blocks_local_ssi_and_survives_cold_restart() {
+    let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = open_db(dir.path());
     let mut seed = WriteBatch::new();
@@ -387,6 +417,7 @@ fn two_phase_prepared_reservation_blocks_local_ssi_and_survives_cold_restart() {
 
 #[test]
 fn coordinator_crash_after_commit_and_timeout_presumed_abort_converge_across_restarts() {
+    let _fp_guard = shared_failpoint_guard();
     let cdir = tempfile::tempdir().expect("cdir");
     let p1dir = tempfile::tempdir().expect("p1dir");
     let p2dir = tempfile::tempdir().expect("p2dir");
@@ -477,6 +508,7 @@ fn coordinator_crash_after_commit_and_timeout_presumed_abort_converge_across_res
 
 #[test]
 fn two_phase_ssi_txn_id_never_collides_with_local_transaction_manager_ids() {
+    let _fp_guard = shared_failpoint_guard();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = open_db(dir.path());
     let tm = TransactionManager::new(db.clone());
@@ -556,8 +588,8 @@ fn two_phase_ssi_txn_id_never_collides_with_local_transaction_manager_ids() {
 #[cfg(feature = "failpoints")]
 mod failpoint_crash_matrix {
     use super::{
-        DistWrite, PrepareResult, TwoPhaseCoordinator, TwoPhaseParticipant, Vote, WriteBatch,
-        open_db,
+        DistTxnState, DistWrite, FAILPOINT_TEST_LOCK, PrepareResult, TransactionManager,
+        TwoPhaseCoordinator, TwoPhaseParticipant, Vote, WriteBatch, open_db,
     };
     use omni_engine::failpoints::FailRegistry;
 
@@ -568,202 +600,477 @@ mod failpoint_crash_matrix {
         }
     }
 
+    fn with_failpoint_lock(f: impl FnOnce(&FailRegistry)) {
+        let _lock = FAILPOINT_TEST_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reg = FailRegistry::new();
+        reg.reset();
+        let _reset = FailpointResetGuard(reg.clone());
+        f(&reg);
+    }
+
     #[test]
     fn failpoint_coordinator_wal_sync_failure_on_prepare_recovers_cleanly() {
-        let reg = FailRegistry::new();
-        let _reset = FailpointResetGuard(reg.clone());
-        let cdir = tempfile::tempdir().expect("cdir");
-        let cdb = open_db(cdir.path());
-        let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+        with_failpoint_lock(|reg| {
+            let cdir = tempfile::tempdir().expect("cdir");
+            let cdb = open_db(cdir.path());
+            let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
 
-        let txn = coord.begin().expect("begin");
-        coord
-            .add_write(txn, 10, "fp:k".into(), Some("v".into()), 0)
-            .expect("add write");
+            let txn = coord.begin().expect("begin");
+            coord
+                .add_write(txn, 10, "fp:k".into(), Some("v".into()), 0)
+                .expect("add write");
 
-        reg.arm("wal::sync");
-        assert!(
-            coord.prepare(txn).is_err(),
-            "prepare must fail when coordinator WAL sync fails"
-        );
-        reg.reset();
+            reg.arm("wal::sync");
+            assert!(
+                coord.prepare(txn).is_err(),
+                "prepare must fail when coordinator WAL sync fails"
+            );
+            reg.reset();
 
-        drop(coord);
-        drop(cdb);
-        let cdb2 = open_db(cdir.path());
-        let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
-        for (id, decision, _) in coord2.recover().expect("recover") {
-            if id == txn {
-                assert_eq!(
-                    decision, "ABORT",
-                    "failed PREPARE must never recover as COMMIT"
-                );
+            drop(coord);
+            drop(cdb);
+            let cdb2 = open_db(cdir.path());
+            let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
+            for (id, decision, _) in coord2.recover().expect("recover") {
+                if id == txn {
+                    assert_eq!(
+                        decision, "ABORT",
+                        "failed PREPARE must never recover as COMMIT"
+                    );
+                }
             }
-        }
+        });
     }
 
     #[test]
     fn failpoint_coordinator_wal_sync_failure_on_early_abort_recovers_presumed_abort() {
-        let reg = FailRegistry::new();
-        let _reset = FailpointResetGuard(reg.clone());
-        let cdir = tempfile::tempdir().expect("cdir");
-        let cdb = open_db(cdir.path());
-        let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+        with_failpoint_lock(|reg| {
+            let cdir = tempfile::tempdir().expect("cdir");
+            let cdb = open_db(cdir.path());
+            let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
 
-        let txn = coord.begin().expect("begin");
-        coord
-            .add_write(txn, 10, "fp:ea1".into(), Some("v1".into()), 0)
-            .expect("add p10");
-        coord
-            .add_write(txn, 20, "fp:ea2".into(), Some("v2".into()), 0)
-            .expect("add p20");
-        coord.prepare(txn).expect("prepare");
+            let txn = coord.begin().expect("begin");
+            coord
+                .add_write(txn, 10, "fp:ea1".into(), Some("v1".into()), 0)
+                .expect("add p10");
+            coord
+                .add_write(txn, 20, "fp:ea2".into(), Some("v2".into()), 0)
+                .expect("add p20");
+            coord.prepare(txn).expect("prepare");
 
-        // Fail WAL sync while coordinator writes ABORT on early-abort short-circuit.
-        reg.arm("wal::sync");
-        let err = coord
-            .receive_vote(
-                txn,
-                PrepareResult {
-                    node_id: 10,
-                    txn_id: txn,
-                    vote: Vote::Abort("conflict".into()),
-                    prepare_seq: 0,
-                },
-            )
-            .expect_err("early abort must return Err when WAL sync fails");
-        reg.reset();
-        assert_ne!(err.to_string(), "");
+            // Fail WAL sync while coordinator writes ABORT on early-abort short-circuit.
+            reg.arm("wal::sync");
+            let err = coord
+                .receive_vote(
+                    txn,
+                    PrepareResult {
+                        node_id: 10,
+                        txn_id: txn,
+                        vote: Vote::Abort("conflict".into()),
+                        prepare_seq: 0,
+                    },
+                )
+                .expect_err("early abort must return Err when WAL sync fails");
+            reg.reset();
+            assert_ne!(err.to_string(), "");
 
-        // Even if node 10 subsequently retries with Vote::Commit, the coordinator
-        // must NEVER overwrite the recorded Vote::Abort or flip to COMMIT.
-        let retry_err = coord
-            .receive_vote(
-                txn,
-                PrepareResult {
-                    node_id: 10,
-                    txn_id: txn,
-                    vote: Vote::Commit,
-                    prepare_seq: 1,
-                },
-            )
-            .expect_err("retried Commit vote must never overwrite a prior Abort vote");
-        assert_ne!(retry_err.to_string(), "");
+            // Even if node 10 subsequently retries with Vote::Commit, the coordinator
+            // must NEVER overwrite the recorded Vote::Abort or flip to COMMIT.
+            let retry_err = coord
+                .receive_vote(
+                    txn,
+                    PrepareResult {
+                        node_id: 10,
+                        txn_id: txn,
+                        vote: Vote::Commit,
+                        prepare_seq: 1,
+                    },
+                )
+                .expect_err("retried Commit vote must never overwrite a prior Abort vote");
+            assert_ne!(retry_err.to_string(), "");
 
-        // Cold restart: either WAL rollback preserved `PREPARE` (presumed-abort)
-        // or the `ABORT` record survived; never `COMMIT`. Driving recovery must
-        // dispatch `ABORT` to both participants and mark the txn `COMPLETE`.
-        drop(coord);
-        drop(cdb);
-        let cdb2 = open_db(cdir.path());
-        let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
-        let recovered = coord2.recover().expect("recover");
-        let entry = recovered
-            .iter()
-            .find(|(id, _, _)| *id == txn)
-            .expect("in-doubt txn must be recovered after failed ABORT sync");
-        assert!(
-            matches!(entry.1.as_str(), "PREPARE" | "ABORT"),
-            "failed early-abort WAL sync must recover as PREPARE or ABORT, got: {}",
-            entry.1
-        );
-        let mut dispatched = Vec::new();
-        let report = coord2
-            .recover_with(|participant_id, id, decision| {
-                dispatched.push((id, decision.to_string(), participant_id));
-                Ok(())
-            })
-            .expect("recover_with");
-        assert!(
-            report.pending.is_empty(),
-            "recovery must complete: {report:?}"
-        );
-        assert!(
-            dispatched
+            // Cold restart: either WAL rollback preserved `PREPARE` (presumed-abort)
+            // or the `ABORT` record survived; never `COMMIT`. Driving recovery must
+            // dispatch `ABORT` to both participants and mark the txn `COMPLETE`.
+            drop(coord);
+            drop(cdb);
+            let cdb2 = open_db(cdir.path());
+            let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
+            let recovered = coord2.recover().expect("recover");
+            let entry = recovered
                 .iter()
-                .any(|(id, d, pid)| *id == txn && d == "ABORT" && *pid == 10)
-                && dispatched
+                .find(|(id, _, _)| *id == txn)
+                .expect("in-doubt txn must be recovered after failed ABORT sync");
+            assert!(
+                matches!(entry.1.as_str(), "PREPARE" | "ABORT"),
+                "failed early-abort WAL sync must recover as PREPARE or ABORT, got: {}",
+                entry.1
+            );
+            let mut dispatched = Vec::new();
+            let report = coord2
+                .recover_with(|participant_id, id, decision| {
+                    dispatched.push((id, decision.to_string(), participant_id));
+                    Ok(())
+                })
+                .expect("recover_with");
+            assert!(
+                report.pending.is_empty(),
+                "recovery must complete: {report:?}"
+            );
+            assert!(
+                dispatched
                     .iter()
-                    .any(|(id, d, pid)| *id == txn && d == "ABORT" && *pid == 20),
-            "presumed-abort must dispatch ABORT to both participants: {dispatched:?}"
-        );
+                    .any(|(id, d, pid)| *id == txn && d == "ABORT" && *pid == 10)
+                    && dispatched
+                        .iter()
+                        .any(|(id, d, pid)| *id == txn && d == "ABORT" && *pid == 20),
+                "presumed-abort must dispatch ABORT to both participants: {dispatched:?}"
+            );
+        });
     }
 
     #[test]
     fn failpoint_participant_wal_sync_failure_on_prepare_leaves_no_committed_data() {
-        let reg = FailRegistry::new();
-        let _reset = FailpointResetGuard(reg.clone());
-        let pdir = tempfile::tempdir().expect("pdir");
-        let pdb = open_db(pdir.path());
-        let p = TwoPhaseParticipant::new(10, pdb.clone());
+        with_failpoint_lock(|reg| {
+            let pdir = tempfile::tempdir().expect("pdir");
+            let pdb = open_db(pdir.path());
+            let p = TwoPhaseParticipant::new(10, pdb.clone());
 
-        let tid = (2, 1);
-        let writes = vec![DistWrite {
-            node_id: 10,
-            key: "fp:prep_k".into(),
-            value: Some("must_abort".into()),
-            ttl: 0,
-        }];
+            let tid = (2, 1);
+            let writes = vec![DistWrite {
+                node_id: 10,
+                key: "fp:prep_k".into(),
+                value: Some("must_abort".into()),
+                ttl: 0,
+            }];
 
-        reg.arm("wal::sync");
-        let vote = p.prepare(tid, &writes);
-        reg.reset();
-        assert!(
-            matches!(vote.vote, Vote::Abort(_)),
-            "participant must vote Abort on WAL sync failure, got: {:?}",
-            vote.vote
-        );
+            reg.arm("wal::sync");
+            let vote = p.prepare(tid, &writes);
+            reg.reset();
+            assert!(
+                matches!(vote.vote, Vote::Abort(_)),
+                "participant must vote Abort on WAL sync failure, got: {:?}",
+                vote.vote
+            );
 
-        drop(p);
-        drop(pdb);
-        let pdb2 = open_db(pdir.path());
-        let p2 = TwoPhaseParticipant::new(10, pdb2.clone());
-        let _ = p2.recover().expect("recover");
-        p2.abort(tid).expect("abort reconciled txn");
-        assert_eq!(pdb2.find("fp:prep_k", pdb2.get_seq()).expect("find"), None);
+            drop(p);
+            drop(pdb);
+            let pdb2 = open_db(pdir.path());
+            let p2 = TwoPhaseParticipant::new(10, pdb2.clone());
+            let _ = p2.recover().expect("recover");
+            p2.abort(tid).expect("abort reconciled txn");
+            assert_eq!(pdb2.find("fp:prep_k", pdb2.get_seq()).expect("find"), None);
 
-        let mut plain = WriteBatch::new();
-        plain.set("fp:prep_k", "after_abort".into()).expect("set");
-        pdb2.commit_batch(&plain)
-            .expect("key must be writable after abort reconciliation");
+            let mut plain = WriteBatch::new();
+            plain.set("fp:prep_k", "after_abort".into()).expect("set");
+            pdb2.commit_batch(&plain)
+                .expect("key must be writable after abort reconciliation");
+        });
     }
 
     #[test]
     fn failpoint_participant_wal_sync_failure_on_commit_recovers_and_commits_on_retry() {
-        let reg = FailRegistry::new();
-        let _reset = FailpointResetGuard(reg.clone());
-        let pdir = tempfile::tempdir().expect("pdir");
-        let pdb = open_db(pdir.path());
-        let p = TwoPhaseParticipant::new(10, pdb.clone());
+        with_failpoint_lock(|reg| {
+            let pdir = tempfile::tempdir().expect("pdir");
+            let pdb = open_db(pdir.path());
+            let p = TwoPhaseParticipant::new(10, pdb.clone());
 
-        let tid = (2, 2);
-        let writes = vec![DistWrite {
+            let tid = (2, 2);
+            let writes = vec![DistWrite {
+                node_id: 10,
+                key: "fp:commit_k".into(),
+                value: Some("must_commit".into()),
+                ttl: 0,
+            }];
+            assert_eq!(p.prepare(tid, &writes).vote, Vote::Commit);
+
+            reg.arm("wal::sync");
+            assert!(
+                p.commit(tid).is_err(),
+                "participant commit must return Err when WAL sync fails"
+            );
+            reg.reset();
+
+            drop(p);
+            drop(pdb);
+            let pdb2 = open_db(pdir.path());
+            let p2 = TwoPhaseParticipant::new(10, pdb2.clone());
+            let _ = p2.recover().expect("recover");
+            p2.commit(tid)
+                .expect("post-restart commit retry must succeed atomically");
+            assert_eq!(
+                pdb2.find("fp:commit_k", pdb2.get_seq())
+                    .expect("find")
+                    .as_deref(),
+                Some("must_commit")
+            );
+        });
+    }
+
+    fn setup_failed_coordinator_commit_sync(
+        reg: &FailRegistry,
+        cdir: &std::path::Path,
+        p1dir: &std::path::Path,
+        p2dir: &std::path::Path,
+        arm_truncate_failure: bool,
+    ) -> (u64, u64) {
+        let cdb = open_db(cdir);
+        let p1db = open_db(p1dir);
+        let p2db = open_db(p2dir);
+        let coord = TwoPhaseCoordinator::new(1, cdb, 5_000);
+        let p1 = TwoPhaseParticipant::new(10, p1db);
+        let p2 = TwoPhaseParticipant::new(20, p2db);
+
+        let txn = coord.begin().expect("begin");
+        coord
+            .add_write(txn, 10, "fp:c1".into(), Some("committed_1".into()), 0)
+            .expect("add p10");
+        coord
+            .add_write(txn, 20, "fp:c2".into(), Some("committed_2".into()), 0)
+            .expect("add p20");
+        coord.prepare(txn).expect("prepare");
+
+        let w1 = vec![DistWrite {
             node_id: 10,
-            key: "fp:commit_k".into(),
-            value: Some("must_commit".into()),
+            key: "fp:c1".into(),
+            value: Some("committed_1".into()),
             ttl: 0,
         }];
-        assert_eq!(p.prepare(tid, &writes).vote, Vote::Commit);
-
-        reg.arm("wal::sync");
-        assert!(
-            p.commit(tid).is_err(),
-            "participant commit must return Err when WAL sync fails"
-        );
-        reg.reset();
-
-        drop(p);
-        drop(pdb);
-        let pdb2 = open_db(pdir.path());
-        let p2 = TwoPhaseParticipant::new(10, pdb2.clone());
-        let _ = p2.recover().expect("recover");
-        p2.commit(tid)
-            .expect("post-restart commit retry must succeed atomically");
+        let w2 = vec![DistWrite {
+            node_id: 20,
+            key: "fp:c2".into(),
+            value: Some("committed_2".into()),
+            ttl: 0,
+        }];
+        let v1 = p1.prepare(txn, &w1);
+        let v2 = p2.prepare(txn, &w2);
+        assert_eq!(v1.vote, Vote::Commit);
+        assert_eq!(v2.vote, Vote::Commit);
         assert_eq!(
-            pdb2.find("fp:commit_k", pdb2.get_seq())
-                .expect("find")
-                .as_deref(),
-            Some("must_commit")
+            coord.receive_vote(txn, v1).expect("first vote"),
+            DistTxnState::WaitingForVotes
         );
+
+        // Inject WAL sync failure on the final vote that writes coordinator `COMMIT`.
+        // When `arm_truncate_failure` is true, rollback truncation is also blocked so
+        // the already-flushed COMMIT record survives on disk despite the Err return.
+        reg.arm("wal::sync");
+        if arm_truncate_failure {
+            reg.arm("wal::truncate_open");
+        }
+        let err = coord
+            .receive_vote(txn, v2)
+            .expect_err("coordinator COMMIT WAL sync failure must return Err");
+        reg.reset();
+        assert_ne!(err.to_string(), "");
+        txn
+    }
+
+    fn run_coordinator_commit_wal_sync_failure(arm_truncate_failure: bool) {
+        with_failpoint_lock(|reg| {
+            let cdir = tempfile::tempdir().expect("cdir");
+            let p1dir = tempfile::tempdir().expect("p1dir");
+            let p2dir = tempfile::tempdir().expect("p2dir");
+            let txn = setup_failed_coordinator_commit_sync(
+                reg,
+                cdir.path(),
+                p1dir.path(),
+                p2dir.path(),
+                arm_truncate_failure,
+            );
+
+            // Cold restart coordinator and both participants.
+            let cdb2 = open_db(cdir.path());
+            let p1db2 = open_db(p1dir.path());
+            let p2db2 = open_db(p2dir.path());
+            let coord2 = TwoPhaseCoordinator::new(1, cdb2.clone(), 5_000);
+            let p1_2 = TwoPhaseParticipant::new(10, p1db2.clone());
+            let p2_2 = TwoPhaseParticipant::new(20, p2db2.clone());
+
+            let commit_key = format!("__2PC_LOG__/{}_{}/COMMIT", txn.0, txn.1);
+            let commit_survived = cdb2
+                .find(&commit_key, cdb2.get_seq())
+                .expect("find COMMIT record")
+                .is_some();
+            assert_eq!(commit_survived, arm_truncate_failure);
+
+            let recovered = coord2.recover().expect("coord recover");
+            let entry = recovered
+                .iter()
+                .find(|(id, _, _)| *id == txn)
+                .expect("in-doubt txn must be recovered");
+            assert_eq!(entry.1, if commit_survived { "COMMIT" } else { "PREPARE" });
+
+            let _ = p1_2.recover().expect("p1 recover");
+            let _ = p2_2.recover().expect("p2 recover");
+
+            let mut dispatched = Vec::new();
+            let report = coord2
+                .recover_with(|participant_id, id, decision| {
+                    dispatched.push((participant_id, id, decision.to_string()));
+                    let participant = match participant_id {
+                        10 => &p1_2,
+                        20 => &p2_2,
+                        other => panic!("unexpected participant id {other}"),
+                    };
+                    match decision {
+                        "COMMIT" => participant.commit(id).map(|_| ()),
+                        "ABORT" => participant.abort(id),
+                        other => panic!("unexpected recovery decision {other}"),
+                    }
+                })
+                .expect("recover_with");
+            assert!(report.pending.is_empty(), "pending: {report:?}");
+
+            let expected = if commit_survived { "COMMIT" } else { "ABORT" };
+            assert_eq!(dispatched.len(), 2, "dispatched: {dispatched:?}");
+            assert!(
+                dispatched
+                    .iter()
+                    .all(|(_, id, d)| *id == txn && d == expected)
+                    && dispatched.iter().any(|(pid, _, _)| *pid == 10)
+                    && dispatched.iter().any(|(pid, _, _)| *pid == 20),
+                "no participant may receive a contradictory decision: {dispatched:?}"
+            );
+
+            if commit_survived {
+                assert_eq!(
+                    p1db2
+                        .find("fp:c1", p1db2.get_seq())
+                        .expect("find c1")
+                        .as_deref(),
+                    Some("committed_1")
+                );
+                assert_eq!(
+                    p2db2
+                        .find("fp:c2", p2db2.get_seq())
+                        .expect("find c2")
+                        .as_deref(),
+                    Some("committed_2")
+                );
+            } else {
+                for (db, key, val) in [
+                    (&p1db2, "fp:c1", "post_abort_1"),
+                    (&p2db2, "fp:c2", "post_abort_2"),
+                ] {
+                    assert_eq!(db.find(key, db.get_seq()).expect("find key"), None);
+                    let mut batch = WriteBatch::new();
+                    batch.set(key, val.into()).expect("set post-abort");
+                    db.commit_batch(&batch)
+                        .expect("prepared lock must be released after presumed-abort");
+                }
+            }
+
+            let remaining = coord2.recover().expect("post-recovery scan");
+            assert!(
+                remaining.is_empty(),
+                "completed 2PC txn must be marked COMPLETE: {remaining:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn failpoint_coordinator_wal_sync_failure_on_commit_recovers_atomically() {
+        run_coordinator_commit_wal_sync_failure(false);
+        run_coordinator_commit_wal_sync_failure(true);
+    }
+
+    #[test]
+    fn failpoint_failed_plain_batch_wal_append_rollback_leaves_no_phantom_ssi_conflict() {
+        with_failpoint_lock(|reg| {
+            let dir = tempfile::tempdir().expect("dir");
+            let db = open_db(dir.path());
+            let tm = TransactionManager::new(db.clone());
+
+            let mut seed = WriteBatch::new();
+            seed.set("fp:point", "init".into()).expect("seed point");
+            seed.set("fp:range:2", "init".into()).expect("seed range");
+            db.commit_batch(&seed).expect("commit seed");
+
+            // Snapshot two SSI transactions before the doomed plain batch.
+            let mut t_rw = tm.begin();
+            assert_eq!(
+                tm.get(&mut t_rw, "fp:point").expect("get point").as_deref(),
+                Some("init")
+            );
+            tm.set(&mut t_rw, "fp:out_rw", "committed".into())
+                .expect("stage rw");
+
+            let mut t_range = tm.begin();
+            let rows = tm
+                .scan(&mut t_range, "fp:range:1", "fp:range:3")
+                .expect("scan range");
+            assert_eq!(rows, vec![("fp:range:2".into(), "init".into())]);
+            tm.set(&mut t_range, "fp:out_range", "committed".into())
+                .expect("stage range");
+
+            // Fail plain batch WAL append after sequence reservation; WAL rollback truncates
+            // cleanly without fencing the engine, and PlainWriteGuard must roll back pending history.
+            let mut doomed = WriteBatch::new();
+            doomed
+                .set("fp:point", "never_committed".into())
+                .expect("set doomed point");
+            doomed
+                .set("fp:range:2", "never_committed".into())
+                .expect("set doomed range");
+            reg.arm("wal::append_batch");
+            let err = db
+                .commit_batch(&doomed)
+                .expect_err("plain batch must fail when wal::append_batch is armed");
+            reg.reset();
+            assert!(
+                err.to_string().contains("WAL append failure point"),
+                "unexpected error: {err}"
+            );
+
+            assert_eq!(
+                db.find("fp:point", db.get_seq())
+                    .expect("find point")
+                    .as_deref(),
+                Some("init")
+            );
+            assert_eq!(
+                db.find("fp:range:2", db.get_seq())
+                    .expect("find range")
+                    .as_deref(),
+                Some("init")
+            );
+
+            // Both older-snapshot SSI transactions must commit with zero phantom RW/RANGE conflict.
+            tm.commit(&mut t_rw)
+                .expect("failed plain batch must not cause phantom SSI CONFLICT (RW)");
+            tm.commit(&mut t_range)
+                .expect("failed plain batch must not cause phantom SSI CONFLICT (RANGE)");
+
+            drop(tm);
+            drop(db);
+            let db2 = open_db(dir.path());
+            assert_eq!(
+                db2.find("fp:point", db2.get_seq())
+                    .expect("reopen point")
+                    .as_deref(),
+                Some("init")
+            );
+            assert_eq!(
+                db2.find("fp:range:2", db2.get_seq())
+                    .expect("reopen range")
+                    .as_deref(),
+                Some("init")
+            );
+            assert_eq!(
+                db2.find("fp:out_rw", db2.get_seq())
+                    .expect("reopen out_rw")
+                    .as_deref(),
+                Some("committed")
+            );
+            assert_eq!(
+                db2.find("fp:out_range", db2.get_seq())
+                    .expect("reopen out_range")
+                    .as_deref(),
+                Some("committed")
+            );
+        });
     }
 }
