@@ -2780,4 +2780,92 @@ mod tests {
         assert!(acquire_pgwire_query_permit(&rate_limiter, "pgwire:ip:127.0.0.1").is_err());
         assert!(acquire_pgwire_query_permit(&rate_limiter, "pgwire:ip:127.0.0.2").is_ok());
     }
+
+    #[test]
+    fn pgwire_overlay_kv_scan_inclusive_end_key_ryow_and_single_predicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OmniKV::open(
+            dir.path()
+                .join("manifest.json")
+                .to_str()
+                .expect("manifest path"),
+            dir.path().join("wal.bin").to_str().expect("wal path"),
+        )
+        .expect("open db");
+        let mut seed = WriteBatch::new();
+        seed.set("a", "sa".into()).expect("seed a");
+        seed.set("m", "sm".into()).expect("seed m");
+        db.commit_batch(&seed).expect("commit seed");
+
+        let tm = TransactionManager::new(db.clone());
+        let mut conn = ConnectionState::new();
+
+        // 1. Staged insert at exact inclusive end_key "z" appears in scan and
+        // records exactly one inclusive predicate ("a", "z\0").
+        let mut t_insert = tm.begin();
+        t_insert
+            .write_set
+            .insert("z".into(), (Some("new-z".into()), 0));
+        let seq1 = t_insert.read_seq;
+        conn.txn = Some(t_insert);
+        assert_eq!(
+            overlay_kv_scan(&db, &mut conn, "a", "z", seq1),
+            vec![
+                ("a".into(), "sa".into()),
+                ("m".into(), "sm".into()),
+                ("z".into(), "new-z".into()),
+            ]
+        );
+        assert_eq!(
+            conn.txn.as_ref().expect("active txn").read_ranges,
+            vec![("a".to_string(), "z\0".to_string())]
+        );
+        tm.abort(conn.txn.as_mut().expect("insert txn"));
+
+        // 2. Disjoint staged write ("w") + scan [a, z] must abort on SSI RANGE
+        // conflict when a concurrent write lands on exact end_key "z".
+        let mut t_pred = tm.begin();
+        t_pred.write_set.insert("w".into(), (Some("vw".into()), 0));
+        let seq2 = t_pred.read_seq;
+        conn.txn = Some(t_pred);
+        let _ = overlay_kv_scan(&db, &mut conn, "a", "z", seq2);
+        let mut concurrent = WriteBatch::new();
+        concurrent.set("z", "stored-z".into()).expect("set z");
+        db.commit_batch(&concurrent).expect("commit stored z");
+        let err = tm
+            .commit(conn.txn.as_mut().expect("pred txn"))
+            .expect_err("concurrent write at exact end_key must abort via RANGE predicate");
+        assert!(
+            err.to_string().contains("SSI CONFLICT (RANGE)"),
+            "expected SSI RANGE conflict at inclusive end_key, got: {err}"
+        );
+
+        // 3. Staged overwrite of existing stored key "z" at exact end_key.
+        let mut t_update = tm.begin();
+        t_update
+            .write_set
+            .insert("z".into(), (Some("updated-z".into()), 0));
+        let seq3 = t_update.read_seq;
+        conn.txn = Some(t_update);
+        assert_eq!(
+            overlay_kv_scan(&db, &mut conn, "a", "z", seq3),
+            vec![
+                ("a".into(), "sa".into()),
+                ("m".into(), "sm".into()),
+                ("z".into(), "updated-z".into()),
+            ]
+        );
+        tm.abort(conn.txn.as_mut().expect("update txn"));
+
+        // 4. Staged delete of existing stored key "z" keeps "z" absent.
+        let mut t_delete = tm.begin();
+        t_delete.write_set.insert("z".into(), (None, 0));
+        let seq4 = t_delete.read_seq;
+        conn.txn = Some(t_delete);
+        assert_eq!(
+            overlay_kv_scan(&db, &mut conn, "a", "z", seq4),
+            vec![("a".into(), "sa".into()), ("m".into(), "sm".into())]
+        );
+        tm.abort(conn.txn.as_mut().expect("delete txn"));
+    }
 }

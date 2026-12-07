@@ -497,6 +497,10 @@ impl SsiHistory {
     /// pre-upgrade commit-sequence recovery matches exact participant + global
     /// transaction identities without lossy hashing or collisions with
     /// local/clustered transactions.
+    ///
+    /// Internal/integration-test hook introduced in PR #173; not a stable
+    /// external API.
+    #[doc(hidden)]
     pub fn record_2pc_committed(
         &self,
         txn_id: TxnId,

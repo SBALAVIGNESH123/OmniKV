@@ -4283,6 +4283,107 @@ fn typed_float_pk_insert_rejects_preexisting_neg_zero_without_secondary_index() 
 }
 
 #[test]
+fn typed_float_pk_concurrent_ssi_zero_vs_neg_zero_and_local_delete_reinsert() {
+    let (db, _dir, executor) = setup();
+    execute(
+        &executor,
+        "CREATE TABLE float_pk_ssi (x FLOAT PRIMARY KEY, label TEXT)",
+    );
+
+    let mgr = TransactionManager::new(db.clone());
+    let apply_tx_exec = |txn: &mut omni_engine::transaction::Transaction,
+                         tx_exec: &mut SqlExecutor| {
+        if let Some(reads) = tx_exec.drain_reads() {
+            txn.read_set.extend(reads.keys);
+            txn.read_ranges.extend(reads.ranges);
+        }
+        if let Some(batch) = tx_exec.flush_batch() {
+            for key in batch.buffered_deletes {
+                txn.write_set
+                    .insert(String::from_utf8(key).unwrap(), (None, 0));
+            }
+            for (key, value, ttl) in batch.buffered_writes {
+                txn.write_set
+                    .insert(String::from_utf8(key).unwrap(), (Some(value), ttl));
+            }
+        }
+    };
+
+    // Part 1: Overlapping SSI snapshots inserting 0.0 and -0.0 into a typed
+    // FLOAT PK table must never both commit.
+    let mut t1 = mgr.begin();
+    let mut t2 = mgr.begin();
+    let mut exec1 = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db.clone(), t1.read_seq)),
+        t1.read_seq,
+        &t1.write_set,
+    );
+    execute(
+        &exec1,
+        "INSERT INTO float_pk_ssi (x, label) VALUES (0.0, 'from_t1')",
+    );
+    apply_tx_exec(&mut t1, &mut exec1);
+
+    let mut exec2 = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db.clone(), t2.read_seq)),
+        t2.read_seq,
+        &t2.write_set,
+    );
+    execute(
+        &exec2,
+        "INSERT INTO float_pk_ssi (x, label) VALUES (-0.0, 'from_t2')",
+    );
+    apply_tx_exec(&mut t2, &mut exec2);
+
+    mgr.commit(&mut t1).expect("first float PK insert commits");
+    let conflict = mgr
+        .commit(&mut t2)
+        .expect_err("overlapping -0.0 insert must abort with SSI conflict");
+    assert!(
+        conflict.to_string().contains("SSI CONFLICT"),
+        "expected SSI conflict on overlapping 0/-0 insert, got: {conflict}"
+    );
+    assert_eq!(
+        rows(&executor, "SELECT label FROM float_pk_ssi"),
+        vec![vec![Some("from_t1".into())]]
+    );
+
+    // Part 2: Deleting a typed row and reinserting the same PK (-0.0 alias)
+    // inside the same transaction must observe the pending delete overlay and
+    // commit cleanly.
+    let mut t3 = mgr.begin();
+    let mut del_exec = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db.clone(), t3.read_seq)),
+        t3.read_seq,
+        &t3.write_set,
+    );
+    execute(&del_exec, "DELETE FROM float_pk_ssi WHERE x = 0.0");
+    apply_tx_exec(&mut t3, &mut del_exec);
+
+    let mut reinsert_exec = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db, t3.read_seq)),
+        t3.read_seq,
+        &t3.write_set,
+    );
+    execute(
+        &reinsert_exec,
+        "INSERT INTO float_pk_ssi (x, label) VALUES (-0.0, 'reinserted')",
+    );
+    apply_tx_exec(&mut t3, &mut reinsert_exec);
+
+    mgr.commit(&mut t3)
+        .expect("delete-then-reinsert in same transaction must commit");
+    assert_eq!(
+        rows(&executor, "SELECT label FROM float_pk_ssi"),
+        vec![vec![Some("reinserted".into())]]
+    );
+}
+
+#[test]
 fn namespace_isolation_covers_list_indexes_drop_table_with_catalog_wrappers_and_v0_dedup() {
     let (db, _dir, executor) = setup();
     let idx_mgr = IndexManager::new(db.clone());
