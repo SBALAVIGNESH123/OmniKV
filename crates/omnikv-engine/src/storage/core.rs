@@ -4924,6 +4924,8 @@ impl OmniKV {
     pub(crate) fn commit_2pc_batch_with_ssi(
         &self,
         tx: &WriteBatch,
+        node_id: u64,
+        global_txn_id: crate::dist_txn::GlobalTxnId,
         ssi: crate::transaction::SsiCommitRecord,
     ) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
@@ -4951,6 +4953,8 @@ impl OmniKV {
         self.ssi_history.record_2pc_committed_locked(
             &mut committed_guard,
             ssi.txn_id,
+            node_id,
+            global_txn_id,
             commit_seq,
             &ssi,
         );

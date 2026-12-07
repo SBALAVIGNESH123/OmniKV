@@ -223,13 +223,15 @@ pub(crate) struct CommittedTxn {
     /// inside a range scanned by an EARLIER committed transaction can
     /// be caught at their own COMMIT.
     read_ranges: Vec<(String, String)>,
-    /// True ONLY for commits with verified 2PC participant provenance (local
-    /// `commit_2pc_batch_with_ssi`, Raft-applied `RaftCommand` carrying an
-    /// authoritative `__2PC_PREPARE__/` `COMMITTED` record, or explicit
-    /// `record_2pc_committed`). Using a strict allowlist ensures pre-upgrade
-    /// 2PC `commit_seq` recovery can never collide with single-node or
-    /// clustered `TransactionManager` commits, DDL commits, or snapshot entries.
-    is_2pc: bool,
+    /// Lossless `(participant_node_id, (coordinator_node_id, local_seq))` owner
+    /// for commits with verified 2PC participant provenance (`Some` ONLY when
+    /// recorded via `commit_2pc_batch_with_ssi`, a Raft-applied `RaftCommand`
+    /// carrying an authoritative `__2PC_PREPARE__/` `COMMITTED` record, or
+    /// explicit `record_2pc_committed`). Preserving the full `(u64, (u64, u64))`
+    /// identity avoids any lossy hash collision on pre-upgrade out-of-range 2PC
+    /// retries, isolates co-located participants, and excludes all single-node /
+    /// clustered `TransactionManager`, DDL, and snapshot-installed commits.
+    two_phase_owner: Option<PreparedKeyOwner>,
 }
 
 impl From<&CommittedTxn> for SsiCommitRecord {
@@ -490,12 +492,28 @@ impl SsiHistory {
         self.record_committed_locked(&mut committed, txn_id, commit_seq, record);
     }
 
-    /// Records a 2PC participant commit at the given sequence with explicit
-    /// 2PC provenance so pre-upgrade commit-sequence recovery can distinguish
-    /// historical 2PC commits from single-node/clustered local transactions.
-    pub fn record_2pc_committed(&self, txn_id: TxnId, commit_seq: u64, record: &SsiCommitRecord) {
+    /// Records a 2PC participant commit at the given sequence with its lossless
+    /// `(node_id, (coordinator_node_id, local_seq))` owner identity so
+    /// pre-upgrade commit-sequence recovery matches exact participant + global
+    /// transaction identities without lossy hashing or collisions with
+    /// local/clustered transactions.
+    pub fn record_2pc_committed(
+        &self,
+        txn_id: TxnId,
+        node_id: u64,
+        global_txn_id: (u64, u64),
+        commit_seq: u64,
+        record: &SsiCommitRecord,
+    ) {
         let mut committed = self.lock_committed();
-        self.record_2pc_committed_locked(&mut committed, txn_id, commit_seq, record);
+        self.record_2pc_committed_locked(
+            &mut committed,
+            txn_id,
+            node_id,
+            global_txn_id,
+            commit_seq,
+            record,
+        );
     }
 
     pub(crate) fn lock_committed(&self) -> std::sync::MutexGuard<'_, Vec<CommittedTxn>> {
@@ -511,26 +529,34 @@ impl SsiHistory {
         commit_seq: u64,
         record: &SsiCommitRecord,
     ) {
-        self.record_committed_with_provenance_locked(committed, txn_id, commit_seq, record, false);
+        self.record_committed_with_provenance_locked(committed, txn_id, None, commit_seq, record);
     }
 
     pub(crate) fn record_2pc_committed_locked(
         &self,
         committed: &mut Vec<CommittedTxn>,
         txn_id: TxnId,
+        node_id: u64,
+        global_txn_id: (u64, u64),
         commit_seq: u64,
         record: &SsiCommitRecord,
     ) {
-        self.record_committed_with_provenance_locked(committed, txn_id, commit_seq, record, true);
+        self.record_committed_with_provenance_locked(
+            committed,
+            txn_id,
+            Some((node_id, global_txn_id)),
+            commit_seq,
+            record,
+        );
     }
 
     fn record_committed_with_provenance_locked(
         &self,
         committed: &mut Vec<CommittedTxn>,
         txn_id: TxnId,
+        two_phase_owner: Option<PreparedKeyOwner>,
         commit_seq: u64,
         record: &SsiCommitRecord,
-        is_2pc: bool,
     ) {
         self.push_committed_locked(
             committed,
@@ -540,32 +566,27 @@ impl SsiHistory {
                 write_keys: record.write_keys.iter().cloned().collect(),
                 read_keys: record.read_keys.iter().cloned().collect(),
                 read_ranges: record.read_ranges.clone(),
-                is_2pc,
+                two_phase_owner,
             },
         );
     }
 
-    pub(crate) fn committed_seq_for_txn(&self, txn_id: TxnId) -> Option<u64> {
-        let committed = self
-            .committed_txns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        committed
-            .iter()
-            .rev()
-            .find(|c| c.txn_id == txn_id)
-            .map(|c| c.commit_seq)
-    }
-
-    /// Resolves a committed sequence for a pre-upgrade or legacy-migrated 2PC
-    /// participant commit using a strict `is_2pc` allowlist so single-node or
-    /// clustered [`TransactionManager`] commits, DDL commits, and snapshot
-    /// entries can never match. Also validates exact 2PC write-key set, empty
-    /// reads/ranges, and `commit_seq > min_commit_seq`, failing closed (`None`)
-    /// if multiple distinct commit sequences match ambiguously.
-    pub(crate) fn committed_seq_for_legacy_2pc_txn(
+    /// Resolves a committed sequence for a 2PC participant commit by its exact
+    /// lossless `(participant_node_id, (coordinator_node_id, local_seq))`
+    /// identity.
+    ///
+    /// Only entries with verified 2PC provenance (`two_phase_owner ==
+    /// Some((node_id, global_txn_id))`) can match — excluding single-node and
+    /// clustered [`TransactionManager`] commits, DDL commits, snapshot-imported
+    /// entries, co-located commits for other participant nodes, and any distinct
+    /// out-of-range legacy 2PC transaction even if their 64-bit `txn_id` values
+    /// collide and their write sets are identical. Also validates exact
+    /// write-key set, empty reads/ranges, and `commit_seq > min_commit_seq`,
+    /// failing closed (`None`) on ambiguous distinct sequences.
+    pub(crate) fn committed_seq_for_2pc_txn(
         &self,
-        legacy_txn_id: TxnId,
+        node_id: u64,
+        global_txn_id: (u64, u64),
         expected_write_keys: &[String],
         min_commit_seq: u64,
     ) -> Option<u64> {
@@ -577,8 +598,7 @@ impl SsiHistory {
             .unwrap_or_else(|e| e.into_inner());
         let mut matched_seq: Option<u64> = None;
         for entry in committed.iter().rev() {
-            if !entry.is_2pc
-                || entry.txn_id != legacy_txn_id
+            if entry.two_phase_owner != Some((node_id, global_txn_id))
                 || entry.commit_seq <= min_commit_seq
                 || !entry.read_keys.is_empty()
                 || !entry.read_ranges.is_empty()
@@ -1082,7 +1102,7 @@ impl SsiHistory {
                 write_keys: record.write_keys.iter().cloned().collect(),
                 read_keys: record.read_keys.iter().cloned().collect(),
                 read_ranges: record.read_ranges,
-                is_2pc: false,
+                two_phase_owner: None,
             });
         }
     }
@@ -1822,7 +1842,7 @@ impl TransactionManager {
                 write_keys: txn.write_set.keys().cloned().collect(),
                 read_keys: txn.read_set.clone(),
                 read_ranges: txn.read_ranges.clone(),
-                is_2pc: false,
+                two_phase_owner: None,
             },
         );
         drop(committed_guard);
@@ -2040,7 +2060,7 @@ mod commit_seq_number_space {
             write_keys: ["k".into()].into(),
             read_keys: HashSet::new(),
             read_ranges: vec![],
-            is_2pc: false,
+            two_phase_owner: None,
         };
         record_committed(&mgr, &visible);
         assert!(

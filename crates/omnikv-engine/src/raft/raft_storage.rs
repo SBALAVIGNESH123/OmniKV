@@ -1092,7 +1092,11 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         // responses are stamped with the batch's commit marker when the
         // batch flushes, and the record — if any — is entered into this
         // node's committed history at that same marker.
-        let mut staged_slots: Vec<(usize, Option<(SsiCommitRecord, bool)>)> = Vec::new();
+        type StagedSsiSlot = (
+            usize,
+            Option<(SsiCommitRecord, Option<(u64, crate::dist_txn::GlobalTxnId)>)>,
+        );
+        let mut staged_slots: Vec<StagedSsiSlot> = Vec::new();
         let mut staged_keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
         let mut staged_plain_keys: Vec<Vec<u8>> = Vec::new();
         // Flushes the staged batch (if non-empty) and stamps every entry
@@ -1127,7 +1131,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .map_err(|_| io_err(crate::OmniError::LockPoisoned("transition_guard".into())))?;
 
         let flush_staged = |batch: &mut WriteBatch,
-                            slots: &mut Vec<(usize, Option<(SsiCommitRecord, bool)>)>,
+                            slots: &mut Vec<StagedSsiSlot>,
                             keys: &mut std::collections::HashSet<Vec<u8>>,
                             plain_keys: &mut Vec<Vec<u8>>,
                             res: &mut Vec<String>,
@@ -1186,11 +1190,13 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             // a transaction whose read_seq equals it sees all of them.
             for &(slot, ref ssi) in slots.iter() {
                 res[slot] = marker.to_string();
-                if let Some((record, is_2pc)) = ssi {
-                    if *is_2pc {
+                if let Some((record, two_phase_owner)) = ssi {
+                    if let Some((node_id, global_txn_id)) = *two_phase_owner {
                         history.record_2pc_committed_locked(
                             &mut committed_guard,
                             record.txn_id,
+                            node_id,
+                            global_txn_id,
                             marker,
                             record,
                         );
@@ -1285,7 +1291,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                             .map_err(io_err)?;
                         }
                         let is_plain_cmd = cmd.ssi.is_none();
-                        let is_2pc_commit = crate::dist_txn::command_is_2pc_commit(&cmd);
+                        let two_phase_owner = crate::dist_txn::command_2pc_commit_owner(&cmd);
                         for op in cmd.sets {
                             // The entry carries the ABSOLUTE expiry the
                             // originating node computed — apply it verbatim.
@@ -1314,7 +1320,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                         res.push(String::new());
                         staged_slots.push((
                             res.len() - 1,
-                            cmd.ssi.take().map(|ssi| (ssi, is_2pc_commit)),
+                            cmd.ssi.take().map(|ssi| (ssi, two_phase_owner)),
                         ));
                     } else if let Some(rest) = req.strip_prefix("SET ") {
                         let parts: Vec<&str> = rest.splitn(2, ' ').collect();

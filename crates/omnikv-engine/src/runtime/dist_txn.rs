@@ -1471,41 +1471,46 @@ fn two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> Result<u64, OmniError> {
     Ok(TWO_PHASE_TAG | (txn_id.0 << 39) | txn_id.1)
 }
 
-/// Legacy pre-upgrade SSI transaction identity formula (`coord * 1_000_000 + seq`),
-/// retained strictly for read-only commit-sequence recovery of pre-upgrade
-/// `COMMITTED` participant records that have `commit_seq: None`.
-const fn legacy_two_phase_ssi_txn_id(txn_id: GlobalTxnId) -> u64 {
-    txn_id.0.wrapping_mul(1_000_000).wrapping_add(txn_id.1)
-}
-
-/// Resolves the `SsiCommitRecord.txn_id` used when committing an already-durable
-/// `PREPARED` participant record.
+/// Resolves the 64-bit `SsiCommitRecord.txn_id` wire tag used when committing
+/// an already-durable `PREPARED` participant record.
 ///
 /// Fresh transactions are validated up-front by [`two_phase_ssi_txn_id`] during
 /// `begin()` and `prepare_with_snapshot()`. If an already-`PREPARED` record from
-/// a pre-upgrade database has a coordinator ID or sequence outside the new
-/// injective packed range, we must still execute its durable `COMMIT` decision
-/// and release its prepared reservations. Those legacy commits map deterministically
-/// into the dedicated `01` (`1 << 62`) migration subspace — disjoint from both
-/// local `TransactionManager` IDs (`00`, starting at 1) and new packed 2PC IDs
-/// (`bit 63 = 1`).
+/// a pre-upgrade database has a coordinator ID or sequence outside the injective
+/// packed range, we must still execute its durable `COMMIT` decision and release
+/// its prepared reservations. Those legacy commits carry the non-packed sentinel
+/// tag `1 << 62` on the wire (disjoint from both local `TransactionManager` IDs
+/// and new packed `1 << 63` 2PC IDs) and are NEVER matched by a lossy hash:
+/// [`crate::transaction::SsiHistory`] stores the lossless
+/// `(participant_node_id, GlobalTxnId)` owner directly for commit-sequence
+/// recovery.
 fn two_phase_commit_ssi_txn_id(txn_id: GlobalTxnId) -> u64 {
     const LEGACY_MIGRATION_TAG: u64 = 1u64 << 62;
-    const LEGACY_MIGRATION_MASK: u64 = (1u64 << 62) - 1;
-    if let Ok(packed) = two_phase_ssi_txn_id(txn_id) {
-        return packed;
-    }
-    let mut h = txn_id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ txn_id.1.rotate_left(32);
-    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    h ^= h >> 31;
-    LEGACY_MIGRATION_TAG | (h & LEGACY_MIGRATION_MASK)
+    two_phase_ssi_txn_id(txn_id).unwrap_or(LEGACY_MIGRATION_TAG)
 }
 
-pub(crate) fn command_is_2pc_commit(cmd: &crate::raft_command::RaftCommand) -> bool {
-    cmd.sets.iter().any(|op| {
-        parse_participant_entry(&op.key, &op.value).is_some_and(|entry| entry.state == "COMMITTED")
-    })
+pub(crate) fn command_2pc_commit_owner(
+    cmd: &crate::raft_command::RaftCommand,
+) -> Option<(u64, GlobalTxnId)> {
+    let mut found: Option<(u64, GlobalTxnId)> = None;
+    for op in &cmd.sets {
+        if cmd.dels.iter().any(|k| k == &op.key) {
+            continue;
+        }
+        let Some(entry) = parse_participant_entry(&op.key, &op.value) else {
+            continue;
+        };
+        if entry.state != "COMMITTED" {
+            continue;
+        }
+        let owner = (entry.node_id, entry.txn_id);
+        match found {
+            None => found = Some(owner),
+            Some(prev) if prev == owner => {}
+            Some(_) => return None,
+        }
+    }
+    found
 }
 
 fn latest_participant_entry(
@@ -2696,21 +2701,12 @@ impl TwoPhaseParticipant {
                                 .find("__sys__/raft/meta", self.db.get_seq())?
                                 .is_some();
                         let min_commit_seq = if is_raft_backed { 0 } else { state.prepare_seq };
-                        let recovered_seq = match two_phase_ssi_txn_id(txn_id) {
-                            Ok(packed_id) => history.committed_seq_for_txn(packed_id),
-                            Err(_) => history.committed_seq_for_legacy_2pc_txn(
-                                two_phase_commit_ssi_txn_id(txn_id),
-                                &write_keys,
-                                min_commit_seq,
-                            ),
-                        }
-                        .or_else(|| {
-                            history.committed_seq_for_legacy_2pc_txn(
-                                legacy_two_phase_ssi_txn_id(txn_id),
-                                &write_keys,
-                                min_commit_seq,
-                            )
-                        });
+                        let recovered_seq = history.committed_seq_for_2pc_txn(
+                            self.node_id,
+                            txn_id,
+                            &write_keys,
+                            min_commit_seq,
+                        );
                         let Some(recovered_seq) = recovered_seq else {
                             // Durable pre-upgrade `COMMITTED` record whose `commit_seq`
                             // was never persisted and whose volatile SSI history is no
@@ -2780,6 +2776,8 @@ impl TwoPhaseParticipant {
         let ssi_txn_id = two_phase_commit_ssi_txn_id(txn_id);
         let commit_seq = self.db.commit_2pc_batch_with_ssi(
             &commit_batch,
+            self.node_id,
+            txn_id,
             crate::transaction::SsiCommitRecord {
                 txn_id: ssi_txn_id,
                 write_keys: write_keys.clone(),

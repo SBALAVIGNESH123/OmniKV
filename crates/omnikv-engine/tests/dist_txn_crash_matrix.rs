@@ -1124,12 +1124,16 @@ fn upgrade_retry_recovers_legacy_committed_2pc_seq_without_local_txn_collision()
     let history = pdb.ssi_history();
     history.record_2pc_committed(
         1,
+        10,
+        colliding_tid,
         25,
         &SsiCommitRecord::new(1, vec!["leg:colliding".into()], vec![], vec![]),
     );
     let legacy_oor_id = (1u64 << 24).wrapping_mul(1_000_000).wrapping_add(1);
     history.record_2pc_committed(
         legacy_oor_id,
+        10,
+        oor_none_tid,
         35,
         &SsiCommitRecord::new(legacy_oor_id, vec!["leg:oor_none".into()], vec![], vec![]),
     );
@@ -1166,6 +1170,140 @@ fn upgrade_retry_recovers_legacy_committed_2pc_seq_without_local_txn_collision()
         p2.commit_outcome(oor_none_tid)
             .expect("post-restart backfilled oor retry"),
         CommitOutcome::CommittedAt(35)
+    );
+}
+
+fn seed_colliding_legacy_pair(dir: &std::path::Path, tid_a: (u64, u64), tid_b: (u64, u64)) {
+    drop(open_db(dir));
+    append_legacy_wal_batch(
+        dir,
+        1,
+        &[
+            (
+                &format!("__2PC_PREPARE__/10/{}_{}", tid_a.0, tid_a.1),
+                legacy_participant_json_with_prepare_seq(
+                    tid_a,
+                    10,
+                    "COMMITTED",
+                    "leg:same_key",
+                    "val_a",
+                    1,
+                    None,
+                ),
+            ),
+            (
+                &format!("__2PC_PREPARE__/10/{}_{}", tid_b.0, tid_b.1),
+                legacy_participant_json_with_prepare_seq(
+                    tid_b,
+                    10,
+                    "COMMITTED",
+                    "leg:same_key",
+                    "val_b",
+                    1,
+                    None,
+                ),
+            ),
+        ],
+    );
+}
+
+#[test]
+fn upgrade_legacy_colliding_migration_ids_never_cross_match_after_pruning() {
+    let _fp_guard = shared_failpoint_guard();
+    // Two distinct out-of-range legacy GlobalTxnIds that collided under the
+    // earlier 62-bit migration hash (both mapped to 0x61c2_4604_c9e7_ae1b),
+    // with identical write-key sets and different commit sequences.
+    let tid_a = (16_777_216u64, 0u64);
+    let tid_b = (16_777_217u64, 9_316_395_212_811_636_297u64);
+    let colliding_wire_id = 0x61c2_4604_c9e7_ae1bu64;
+    let rec = SsiCommitRecord::new(
+        colliding_wire_id,
+        vec!["leg:same_key".into()],
+        vec![],
+        vec![],
+    );
+
+    // Subcase 1: while both colliding entries are retained in SsiHistory (plus
+    // an entry for a different participant node 20 owning tid_a), lossless
+    // `(node_id, GlobalTxnId)` lookup disambiguates each exact sequence cleanly.
+    let live_dir = tempfile::tempdir().expect("live_dir");
+    seed_colliding_legacy_pair(live_dir.path(), tid_a, tid_b);
+    let live_db = open_db(live_dir.path());
+    let live_p = TwoPhaseParticipant::new(10, live_db.clone());
+    live_db
+        .ssi_history()
+        .record_2pc_committed(colliding_wire_id, 20, tid_a, 99, &rec);
+    live_db
+        .ssi_history()
+        .record_2pc_committed(colliding_wire_id, 10, tid_a, 15, &rec);
+    live_db
+        .ssi_history()
+        .record_2pc_committed(colliding_wire_id, 10, tid_b, 40, &rec);
+    assert_eq!(
+        live_p.commit_outcome(tid_a).expect("live tid_a outcome"),
+        CommitOutcome::CommittedAt(15)
+    );
+    assert_eq!(
+        live_p.commit_outcome(tid_b).expect("live tid_b outcome"),
+        CommitOutcome::CommittedAt(40)
+    );
+    drop(live_p);
+    drop(live_db);
+
+    // Subcase 2: after real `SsiHistory::prune` evicts tid_a (seq 15) while
+    // retaining tid_b (seq > trigger.read_seq) and participant 20's tid_a,
+    // retrying tid_a MUST NEVER cross-match tid_b or node 20's sequence.
+    let pdir = tempfile::tempdir().expect("pdir");
+    seed_colliding_legacy_pair(pdir.path(), tid_a, tid_b);
+    let pdb = open_db(pdir.path());
+    let p = TwoPhaseParticipant::new(10, pdb.clone());
+    for idx in 0..30u64 {
+        let mut b = WriteBatch::new();
+        b.set(&format!("pad:{idx}"), "x".into()).expect("set pad");
+        pdb.commit_batch(&b).expect("commit pad");
+    }
+    let tm = TransactionManager::new(pdb.clone());
+    let mut trigger = tm.begin();
+    assert!(
+        trigger.read_seq > 25,
+        "expected snapshot above tid_a seq 15, got {}",
+        trigger.read_seq
+    );
+    let tid_b_seq = trigger.read_seq + 50;
+    let other_node_seq = trigger.read_seq + 60;
+    let history = pdb.ssi_history();
+    history.record_2pc_committed(colliding_wire_id, 10, tid_a, 15, &rec);
+    history.record_2pc_committed(colliding_wire_id, 10, tid_b, tid_b_seq, &rec);
+    history.record_2pc_committed(colliding_wire_id, 20, tid_a, other_node_seq, &rec);
+    tm.set(&mut trigger, "pad:prune", "1".into())
+        .expect("stage prune");
+    tm.commit(&mut trigger).expect("commit prune trigger");
+
+    assert_eq!(
+        p.commit_outcome(tid_a)
+            .expect("pruned tid_a must never receive tid_b's or node 20's commit_seq"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+    );
+    assert_eq!(
+        p.commit_outcome(tid_b)
+            .expect("surviving tid_b must recover its exact commit_seq"),
+        CommitOutcome::CommittedAt(tid_b_seq)
+    );
+
+    drop(tm);
+    drop(p);
+    drop(pdb);
+    let pdb2 = open_db(pdir.path());
+    let p2 = TwoPhaseParticipant::new(10, pdb2);
+    assert_eq!(
+        p2.commit_outcome(tid_a)
+            .expect("tid_a remains unbackfilled after reopen"),
+        CommitOutcome::AlreadyCommittedLegacyWithoutSeq
+    );
+    assert_eq!(
+        p2.commit_outcome(tid_b)
+            .expect("tid_b backfilled seq persists after reopen"),
+        CommitOutcome::CommittedAt(tid_b_seq)
     );
 }
 
@@ -1769,6 +1907,8 @@ mod failpoint_crash_matrix {
             let p = TwoPhaseParticipant::new(10, pdb.clone());
             pdb.ssi_history().record_2pc_committed(
                 1,
+                10,
+                tid,
                 25,
                 &SsiCommitRecord::new(1, vec!["fp:bf1".into()], vec![], vec![]),
             );
@@ -1847,6 +1987,8 @@ mod failpoint_crash_matrix {
             let legacy_id = (1u64 << 24).wrapping_mul(1_000_000).wrapping_add(1);
             pdb.ssi_history().record_2pc_committed(
                 legacy_id,
+                10,
+                tid,
                 35,
                 &SsiCommitRecord::new(legacy_id, vec!["fp:bf2".into()], vec![], vec![]),
             );
