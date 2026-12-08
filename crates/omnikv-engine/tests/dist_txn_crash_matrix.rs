@@ -1307,6 +1307,167 @@ fn upgrade_legacy_colliding_migration_ids_never_cross_match_after_pruning() {
     );
 }
 
+fn assert_recovery_fails_closed(
+    records: &[(&str, String)],
+    expected_err_substr: &str,
+    check_no_abort_key: Option<&str>,
+) {
+    let cdir = tempfile::tempdir().expect("cdir");
+    drop(open_db(cdir.path()));
+    append_legacy_wal_batch(cdir.path(), 1, records);
+    let cdb = open_db(cdir.path());
+    let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+
+    let err = coord
+        .recover()
+        .expect_err("recover() must fail closed on malformed/contradictory coordinator log");
+    assert!(
+        err.to_string().contains(expected_err_substr),
+        "expected recover() error containing '{expected_err_substr}', got: {err}"
+    );
+
+    let mut dispatched = Vec::new();
+    let rw_err = coord
+        .recover_with(|pid, id, dec| {
+            dispatched.push((pid, id, dec.to_string()));
+            Ok(())
+        })
+        .expect_err("recover_with() must fail closed on malformed/contradictory coordinator log");
+    assert!(
+        rw_err.to_string().contains(expected_err_substr),
+        "expected recover_with() error containing '{expected_err_substr}', got: {rw_err}"
+    );
+    assert!(
+        dispatched.is_empty(),
+        "failed-closed recovery must not dispatch any decision: {dispatched:?}"
+    );
+    if let Some(abort_key) = check_no_abort_key {
+        assert_eq!(
+            cdb.find(abort_key, cdb.get_seq()).expect("find abort key"),
+            None,
+            "failed-closed recovery must never write presumed ABORT '{abort_key}'"
+        );
+    }
+    assert_eq!(
+        coord.gc_completed_logs(0).expect("gc_completed_logs"),
+        0,
+        "gc_completed_logs must retain malformed or contradictory coordinator records"
+    );
+}
+
+#[test]
+fn coordinator_recovery_fails_closed_on_malformed_commit_prepare_abort_and_complete() {
+    let _fp_guard = shared_failpoint_guard();
+    let tid = (1u64, 1u64);
+    let prep = legacy_coord_log_json(tid, "PREPARE", &[10, 20], 1_700_000_000);
+    let commit = legacy_coord_log_json(tid, "COMMIT", &[10, 20], 1_700_000_001);
+
+    // 1. Valid PREPARE + unreadable COMMIT: MUST fail closed, MUST NOT write
+    //    or dispatch presumed ABORT.
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep.clone()),
+            ("__2PC_LOG__/1_1/COMMIT", "{corrupt-commit".into()),
+        ],
+        "malformed authoritative 2PC coordinator log record",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+
+    // 2. Malformed PREPARE.
+    assert_recovery_fails_closed(
+        &[("__2PC_LOG__/1_1/PREPARE", "{corrupt-prepare".into())],
+        "malformed authoritative 2PC coordinator log record",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+
+    // 3. Valid PREPARE + malformed ABORT.
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep.clone()),
+            ("__2PC_LOG__/1_1/ABORT", "{corrupt-abort".into()),
+        ],
+        "malformed authoritative 2PC coordinator log record",
+        None,
+    );
+
+    // 4. Valid PREPARE + COMMIT + malformed COMPLETE.
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep),
+            ("__2PC_LOG__/1_1/COMMIT", commit.clone()),
+            ("__2PC_LOG__/1_1/COMPLETE", "{corrupt-complete".into()),
+        ],
+        "malformed authoritative 2PC coordinator log record",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+
+    // 5. Unknown state suffix and non-canonical coordinator log key.
+    assert_recovery_fails_closed(
+        &[("__2PC_LOG__/1_1/UNKNOWN", commit.clone())],
+        "malformed authoritative 2PC coordinator log key",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+    assert_recovery_fails_closed(
+        &[("__2PC_LOG__/01_1/COMMIT", commit)],
+        "malformed authoritative 2PC coordinator log key",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+}
+
+#[test]
+fn coordinator_recovery_fails_closed_on_key_payload_mismatch_and_contradictory_decisions() {
+    let _fp_guard = shared_failpoint_guard();
+    let tid = (1u64, 1u64);
+    let prep = legacy_coord_log_json(tid, "PREPARE", &[10, 20], 1_700_000_000);
+    let commit = legacy_coord_log_json(tid, "COMMIT", &[10, 20], 1_700_000_001);
+    let abort = legacy_coord_log_json(tid, "ABORT", &[10, 20], 1_700_000_002);
+    let complete = legacy_coord_log_json(tid, "COMPLETE", &[10, 20], 1_700_000_003);
+
+    // 1. Payload txn_id differs from key txn_id.
+    let wrong_txn_payload = legacy_coord_log_json((1, 99), "COMMIT", &[10, 20], 1_700_000_001);
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep.clone()),
+            ("__2PC_LOG__/1_1/COMMIT", wrong_txn_payload),
+        ],
+        "mismatched authoritative 2PC coordinator log identity",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+
+    // 2. Payload state differs from key state.
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep.clone()),
+            ("__2PC_LOG__/1_1/COMMIT", abort.clone()),
+        ],
+        "mismatched authoritative 2PC coordinator log identity",
+        Some("__2PC_LOG__/1_1/ABORT"),
+    );
+
+    // 3. Contradictory durable COMMIT and ABORT decisions (without COMPLETE).
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep.clone()),
+            ("__2PC_LOG__/1_1/COMMIT", commit.clone()),
+            ("__2PC_LOG__/1_1/ABORT", abort.clone()),
+        ],
+        "contradictory durable 2PC coordinator decisions",
+        None,
+    );
+
+    // 4. Contradictory durable COMMIT and ABORT decisions even when COMPLETE exists.
+    assert_recovery_fails_closed(
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prep),
+            ("__2PC_LOG__/1_1/COMMIT", commit),
+            ("__2PC_LOG__/1_1/ABORT", abort),
+            ("__2PC_LOG__/1_1/COMPLETE", complete),
+        ],
+        "contradictory durable 2PC coordinator decisions",
+        None,
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Failpoint-Driven 2PC Crash Matrix (`--features failpoints`)
 // ═══════════════════════════════════════════════════════════════════════════

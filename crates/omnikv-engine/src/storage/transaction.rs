@@ -1600,7 +1600,9 @@ impl TransactionManager {
     /// `read_ranges` (PostgreSQL SSI invariant: reads performed before a
     /// subtransaction rollback may still have influenced control flow and must
     /// remain tracked for serialization conflict detection).
-    /// Savepoints created after the target are discarded.
+    /// Retains the target savepoint (PostgreSQL/SQL standard so subsequent
+    /// rollbacks to the same savepoint succeed) and discards savepoints created
+    /// after the target.
     pub fn rollback_to_savepoint(
         &self,
         txn: &mut Transaction,
@@ -1619,8 +1621,9 @@ impl TransactionManager {
         let savepoint = txn.savepoints[pos].clone();
         txn.write_set = savepoint.write_set_snapshot;
 
-        // Discard all savepoints after (and including) the target
-        txn.savepoints.truncate(pos);
+        // Retain the target savepoint (PostgreSQL/SQL standard) and discard
+        // only savepoints created strictly after it.
+        txn.savepoints.truncate(pos + 1);
 
         self.metrics
             .savepoints_rolled_back

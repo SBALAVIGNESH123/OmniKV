@@ -652,6 +652,98 @@ fn elle_prevents_savepoint_rollback_write_skew_and_phantom() {
 }
 
 #[test]
+fn elle_savepoint_repeated_rollback_retains_target_and_preserves_ssi_reads() {
+    let (db, _dir) = create_test_db();
+    let tm = TransactionManager::new(db.clone());
+
+    let mut seed = WriteBatch::new();
+    seed.set("rsp:r1", "0".into()).expect("seed r1");
+    seed.set("rsp:r2", "0".into()).expect("seed r2");
+    db.commit_batch(&seed).expect("commit seed");
+
+    // 1. Repeated ROLLBACK TO SAVEPOINT s1 succeeds, discards nested s2, rolls
+    //    back writes made after each rollback, and preserves pre-s1 writes.
+    let mut t1 = tm.begin();
+    tm.set(&mut t1, "rsp:base", "keep".into())
+        .expect("set base");
+    tm.savepoint(&mut t1, "s1").expect("create s1");
+    assert_eq!(
+        tm.get(&mut t1, "rsp:r1").expect("read r1").as_deref(),
+        Some("0")
+    );
+    tm.set(&mut t1, "rsp:wave1", "drop1".into())
+        .expect("set wave1");
+    tm.savepoint(&mut t1, "s2").expect("create nested s2");
+    tm.set(&mut t1, "rsp:wave1b", "drop1b".into())
+        .expect("set wave1b");
+
+    tm.rollback_to_savepoint(&mut t1, "s1")
+        .expect("first rollback to s1");
+    assert!(
+        tm.rollback_to_savepoint(&mut t1, "s2").is_err(),
+        "nested savepoint s2 created after s1 must be discarded"
+    );
+    assert_eq!(tm.get(&mut t1, "rsp:wave1").expect("wave1 undone"), None);
+    assert_eq!(
+        tm.get(&mut t1, "rsp:base").expect("base intact").as_deref(),
+        Some("keep")
+    );
+
+    assert_eq!(
+        tm.get(&mut t1, "rsp:r2").expect("read r2").as_deref(),
+        Some("0")
+    );
+    tm.set(&mut t1, "rsp:wave2", "drop2".into())
+        .expect("set wave2");
+
+    tm.rollback_to_savepoint(&mut t1, "s1")
+        .expect("second rollback to retained savepoint s1 must succeed");
+    assert_eq!(tm.get(&mut t1, "rsp:wave2").expect("wave2 undone"), None);
+    tm.set(&mut t1, "rsp:final", "ok".into())
+        .expect("set final");
+    tm.commit(&mut t1)
+        .expect("uncontended repeated-savepoint txn commits");
+
+    let seq = db.get_seq();
+    assert_eq!(
+        db.find("rsp:base", seq).expect("find base").as_deref(),
+        Some("keep")
+    );
+    assert_eq!(
+        db.find("rsp:final", seq).expect("find final").as_deref(),
+        Some("ok")
+    );
+    assert_eq!(db.find("rsp:wave1", seq).expect("find wave1"), None);
+    assert_eq!(db.find("rsp:wave1b", seq).expect("find wave1b"), None);
+    assert_eq!(db.find("rsp:wave2", seq).expect("find wave2"), None);
+
+    // 2. Both reads before the 1st rollback (rsp:r1) and reads between the 1st
+    //    and 2nd rollbacks (rsp:r2) remain SSI-tracked after repeated rollbacks.
+    for (contended_key, out_key) in [("rsp:r1", "rsp:out1"), ("rsp:r2", "rsp:out2")] {
+        let mut reader = tm.begin();
+        tm.savepoint(&mut reader, "s1").expect("sp s1");
+        let _ = tm.get(&mut reader, "rsp:r1").expect("read r1");
+        tm.rollback_to_savepoint(&mut reader, "s1").expect("rb1");
+        let _ = tm.get(&mut reader, "rsp:r2").expect("read r2");
+        tm.rollback_to_savepoint(&mut reader, "s1").expect("rb2");
+        tm.set(&mut reader, out_key, "1".into()).expect("set out");
+
+        let mut writer = tm.begin();
+        tm.set(&mut writer, contended_key, "bumped".into())
+            .expect("bump");
+        tm.commit(&mut writer).expect("writer commits");
+
+        let err = tm
+            .commit(&mut reader)
+            .expect_err("SSI read must survive repeated ROLLBACK TO SAVEPOINT");
+        assert!(
+            err.to_string().contains("SSI CONFLICT"),
+            "expected SSI CONFLICT for {contended_key}, got: {err}"
+        );
+    }
+}
+
+#[test]
 fn elle_prevents_mixed_ssi_and_plain_commit_batch_lost_update_and_write_skew() {
     let (db, _dir) = create_test_db();
     let tm = TransactionManager::new(db.clone());

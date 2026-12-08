@@ -909,29 +909,30 @@ impl TwoPhaseCoordinator {
     /// Recover uncompleted distributed transactions after a coordinator crash.
     pub fn recover(&self) -> Result<Vec<(GlobalTxnId, String, Vec<u64>)>, OmniError> {
         let seq = self.db.get_seq();
-        let prefix = "__2PC_LOG__/";
-        let end = "__2PC_LOG__/~";
-
-        let entries = self.db.scan(prefix, end, seq)?;
+        let entries = self.db.scan_prefix("__2PC_LOG__/", seq)?;
 
         let mut txn_states: HashMap<GlobalTxnId, HashMap<String, TwoPhaseLogEntry>> =
             HashMap::new();
 
         for (key, value) in &entries {
-            if key.starts_with("__2PC_LOG__/NEXT_SEQ/") {
+            if is_canonical_next_seq_key(key) {
                 continue;
             }
-            if let Ok(entry) = serde_json::from_str::<TwoPhaseLogEntry>(value) {
-                txn_states
-                    .entry(entry.txn_id)
-                    .or_default()
-                    .insert(entry.state.clone(), entry);
-            }
+            let (txn_id, entry) = parse_coordinator_log_entry(key, value)?;
+            txn_states
+                .entry(txn_id)
+                .or_default()
+                .insert(entry.state.clone(), entry);
         }
 
         let mut in_doubt = Vec::new();
 
         for (txn_id, states) in &txn_states {
+            if states.contains_key("COMMIT") && states.contains_key("ABORT") {
+                return Err(OmniError::IoError(format!(
+                    "contradictory durable 2PC coordinator decisions (COMMIT and ABORT) for txn {txn_id:?}"
+                )));
+            }
             if states.contains_key("COMPLETE") {
                 continue;
             }
@@ -1010,18 +1011,28 @@ impl TwoPhaseCoordinator {
                 let mut abort_entry: Option<TwoPhaseLogEntry> = None;
                 let mut prepare_entry: Option<TwoPhaseLogEntry> = None;
                 for (key, value) in &records {
-                    let suffix = key.strip_prefix(&txn_prefix).unwrap_or("");
-                    if let Ok(entry) = serde_json::from_str::<TwoPhaseLogEntry>(value) {
-                        match entry.state.as_str() {
-                            "COMPLETE" => has_complete = true,
-                            "COMMIT" => commit_entry = Some(entry),
-                            "ABORT" => abort_entry = Some(entry),
-                            "PREPARE" => prepare_entry = Some(entry),
-                            _ => {}
-                        }
-                    } else if suffix == "COMPLETE" {
-                        has_complete = true;
+                    let (entry_txn_id, entry) = parse_coordinator_log_entry(key, value)?;
+                    if entry_txn_id != txn_id {
+                        return Err(OmniError::IoError(format!(
+                            "mismatched 2PC coordinator log key '{key}' under prefix '{txn_prefix}'"
+                        )));
                     }
+                    match entry.state.as_str() {
+                        "COMPLETE" => has_complete = true,
+                        "COMMIT" => commit_entry = Some(entry),
+                        "ABORT" => abort_entry = Some(entry),
+                        "PREPARE" => prepare_entry = Some(entry),
+                        other => {
+                            return Err(OmniError::IoError(format!(
+                                "invalid 2PC coordinator log state '{other}' in '{key}'"
+                            )));
+                        }
+                    }
+                }
+                if commit_entry.is_some() && abort_entry.is_some() {
+                    return Err(OmniError::IoError(format!(
+                        "contradictory durable 2PC coordinator decisions (COMMIT and ABORT) for txn {txn_id:?}"
+                    )));
                 }
                 if has_complete {
                     None
@@ -1046,8 +1057,11 @@ impl TwoPhaseCoordinator {
                         None
                     } else if let Err(err) = self.log_state(txn_id, "ABORT", &entry.participants) {
                         let _ = self.db.ensure_cluster_linearizable();
-                        if self.has_durable_state(txn_id, "COMMIT")? {
-                            Some(("COMMIT", entry.participants))
+                        let commit_key = coordinator_log_key(txn_id, "COMMIT");
+                        if let Some(raw_commit) = self.db.find(&commit_key, self.db.get_seq())? {
+                            let (_, commit_entry) =
+                                parse_coordinator_log_entry(&commit_key, &raw_commit)?;
+                            Some(("COMMIT", commit_entry.participants))
                         } else {
                             return Err(err);
                         }
@@ -1155,19 +1169,21 @@ impl TwoPhaseCoordinator {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let entries = self
-            .db
-            .scan("__2PC_LOG__/", "__2PC_LOG__/~", self.db.get_seq())?;
+        let entries = self.db.scan_prefix("__2PC_LOG__/", self.db.get_seq())?;
         let mut by_txn: HashMap<GlobalTxnId, Vec<(String, TwoPhaseLogEntry)>> = HashMap::new();
+        let mut tainted_txns: HashSet<GlobalTxnId> = HashSet::new();
         for (key, value) in entries {
-            if key.starts_with("__2PC_LOG__/NEXT_SEQ/") {
+            if is_canonical_next_seq_key(&key) {
                 continue;
             }
-            match serde_json::from_str::<TwoPhaseLogEntry>(&value) {
-                Ok(entry) => {
-                    by_txn.entry(entry.txn_id).or_default().push((key, entry));
+            match parse_coordinator_log_entry(&key, &value) {
+                Ok((txn_id, entry)) => {
+                    by_txn.entry(txn_id).or_default().push((key, entry));
                 }
                 Err(_) => {
+                    if let Some((txn_id, _)) = parse_coordinator_log_key(&key) {
+                        tainted_txns.insert(txn_id);
+                    }
                     tracing::warn!(
                         key,
                         "2PC coordinator log entry is malformed; retaining for manual review"
@@ -1177,6 +1193,9 @@ impl TwoPhaseCoordinator {
         }
         let mut purged = 0usize;
         for (txn_id, records) in by_txn {
+            if tainted_txns.contains(&txn_id) {
+                continue;
+            }
             let terminal_entry = records
                 .iter()
                 .find(|(_, e)| e.state == "COMPLETE")
@@ -1199,12 +1218,27 @@ impl TwoPhaseCoordinator {
             }
             let txn_prefix = format!("__2PC_LOG__/{}_{}/", txn_id.0, txn_id.1);
             let current_records = self.db.scan_prefix(&txn_prefix, self.db.get_seq())?;
-            let still_complete = current_records.iter().any(|(key, val)| {
-                key.strip_prefix(&txn_prefix) == Some("COMPLETE")
-                    || serde_json::from_str::<TwoPhaseLogEntry>(val)
-                        .is_ok_and(|e| e.state == "COMPLETE")
-            });
-            if !still_complete {
+            let mut still_complete = false;
+            let mut has_commit = false;
+            let mut has_abort = false;
+            let mut valid_all = true;
+            for (key, val) in &current_records {
+                let Ok((entry_txn_id, entry)) = parse_coordinator_log_entry(key, val) else {
+                    valid_all = false;
+                    break;
+                };
+                if entry_txn_id != txn_id {
+                    valid_all = false;
+                    break;
+                }
+                match entry.state.as_str() {
+                    "COMPLETE" => still_complete = true,
+                    "COMMIT" => has_commit = true,
+                    "ABORT" => has_abort = true,
+                    _ => {}
+                }
+            }
+            if !valid_all || !still_complete || (has_commit && has_abort) {
                 continue;
             }
             let mut batch = WriteBatch::new();
@@ -1333,6 +1367,53 @@ fn build_write_batch(writes: &[DistWrite]) -> Result<WriteBatch, String> {
     }
     crate::raft_command::RaftCommand::from_batch(&batch).protects_system_keys()?;
     Ok(batch)
+}
+
+fn coordinator_log_key(txn_id: GlobalTxnId, state: &str) -> String {
+    format!("__2PC_LOG__/{}_{}/{}", txn_id.0, txn_id.1, state)
+}
+
+fn is_canonical_next_seq_key(key: &str) -> bool {
+    let Some(node_str) = key.strip_prefix("__2PC_LOG__/NEXT_SEQ/") else {
+        return false;
+    };
+    node_str
+        .parse::<u64>()
+        .is_ok_and(|node_id| format!("__2PC_LOG__/NEXT_SEQ/{node_id}") == key)
+}
+
+fn parse_coordinator_log_key(key: &str) -> Option<(GlobalTxnId, &str)> {
+    let rest = key.strip_prefix("__2PC_LOG__/")?;
+    let (txn_str, state) = rest.split_once('/')?;
+    if !matches!(state, "PREPARE" | "COMMIT" | "ABORT" | "COMPLETE") {
+        return None;
+    }
+    let (coord_str, seq_str) = txn_str.split_once('_')?;
+    let txn_id: GlobalTxnId = (coord_str.parse().ok()?, seq_str.parse().ok()?);
+    (coordinator_log_key(txn_id, state) == key).then_some((txn_id, state))
+}
+
+fn parse_coordinator_log_entry(
+    key: &str,
+    value: &str,
+) -> Result<(GlobalTxnId, TwoPhaseLogEntry), OmniError> {
+    let Some((key_txn_id, key_state)) = parse_coordinator_log_key(key) else {
+        return Err(OmniError::IoError(format!(
+            "malformed authoritative 2PC coordinator log key '{key}'"
+        )));
+    };
+    let entry: TwoPhaseLogEntry = serde_json::from_str(value).map_err(|error| {
+        OmniError::IoError(format!(
+            "malformed authoritative 2PC coordinator log record '{key}': {error}"
+        ))
+    })?;
+    if entry.txn_id != key_txn_id || entry.state != key_state {
+        return Err(OmniError::IoError(format!(
+            "mismatched authoritative 2PC coordinator log identity in '{key}': payload txn {:?} state '{}'",
+            entry.txn_id, entry.state
+        )));
+    }
+    Ok((key_txn_id, entry))
 }
 
 fn opposite_2pc_decision_key(key: &str) -> Option<String> {
@@ -4702,5 +4783,59 @@ mod tests {
             .check_2pc_prepare_conflicts(49, &["acct:3".into()])
             .expect("stale read_seq below read_seq_floor must conflict");
         assert!(conflict.contains("read_seq_floor"), "conflict: {conflict}");
+    }
+
+    #[test]
+    fn recover_with_rescan_fails_closed_when_commit_corrupts_before_decision_lock() {
+        let (db, _dir) = test_db();
+        let txn_id: GlobalTxnId = (1, 91);
+        let prepare = TwoPhaseLogEntry {
+            txn_id,
+            state: "PREPARE".into(),
+            participants: vec![10, 20],
+            timestamp: 100,
+        };
+        let mut seed = WriteBatch::new();
+        seed.set(
+            &coordinator_log_key(txn_id, "PREPARE"),
+            serde_json::to_string(&prepare).expect("serialize prepare"),
+        )
+        .expect("stage prepare");
+        db.commit_2pc_batch(&seed).expect("commit prepare");
+
+        let coord = TwoPhaseCoordinator::new(1, db.clone(), 5_000);
+        let mut dispatched = Vec::new();
+        let err = coord
+            .recover_with_before_lock_hook(
+                |pid, id, dec| {
+                    dispatched.push((pid, id, dec.to_string()));
+                    Ok(())
+                },
+                |id| {
+                    if id == txn_id {
+                        let mut corrupt = WriteBatch::new();
+                        corrupt
+                            .set(&coordinator_log_key(txn_id, "COMMIT"), "{corrupt".into())
+                            .expect("stage corrupt commit");
+                        db.commit_2pc_batch(&corrupt).expect("commit corrupt");
+                    }
+                },
+            )
+            .expect_err("rescan must fail closed on corrupt COMMIT before presumed abort");
+        assert!(
+            err.to_string()
+                .contains("malformed authoritative 2PC coordinator log record"),
+            "unexpected rescan error: {err}"
+        );
+        assert!(
+            dispatched.is_empty(),
+            "corrupt COMMIT during rescan must not dispatch any decision: {dispatched:?}"
+        );
+        assert_eq!(
+            db.find_latest_internal(&coordinator_log_key(txn_id, "ABORT"))
+                .expect("check abort log"),
+            None,
+            "corrupt COMMIT during rescan must never persist presumed ABORT"
+        );
     }
 }
