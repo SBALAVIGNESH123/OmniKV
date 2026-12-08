@@ -1419,6 +1419,7 @@ impl TransactionManager {
         // Enforce transaction timeout on read operations
         if txn.started_at.elapsed() > self.txn_timeout {
             self.metrics.txns_timed_out.fetch_add(1, Ordering::Relaxed);
+            self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
             txn.state = TxnState::Aborted;
             self.cleanup_txn(txn);
             return Err(OmniError::IoError(format!(
@@ -1504,6 +1505,7 @@ impl TransactionManager {
 
         if txn.started_at.elapsed() > self.txn_timeout {
             self.metrics.txns_timed_out.fetch_add(1, Ordering::Relaxed);
+            self.metrics.txns_aborted.fetch_add(1, Ordering::Relaxed);
             txn.state = TxnState::Aborted;
             self.cleanup_txn(txn);
             return Err(OmniError::IoError(format!(
@@ -1631,8 +1633,9 @@ impl TransactionManager {
         Ok(())
     }
 
-    /// RELEASE SAVEPOINT — removes a savepoint without rolling back.
-    /// This is an optimization — the savepoint's state is no longer needed.
+    /// RELEASE SAVEPOINT — removes the named savepoint and any savepoints
+    /// created after it without rolling back writes (PostgreSQL/SQL:2003
+    /// standard semantics).
     pub fn release_savepoint(&self, txn: &mut Transaction, name: &str) -> Result<(), OmniError> {
         self.ensure_owned_active(txn)?;
 
@@ -1642,7 +1645,7 @@ impl TransactionManager {
             .rposition(|sp| sp.name == name)
             .ok_or_else(|| OmniError::IoError(format!("Savepoint '{}' not found", name)))?;
 
-        txn.savepoints.remove(pos);
+        txn.savepoints.truncate(pos);
         Ok(())
     }
 

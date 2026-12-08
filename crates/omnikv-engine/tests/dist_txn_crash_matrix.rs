@@ -1468,6 +1468,225 @@ fn coordinator_recovery_fails_closed_on_key_payload_mismatch_and_contradictory_d
     );
 }
 
+#[test]
+fn coordinator_gc_retains_valid_commit_and_complete_when_malformed_or_noncanonical_key_exists() {
+    let _fp_guard = shared_failpoint_guard();
+    let tid = (1u64, 1u64);
+    let commit = legacy_coord_log_json(tid, "COMMIT", &[10, 20], 1_700_000_001);
+    let abort = legacy_coord_log_json(tid, "ABORT", &[10, 20], 1_700_000_002);
+    let complete = legacy_coord_log_json(tid, "COMPLETE", &[10, 20], 1_700_000_003);
+
+    // Mixed valid aged COMMIT + COMPLETE alongside a non-canonical alias key
+    // (`__2PC_LOG__/01_1/ABORT` carrying payload `(1, 1)`), a cross-key payload
+    // mismatch (`__2PC_LOG__/1_99/COMMIT` carrying payload `(1, 1)`), or an
+    // unreadable non-canonical entry: GC must retain the valid COMMIT and
+    // COMPLETE records.
+    for (extra_key, extra_val) in [
+        ("__2PC_LOG__/01_1/ABORT", abort),
+        ("__2PC_LOG__/1_99/COMMIT", commit.clone()),
+        ("__2PC_LOG__/01_1/ABORT", "{corrupt".into()),
+        ("__2PC_LOG__/NEXT_SEQ/1", "not-a-u64".into()),
+    ] {
+        let cdir = tempfile::tempdir().expect("cdir");
+        drop(open_db(cdir.path()));
+        append_legacy_wal_batch(
+            cdir.path(),
+            1,
+            &[
+                ("__2PC_LOG__/1_1/COMMIT", commit.clone()),
+                ("__2PC_LOG__/1_1/COMPLETE", complete.clone()),
+                (extra_key, extra_val),
+            ],
+        );
+        let cdb = open_db(cdir.path());
+        let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+        assert_eq!(
+            coord.gc_completed_logs(0).expect("gc_completed_logs"),
+            0,
+            "GC must not purge valid COMMIT/COMPLETE when malformed key '{extra_key}' exists"
+        );
+        let seq = cdb.get_seq();
+        assert!(
+            cdb.find("__2PC_LOG__/1_1/COMMIT", seq)
+                .expect("find COMMIT")
+                .is_some(),
+            "valid COMMIT record must remain intact after GC alongside '{extra_key}'"
+        );
+        assert!(
+            cdb.find("__2PC_LOG__/1_1/COMPLETE", seq)
+                .expect("find COMPLETE")
+                .is_some(),
+            "valid COMPLETE record must remain intact after GC alongside '{extra_key}'"
+        );
+        if !extra_key.starts_with("__2PC_LOG__/NEXT_SEQ/") {
+            assert!(
+                coord.recover().is_err(),
+                "recover() must still fail closed alongside '{extra_key}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn coordinator_finalize_rejects_empty_and_mismatched_durable_logs() {
+    let _fp_guard = shared_failpoint_guard();
+
+    // 1. finalize_commit must reject unprepared zero-participant transactions.
+    let empty_dir = tempfile::tempdir().expect("empty_dir");
+    let empty_db = open_db(empty_dir.path());
+    let empty_coord = TwoPhaseCoordinator::new(1, empty_db.clone(), 5_000);
+    let empty_txn = empty_coord.begin().expect("begin");
+    assert!(
+        empty_coord.finalize_commit(empty_txn).is_err(),
+        "finalize_commit must reject unprepared zero-participant txn"
+    );
+    let seq = empty_db.get_seq();
+    assert_eq!(
+        empty_db
+            .find(
+                &format!("__2PC_LOG__/{}_{}/COMMIT", empty_txn.0, empty_txn.1),
+                seq
+            )
+            .expect("find commit"),
+        None
+    );
+    assert_eq!(
+        empty_db
+            .find(
+                &format!("__2PC_LOG__/{}_{}/COMPLETE", empty_txn.0, empty_txn.1),
+                seq
+            )
+            .expect("find complete"),
+        None
+    );
+
+    // 2. Restarted finalize_commit / finalize_abort must validate key<->payload identity.
+    let mismatch_dir = tempfile::tempdir().expect("mismatch_dir");
+    drop(open_db(mismatch_dir.path()));
+    let wrong_commit = legacy_coord_log_json((1, 99), "ABORT", &[10], 1_700_000_001);
+    let wrong_abort = legacy_coord_log_json((1, 99), "COMMIT", &[10], 1_700_000_002);
+    append_legacy_wal_batch(
+        mismatch_dir.path(),
+        1,
+        &[
+            ("__2PC_LOG__/1_1/COMMIT", wrong_commit),
+            ("__2PC_LOG__/1_2/ABORT", wrong_abort),
+        ],
+    );
+    let mismatch_db = open_db(mismatch_dir.path());
+    let mismatch_coord = TwoPhaseCoordinator::new(1, mismatch_db.clone(), 5_000);
+    let commit_err = mismatch_coord
+        .finalize_commit((1, 1))
+        .expect_err("finalize_commit must reject mismatched durable COMMIT");
+    assert!(
+        commit_err
+            .to_string()
+            .contains("mismatched authoritative 2PC coordinator log identity"),
+        "unexpected finalize_commit error: {commit_err}"
+    );
+    let abort_err = mismatch_coord
+        .finalize_abort((1, 2))
+        .expect_err("finalize_abort must reject mismatched durable ABORT");
+    assert!(
+        abort_err
+            .to_string()
+            .contains("mismatched authoritative 2PC coordinator log identity"),
+        "unexpected finalize_abort error: {abort_err}"
+    );
+    let mseq = mismatch_db.get_seq();
+    assert_eq!(
+        mismatch_db
+            .find("__2PC_LOG__/1_1/COMPLETE", mseq)
+            .expect("find 1_1 complete"),
+        None
+    );
+    assert_eq!(
+        mismatch_db
+            .find("__2PC_LOG__/1_2/COMPLETE", mseq)
+            .expect("find 1_2 complete"),
+        None
+    );
+}
+
+#[test]
+fn coordinator_gc_advances_next_seq_watermark_and_prevents_txn_id_reuse_after_restart() {
+    let _fp_guard = shared_failpoint_guard();
+    let cdir = tempfile::tempdir().expect("cdir");
+    drop(open_db(cdir.path()));
+
+    // Pre-NEXT_SEQ database with aged completed (1, 42) AND in-doubt (1, 100),
+    // with no `__2PC_LOG__/NEXT_SEQ/1` watermark persisted yet.
+    append_legacy_wal_batch(
+        cdir.path(),
+        1,
+        &[
+            (
+                "__2PC_LOG__/1_42/PREPARE",
+                legacy_coord_log_json((1, 42), "PREPARE", &[10], 1_700_000_000),
+            ),
+            (
+                "__2PC_LOG__/1_42/COMMIT",
+                legacy_coord_log_json((1, 42), "COMMIT", &[10], 1_700_000_001),
+            ),
+            (
+                "__2PC_LOG__/1_42/COMPLETE",
+                legacy_coord_log_json((1, 42), "COMPLETE", &[10], 1_700_000_002),
+            ),
+            (
+                "__2PC_LOG__/1_100/PREPARE",
+                legacy_coord_log_json((1, 100), "PREPARE", &[10], 1_700_000_010),
+            ),
+        ],
+    );
+
+    let cdb = open_db(cdir.path());
+    let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+    assert_eq!(
+        coord.gc_completed_logs(0).expect("gc_completed_logs"),
+        3,
+        "only completed (1, 42)'s 3 records should be purged"
+    );
+    assert_eq!(
+        cdb.find("__2PC_LOG__/NEXT_SEQ/1", cdb.get_seq())
+            .expect("find NEXT_SEQ")
+            .as_deref(),
+        Some("100"),
+        "GC must advance NEXT_SEQ/1 to at least max seen seq (100) atomically"
+    );
+
+    // Complete and purge (1, 100) too so zero log entries remain, then restart.
+    drop(coord);
+    let next_seq_before = cdb.get_seq();
+    drop(cdb);
+    append_legacy_wal_batch(
+        cdir.path(),
+        next_seq_before + 10,
+        &[
+            (
+                "__2PC_LOG__/1_100/ABORT",
+                legacy_coord_log_json((1, 100), "ABORT", &[10], 1_700_000_011),
+            ),
+            (
+                "__2PC_LOG__/1_100/COMPLETE",
+                legacy_coord_log_json((1, 100), "COMPLETE", &[10], 1_700_000_012),
+            ),
+        ],
+    );
+    let cdb_mid = open_db(cdir.path());
+    let coord_mid = TwoPhaseCoordinator::new(1, cdb_mid.clone(), 5_000);
+    assert_eq!(coord_mid.gc_completed_logs(0).expect("gc 1_100"), 3);
+    drop(coord_mid);
+    drop(cdb_mid);
+
+    let cdb2 = open_db(cdir.path());
+    let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
+    assert_eq!(
+        coord2.begin().expect("post-GC restart begin"),
+        (1, 101),
+        "restart after GC must never reuse already-completed GlobalTxnIds"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Failpoint-Driven 2PC Crash Matrix (`--features failpoints`)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1517,19 +1736,20 @@ mod failpoint_crash_matrix {
                 "prepare must fail when coordinator WAL sync fails"
             );
             reg.reset();
+            assert_eq!(
+                coord.get_state(txn),
+                Some(DistTxnState::Preparing),
+                "rolled-back PREPARE must leave live coordinator in Preparing"
+            );
 
             drop(coord);
             drop(cdb);
             let cdb2 = open_db(cdir.path());
             let coord2 = TwoPhaseCoordinator::new(1, cdb2, 5_000);
-            for (id, decision, _) in coord2.recover().expect("recover") {
-                if id == txn {
-                    assert_eq!(
-                        decision, "ABORT",
-                        "failed PREPARE must never recover as COMMIT"
-                    );
-                }
-            }
+            assert!(
+                coord2.recover().expect("recover").is_empty(),
+                "rolled-back PREPARE WAL sync must leave zero in-doubt records after restart"
+            );
         });
     }
 
@@ -1726,14 +1946,20 @@ mod failpoint_crash_matrix {
             drop(pdb);
             let pdb2 = open_db(pdir.path());
             let p2 = TwoPhaseParticipant::new(10, pdb2.clone());
-            let _ = p2.recover().expect("recover");
-            p2.abort(tid).expect("abort reconciled txn");
+            assert_eq!(
+                p2.recover().expect("recover"),
+                0,
+                "rolled-back PREPARE WAL sync must leave zero prepared transactions on disk"
+            );
             assert_eq!(pdb2.find("fp:prep_k", pdb2.get_seq()).expect("find"), None);
 
+            // Key must already be writable without even needing explicit abort,
+            // and subsequent idempotent abort remains clean.
             let mut plain = WriteBatch::new();
             plain.set("fp:prep_k", "after_abort".into()).expect("set");
             pdb2.commit_batch(&plain)
-                .expect("key must be writable after abort reconciliation");
+                .expect("key must be writable after rolled-back prepare");
+            p2.abort(tid).expect("idempotent abort reconciled txn");
         });
     }
 
@@ -1764,7 +1990,17 @@ mod failpoint_crash_matrix {
             drop(pdb);
             let pdb2 = open_db(pdir.path());
             let p2 = TwoPhaseParticipant::new(10, pdb2.clone());
-            let _ = p2.recover().expect("recover");
+            assert_eq!(
+                p2.recover().expect("recover"),
+                1,
+                "rolled-back COMMIT WAL sync must leave the txn PREPARED for recovery"
+            );
+            assert_eq!(
+                pdb2.find("fp:commit_k", pdb2.get_seq())
+                    .expect("find pre-retry"),
+                None,
+                "unsynced failed commit must not leak committed data before retry"
+            );
             p2.commit(tid)
                 .expect("post-restart commit retry must succeed atomically");
             assert_eq!(

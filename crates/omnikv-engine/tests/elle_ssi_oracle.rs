@@ -744,6 +744,38 @@ fn elle_savepoint_repeated_rollback_retains_target_and_preserves_ssi_reads() {
 }
 
 #[test]
+fn elle_release_savepoint_discards_nested_savepoints_and_preserves_writes() {
+    let (db, _dir) = create_test_db();
+    let tm = TransactionManager::new(db.clone());
+
+    // RELEASE SAVEPOINT s1 removes s1 AND all nested savepoints created
+    // after s1 (SQL:2003 / PostgreSQL), while preserving staged writes.
+    let mut t_rel = tm.begin();
+    tm.set(&mut t_rel, "rsp:rel", "v0".into()).expect("set v0");
+    tm.savepoint(&mut t_rel, "s1").expect("sp s1");
+    tm.set(&mut t_rel, "rsp:rel", "v1".into()).expect("set v1");
+    tm.savepoint(&mut t_rel, "s2").expect("sp s2");
+    tm.set(&mut t_rel, "rsp:rel", "v2".into()).expect("set v2");
+    tm.release_savepoint(&mut t_rel, "s1").expect("release s1");
+    assert!(
+        tm.rollback_to_savepoint(&mut t_rel, "s1").is_err(),
+        "released savepoint s1 must no longer exist"
+    );
+    assert!(
+        tm.rollback_to_savepoint(&mut t_rel, "s2").is_err(),
+        "nested savepoint s2 created after released s1 must also be discarded"
+    );
+    tm.commit(&mut t_rel)
+        .expect("released savepoint txn commits");
+    assert_eq!(
+        db.find("rsp:rel", db.get_seq())
+            .expect("find rel")
+            .as_deref(),
+        Some("v2")
+    );
+}
+
+#[test]
 fn elle_prevents_mixed_ssi_and_plain_commit_batch_lost_update_and_write_skew() {
     let (db, _dir) = create_test_db();
     let tm = TransactionManager::new(db.clone());
@@ -933,21 +965,27 @@ fn elle_dropped_transaction_releases_snapshot_and_timeouts_report_only_expired()
         "min_active_snapshot must not stay pinned by dropped Transaction"
     );
 
-    // Verify check_timeouts returns ONLY genuinely expired txns.
-    let old_txn = tm.begin();
+    // Verify check_timeouts returns ONLY genuinely expired txns, and that
+    // get()/scan() timeout aborts increment BOTH txns_timed_out and txns_aborted.
+    let mut old_txn = tm.begin();
+    let mut old_scan_txn = tm.begin();
     thread::sleep(Duration::from_millis(320));
     let fresh_txn = tm.begin();
     let timed_out = tm.check_timeouts();
     assert!(
-        timed_out.contains(&old_txn.id),
-        "expired txn {} must be reported in check_timeouts: {timed_out:?}",
-        old_txn.id
+        timed_out.contains(&old_txn.id) && timed_out.contains(&old_scan_txn.id),
+        "expired txns must be reported in check_timeouts: {timed_out:?}"
     );
     assert!(
         !timed_out.contains(&fresh_txn.id),
         "fresh txn {} must NOT be reported in check_timeouts: {timed_out:?}",
         fresh_txn.id
     );
+    assert!(tm.get(&mut old_txn, "life:k").is_err());
+    assert!(tm.scan(&mut old_scan_txn, "a", "z").is_err());
+    let snap = tm.metrics.snapshot();
+    assert_eq!(snap.get("txns_timed_out").copied(), Some(2));
+    assert_eq!(snap.get("txns_aborted").copied(), Some(2));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
