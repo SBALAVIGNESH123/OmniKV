@@ -91,6 +91,9 @@ fn parse_select(tokens: &[&str]) -> Result<Query, String> {
             conditions.push(Condition::Key(op, val));
             i += 3;
         }
+        if conditions.is_empty() {
+            return Err("WHERE requires at least one condition".into());
+        }
     }
 
     // Parse ORDER BY
@@ -119,6 +122,11 @@ fn parse_select(tokens: &[&str]) -> Result<Query, String> {
                 .parse::<usize>()
                 .map_err(|_| format!("Invalid LIMIT value: {}", tokens[i]))?,
         );
+        i += 1;
+    }
+
+    if i < tokens.len() {
+        return Err(format!("Unexpected token: {}", tokens[i]));
     }
 
     Ok(Query {
@@ -180,6 +188,11 @@ fn parse_insert(tokens: &[&str]) -> Result<Query, String> {
     if tokens.len() < 3 {
         return Err("INSERT requires <key> <value>".into());
     }
+    // Never reinterpret a malformed SQL `INSERT INTO ...` statement as a legacy
+    // KV write with key "INTO".
+    if tokens[1].eq_ignore_ascii_case("INTO") {
+        return Err("Malformed SQL INSERT INTO statement".into());
+    }
     let key = tokens[1].to_string();
     let value = tokens[2..].join(" ");
     Ok(Query {
@@ -219,6 +232,9 @@ fn parse_update(tokens: &[&str]) -> Result<Query, String> {
 
     if i + 2 >= tokens.len() || tokens[i].to_uppercase() != "KEY" || tokens[i + 1] != "=" {
         return Err("UPDATE WHERE must be exactly: WHERE key = <key>".into());
+    }
+    if i + 3 < tokens.len() {
+        return Err(format!("Unexpected token: {}", tokens[i + 3]));
     }
 
     let key = tokens[i + 2].to_string();

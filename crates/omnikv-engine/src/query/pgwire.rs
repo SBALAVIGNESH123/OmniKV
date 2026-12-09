@@ -728,7 +728,7 @@ fn handle_connection(
             }
             DESCRIBE_MSG => {
                 let body = read_message_body(&mut stream)?;
-                handle_describe(&mut conn, &mut stream, &body)?;
+                handle_describe(&db, &mut conn, &mut stream, &body)?;
             }
             EXECUTE_MSG => {
                 let body = read_message_body(&mut stream)?;
@@ -1050,6 +1050,10 @@ fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), Strin
 /// finally the legacy KV grammar. Parse rejects anything this returns
 /// false for, at Parse time — the same text the core would reject with
 /// `42601` at first Execute, which is how PostgreSQL reports it.
+fn is_select_version_shortcut(normalized: &str) -> bool {
+    matches!(normalized, "SELECT VERSION()" | "SELECT VERSION ( )")
+}
+
 fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     let normalized = sql_trimmed
         .to_uppercase()
@@ -1097,7 +1101,7 @@ fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     if normalized == "SET" || normalized.starts_with("SET ") {
         return true;
     }
-    if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
+    if is_select_version_shortcut(&normalized) {
         return true;
     }
     crate::sql::parse_sql(sql_trimmed).is_ok() || query::parse_query(sql_trimmed).is_ok()
@@ -1372,6 +1376,9 @@ fn read_bind_list<'a>(
 /// canonical function labels; named columns keep their name.
 fn select_column_label(col: &crate::sql::SelectColumn) -> String {
     use crate::sql::{AggFunc, SelectColumn, WindowFuncType};
+    if let Some(alias) = col.alias() {
+        return alias.to_string();
+    }
     let func_name = |agg: &AggFunc| match agg {
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",
@@ -1384,13 +1391,225 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
         WindowFuncType::Rank => "rank",
         WindowFuncType::DenseRank => "dense_rank",
     };
-    match col {
+    match col.unwrap_alias() {
         SelectColumn::Star => "?column?".to_string(),
         SelectColumn::Named(name) => name.clone(),
-        SelectColumn::Qualified(table, column) => format!("{table}.{column}"),
+        SelectColumn::Qualified(_, column) => column.clone(),
         SelectColumn::Aggregate(func, arg) => format!("{}({arg})", func_name(func)),
         SelectColumn::WindowFunc { func, .. } => window_name(func).to_string(),
+        SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
     }
+}
+
+fn sql_value_pg_oid(val: &crate::sql::SqlValue) -> i32 {
+    match val {
+        crate::sql::SqlValue::Integer(_) => 20,
+        crate::sql::SqlValue::Float(_) => 701,
+        crate::sql::SqlValue::Boolean(_) => 16,
+        crate::sql::SqlValue::Text(_)
+        | crate::sql::SqlValue::Null
+        | crate::sql::SqlValue::Placeholder(_) => 25,
+    }
+}
+
+fn catalog_for_connection(
+    db: &Arc<OmniKV>,
+    conn: &ConnectionState,
+) -> std::sync::Arc<crate::catalog::Catalog> {
+    if let Some(ref txn) = conn.txn {
+        let catalog = crate::catalog::Catalog::at_snapshot(db.clone(), txn.read_seq);
+        catalog.apply_txn_overlay(&txn.write_set);
+        std::sync::Arc::new(catalog)
+    } else {
+        std::sync::Arc::new(crate::catalog::Catalog::new(db.clone()))
+    }
+}
+
+fn lookup_column_type_in_from(
+    from: &crate::sql::FromClause,
+    catalog: &crate::catalog::Catalog,
+    target: &str,
+) -> Option<crate::catalog::ColumnType> {
+    let tables: Vec<&str> = match from {
+        crate::sql::FromClause::Table(t) => vec![t.as_str()],
+        crate::sql::FromClause::Join { left, right, .. } => vec![left.as_str(), right.as_str()],
+    };
+    if let Some((qual, col_name)) = target.split_once('.') {
+        let table = tables
+            .into_iter()
+            .find(|t| t.eq_ignore_ascii_case(qual))
+            .and_then(|t| catalog.get_table(t))?;
+        return table
+            .columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .map(|c| c.col_type.clone());
+    }
+    for table_name in tables {
+        if let Some(table) = catalog.get_table(table_name)
+            && let Some(col) = table.columns.iter().find(|c| c.name == target)
+        {
+            return Some(col.col_type.clone());
+        }
+    }
+    None
+}
+
+fn select_column_pg_oid(
+    col: &crate::sql::SelectColumn,
+    from: &crate::sql::FromClause,
+    catalog: &crate::catalog::Catalog,
+) -> i32 {
+    use crate::catalog::ColumnType;
+    use crate::sql::{AggFunc, SelectColumn};
+    match col.unwrap_alias() {
+        SelectColumn::Aggregate(AggFunc::Count, _) => 20,
+        SelectColumn::Aggregate(AggFunc::Avg, _) => 701,
+        SelectColumn::Aggregate(AggFunc::Sum, target) => {
+            match lookup_column_type_in_from(from, catalog, target) {
+                Some(ColumnType::Integer) => 1700,
+                Some(ColumnType::Float) => 701,
+                _ => 25,
+            }
+        }
+        SelectColumn::Aggregate(AggFunc::Min | AggFunc::Max, target) => {
+            match lookup_column_type_in_from(from, catalog, target) {
+                // OmniKV INTEGER columns allow arbitrary-precision i128 values,
+                // so advertise NUMERIC (1700) rather than INT8 (20) to prevent
+                // driver-side i64 overflow.
+                Some(ColumnType::Integer) => 1700,
+                Some(ColumnType::Float) => 701,
+                _ => 25,
+            }
+        }
+        _ => 25,
+    }
+}
+
+fn select_values_is_null(stmt: &crate::sql::SqlStatement, idx: usize) -> bool {
+    match stmt {
+        crate::sql::SqlStatement::SelectValues { items } => {
+            matches!(items.get(idx), Some((crate::sql::SqlValue::Null, _)))
+        }
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            select_values_is_null(left, idx) && select_values_is_null(right, idx)
+        }
+        _ => false,
+    }
+}
+
+fn describe_sql_statement_columns(
+    stmt: &crate::sql::SqlStatement,
+    catalog: &crate::catalog::Catalog,
+) -> Option<Vec<(String, i32)>> {
+    match stmt {
+        crate::sql::SqlStatement::Select { columns, from, .. } => {
+            let mut described = Vec::new();
+            let from_tables: Vec<&str> = match from {
+                crate::sql::FromClause::Table(t) => vec![t.as_str()],
+                crate::sql::FromClause::Join { left, right, .. } => {
+                    vec![left.as_str(), right.as_str()]
+                }
+            };
+            for col in columns {
+                if matches!(col.unwrap_alias(), crate::sql::SelectColumn::Star) {
+                    let defs: Option<Vec<_>> =
+                        from_tables.iter().map(|t| catalog.get_table(t)).collect();
+                    if let Some(defs) = defs {
+                        for def in defs {
+                            for c in &def.columns {
+                                described.push((c.name.clone(), 25));
+                            }
+                        }
+                    } else {
+                        described.push(("?column?".to_string(), 25));
+                    }
+                } else {
+                    described.push((
+                        select_column_label(col),
+                        select_column_pg_oid(col, from, catalog),
+                    ));
+                }
+            }
+            Some(described)
+        }
+        crate::sql::SqlStatement::SelectValues { items } => Some(
+            items
+                .iter()
+                .map(|(v, alias)| {
+                    (
+                        alias.clone().unwrap_or_else(|| "?column?".to_string()),
+                        sql_value_pg_oid(v),
+                    )
+                })
+                .collect(),
+        ),
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            let left_cols = describe_sql_statement_columns(left, catalog)?;
+            let right_cols = describe_sql_statement_columns(right, catalog);
+            Some(
+                left_cols
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (name, l_oid))| {
+                        let oid = match right_cols.as_ref().and_then(|rc| rc.get(idx)) {
+                            Some((_, r_oid)) if *r_oid == l_oid => l_oid,
+                            Some((_, r_oid)) if select_values_is_null(left, idx) => *r_oid,
+                            Some(_) if select_values_is_null(right, idx) => l_oid,
+                            Some(_) => 25,
+                            None => l_oid,
+                        };
+                        (name, oid)
+                    })
+                    .collect(),
+            )
+        }
+        crate::sql::SqlStatement::ShowTables => Some(vec![("table_name".to_string(), 25)]),
+        crate::sql::SqlStatement::Explain(_) => Some(vec![("QUERY PLAN".to_string(), 25)]),
+        crate::sql::SqlStatement::ExplainAnalyze(_) => {
+            Some(vec![("QUERY PLAN (ANALYZE)".to_string(), 25)])
+        }
+        crate::sql::SqlStatement::CreateTable { .. }
+        | crate::sql::SqlStatement::DropTable { .. }
+        | crate::sql::SqlStatement::Insert { .. }
+        | crate::sql::SqlStatement::Update { .. }
+        | crate::sql::SqlStatement::Delete { .. } => None,
+    }
+}
+
+type WireColumns = Vec<(String, i32)>;
+type WireRows = Vec<Vec<Option<String>>>;
+
+fn pgwire_row_columns_and_cells(
+    stmt: &crate::sql::SqlStatement,
+    catalog: &crate::catalog::Catalog,
+    columns: Vec<String>,
+    mut rows: WireRows,
+) -> (WireColumns, WireRows) {
+    let described = describe_sql_statement_columns(stmt, catalog);
+    let typed_cols: WireColumns = match described {
+        Some(desc) if desc.len() == columns.len() => columns
+            .into_iter()
+            .zip(desc)
+            .map(|(name, (_, oid))| (name, oid))
+            .collect(),
+        _ => columns.into_iter().map(|c| (c, 25)).collect(),
+    };
+
+    // PostgreSQL wire text format for BOOL (OID 16) is "t"/"f", derived from
+    // each row's own cell value (safe across UNION / multi-row results).
+    for row in &mut rows {
+        for (cell, (_, oid)) in row.iter_mut().zip(typed_cols.iter()) {
+            if *oid == 16 {
+                match cell.as_deref() {
+                    Some("true") => *cell = Some("t".to_string()),
+                    Some("false") => *cell = Some("f".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (typed_cols, rows)
 }
 
 /// Handles Describe ('D'): 'S' describes a statement (ParameterDescription,
@@ -1403,6 +1622,7 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
 /// time and failing at Execute time). Instead the shape is derived from
 /// the parsed statement alone.
 fn handle_describe(
+    db: &Arc<OmniKV>,
     conn: &mut ConnectionState,
     stream: &mut PgStream,
     body: &[u8],
@@ -1458,35 +1678,24 @@ fn handle_describe(
         .collect::<Vec<&str>>()
         .join(" ");
 
-    let row_columns: Option<Vec<(String, i32)>> =
-        if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
-            Some(vec![("version".to_string(), 25)])
-        } else if normalized.starts_with("SELECT") || normalized.starts_with("SHOW") {
-            // Row-returning statements: derive column names from the parse when
-            // possible; fall back to a placeholder text column. Parameters are
-            // irrelevant to shape (they bind as text).
-            match crate::sql::parse_sql(sql_trimmed) {
-                Ok(crate::sql::SqlStatement::Select { columns, .. }) => Some(
-                    columns
-                        .iter()
-                        .map(|c| (select_column_label(c), 25))
-                        .collect(),
-                ),
-                _ => Some(vec![("column".to_string(), 25)]),
-            }
-        } else {
-            // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
-            match query::parse_query(sql_trimmed) {
-                Ok(parsed) => match parsed.action {
-                    query::Action::SelectAll => {
-                        Some(vec![("key".to_string(), 25), ("value".to_string(), 25)])
-                    }
-                    query::Action::SelectCount => Some(vec![("count".to_string(), 20)]),
-                    _ => None,
-                },
-                Err(_) => None,
-            }
-        };
+    let row_columns: Option<Vec<(String, i32)>> = if is_select_version_shortcut(&normalized) {
+        Some(vec![("version".to_string(), 25)])
+    } else if let Ok(stmt) = crate::sql::parse_sql(sql_trimmed) {
+        let catalog = catalog_for_connection(db, conn);
+        describe_sql_statement_columns(&stmt, &catalog)
+    } else {
+        // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
+        match query::parse_query(sql_trimmed) {
+            Ok(parsed) => match parsed.action {
+                query::Action::SelectAll => {
+                    Some(vec![("key".to_string(), 25), ("value".to_string(), 25)])
+                }
+                query::Action::SelectCount => Some(vec![("count".to_string(), 20)]),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    };
 
     // Describe(statement) replies ParameterDescription first — even for
     // zero parameters — exactly like PostgreSQL: "The response is a
@@ -1983,6 +2192,10 @@ fn sqlstate_for_exec_error(e: &str) -> &'static str {
         "42703"
     } else if e.contains("is ambiguous") {
         "42702"
+    } else if e.contains("must appear in the GROUP BY clause") {
+        "42803"
+    } else if e.contains("must have the same number of columns") {
+        "42601"
     } else if e.contains("does not exist") || e.contains("is not in the FROM clause") {
         // A missing FROM-clause entry is an undefined table, not an internal
         // error: PostgreSQL reports it as 42P01 too.
@@ -2013,10 +2226,8 @@ fn execute_non_transactional_statement(
         );
     }
 
-    // ── SELECT 1 / SELECT VERSION — compatibility shortcuts ──
-    // #110 tracks real literal-SELECT support in the parser; until then these
-    // health-check shortcuts answer any case and spacing combination.
-    if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
+    // SELECT VERSION() compatibility shortcut.
+    if is_select_version_shortcut(normalized) {
         return StepOutcome::Rows {
             columns: vec![("version".into(), 25)],
             rows: vec![vec![Some("OmniKV 0.1.0 — Distributed KV Engine".into())]],
@@ -2082,11 +2293,9 @@ fn execute_non_transactional_statement(
                 Ok(crate::sql_exec::ExecResult::Rows { columns, rows }) => {
                     merge_staged_writes_into_txn(&mut executor, conn);
                     let tag = format!("SELECT {}", rows.len());
-                    StepOutcome::Rows {
-                        columns: columns.into_iter().map(|c| (c, 25)).collect(),
-                        rows,
-                        tag,
-                    }
+                    let (columns, rows) =
+                        pgwire_row_columns_and_cells(&stmt, &executor.catalog, columns, rows);
+                    StepOutcome::Rows { columns, rows, tag }
                 }
                 Ok(crate::sql_exec::ExecResult::Modified { count, command }) => {
                     let _ = count;

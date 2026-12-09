@@ -35,6 +35,11 @@ pub enum SqlStatement {
         limit: Option<usize>,
         offset: Option<usize>,
     },
+    /// Literal / parameter projection without a `FROM` clause
+    /// (e.g. `SELECT 1`, `SELECT 'hello'`, `SELECT NULL`, `SELECT 1 AS health`).
+    SelectValues {
+        items: Vec<(SqlValue, Option<String>)>,
+    },
     Update {
         table: String,
         assignments: Vec<(String, SqlValue)>,
@@ -84,6 +89,26 @@ pub enum SelectColumn {
         order_by: String,
         desc: bool,
     },
+    /// Output alias: `<expr> AS <alias>`
+    Aliased(Box<SelectColumn>, String),
+}
+
+impl SelectColumn {
+    /// Returns the underlying expression without any outer `AS` alias wrapper.
+    pub fn unwrap_alias(&self) -> &Self {
+        match self {
+            Self::Aliased(inner, _) => inner.unwrap_alias(),
+            other => other,
+        }
+    }
+
+    /// Returns the explicit `AS` alias if present.
+    pub fn alias(&self) -> Option<&str> {
+        match self {
+            Self::Aliased(_, alias) => Some(alias.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -318,6 +343,13 @@ fn bind_walk(
             limit,
             offset,
         },
+        SqlStatement::SelectValues { items } => {
+            let mut bound_items = Vec::with_capacity(items.len());
+            for (v, alias) in items {
+                bound_items.push((bind_val(v)?, alias));
+            }
+            SqlStatement::SelectValues { items: bound_items }
+        }
         SqlStatement::Update {
             table,
             assignments,
@@ -405,7 +437,7 @@ fn bind_where(
 /// Parse a SQL string into a structured statement.
 pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
     let trimmed = input.trim().trim_end_matches(';');
-    let tokens = tokenize(trimmed);
+    let tokens = tokenize_checked(trimmed)?;
     if tokens.is_empty() {
         return Err("Empty query".into());
     }
@@ -450,6 +482,17 @@ pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
 
                 let left = parse_sql(&left_sql)?;
                 let right = parse_sql(&right_sql)?;
+                let is_query = |s: &SqlStatement| {
+                    matches!(
+                        s,
+                        SqlStatement::Select { .. }
+                            | SqlStatement::SelectValues { .. }
+                            | SqlStatement::SetOp { .. }
+                    )
+                };
+                if !is_query(&left) || !is_query(&right) {
+                    return Err("Syntax error: SET operation requires SELECT operands".into());
+                }
 
                 let op = match op_token.as_str() {
                     "UNION" => SetOpType::Union,
@@ -470,7 +513,13 @@ pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
         }
         "UPDATE" => parse_update_sql(&tokens),
         "DELETE" => parse_delete_sql(&tokens),
-        "SHOW" => Ok(SqlStatement::ShowTables),
+        "SHOW" => {
+            if tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("TABLES") {
+                Ok(SqlStatement::ShowTables)
+            } else {
+                Err("Syntax error: expected SHOW TABLES".into())
+            }
+        }
         "EXPLAIN" => {
             if tokens.get(1).map(|t| t.to_uppercase()) == Some("ANALYZE".into()) {
                 let inner = parse_sql(&tokens[2..].join(" "))?;
@@ -484,7 +533,7 @@ pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
     }
 }
 
-fn tokenize(input: &str) -> Vec<String> {
+fn tokenize_checked(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_string = false;
@@ -556,10 +605,166 @@ fn tokenize(input: &str) -> Vec<String> {
             current.push(ch);
         }
     }
+    if in_string {
+        return Err("Syntax error: unterminated string literal".into());
+    }
     if !current.is_empty() {
         tokens.push(current);
     }
-    tokens
+    Ok(tokens)
+}
+
+#[cfg(test)]
+fn tokenize(input: &str) -> Vec<String> {
+    tokenize_checked(input).unwrap_or_default()
+}
+
+fn is_reserved_sql_keyword(token: &str) -> bool {
+    matches!(
+        token.to_uppercase().as_str(),
+        "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "ON"
+            | "GROUP"
+            | "BY"
+            | "HAVING"
+            | "ORDER"
+            | "LIMIT"
+            | "OFFSET"
+            | "INSERT"
+            | "INTO"
+            | "VALUES"
+            | "UPDATE"
+            | "SET"
+            | "DELETE"
+            | "CREATE"
+            | "DROP"
+            | "TABLE"
+            | "UNION"
+            | "INTERSECT"
+            | "EXCEPT"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "AS"
+    )
+}
+
+fn is_valid_identifier(token: &str) -> bool {
+    !token.is_empty()
+        && !token.starts_with('\'')
+        && !matches!(
+            token,
+            "," | "(" | ")" | "*" | "=" | "!=" | "<>" | "<" | ">" | "<=" | ">="
+        )
+        && !is_reserved_sql_keyword(token)
+}
+
+fn is_valid_column_ref(token: &str) -> bool {
+    if let Some((qual, col)) = token.split_once('.') {
+        !col.contains('.') && is_valid_identifier(qual) && is_valid_identifier(col)
+    } else {
+        is_valid_identifier(token)
+    }
+}
+
+fn is_valid_value_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
+        return true;
+    }
+    !matches!(
+        token,
+        "," | "(" | ")" | "*" | "=" | "!=" | "<>" | "<" | ">" | "<=" | ">="
+    ) && !is_reserved_sql_keyword(token)
+}
+
+/// Parses `COUNT|SUM|AVG|MIN|MAX ( <arg> )`, validating argument rules once for
+/// SELECT lists, HAVING predicates, and ORDER BY clauses.
+fn parse_aggregate_expr(
+    tokens: &[String],
+    start: usize,
+) -> Result<(AggFunc, String, usize), String> {
+    let upper = tokens[start].to_uppercase();
+    let func = match upper.as_str() {
+        "COUNT" => AggFunc::Count,
+        "SUM" => AggFunc::Sum,
+        "AVG" => AggFunc::Avg,
+        "MIN" => AggFunc::Min,
+        "MAX" => AggFunc::Max,
+        _ => {
+            return Err(format!(
+                "Syntax error: unknown aggregate '{}'",
+                tokens[start]
+            ));
+        }
+    };
+    let mut i = start + 2; // skip func and '('
+    let arg = tokens
+        .get(i)
+        .filter(|t| *t != ")")
+        .ok_or_else(|| "Syntax error: missing aggregate argument".to_string())?
+        .clone();
+    if arg == "*" {
+        if func != AggFunc::Count {
+            return Err("Syntax error: '*' is only valid in COUNT(*)".into());
+        }
+    } else if !is_valid_column_ref(&arg) {
+        return Err(format!("Syntax error: invalid aggregate argument '{arg}'"));
+    }
+    i += 1;
+    if tokens.get(i).map(String::as_str) != Some(")") {
+        return Err("Syntax error: expected ')' after aggregate argument".into());
+    }
+    i += 1;
+    Ok((func, arg, i))
+}
+
+/// Parses a standalone SQL literal or `$n` placeholder for `SELECT` without `FROM`.
+/// Bare identifiers (e.g. `SELECT id users`) return `None` so callers keep
+/// reporting `Expected FROM` rather than treating them as string literals.
+fn parse_literal_select_value(token: &str) -> Option<SqlValue> {
+    if let Some(rest) = token.strip_prefix('$')
+        && let Ok(n) = rest.parse::<usize>()
+        && n >= 1
+    {
+        return Some(SqlValue::Placeholder(n));
+    }
+    if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
+        return Some(SqlValue::Text(token[1..token.len() - 1].replace("''", "'")));
+    }
+    let upper = token.to_uppercase();
+    if upper == "NULL" {
+        return Some(SqlValue::Null);
+    }
+    if upper == "TRUE" {
+        return Some(SqlValue::Boolean(true));
+    }
+    if upper == "FALSE" {
+        return Some(SqlValue::Boolean(false));
+    }
+    if let Ok(i) = token.parse::<i64>() {
+        return Some(SqlValue::Integer(i));
+    }
+    if let Ok(i) = token.parse::<i128>()
+        && i.to_string() == token
+    {
+        return Some(SqlValue::Text(token.to_string()));
+    }
+    if let Ok(f) = token.parse::<f64>()
+        && f.is_finite()
+        && token.bytes().any(|b| b.is_ascii_digit())
+    {
+        return Some(SqlValue::Float(f));
+    }
+    None
 }
 
 fn parse_value(token: &str) -> SqlValue {
@@ -573,7 +778,7 @@ fn parse_value(token: &str) -> SqlValue {
         return SqlValue::Placeholder(n);
     }
 
-    if token.starts_with('\'') && token.ends_with('\'') {
+    if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
         // '' is the SQL escape for '.
         return SqlValue::Text(token[1..token.len() - 1].replace("''", "'"));
     }
@@ -623,6 +828,9 @@ fn parse_create_table(tokens: &[String]) -> Result<SqlStatement, String> {
     };
 
     let name = tokens.get(i).ok_or("Missing table name")?.clone();
+    if !is_valid_identifier(&name) {
+        return Err(format!("Syntax error: invalid table name '{name}'"));
+    }
     i += 1;
 
     if tokens.get(i).map(|t| t.as_str()) != Some("(") {
@@ -632,13 +840,27 @@ fn parse_create_table(tokens: &[String]) -> Result<SqlStatement, String> {
 
     let mut columns = Vec::new();
     while i < tokens.len() && tokens[i] != ")" {
-        if tokens[i] == "," {
+        if !columns.is_empty() {
+            if tokens[i] != "," {
+                return Err(format!(
+                    "Syntax error: expected ',' before '{}' in CREATE TABLE",
+                    tokens[i]
+                ));
+            }
             i += 1;
-            continue;
+            if i >= tokens.len() || tokens[i] == ")" {
+                return Err("Syntax error: trailing ',' in CREATE TABLE column list".into());
+            }
         }
         let col_name = tokens[i].clone();
+        if !is_valid_identifier(&col_name) {
+            return Err(format!("Syntax error: invalid column name '{col_name}'"));
+        }
         i += 1;
         let col_type = tokens.get(i).ok_or("Missing column type")?.clone();
+        if !is_valid_identifier(&col_type) {
+            return Err(format!("Syntax error: invalid column type '{col_type}'"));
+        }
         i += 1;
 
         let mut pk = false;
@@ -678,6 +900,17 @@ fn parse_create_table(tokens: &[String]) -> Result<SqlStatement, String> {
         });
     }
 
+    if tokens.get(i).map(String::as_str) != Some(")") {
+        return Err("Expected ) closing CREATE TABLE column list".into());
+    }
+    i += 1;
+    if columns.is_empty() {
+        return Err("CREATE TABLE requires at least one column".into());
+    }
+    if i < tokens.len() {
+        return Err(format!("Syntax error: unexpected token '{}'", tokens[i]));
+    }
+
     Ok(SqlStatement::CreateTable {
         name,
         columns,
@@ -701,6 +934,13 @@ fn parse_drop_table(tokens: &[String]) -> Result<SqlStatement, String> {
     };
 
     let name = tokens.get(i).ok_or("Missing table name")?.clone();
+    if !is_valid_identifier(&name) {
+        return Err(format!("Syntax error: invalid table name '{name}'"));
+    }
+    i += 1;
+    if i < tokens.len() {
+        return Err(format!("Syntax error: unexpected token '{}'", tokens[i]));
+    }
     Ok(SqlStatement::DropTable { name, if_exists })
 }
 
@@ -712,16 +952,41 @@ fn parse_insert_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     }
     i += 1;
     let table = tokens.get(i).ok_or("Missing table name")?.clone();
+    if !is_valid_identifier(&table) {
+        return Err(format!("Syntax error: invalid table name '{table}'"));
+    }
     i += 1;
 
     let mut columns = Vec::new();
     if tokens.get(i).map(|t| t.as_str()) == Some("(") {
         i += 1;
         while i < tokens.len() && tokens[i] != ")" {
-            if tokens[i] != "," {
-                columns.push(tokens[i].clone());
+            if !columns.is_empty() {
+                if tokens[i] != "," {
+                    return Err(format!(
+                        "Syntax error: expected ',' before '{}' in INSERT column list",
+                        tokens[i]
+                    ));
+                }
+                i += 1;
+                if i >= tokens.len() || tokens[i] == ")" {
+                    return Err("Syntax error: trailing ',' in INSERT column list".into());
+                }
             }
+            if !is_valid_identifier(&tokens[i]) {
+                return Err(format!(
+                    "Syntax error: invalid INSERT column '{}'",
+                    tokens[i]
+                ));
+            }
+            columns.push(tokens[i].clone());
             i += 1;
+        }
+        if tokens.get(i).map(String::as_str) != Some(")") {
+            return Err("Expected ) closing INSERT column list".into());
+        }
+        if columns.is_empty() {
+            return Err("Syntax error: INSERT column list cannot be empty".into());
         }
         i += 1; // skip )
     }
@@ -737,18 +1002,49 @@ fn parse_insert_sql(tokens: &[String]) -> Result<SqlStatement, String> {
             i += 1;
             let mut row = Vec::new();
             while i < tokens.len() && tokens[i] != ")" {
-                if tokens[i] != "," {
-                    row.push(parse_value(&tokens[i]));
+                if !row.is_empty() {
+                    if tokens[i] != "," {
+                        return Err(format!(
+                            "Syntax error: expected ',' before '{}' in VALUES",
+                            tokens[i]
+                        ));
+                    }
+                    i += 1;
+                    if i >= tokens.len() || tokens[i] == ")" {
+                        return Err("Syntax error: trailing ',' in VALUES tuple".into());
+                    }
                 }
+                if !is_valid_value_token(&tokens[i]) {
+                    return Err(format!(
+                        "Syntax error: unexpected token '{}' in VALUES",
+                        tokens[i]
+                    ));
+                }
+                row.push(parse_value(&tokens[i]));
                 i += 1;
             }
+            if tokens.get(i).map(String::as_str) != Some(")") {
+                return Err("Expected ) closing VALUES tuple".into());
+            }
             i += 1; // skip )
+            if row.is_empty() {
+                return Err("VALUES tuple cannot be empty".into());
+            }
             all_values.push(row);
-        } else if tokens[i] == "," {
+        } else if tokens[i] == "," && !all_values.is_empty() {
             i += 1;
+            if tokens.get(i).map(String::as_str) != Some("(") {
+                return Err("Expected '(' after ',' in VALUES".into());
+            }
         } else {
-            break;
+            return Err(format!(
+                "Syntax error: unexpected token '{}' in INSERT VALUES",
+                tokens[i]
+            ));
         }
+    }
+    if all_values.is_empty() {
+        return Err("INSERT VALUES requires at least one row".into());
     }
 
     Ok(SqlStatement::Insert {
@@ -758,114 +1054,207 @@ fn parse_insert_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     })
 }
 
-fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
+fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
+    if tokens.len() <= 1 {
+        return Err("Syntax error: empty SELECT list".into());
+    }
+    if parse_literal_select_value(&tokens[1]).is_none() {
+        return Err("Expected FROM".into());
+    }
+
+    let mut i = 1;
+    let mut items = Vec::new();
+    while i < tokens.len() {
+        if !items.is_empty() {
+            if tokens[i] != "," {
+                return Err(format!(
+                    "Syntax error: expected ',' before '{}' in SELECT",
+                    tokens[i]
+                ));
+            }
+            i += 1;
+            if i >= tokens.len() {
+                return Err("Syntax error: trailing ',' in SELECT list".into());
+            }
+        }
+        let val = parse_literal_select_value(&tokens[i])
+            .ok_or_else(|| format!("Syntax error: unexpected token '{}' in SELECT", tokens[i]))?;
+        i += 1;
+
+        let alias = if i < tokens.len() && tokens[i].eq_ignore_ascii_case("AS") {
+            i += 1;
+            let name = tokens
+                .get(i)
+                .ok_or_else(|| "Syntax error: expected alias after AS".to_string())?;
+            if !is_valid_identifier(name) {
+                return Err(format!("Syntax error: invalid alias '{name}'"));
+            }
+            i += 1;
+            Some(name.clone())
+        } else {
+            None
+        };
+
+        items.push((val, alias));
+    }
+
+    Ok(SqlStatement::SelectValues { items })
+}
+
+fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<SelectColumn>, String> {
+    if from_idx <= 1 {
+        return Err("Syntax error: empty SELECT column list".into());
+    }
+
     let mut i = 1;
     let mut columns = Vec::new();
-
-    // Parse select columns
-    while i < tokens.len() {
-        let upper = tokens[i].to_uppercase();
-        if upper == "FROM" {
-            break;
-        }
-        if tokens[i] == "," {
+    while i < from_idx {
+        if !columns.is_empty() {
+            if tokens[i] != "," {
+                return Err(format!(
+                    "Syntax error: expected ',' before '{}' in SELECT list",
+                    tokens[i]
+                ));
+            }
             i += 1;
-            continue;
+            if i >= from_idx {
+                return Err("Syntax error: trailing ',' in SELECT list".into());
+            }
         }
-        if tokens[i] == "*" {
+
+        let upper = tokens[i].to_uppercase();
+        let col = if tokens[i] == "*" {
+            i += 1;
             columns.push(SelectColumn::Star);
-        } else if upper == "ROW_NUMBER" || upper == "RANK" || upper == "DENSE_RANK" {
-            // Window function: ROW_NUMBER() OVER (ORDER BY col [DESC])
+            continue;
+        } else if (upper == "ROW_NUMBER" || upper == "RANK" || upper == "DENSE_RANK")
+            && tokens.get(i + 1).map(String::as_str) == Some("(")
+        {
             let func = match upper.as_str() {
                 "ROW_NUMBER" => WindowFuncType::RowNumber,
                 "RANK" => WindowFuncType::Rank,
                 "DENSE_RANK" => WindowFuncType::DenseRank,
                 _ => unreachable!(),
             };
+            i += 2; // skip func and '('
+            if tokens.get(i).map(String::as_str) != Some(")") {
+                return Err("Syntax error: expected ')' after window function name".into());
+            }
             i += 1;
-            // Skip ( )
-            if tokens.get(i).map(|t| t.as_str()) == Some("(") {
-                i += 1;
+            if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("OVER") {
+                return Err("Syntax error: expected OVER after window function".into());
             }
-            if tokens.get(i).map(|t| t.as_str()) == Some(")") {
-                i += 1;
-            }
-            // OVER
-            if tokens.get(i).map(|t| t.to_uppercase()) == Some("OVER".into()) {
-                i += 1;
-            }
-            // (
-            if tokens.get(i).map(|t| t.as_str()) == Some("(") {
-                i += 1;
-            }
-            // ORDER BY
-            if tokens.get(i).map(|t| t.to_uppercase()) == Some("ORDER".into()) {
-                i += 1;
-            }
-            if tokens.get(i).map(|t| t.to_uppercase()) == Some("BY".into()) {
-                i += 1;
-            }
-            let order_col = tokens.get(i).cloned().unwrap_or_default();
             i += 1;
-            let desc = if tokens.get(i).map(|t| t.to_uppercase()) == Some("DESC".into()) {
+            if tokens.get(i).map(String::as_str) != Some("(") {
+                return Err("Syntax error: expected '(' after OVER".into());
+            }
+            i += 1;
+            if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("ORDER")
+                || tokens.get(i + 1).map(|t| t.to_uppercase()).as_deref() != Some("BY")
+            {
+                return Err("Syntax error: expected ORDER BY in window specification".into());
+            }
+            i += 2;
+            let order_col = tokens
+                .get(i)
+                .filter(|t| is_valid_column_ref(t))
+                .ok_or_else(|| "Syntax error: missing window ORDER BY column".to_string())?
+                .clone();
+            i += 1;
+            let desc = if tokens.get(i).map(|t| t.to_uppercase()).as_deref() == Some("DESC") {
                 i += 1;
                 true
             } else {
-                if tokens.get(i).map(|t| t.to_uppercase()) == Some("ASC".into()) {
+                if tokens.get(i).map(|t| t.to_uppercase()).as_deref() == Some("ASC") {
                     i += 1;
                 }
                 false
             };
-            // )
-            if tokens.get(i).map(|t| t.as_str()) == Some(")") {
-                i += 1;
+            if tokens.get(i).map(String::as_str) != Some(")") {
+                return Err("Syntax error: expected ')' closing window OVER clause".into());
             }
-            columns.push(SelectColumn::WindowFunc {
+            i += 1;
+            SelectColumn::WindowFunc {
                 func,
                 order_by: order_col,
                 desc,
-            });
-            continue;
-        } else if upper == "COUNT"
-            || upper == "SUM"
-            || upper == "AVG"
-            || upper == "MIN"
-            || upper == "MAX"
+            }
+        } else if matches!(upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+            && tokens.get(i + 1).map(String::as_str) == Some("(")
         {
-            let func = match upper.as_str() {
-                "COUNT" => AggFunc::Count,
-                "SUM" => AggFunc::Sum,
-                "AVG" => AggFunc::Avg,
-                "MIN" => AggFunc::Min,
-                "MAX" => AggFunc::Max,
-                _ => unreachable!(),
-            };
-            i += 1; // (
-            if tokens.get(i).map(|t| t.as_str()) == Some("(") {
-                i += 1;
-            }
-            let col = tokens.get(i).cloned().unwrap_or_else(|| "*".to_string());
-            i += 1;
-            if tokens.get(i).map(|t| t.as_str()) == Some(")") {
-                i += 1;
-            }
-            columns.push(SelectColumn::Aggregate(func, col));
-            continue;
+            let (func, col, next_i) = parse_aggregate_expr(tokens, i)?;
+            i = next_i;
+            SelectColumn::Aggregate(func, col)
         } else if tokens[i].contains('.') {
-            let parts: Vec<&str> = tokens[i].split('.').collect();
-            columns.push(SelectColumn::Qualified(parts[0].into(), parts[1].into()));
+            if !is_valid_column_ref(&tokens[i]) {
+                return Err(format!(
+                    "Syntax error: invalid qualified column '{}'",
+                    tokens[i]
+                ));
+            }
+            let (table, col) = tokens[i]
+                .split_once('.')
+                .ok_or_else(|| format!("Syntax error: invalid qualified column '{}'", tokens[i]))?;
+            i += 1;
+            SelectColumn::Qualified(table.into(), col.into())
+        } else if is_valid_identifier(&tokens[i]) {
+            let name = tokens[i].clone();
+            i += 1;
+            SelectColumn::Named(name)
         } else {
-            columns.push(SelectColumn::Named(tokens[i].clone()));
-        }
-        i += 1;
+            return Err(format!(
+                "Syntax error: unexpected token '{}' in SELECT list",
+                tokens[i]
+            ));
+        };
+
+        let col = if i < from_idx && tokens[i].eq_ignore_ascii_case("AS") {
+            i += 1;
+            if i >= from_idx {
+                return Err("Syntax error: expected alias after AS".into());
+            }
+            let alias = &tokens[i];
+            if !is_valid_identifier(alias) {
+                return Err(format!("Syntax error: invalid alias '{alias}'"));
+            }
+            i += 1;
+            SelectColumn::Aliased(Box::new(col), alias.clone())
+        } else {
+            col
+        };
+        columns.push(col);
     }
 
-    // FROM
-    if tokens.get(i).map(|t| t.to_uppercase()) != Some("FROM".into()) {
-        return Err("Expected FROM".into());
+    Ok(columns)
+}
+
+fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
+    // Locate top-level FROM (outside parentheses) so literal SELECT queries
+    // without FROM (`SELECT 1`, `SELECT 'hello'`, `SELECT NULL`) parse cleanly.
+    let mut depth = 0usize;
+    let mut from_pos = None;
+    for (idx, tok) in tokens.iter().enumerate().skip(1) {
+        if tok == "(" {
+            depth += 1;
+        } else if tok == ")" {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && tok.eq_ignore_ascii_case("FROM") {
+            from_pos = Some(idx);
+            break;
+        }
     }
-    i += 1;
+
+    let Some(from_idx) = from_pos else {
+        return parse_select_values(tokens);
+    };
+
+    let columns = parse_select_columns(tokens, from_idx)?;
+    let mut i = from_idx + 1;
+
     let left_table = tokens.get(i).ok_or("Missing table name")?.clone();
+    if !is_valid_identifier(&left_table) {
+        return Err(format!("Syntax error: invalid table name '{left_table}'"));
+    }
     i += 1;
 
     // Check for JOIN
@@ -887,19 +1276,36 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
                 }
                 _ => JoinType::Inner,
             };
-            if tokens.get(i).map(|t| t.to_uppercase()) == Some("JOIN".into()) {
-                i += 1;
+            if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("JOIN") {
+                return Err("Expected JOIN".into());
             }
-            let right = tokens.get(i).ok_or("Missing right table")?.clone();
             i += 1;
-            if tokens.get(i).map(|t| t.to_uppercase()) != Some("ON".into()) {
+            let right = tokens.get(i).ok_or("Missing right table")?.clone();
+            if !is_valid_identifier(&right) {
+                return Err(format!("Syntax error: invalid table name '{right}'"));
+            }
+            i += 1;
+            if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("ON") {
                 return Err("Expected ON after JOIN table".into());
             }
             i += 1;
             let on_left_full = tokens.get(i).ok_or("Missing join condition")?.clone();
-            i += 1; // skip =
+            if !is_valid_column_ref(&on_left_full) {
+                return Err(format!(
+                    "Syntax error: invalid join column '{on_left_full}'"
+                ));
+            }
+            i += 1;
+            if tokens.get(i).map(String::as_str) != Some("=") {
+                return Err("Expected '=' in JOIN ON condition".into());
+            }
             i += 1;
             let on_right_full = tokens.get(i).ok_or("Missing join right col")?.clone();
+            if !is_valid_column_ref(&on_right_full) {
+                return Err(format!(
+                    "Syntax error: invalid join column '{on_right_full}'"
+                ));
+            }
             i += 1;
 
             let on_left = on_left_full
@@ -941,18 +1347,38 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     let mut group_by = Vec::new();
     if i < tokens.len() && tokens[i].to_uppercase() == "GROUP" {
         i += 1;
-        if tokens.get(i).map(|t| t.to_uppercase()) == Some("BY".into()) {
-            i += 1;
+        if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("BY") {
+            return Err("Expected BY after GROUP".into());
         }
+        i += 1;
         while i < tokens.len() {
             let upper = tokens[i].to_uppercase();
-            if upper == "ORDER" || upper == "LIMIT" || upper == "HAVING" {
+            if upper == "ORDER" || upper == "LIMIT" || upper == "OFFSET" || upper == "HAVING" {
                 break;
             }
-            if tokens[i] != "," {
-                group_by.push(tokens[i].clone());
+            if !group_by.is_empty() {
+                if tokens[i] != "," {
+                    return Err(format!(
+                        "Syntax error: expected ',' before '{}' in GROUP BY",
+                        tokens[i]
+                    ));
+                }
+                i += 1;
+                if i >= tokens.len() {
+                    return Err("Syntax error: trailing ',' in GROUP BY".into());
+                }
             }
+            if !is_valid_column_ref(&tokens[i]) {
+                return Err(format!(
+                    "Syntax error: invalid GROUP BY column '{}'",
+                    tokens[i]
+                ));
+            }
+            group_by.push(tokens[i].clone());
             i += 1;
+        }
+        if group_by.is_empty() {
+            return Err("Syntax error: expected column after GROUP BY".into());
         }
     }
 
@@ -970,20 +1396,45 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     let mut order_by = Vec::new();
     if i < tokens.len() && tokens[i].to_uppercase() == "ORDER" {
         i += 1;
-        if tokens.get(i).map(|t| t.to_uppercase()) == Some("BY".into()) {
-            i += 1;
+        if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("BY") {
+            return Err("Expected BY after ORDER".into());
         }
+        i += 1;
         while i < tokens.len() {
             let upper = tokens[i].to_uppercase();
-            if upper == "LIMIT" {
+            if upper == "LIMIT" || upper == "OFFSET" {
                 break;
             }
-            if tokens[i] == "," {
+            if !order_by.is_empty() {
+                if tokens[i] != "," {
+                    return Err(format!(
+                        "Syntax error: expected ',' before '{}' in ORDER BY",
+                        tokens[i]
+                    ));
+                }
                 i += 1;
-                continue;
+                if i >= tokens.len() {
+                    return Err("Syntax error: trailing ',' in ORDER BY".into());
+                }
             }
-            let col = tokens[i].clone();
-            i += 1;
+            let item_upper = tokens[i].to_uppercase();
+            let col = if matches!(item_upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+                && tokens.get(i + 1).map(String::as_str) == Some("(")
+            {
+                let (func, arg, next_i) = parse_aggregate_expr(tokens, i)?;
+                i = next_i;
+                format!("{}({arg})", format!("{func:?}").to_lowercase())
+            } else {
+                if !is_valid_column_ref(&tokens[i]) {
+                    return Err(format!(
+                        "Syntax error: invalid ORDER BY column '{}'",
+                        tokens[i]
+                    ));
+                }
+                let col = tokens[i].clone();
+                i += 1;
+                col
+            };
             let desc = if i < tokens.len() && tokens[i].to_uppercase() == "DESC" {
                 i += 1;
                 true
@@ -995,39 +1446,42 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
             };
             order_by.push(OrderByItem { column: col, desc });
         }
+        if order_by.is_empty() {
+            return Err("Syntax error: expected column after ORDER BY".into());
+        }
     }
 
     // LIMIT
     let limit = if i < tokens.len() && tokens[i].to_uppercase() == "LIMIT" {
         i += 1;
-        Some(
-            tokens
-                .get(i)
-                .ok_or("Missing LIMIT value")?
-                .parse::<usize>()
-                .map_err(|_| "Invalid LIMIT")?,
-        )
+        let val = tokens
+            .get(i)
+            .ok_or("Missing LIMIT value")?
+            .parse::<usize>()
+            .map_err(|_| "Invalid LIMIT")?;
+        i += 1;
+        Some(val)
     } else {
         None
     };
-    if limit.is_some() {
-        i += 1;
-    }
 
     // OFFSET
     let offset = if i < tokens.len() && tokens[i].to_uppercase() == "OFFSET" {
         i += 1;
-        Some(
-            tokens
-                .get(i)
-                .ok_or("Missing OFFSET value")?
-                .parse::<usize>()
-                .map_err(|_| "Invalid OFFSET")?,
-        )
+        let val = tokens
+            .get(i)
+            .ok_or("Missing OFFSET value")?
+            .parse::<usize>()
+            .map_err(|_| "Invalid OFFSET")?;
+        i += 1;
+        Some(val)
     } else {
         None
     };
-    let _ = i; // suppress unused warning
+
+    if i < tokens.len() {
+        return Err(format!("Syntax error: unexpected token '{}'", tokens[i]));
+    }
 
     Ok(SqlStatement::Select {
         columns,
@@ -1095,9 +1549,10 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
         i += 1;
         let (expr, ni) = parse_where_expr(tokens, i)?;
         i = ni;
-        if i < tokens.len() && tokens[i] == ")" {
-            i += 1;
+        if tokens.get(i).map(String::as_str) != Some(")") {
+            return Err("Syntax error: expected ')' in WHERE".into());
         }
+        i += 1;
         return Ok((expr, i));
     }
 
@@ -1108,19 +1563,18 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
         && i + 1 < tokens.len()
         && tokens[i + 1] == "("
     {
-        // Consume: FUNC ( arg )
-        let func = tokens[i].to_lowercase();
-        let mut j = i + 2; // skip past '('
-        let mut arg = String::from("*");
-        if j < tokens.len() && tokens[j] != ")" {
-            arg = tokens[j].clone();
-            j += 1;
-        }
-        if j < tokens.len() && tokens[j] == ")" {
-            j += 1;
-        }
-        (format!("{}({})", func, arg), j)
+        let (func, arg, next_i) = parse_aggregate_expr(tokens, i)?;
+        (
+            format!("{}({arg})", format!("{func:?}").to_lowercase()),
+            next_i,
+        )
     } else {
+        if !is_valid_column_ref(&tokens[i]) {
+            return Err(format!(
+                "Syntax error: unexpected token '{}' in WHERE",
+                tokens[i]
+            ));
+        }
         // Keep a qualified name intact: `orders.id` must reach validation
         // and evaluation still qualified, so a bogus qualifier is an error
         // and the name binds to the right table on a column clash.
@@ -1131,19 +1585,26 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
         i += 1;
         if i < tokens.len() && tokens[i].to_uppercase() == "NOT" {
             i += 1;
-            i += 1; // skip NULL
+            if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("NULL") {
+                return Err("Syntax error: expected NULL after IS NOT".into());
+            }
+            i += 1;
             return Ok((WhereExpr::IsNotNull(col_name), i));
         } else {
-            i += 1; // skip NULL
+            if tokens.get(i).map(|t| t.to_uppercase()).as_deref() != Some("NULL") {
+                return Err("Syntax error: expected NULL after IS".into());
+            }
+            i += 1;
             return Ok((WhereExpr::IsNull(col_name), i));
         }
     }
 
     if i < tokens.len() && tokens[i].to_uppercase() == "IN" {
         i += 1;
-        if i < tokens.len() && tokens[i] == "(" {
-            i += 1;
+        if tokens.get(i).map(String::as_str) != Some("(") {
+            return Err("Syntax error: expected '(' after IN".into());
         }
+        i += 1;
         // Check if this is a subquery: IN (SELECT ...)
         if i < tokens.len() && tokens[i].to_uppercase() == "SELECT" {
             // Collect all tokens until matching )
@@ -1162,25 +1623,45 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
                 }
                 sub_end += 1;
             }
+            if depth != 0 {
+                return Err("Syntax error: unclosed '(' in IN subquery".into());
+            }
             let sub_sql = tokens[sub_start..sub_end].join(" ");
             let sub_stmt = parse_sql(&sub_sql)?;
-            i = sub_end;
-            if i < tokens.len() && tokens[i] == ")" {
-                i += 1;
-            }
+            i = sub_end + 1;
             return Ok((WhereExpr::InSubquery(col_name, Box::new(sub_stmt)), i));
         }
         // Regular IN (val1, val2, ...)
         let mut vals = Vec::new();
         while i < tokens.len() && tokens[i] != ")" {
-            if tokens[i] != "," {
-                vals.push(parse_value(&tokens[i]));
+            if !vals.is_empty() {
+                if tokens[i] != "," {
+                    return Err(format!(
+                        "Syntax error: expected ',' before '{}' in IN list",
+                        tokens[i]
+                    ));
+                }
+                i += 1;
+                if i >= tokens.len() || tokens[i] == ")" {
+                    return Err("Syntax error: trailing ',' in IN list".into());
+                }
             }
+            if !is_valid_value_token(&tokens[i]) {
+                return Err(format!(
+                    "Syntax error: unexpected token '{}' in IN list",
+                    tokens[i]
+                ));
+            }
+            vals.push(parse_value(&tokens[i]));
             i += 1;
         }
-        if i < tokens.len() {
-            i += 1;
-        } // skip )
+        if tokens.get(i).map(String::as_str) != Some(")") {
+            return Err("Syntax error: expected ')' closing IN list".into());
+        }
+        if vals.is_empty() {
+            return Err("Syntax error: IN list cannot be empty".into());
+        }
+        i += 1; // skip )
         return Ok((WhereExpr::In(col_name, vals), i));
     }
 
@@ -1202,6 +1683,11 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
 
     let value = if i >= tokens.len() {
         return Err("Missing value".into());
+    } else if !is_valid_value_token(&tokens[i]) {
+        return Err(format!(
+            "Syntax error: unexpected token '{}' as value",
+            tokens[i]
+        ));
     } else {
         parse_value(&tokens[i])
     };
@@ -1220,6 +1706,9 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
 fn parse_update_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     let mut i = 1;
     let table = tokens.get(i).ok_or("Missing table name")?.clone();
+    if !is_valid_identifier(&table) {
+        return Err(format!("Syntax error: invalid table name '{table}'"));
+    }
     i += 1;
     if tokens.get(i).map(|t| t.to_uppercase()) != Some("SET".into()) {
         return Err("Expected SET after table name".into());
@@ -1232,25 +1721,53 @@ fn parse_update_sql(tokens: &[String]) -> Result<SqlStatement, String> {
         if upper == "WHERE" {
             break;
         }
-        if tokens[i] == "," {
+        if !assignments.is_empty() {
+            if tokens[i] != "," {
+                return Err(format!(
+                    "Syntax error: expected ',' before '{}' in UPDATE SET",
+                    tokens[i]
+                ));
+            }
             i += 1;
-            continue;
+            if i >= tokens.len() || tokens[i].eq_ignore_ascii_case("WHERE") {
+                return Err("Syntax error: trailing ',' in UPDATE SET".into());
+            }
         }
         let col = tokens[i].clone();
-        i += 1; // skip =
+        if !is_valid_identifier(&col) {
+            return Err(format!("Syntax error: invalid assignment column '{col}'"));
+        }
         i += 1;
-        let val = parse_value(tokens.get(i).ok_or("Missing value")?);
+        if tokens.get(i).map(String::as_str) != Some("=") {
+            return Err("Expected '=' in UPDATE SET assignment".into());
+        }
+        i += 1;
+        let val_tok = tokens.get(i).ok_or("Missing value")?;
+        if !is_valid_value_token(val_tok) {
+            return Err(format!(
+                "Syntax error: unexpected token '{val_tok}' in UPDATE SET"
+            ));
+        }
+        let val = parse_value(val_tok);
         i += 1;
         assignments.push((col, val));
+    }
+    if assignments.is_empty() {
+        return Err("Syntax error: expected assignment after SET".into());
     }
 
     let where_clause = if i < tokens.len() && tokens[i].to_uppercase() == "WHERE" {
         i += 1;
-        let (expr, _) = parse_where_expr(tokens, i)?;
+        let (expr, new_i) = parse_where_expr(tokens, i)?;
+        i = new_i;
         Some(expr)
     } else {
         None
     };
+
+    if i < tokens.len() {
+        return Err(format!("Syntax error: unexpected token '{}'", tokens[i]));
+    }
 
     Ok(SqlStatement::Update {
         table,
@@ -1266,15 +1783,23 @@ fn parse_delete_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     }
     i += 1;
     let table = tokens.get(i).ok_or("Missing table name")?.clone();
+    if !is_valid_identifier(&table) {
+        return Err(format!("Syntax error: invalid table name '{table}'"));
+    }
     i += 1;
 
     let where_clause = if i < tokens.len() && tokens[i].to_uppercase() == "WHERE" {
         i += 1;
-        let (expr, _) = parse_where_expr(tokens, i)?;
+        let (expr, new_i) = parse_where_expr(tokens, i)?;
+        i = new_i;
         Some(expr)
     } else {
         None
     };
+
+    if i < tokens.len() {
+        return Err(format!("Syntax error: unexpected token '{}'", tokens[i]));
+    }
 
     Ok(SqlStatement::Delete {
         table,
@@ -1486,5 +2011,35 @@ mod tests {
         // A round-tripping float stays a float; a word stays text.
         assert!(matches!(coerce_param("1.5"), SqlValue::Float(_)));
         assert_eq!(coerce_param("abc"), SqlValue::Text("abc".to_string()));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+        #[test]
+        fn sql_and_kv_parsers_never_panic_on_arbitrary_input(s in "\\PC{0,128}") {
+            let _ = parse_sql(&s);
+            let _ = crate::query::parse_query(&s);
+        }
+
+        #[test]
+        fn sql_and_kv_parsers_never_panic_on_keyword_soup(
+            parts in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT",
+                    "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT", "ON", "UNION", "ALL",
+                    "INTERSECT", "EXCEPT", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+                    "DELETE", "CREATE", "DROP", "TABLE", "SHOW", "TABLES", "EXPLAIN",
+                    "ANALYZE", "COUNT", "SUM", "AVG", "MIN", "MAX", "AS", "IS", "NOT",
+                    "NULL", "TRUE", "FALSE", "IN", "AND", "OR", "ROW_NUMBER", "OVER",
+                    "(", ")", ",", "*", "=", "!=", "<>", ">=", "<=", "'abc'", "'unterm",
+                    "1", "-42", "3.5", "$1", "users", "id", "a.b", "version", "VERSION()",
+                ]),
+                0..16,
+            )
+        ) {
+            let sql = parts.join(" ");
+            let _ = parse_sql(&sql);
+            let _ = crate::query::parse_query(&sql);
+        }
     }
 }

@@ -499,7 +499,9 @@ impl SqlExecutor {
                 "[SLOW QUERY] {:.1}ms | {:?}",
                 elapsed.as_secs_f64() * 1000.0,
                 match stmt {
-                    SqlStatement::Select { .. } => "SELECT ...",
+                    SqlStatement::Select { .. } | SqlStatement::SelectValues { .. } => {
+                        "SELECT ..."
+                    }
                     SqlStatement::Insert { .. } => "INSERT ...",
                     SqlStatement::Update { .. } => "UPDATE ...",
                     SqlStatement::Delete { .. } => "DELETE ...",
@@ -543,6 +545,21 @@ impl SqlExecutor {
                 *limit,
                 *offset,
             ),
+            SqlStatement::SelectValues { items } => {
+                let mut columns = Vec::with_capacity(items.len());
+                let mut row = Vec::with_capacity(items.len());
+                for (val, alias) in items {
+                    columns.push(alias.clone().unwrap_or_else(|| "?column?".to_string()));
+                    row.push(match val {
+                        SqlValue::Null => None,
+                        other => Some(other.as_string()),
+                    });
+                }
+                Ok(ExecResult::Rows {
+                    columns,
+                    rows: vec![row],
+                })
+            }
             SqlStatement::Update {
                 table,
                 assignments,
@@ -672,10 +689,18 @@ impl SqlExecutor {
                     ExecResult::Rows { columns, rows } => (columns, rows),
                     _ => return Err("SET operation requires SELECT on left side".into()),
                 };
-                let (_right_cols, right_rows) = match right_result {
+                let (right_cols, right_rows) = match right_result {
                     ExecResult::Rows { columns, rows } => (columns, rows),
                     _ => return Err("SET operation requires SELECT on right side".into()),
                 };
+                if left_cols.len() != right_cols.len() {
+                    return Err(format!(
+                        "each {:?} query must have the same number of columns (left has {}, right has {})",
+                        op,
+                        left_cols.len(),
+                        right_cols.len()
+                    ));
+                }
 
                 let combined_rows = match op {
                     SetOpType::Union => {
@@ -1549,7 +1574,50 @@ impl SqlExecutor {
         // ═══ Production path: Optimizer → Volcano iterators ╀══
         let has_window = columns
             .iter()
-            .any(|c| matches!(c, SelectColumn::WindowFunc { .. }));
+            .any(|c| matches!(c.unwrap_alias(), SelectColumn::WindowFunc { .. }));
+
+        // Resolve output column aliases in ORDER BY (e.g.
+        // `SELECT name, COUNT(*) AS cnt FROM users GROUP BY name ORDER BY cnt DESC`)
+        // to their underlying expression keys before validation and planning.
+        let mut resolved_order_by = Vec::with_capacity(order_by.len());
+        for item in order_by {
+            let matching_aliases: Vec<&SelectColumn> = columns
+                .iter()
+                .filter(|c| c.alias() == Some(item.column.as_str()))
+                .collect();
+            if matching_aliases.len() > 1 {
+                return Err(format!("ORDER BY \"{}\" is ambiguous", item.column));
+            }
+            let mapped = matching_aliases
+                .first()
+                .and_then(|c| match c.unwrap_alias() {
+                    SelectColumn::Named(n) => Some(n.clone()),
+                    SelectColumn::Qualified(t, n) => Some(format!("{t}.{n}")),
+                    SelectColumn::Aggregate(func, target) => {
+                        Some(format!("{}({target})", format!("{func:?}").to_lowercase()))
+                    }
+                    SelectColumn::WindowFunc { func, .. } => Some(
+                        match func {
+                            WindowFuncType::RowNumber => "row_number",
+                            WindowFuncType::Rank => "rank",
+                            WindowFuncType::DenseRank => "dense_rank",
+                        }
+                        .to_string(),
+                    ),
+                    SelectColumn::Star | SelectColumn::Aliased(..) => None,
+                });
+            resolved_order_by.push(OrderByItem {
+                column: mapped.unwrap_or_else(|| item.column.clone()),
+                desc: item.desc,
+            });
+        }
+        let order_by = resolved_order_by.as_slice();
+
+        let has_aggregation = !group_by.is_empty()
+            || columns
+                .iter()
+                .any(|column| matches!(column.unwrap_alias(), SelectColumn::Aggregate(..)))
+            || having.is_some();
 
         // Every table referenced by the statement must resolve before the
         // plan is built: the optimizer estimates rows for unknown tables
@@ -1559,7 +1627,7 @@ impl SqlExecutor {
         // earlier in this transaction.
         self.validate_from_tables(from)?;
         self.validate_where_columns(from, where_clause)?;
-        self.validate_output_columns(from, columns, order_by, group_by)?;
+        self.validate_output_columns(from, columns, order_by, group_by, has_aggregation)?;
         self.validate_having_columns(from, group_by, having)?;
 
         // When OFFSET is present, fetch limit+offset rows from the pipeline,
@@ -1568,12 +1636,6 @@ impl SqlExecutor {
             (Some(l), Some(o)) => Some(l.saturating_add(o)),
             _ => limit,
         };
-
-        let has_aggregation = !group_by.is_empty()
-            || columns
-                .iter()
-                .any(|column| matches!(column, SelectColumn::Aggregate(..)))
-            || having.is_some();
 
         // The physical plan normally applies ORDER BY/LIMIT before its final
         // projection. Window functions must see the complete filtered input,
@@ -1633,7 +1695,7 @@ impl SqlExecutor {
 
         match optimizer.optimize(&stmt) {
             Ok(plan) => {
-                use crate::volcano::{RowIterator, compile_plan_with_scan};
+                use crate::volcano::{RowIterator, try_compile_plan_with_scan};
                 // Every scan in one SQL statement uses the same read point.
                 // Explicit transactions use their fixed snapshot; autocommit
                 // statements use the sequence captured by `execute`. The
@@ -1650,7 +1712,7 @@ impl SqlExecutor {
                 };
                 let iter_reads = scan_ctx.reads.clone();
                 let mut iter =
-                    compile_plan_with_scan(&plan, &self.db, &self.catalog, Some(&scan_ctx));
+                    try_compile_plan_with_scan(&plan, &self.db, &self.catalog, Some(&scan_ctx))?;
 
                 iter.check_error()?;
                 let mut rows: Vec<Row> = Vec::new();
@@ -1783,7 +1845,7 @@ impl SqlExecutor {
                 func,
                 order_by: ob,
                 desc,
-            } = col
+            } = col.unwrap_alias()
             {
                 crate::volcano::sort_rows(
                     rows,
@@ -2109,14 +2171,16 @@ impl SqlExecutor {
         columns: &[SelectColumn],
         order_by: &[OrderByItem],
         group_by: &[String],
+        has_aggregation: bool,
     ) -> Result<(), String> {
         let per_table = self.columns_per_table(from)?;
-        // `*` expands to every column, but it does not erase explicit
-        // columns that appear beside it. Validate every non-star item so
-        // `SELECT *, no_such_column` fails instead of silently dropping the
-        // bad reference.
+        let has_window = columns
+            .iter()
+            .any(|c| matches!(c.unwrap_alias(), SelectColumn::WindowFunc { .. }));
+        // Pass 1: resolve every column reference (existence + ambiguity) before
+        // checking grouping semantics, matching PostgreSQL's analyzer order.
         for col in columns {
-            match col {
+            match col.unwrap_alias() {
                 SelectColumn::Named(n) => self.check_column_reference(&per_table, n)?,
                 SelectColumn::Qualified(t, n) => {
                     self.check_column_reference(&per_table, &format!("{t}.{n}"))?
@@ -2131,6 +2195,7 @@ impl SqlExecutor {
                     self.check_column_reference(&per_table, ob)?
                 }
                 SelectColumn::Star => {}
+                SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
             }
         }
         for item in order_by {
@@ -2138,12 +2203,61 @@ impl SqlExecutor {
                 if target != "*" {
                     self.check_column_reference(&per_table, &target)?;
                 }
+            } else if has_window
+                && matches!(item.column.as_str(), "row_number" | "rank" | "dense_rank")
+            {
+                // ORDER BY an aliased window expression is evaluated after
+                // window computation.
             } else {
                 self.check_column_reference(&per_table, &item.column)?;
             }
         }
         for g in group_by {
             self.check_column_reference(&per_table, g)?;
+        }
+
+        // Pass 2: enforce SQL grouping rules once every column name is valid.
+        if has_aggregation {
+            for col in columns {
+                match col.unwrap_alias() {
+                    SelectColumn::Named(n)
+                        if !group_by.iter().any(|g| same_column_reference(g, n)) =>
+                    {
+                        return Err(format!(
+                            "column \"{n}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                        ));
+                    }
+                    SelectColumn::Qualified(t, n) => {
+                        let qual = format!("{t}.{n}");
+                        if !group_by.iter().any(|g| same_column_reference(g, &qual)) {
+                            return Err(format!(
+                                "column \"{qual}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                            ));
+                        }
+                    }
+                    SelectColumn::Star => {
+                        return Err(
+                            "column \"*\" must appear in the GROUP BY clause or be used in an aggregate function"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            for item in order_by {
+                if parse_aggregate_reference(&item.column).is_none()
+                    && !(has_window
+                        && matches!(item.column.as_str(), "row_number" | "rank" | "dense_rank"))
+                    && !group_by
+                        .iter()
+                        .any(|g| same_column_reference(g, &item.column))
+                {
+                    return Err(format!(
+                        "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                        item.column
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -2226,14 +2340,14 @@ impl SqlExecutor {
 
         let has_agg = columns
             .iter()
-            .any(|c| matches!(c, SelectColumn::Aggregate(..)));
+            .any(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(..)));
         if has_agg {
             return self.exec_aggregate_no_group(&rows, columns, &col_types);
         }
 
         if columns
             .iter()
-            .any(|column| matches!(column, SelectColumn::WindowFunc { .. }))
+            .any(|column| matches!(column.unwrap_alias(), SelectColumn::WindowFunc { .. }))
         {
             self.apply_window_functions(&mut rows, columns, from);
         }
@@ -2376,15 +2490,16 @@ impl SqlExecutor {
         for group_rows in groups.values() {
             let mut result_row = Vec::new();
             for col in columns {
-                match col {
+                let alias = col.alias().map(str::to_string);
+                match col.unwrap_alias() {
                     SelectColumn::Named(name) => {
-                        col_names.push(name.clone());
+                        col_names.push(alias.unwrap_or_else(|| name.clone()));
                         result_row.push(
                             crate::volcano::row_lookup(group_rows[0], name).map(str::to_string),
                         );
                     }
                     SelectColumn::Qualified(t, n) => {
-                        col_names.push(n.clone());
+                        col_names.push(alias.unwrap_or_else(|| n.clone()));
                         let key = format!("{}.{}", t, n);
                         result_row.push(
                             crate::volcano::row_lookup(group_rows[0], &key).map(str::to_string),
@@ -2397,7 +2512,7 @@ impl SqlExecutor {
                             group_rows,
                             crate::volcano::type_lookup(col_types, target),
                         );
-                        col_names.push(name);
+                        col_names.push(alias.unwrap_or(name));
                         result_row.push(val);
                     }
                     _ => {}
@@ -2427,14 +2542,14 @@ impl SqlExecutor {
         let mut result_row: Vec<Cell> = Vec::new();
 
         for col in columns {
-            if let SelectColumn::Aggregate(func, target) = col {
+            if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
                 let (name, val) = compute_aggregate(
                     func,
                     target,
                     &refs,
                     crate::volcano::type_lookup(col_types, target),
                 );
-                col_names.push(name);
+                col_names.push(col.alias().map_or(name, str::to_string));
                 result_row.push(val);
             }
         }
@@ -2450,7 +2565,10 @@ impl SqlExecutor {
         columns: &[SelectColumn],
         from: &FromClause,
     ) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
-        if columns.iter().any(|c| matches!(c, SelectColumn::Star)) {
+        if columns
+            .iter()
+            .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
+        {
             // Expand per table in FROM order, reading each column by its
             // qualified key. A join row carries both tables under
             // `table.column`, so this emits every column of both tables
@@ -2459,7 +2577,8 @@ impl SqlExecutor {
             let mut names: Vec<String> = Vec::new();
             let mut keys: Vec<String> = Vec::new();
             for column in columns {
-                match column {
+                let alias = column.alias().map(str::to_string);
+                match column.unwrap_alias() {
                     SelectColumn::Star => {
                         for (table, cols) in &self.columns_per_table(from)? {
                             for col in cols {
@@ -2469,16 +2588,16 @@ impl SqlExecutor {
                         }
                     }
                     SelectColumn::Named(name) => {
-                        names.push(name.clone());
+                        names.push(alias.unwrap_or_else(|| name.clone()));
                         keys.push(name.clone());
                     }
                     SelectColumn::Qualified(table, name) => {
-                        names.push(name.clone());
+                        names.push(alias.unwrap_or_else(|| name.clone()));
                         keys.push(format!("{table}.{name}"));
                     }
                     SelectColumn::Aggregate(func, target) => {
                         let key = format!("{}({})", format!("{:?}", func).to_lowercase(), target);
-                        names.push(key.clone());
+                        names.push(alias.unwrap_or_else(|| key.clone()));
                         keys.push(key);
                     }
                     SelectColumn::WindowFunc { func, .. } => {
@@ -2487,9 +2606,10 @@ impl SqlExecutor {
                             WindowFuncType::Rank => "rank",
                             WindowFuncType::DenseRank => "dense_rank",
                         };
-                        names.push(name.to_string());
+                        names.push(alias.unwrap_or_else(|| name.to_string()));
                         keys.push(name.to_string());
                     }
+                    SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
                 }
             }
             let result: Vec<Vec<Cell>> = rows
@@ -2505,11 +2625,13 @@ impl SqlExecutor {
 
         let mut names = Vec::new();
         for c in columns {
-            match c {
-                SelectColumn::Named(n) => names.push(n.clone()),
-                SelectColumn::Qualified(_, n) => names.push(n.clone()),
+            let alias = c.alias().map(str::to_string);
+            match c.unwrap_alias() {
+                SelectColumn::Named(n) => names.push(alias.unwrap_or_else(|| n.clone())),
+                SelectColumn::Qualified(_, n) => names.push(alias.unwrap_or_else(|| n.clone())),
                 SelectColumn::Aggregate(f, t) => {
-                    names.push(format!("{}({})", format!("{:?}", f).to_lowercase(), t))
+                    let default_name = format!("{}({})", format!("{:?}", f).to_lowercase(), t);
+                    names.push(alias.unwrap_or(default_name));
                 }
                 SelectColumn::WindowFunc { func, .. } => {
                     let name = match func {
@@ -2517,9 +2639,9 @@ impl SqlExecutor {
                         WindowFuncType::Rank => "rank",
                         WindowFuncType::DenseRank => "dense_rank",
                     };
-                    names.push(name.into());
+                    names.push(alias.unwrap_or_else(|| name.into()));
                 }
-                SelectColumn::Star => {}
+                SelectColumn::Star | SelectColumn::Aliased(..) => {}
             }
         }
 
@@ -2528,7 +2650,7 @@ impl SqlExecutor {
             .map(|r| {
                 columns
                     .iter()
-                    .map(|c| match c {
+                    .map(|c| match c.unwrap_alias() {
                         SelectColumn::Named(n) => r.get(n).cloned().flatten(),
                         SelectColumn::Qualified(t, n) => {
                             crate::volcano::row_lookup(r, &format!("{}.{}", t, n))

@@ -928,12 +928,15 @@ impl RowIterator for ProjectIter {
 }
 
 fn project_row(row: Row, columns: &[SelectColumn]) -> Row {
-    if columns.iter().any(|c| matches!(c, SelectColumn::Star)) {
+    if columns
+        .iter()
+        .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
+    {
         return row;
     }
     let mut projected = Row::new();
     for col in columns {
-        match col {
+        match col.unwrap_alias() {
             SelectColumn::Named(n) => {
                 if let Some(v) = row_lookup(&row, n) {
                     projected.insert(n.clone(), Some(v.to_string()));
@@ -1324,13 +1327,13 @@ impl AggregateIter {
         if group_by.is_empty()
             && agg_columns
                 .iter()
-                .any(|c| matches!(c, SelectColumn::Aggregate(..)))
+                .any(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(..)))
         {
             // Aggregate without GROUP BY — single result row
             let refs: Vec<&Row> = all_rows.iter().collect();
             let mut row = Row::new();
             for col in &agg_columns {
-                if let SelectColumn::Aggregate(func, target) = col {
+                if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
                     let (name, val) =
                         compute_aggregate(func, target, &refs, type_lookup(&types, target));
                     row.insert(name, val);
@@ -1358,7 +1361,7 @@ impl AggregateIter {
             let refs: Vec<&Row> = group_rows.iter().collect();
             let mut row = Row::new();
             for col in &agg_columns {
-                match col {
+                match col.unwrap_alias() {
                     SelectColumn::Named(name) => {
                         row.insert(name.clone(), row_lookup(refs[0], name).map(str::to_string));
                     }
@@ -1455,24 +1458,52 @@ pub struct ScanContext {
     pub reads: Option<std::sync::Arc<std::sync::Mutex<ReadCollector>>>,
 }
 
-/// Compiles a PlanNode tree into a volcano iterator pipeline.
-pub fn compile_plan(
+/// Sentinel iterator returned by infallible compatibility entry points
+/// (`compile_plan` / `compile_plan_with_scan`) when plan compilation encounters
+/// an unresolved table or invalid plan instead of panicking.
+struct ErrorIter {
+    error: String,
+}
+
+impl ErrorIter {
+    fn new(error: String) -> Self {
+        Self { error }
+    }
+}
+
+impl RowIterator for ErrorIter {
+    fn next_row(&mut self) -> Option<Row> {
+        None
+    }
+
+    fn try_next_row(&mut self) -> Result<Option<Row>, String> {
+        Err(self.error.clone())
+    }
+
+    fn check_error(&self) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+}
+
+/// Compiles a `PlanNode` tree into a volcano iterator pipeline, returning an
+/// error instead of panicking if any referenced table is missing from `catalog`.
+pub fn try_compile_plan(
     plan: &PlanNode,
     db: &Arc<OmniKV>,
     catalog: &Arc<Catalog>,
-) -> Box<dyn RowIterator> {
-    compile_plan_with_scan(plan, db, catalog, None)
+) -> Result<Box<dyn RowIterator>, String> {
+    try_compile_plan_with_scan(plan, db, catalog, None)
 }
 
-/// `compile_plan` with a transaction's [`ScanContext`]: every scan in the
-/// plan reads at the transaction's snapshot and sees its own buffered
-/// writes. Unchanged behavior for plans compiled without one.
-pub fn compile_plan_with_scan(
+/// Fallible counterpart to [`compile_plan_with_scan`]: every scan in the plan
+/// reads at the transaction's snapshot and sees its own buffered writes, and
+/// missing tables return `Err` instead of panicking.
+pub fn try_compile_plan_with_scan(
     plan: &PlanNode,
     db: &Arc<OmniKV>,
     catalog: &Arc<Catalog>,
     scan: Option<&ScanContext>,
-) -> Box<dyn RowIterator> {
+) -> Result<Box<dyn RowIterator>, String> {
     match plan {
         PlanNode::Scan {
             table,
@@ -1480,9 +1511,9 @@ pub fn compile_plan_with_scan(
             filter,
             ..
         } => {
-            let table_def = catalog
-                .get_table(table)
-                .expect("Table not found in catalog");
+            let Some(table_def) = catalog.get_table(table) else {
+                return Err(format!("Table '{table}' does not exist"));
+            };
             let col_types = table_def
                 .columns
                 .iter()
@@ -1612,10 +1643,10 @@ pub fn compile_plan_with_scan(
                     }
                 },
             };
-            match filter {
+            Ok(match filter {
                 Some(pred) => Box::new(FilterIter::with_types(base, pred.clone(), col_types)),
                 None => base,
-            }
+            })
         }
         PlanNode::HashJoin {
             left,
@@ -1627,9 +1658,9 @@ pub fn compile_plan_with_scan(
             right_table,
             ..
         } => {
-            let left_iter = compile_plan_with_scan(left, db, catalog, scan);
-            let right_iter = compile_plan_with_scan(right, db, catalog, scan);
-            Box::new(HashJoinIter::new(
+            let left_iter = try_compile_plan_with_scan(left, db, catalog, scan)?;
+            let right_iter = try_compile_plan_with_scan(right, db, catalog, scan)?;
+            Ok(Box::new(HashJoinIter::new(
                 left_iter,
                 right_iter,
                 on_left_col.clone(),
@@ -1639,33 +1670,37 @@ pub fn compile_plan_with_scan(
                 right_table,
                 join_key_type(catalog, left_table, on_left_col),
                 join_key_type(catalog, right_table, on_right_col),
-            ))
+            )))
         }
         PlanNode::Filter {
             child, predicate, ..
         } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
+            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
             let col_types = child.output_types(catalog);
-            Box::new(FilterIter::with_types(
+            Ok(Box::new(FilterIter::with_types(
                 child_iter,
                 predicate.clone(),
                 col_types,
-            ))
+            )))
         }
         PlanNode::Project { child, columns } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
-            Box::new(ProjectIter::new(child_iter, columns.clone()))
+            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            Ok(Box::new(ProjectIter::new(child_iter, columns.clone())))
         }
         PlanNode::Sort {
             child, order_by, ..
         } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
+            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
             let col_types = child.output_types(catalog);
-            Box::new(SortIter::new(child_iter, order_by.clone(), col_types))
+            Ok(Box::new(SortIter::new(
+                child_iter,
+                order_by.clone(),
+                col_types,
+            )))
         }
         PlanNode::Limit { child, count } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
-            Box::new(LimitIter::new(child_iter, *count))
+            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            Ok(Box::new(LimitIter::new(child_iter, *count)))
         }
         PlanNode::Aggregate {
             child,
@@ -1673,15 +1708,42 @@ pub fn compile_plan_with_scan(
             aggregates,
             ..
         } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
+            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
             let types = child.output_types(catalog);
-            Box::new(AggregateIter::new(
+            Ok(Box::new(AggregateIter::new(
                 child_iter,
                 group_by.clone(),
                 aggregates.clone(),
                 types,
-            ))
+            )))
         }
+    }
+}
+
+/// Compiles a PlanNode tree into a volcano iterator pipeline.
+///
+/// Missing tables return an error-bearing iterator rather than panicking; prefer
+/// [`try_compile_plan`] in new code to surface compilation errors eagerly.
+pub fn compile_plan(
+    plan: &PlanNode,
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+) -> Box<dyn RowIterator> {
+    compile_plan_with_scan(plan, db, catalog, None)
+}
+
+/// `compile_plan` with a transaction's [`ScanContext`]: every scan in the
+/// plan reads at the transaction's snapshot and sees its own buffered
+/// writes. Unchanged behavior for plans compiled without one.
+pub fn compile_plan_with_scan(
+    plan: &PlanNode,
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+    scan: Option<&ScanContext>,
+) -> Box<dyn RowIterator> {
+    match try_compile_plan_with_scan(plan, db, catalog, scan) {
+        Ok(iter) => iter,
+        Err(error) => Box::new(ErrorIter::new(error)),
     }
 }
 
