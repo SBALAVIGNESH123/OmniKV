@@ -1947,15 +1947,7 @@ fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> 
                 CmpOp::Lt => ord == std::cmp::Ordering::Less,
                 CmpOp::Gte => ord != std::cmp::Ordering::Less,
                 CmpOp::Lte => ord != std::cmp::Ordering::Greater,
-                CmpOp::Like => {
-                    let escaped = regex::escape(&cmp_val);
-                    let pattern = escaped.replace("%", ".*").replace("_", ".");
-                    regex::RegexBuilder::new(&format!("^{}$", pattern))
-                        .size_limit(1 << 20)
-                        .build()
-                        .map(|r| r.is_match(row_val))
-                        .unwrap_or(false)
-                }
+                CmpOp::Like => sql_like_match(row_val, &cmp_val),
             })
         }
         WhereExpr::And(a, b) => and_tri(eval_tri(row, a, types), eval_tri(row, b, types)),
@@ -1964,6 +1956,11 @@ fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> 
         WhereExpr::IsNull(col) => Some(row_lookup(row, col).is_none()),
         WhereExpr::IsNotNull(col) => Some(row_lookup(row, col).is_some()),
         WhereExpr::In(col, vals) => {
+            // In SQL three-valued logic, `x IN ()` (e.g. from an empty subquery)
+            // is ALWAYS FALSE — even when `x` is NULL — so `NOT (NULL IN ())` is TRUE.
+            if vals.is_empty() {
+                return Some(false);
+            }
             // A NULL element that didn't match makes the result UNKNOWN, not
             // FALSE.
             let row_val = row_lookup(row, col)?;
@@ -1990,6 +1987,72 @@ fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> 
         }
         WhereExpr::InSubquery(_, _) => Some(false),
     }
+}
+
+enum LikeToken {
+    AnySeq,
+    AnyOne,
+    Literal(char),
+}
+
+/// PostgreSQL-compatible `LIKE` matcher (`%` matches 0+ chars including `\n`,
+/// `_` matches 1 char including `\n`, `\` escapes the next character) in
+/// O(|text| * |pattern|) time without regex compilation or ReDoS risk.
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut pchars = pattern.chars();
+    while let Some(ch) = pchars.next() {
+        match ch {
+            '\\' => {
+                if let Some(escaped) = pchars.next() {
+                    tokens.push(LikeToken::Literal(escaped));
+                } else {
+                    tokens.push(LikeToken::Literal('\\'));
+                }
+            }
+            '%' => {
+                if !matches!(tokens.last(), Some(LikeToken::AnySeq)) {
+                    tokens.push(LikeToken::AnySeq);
+                }
+            }
+            '_' => tokens.push(LikeToken::AnyOne),
+            other => tokens.push(LikeToken::Literal(other)),
+        }
+    }
+    let tchars: Vec<char> = text.chars().collect();
+    let (mut text_idx, mut pat_idx) = (0usize, 0usize);
+    let mut wildcard_pat_idx: Option<usize> = None;
+    let mut wildcard_text_idx: usize = 0;
+    while text_idx < tchars.len() {
+        match tokens.get(pat_idx) {
+            Some(LikeToken::AnySeq) => {
+                wildcard_pat_idx = Some(pat_idx);
+                wildcard_text_idx = text_idx;
+                pat_idx += 1;
+            }
+            Some(LikeToken::AnyOne) => {
+                text_idx += 1;
+                pat_idx += 1;
+            }
+            Some(LikeToken::Literal(c)) if *c == tchars[text_idx] => {
+                text_idx += 1;
+                pat_idx += 1;
+            }
+            _ => {
+                if let Some(saved_pat) = wildcard_pat_idx {
+                    wildcard_text_idx += 1;
+                    text_idx = wildcard_text_idx;
+                    pat_idx = saved_pat + 1;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    while matches!(tokens.get(pat_idx), Some(LikeToken::AnySeq)) {
+        pat_idx += 1;
+    }
+    pat_idx == tokens.len()
 }
 
 fn and_tri(a: Option<bool>, b: Option<bool>) -> Option<bool> {

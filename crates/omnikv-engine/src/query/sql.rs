@@ -434,54 +434,65 @@ fn bind_where(
     })
 }
 
+const MAX_SQL_PARSE_DEPTH: usize = 64;
+const MAX_SQL_PLACEHOLDER_INDEX: usize = i16::MAX as usize;
+const MAX_SQL_SELECT_COLUMNS: usize = i16::MAX as usize;
+
 /// Parse a SQL string into a structured statement.
 pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
     let trimmed = input.trim().trim_end_matches(';');
     let tokens = tokenize_checked(trimmed)?;
+    parse_sql_tokens(&tokens, 0)
+}
+
+fn parse_sql_tokens(tokens: &[String], depth: usize) -> Result<SqlStatement, String> {
+    if depth > MAX_SQL_PARSE_DEPTH {
+        return Err("Syntax error: query nesting depth limit exceeded".into());
+    }
     if tokens.is_empty() {
         return Err("Empty query".into());
     }
 
     match tokens[0].to_uppercase().as_str() {
-        "CREATE" => parse_create_table(&tokens),
-        "DROP" => parse_drop_table(&tokens),
-        "INSERT" => parse_insert_sql(&tokens),
+        "CREATE" => parse_create_table(tokens),
+        "DROP" => parse_drop_table(tokens),
+        "INSERT" => parse_insert_sql(tokens),
         "SELECT" => {
-            // Check for UNION / INTERSECT / EXCEPT at top level
-            let mut depth = 0;
-            let mut set_op_pos = None;
+            // Check for UNION / INTERSECT / EXCEPT at top level.
+            // Scan left-to-right recording the *last* occurrence so chained
+            // set operations associate left-to-right per SQL/PostgreSQL, with
+            // INTERSECT binding tighter than UNION / EXCEPT.
+            let mut paren_depth = 0usize;
+            let mut last_union_except = None;
+            let mut last_intersect = None;
             for (idx, tok) in tokens.iter().enumerate() {
                 if tok == "(" {
-                    depth += 1;
-                }
-                if tok == ")" {
-                    depth -= 1;
-                }
-                if depth == 0 {
-                    let upper = tok.to_uppercase();
-                    if upper == "UNION" || upper == "INTERSECT" || upper == "EXCEPT" {
-                        set_op_pos = Some(idx);
-                        break;
+                    paren_depth += 1;
+                } else if tok == ")" {
+                    paren_depth = paren_depth.saturating_sub(1);
+                } else if paren_depth == 0 {
+                    if tok.eq_ignore_ascii_case("UNION") || tok.eq_ignore_ascii_case("EXCEPT") {
+                        last_union_except = Some(idx);
+                    } else if tok.eq_ignore_ascii_case("INTERSECT") {
+                        last_intersect = Some(idx);
                     }
                 }
             }
 
-            if let Some(pos) = set_op_pos {
+            if let Some(pos) = last_union_except.or(last_intersect) {
                 let op_token = tokens[pos].to_uppercase();
                 let mut right_start = pos + 1;
-                let all =
-                    if right_start < tokens.len() && tokens[right_start].to_uppercase() == "ALL" {
-                        right_start += 1;
-                        true
-                    } else {
-                        false
-                    };
+                let all = if right_start < tokens.len()
+                    && tokens[right_start].eq_ignore_ascii_case("ALL")
+                {
+                    right_start += 1;
+                    true
+                } else {
+                    false
+                };
 
-                let left_sql = tokens[..pos].join(" ");
-                let right_sql = tokens[right_start..].join(" ");
-
-                let left = parse_sql(&left_sql)?;
-                let right = parse_sql(&right_sql)?;
+                let left = parse_sql_tokens(&tokens[..pos], depth + 1)?;
+                let right = parse_sql_tokens(&tokens[right_start..], depth + 1)?;
                 let is_query = |s: &SqlStatement| {
                     matches!(
                         s,
@@ -508,11 +519,11 @@ pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
                     all,
                 })
             } else {
-                parse_select_sql(&tokens)
+                parse_select_sql(tokens, depth)
             }
         }
-        "UPDATE" => parse_update_sql(&tokens),
-        "DELETE" => parse_delete_sql(&tokens),
+        "UPDATE" => parse_update_sql(tokens, depth),
+        "DELETE" => parse_delete_sql(tokens, depth),
         "SHOW" => {
             if tokens.len() == 2 && tokens[1].eq_ignore_ascii_case("TABLES") {
                 Ok(SqlStatement::ShowTables)
@@ -521,11 +532,14 @@ pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
             }
         }
         "EXPLAIN" => {
-            if tokens.get(1).map(|t| t.to_uppercase()) == Some("ANALYZE".into()) {
-                let inner = parse_sql(&tokens[2..].join(" "))?;
+            if tokens
+                .get(1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("ANALYZE"))
+            {
+                let inner = parse_sql_tokens(&tokens[2..], depth + 1)?;
                 Ok(SqlStatement::ExplainAnalyze(Box::new(inner)))
             } else {
-                let inner = parse_sql(&tokens[1..].join(" "))?;
+                let inner = parse_sql_tokens(&tokens[1..], depth + 1)?;
                 Ok(SqlStatement::Explain(Box::new(inner)))
             }
         }
@@ -656,13 +670,20 @@ fn is_reserved_sql_keyword(token: &str) -> bool {
 }
 
 fn is_valid_identifier(token: &str) -> bool {
-    !token.is_empty()
-        && !token.starts_with('\'')
-        && !matches!(
-            token,
-            "," | "(" | ")" | "*" | "=" | "!=" | "<>" | "<" | ">" | "<=" | ">="
-        )
-        && !is_reserved_sql_keyword(token)
+    if token.is_empty()
+        || is_reserved_sql_keyword(token)
+        || token.eq_ignore_ascii_case("NULL")
+        || token.eq_ignore_ascii_case("TRUE")
+        || token.eq_ignore_ascii_case("FALSE")
+    {
+        return false;
+    }
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 fn is_valid_column_ref(token: &str) -> bool {
@@ -679,6 +700,14 @@ fn is_valid_value_token(token: &str) -> bool {
     }
     if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
         return true;
+    }
+    if let Some(rest) = token.strip_prefix('$')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest
+            .parse::<usize>()
+            .is_ok_and(|n| (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n));
     }
     !matches!(
         token,
@@ -733,7 +762,7 @@ fn parse_aggregate_expr(
 fn parse_literal_select_value(token: &str) -> Option<SqlValue> {
     if let Some(rest) = token.strip_prefix('$')
         && let Ok(n) = rest.parse::<usize>()
-        && n >= 1
+        && (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n)
     {
         return Some(SqlValue::Placeholder(n));
     }
@@ -753,10 +782,8 @@ fn parse_literal_select_value(token: &str) -> Option<SqlValue> {
     if let Ok(i) = token.parse::<i64>() {
         return Some(SqlValue::Integer(i));
     }
-    if let Ok(i) = token.parse::<i128>()
-        && i.to_string() == token
-    {
-        return Some(SqlValue::Text(token.to_string()));
+    if let Ok(i) = token.parse::<i128>() {
+        return Some(SqlValue::Text(i.to_string()));
     }
     if let Ok(f) = token.parse::<f64>()
         && f.is_finite()
@@ -773,7 +800,7 @@ fn parse_value(token: &str) -> SqlValue {
     // bytes arriving in a Bind value cannot forge this marker.
     if let Some(rest) = token.strip_prefix('$')
         && let Ok(n) = rest.parse::<usize>()
-        && n >= 1
+        && (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n)
     {
         return SqlValue::Placeholder(n);
     }
@@ -795,13 +822,10 @@ fn parse_value(token: &str) -> SqlValue {
     if let Ok(i) = token.parse::<i64>() {
         return SqlValue::Integer(i);
     }
-    // An integer above the i64 range keeps its exact text: f64 would round
-    // it, and smart_cmp compares this string as i128 anyway. Matches how a
-    // bound parameter of the same magnitude is coerced.
-    if let Ok(i) = token.parse::<i128>()
-        && i.to_string() == token
-    {
-        return SqlValue::Text(token.to_string());
+    // An integer above the i64 range keeps its exact canonical decimal text:
+    // f64 would round it, and smart_cmp compares this string as i128 anyway.
+    if let Ok(i) = token.parse::<i128>() {
+        return SqlValue::Text(i.to_string());
     }
     if let Ok(f) = token.parse::<f64>() {
         return SqlValue::Float(f);
@@ -1096,6 +1120,9 @@ fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
         };
 
         items.push((val, alias));
+        if items.len() > MAX_SQL_SELECT_COLUMNS {
+            return Err("Syntax error: SELECT list exceeds maximum column count".into());
+        }
     }
 
     Ok(SqlStatement::SelectValues { items })
@@ -1223,12 +1250,15 @@ fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<Select
             col
         };
         columns.push(col);
+        if columns.len() > MAX_SQL_SELECT_COLUMNS {
+            return Err("Syntax error: SELECT list exceeds maximum column count".into());
+        }
     }
 
     Ok(columns)
 }
 
-fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
+fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, String> {
     // Locate top-level FROM (outside parentheses) so literal SELECT queries
     // without FROM (`SELECT 1`, `SELECT 'hello'`, `SELECT NULL`) parse cleanly.
     let mut depth = 0usize;
@@ -1336,7 +1366,7 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     // WHERE
     let where_clause = if i < tokens.len() && tokens[i].to_uppercase() == "WHERE" {
         i += 1;
-        let (expr, new_i) = parse_where_expr(tokens, i)?;
+        let (expr, new_i) = parse_where_expr(tokens, i, depth)?;
         i = new_i;
         Some(expr)
     } else {
@@ -1385,7 +1415,7 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     // HAVING (post-aggregate filter)
     let having = if i < tokens.len() && tokens[i].to_uppercase() == "HAVING" {
         i += 1;
-        let (expr, new_i) = parse_where_expr(tokens, i)?;
+        let (expr, new_i) = parse_where_expr(tokens, i, depth)?;
         i = new_i;
         Some(expr)
     } else {
@@ -1495,17 +1525,24 @@ fn parse_select_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     })
 }
 
-fn parse_where_expr(tokens: &[String], start: usize) -> Result<(WhereExpr, usize), String> {
+fn parse_where_expr(
+    tokens: &[String],
+    start: usize,
+    depth: usize,
+) -> Result<(WhereExpr, usize), String> {
+    if depth > MAX_SQL_PARSE_DEPTH {
+        return Err("Syntax error: query nesting depth limit exceeded".into());
+    }
     // OR has LOWEST precedence — this is the top-level entry point.
     // SQL standard: AND binds tighter than OR.
     // `a AND b OR c` = `(a AND b) OR c`, NOT `a AND (b OR c)`
-    let (mut left, mut i) = parse_where_and(tokens, start)?;
+    let (mut left, mut i) = parse_where_and(tokens, start, depth)?;
 
     while i < tokens.len() {
         let upper = tokens[i].to_uppercase();
         if upper == "OR" {
             i += 1;
-            let (right, ni) = parse_where_and(tokens, i)?;
+            let (right, ni) = parse_where_and(tokens, i, depth)?;
             i = ni;
             left = WhereExpr::Or(Box::new(left), Box::new(right));
         } else {
@@ -1515,15 +1552,19 @@ fn parse_where_expr(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
     Ok((left, i))
 }
 
-fn parse_where_and(tokens: &[String], start: usize) -> Result<(WhereExpr, usize), String> {
+fn parse_where_and(
+    tokens: &[String],
+    start: usize,
+    depth: usize,
+) -> Result<(WhereExpr, usize), String> {
     // AND has HIGHER precedence than OR.
-    let (mut left, mut i) = parse_where_atom(tokens, start)?;
+    let (mut left, mut i) = parse_where_atom(tokens, start, depth)?;
 
     while i < tokens.len() {
         let upper = tokens[i].to_uppercase();
         if upper == "AND" {
             i += 1;
-            let (right, ni) = parse_where_atom(tokens, i)?;
+            let (right, ni) = parse_where_atom(tokens, i, depth)?;
             i = ni;
             left = WhereExpr::And(Box::new(left), Box::new(right));
         } else {
@@ -1533,7 +1574,14 @@ fn parse_where_and(tokens: &[String], start: usize) -> Result<(WhereExpr, usize)
     Ok((left, i))
 }
 
-fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize), String> {
+fn parse_where_atom(
+    tokens: &[String],
+    start: usize,
+    depth: usize,
+) -> Result<(WhereExpr, usize), String> {
+    if depth > MAX_SQL_PARSE_DEPTH {
+        return Err("Syntax error: query nesting depth limit exceeded".into());
+    }
     if start >= tokens.len() {
         return Err("Unexpected end in WHERE".into());
     }
@@ -1541,13 +1589,13 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
     let mut i = start;
     if tokens[i].to_uppercase() == "NOT" {
         i += 1;
-        let (inner, ni) = parse_where_atom(tokens, i)?;
+        let (inner, ni) = parse_where_atom(tokens, i, depth + 1)?;
         return Ok((WhereExpr::Not(Box::new(inner)), ni));
     }
 
     if tokens[i] == "(" {
         i += 1;
-        let (expr, ni) = parse_where_expr(tokens, i)?;
+        let (expr, ni) = parse_where_expr(tokens, i, depth + 1)?;
         i = ni;
         if tokens.get(i).map(String::as_str) != Some(")") {
             return Err("Syntax error: expected ')' in WHERE".into());
@@ -1626,8 +1674,7 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
             if depth != 0 {
                 return Err("Syntax error: unclosed '(' in IN subquery".into());
             }
-            let sub_sql = tokens[sub_start..sub_end].join(" ");
-            let sub_stmt = parse_sql(&sub_sql)?;
+            let sub_stmt = parse_sql_tokens(&tokens[sub_start..sub_end], depth + 1)?;
             i = sub_end + 1;
             return Ok((WhereExpr::InSubquery(col_name, Box::new(sub_stmt)), i));
         }
@@ -1703,7 +1750,7 @@ fn parse_where_atom(tokens: &[String], start: usize) -> Result<(WhereExpr, usize
     ))
 }
 
-fn parse_update_sql(tokens: &[String]) -> Result<SqlStatement, String> {
+fn parse_update_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, String> {
     let mut i = 1;
     let table = tokens.get(i).ok_or("Missing table name")?.clone();
     if !is_valid_identifier(&table) {
@@ -1758,7 +1805,7 @@ fn parse_update_sql(tokens: &[String]) -> Result<SqlStatement, String> {
 
     let where_clause = if i < tokens.len() && tokens[i].to_uppercase() == "WHERE" {
         i += 1;
-        let (expr, new_i) = parse_where_expr(tokens, i)?;
+        let (expr, new_i) = parse_where_expr(tokens, i, depth)?;
         i = new_i;
         Some(expr)
     } else {
@@ -1776,7 +1823,7 @@ fn parse_update_sql(tokens: &[String]) -> Result<SqlStatement, String> {
     })
 }
 
-fn parse_delete_sql(tokens: &[String]) -> Result<SqlStatement, String> {
+fn parse_delete_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, String> {
     let mut i = 1;
     if tokens.get(i).map(|t| t.to_uppercase()) != Some("FROM".into()) {
         return Err("Expected FROM after DELETE".into());
@@ -1790,7 +1837,7 @@ fn parse_delete_sql(tokens: &[String]) -> Result<SqlStatement, String> {
 
     let where_clause = if i < tokens.len() && tokens[i].to_uppercase() == "WHERE" {
         i += 1;
-        let (expr, new_i) = parse_where_expr(tokens, i)?;
+        let (expr, new_i) = parse_where_expr(tokens, i, depth)?;
         i = new_i;
         Some(expr)
     } else {

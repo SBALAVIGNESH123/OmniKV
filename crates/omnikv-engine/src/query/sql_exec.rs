@@ -112,6 +112,11 @@ pub struct SqlExecutor {
     /// while a transaction is open — only this executor's own thread
     /// touches the batch.
     pending_batch: std::cell::RefCell<Option<WriteBatch>>,
+    /// Key-indexed mirror of `pending_batch` (storage key → `Some(value)` or
+    /// `None` tombstone) maintained incrementally on `stage_or_commit` so point
+    /// lookups in multi-statement transactional `INSERT`s run in O(1) without
+    /// copying the entire staged batch.
+    pending_index: std::cell::RefCell<Option<HashMap<String, Option<String>>>>,
     /// Query timeout duration. None = no timeout.
     query_timeout: Option<std::time::Duration>,
     /// Slow query log threshold. Queries exceeding this are logged.
@@ -139,6 +144,7 @@ impl SqlExecutor {
             statement_snapshot: std::cell::RefCell::new(None),
             pending_reads: std::cell::RefCell::new(None),
             pending_batch: std::cell::RefCell::new(None),
+            pending_index: std::cell::RefCell::new(None),
             query_timeout: Some(std::time::Duration::from_secs(30)),
             slow_query_threshold: std::time::Duration::from_millis(100),
         }
@@ -155,6 +161,7 @@ impl SqlExecutor {
             statement_snapshot: std::cell::RefCell::new(None),
             pending_reads: std::cell::RefCell::new(None),
             pending_batch: std::cell::RefCell::new(None),
+            pending_index: std::cell::RefCell::new(None),
             query_timeout: Some(std::time::Duration::from_secs(30)),
             slow_query_threshold: std::time::Duration::from_millis(100),
         }
@@ -193,6 +200,17 @@ impl SqlExecutor {
                 }
             }
         }
+        let mut index =
+            HashMap::with_capacity(pending.buffered_writes.len() + pending.buffered_deletes.len());
+        for (key, value, _) in &pending.buffered_writes {
+            index.insert(
+                String::from_utf8_lossy(key).into_owned(),
+                Some(value.clone()),
+            );
+        }
+        for key in &pending.buffered_deletes {
+            index.insert(String::from_utf8_lossy(key).into_owned(), None);
+        }
         Self {
             db,
             catalog,
@@ -201,6 +219,7 @@ impl SqlExecutor {
             statement_snapshot: std::cell::RefCell::new(None),
             pending_reads: std::cell::RefCell::new(Some(crate::volcano::ReadCollector::default())),
             pending_batch: std::cell::RefCell::new(Some(pending)),
+            pending_index: std::cell::RefCell::new(Some(index)),
             query_timeout: Some(std::time::Duration::from_secs(30)),
             slow_query_threshold: std::time::Duration::from_millis(100),
         }
@@ -328,6 +347,7 @@ impl SqlExecutor {
     /// discards them on ROLLBACK. Returns `None` for autocommit
     /// executors and after an earlier flush.
     pub fn flush_batch(&mut self) -> Option<WriteBatch> {
+        let _ = self.pending_index.get_mut().take();
         self.pending_batch.get_mut().take()
     }
 
@@ -377,17 +397,29 @@ impl SqlExecutor {
                         .cloned()
                         .collect(),
                 );
+                let mut applied_writes = Vec::with_capacity(deduped_writes.len());
                 for (key, value, ttl) in deduped_writes {
                     let key_str = String::from_utf8_lossy(&key).into_owned();
                     merged
-                        .set_with_expiry(&key_str, value, ttl)
+                        .set_with_expiry(&key_str, value.clone(), ttl)
                         .map_err(|e| format!("{:?}", e))?;
+                    applied_writes.push((key_str, value));
                 }
+                let mut applied_deletes = Vec::with_capacity(deduped_deletes.len());
                 for key in deduped_deletes {
                     let key_str = String::from_utf8_lossy(&key).into_owned();
                     merged.delete(&key_str).map_err(|e| format!("{:?}", e))?;
+                    applied_deletes.push(key_str);
                 }
                 *pending = merged;
+                if let Some(index) = self.pending_index.borrow_mut().as_mut() {
+                    for (key_str, value) in applied_writes {
+                        index.insert(key_str, Some(value));
+                    }
+                    for key_str in applied_deletes {
+                        index.insert(key_str, None);
+                    }
+                }
                 Ok(())
             }
             None => self
@@ -430,21 +462,17 @@ impl SqlExecutor {
     /// The staged writes of this transaction as an overlay storage key →
     /// serialized row (Some) or tombstone (None), consumed by reads.
     fn pending_overlay(&self) -> Option<std::collections::HashMap<String, Option<String>>> {
-        let pending = self.pending_batch.borrow();
-        let pending = pending.as_ref()?;
-        let mut ov = std::collections::HashMap::new();
-        for (key, value, _ttl) in &pending.buffered_writes {
-            // Later writes of the same key already replaced earlier ones
-            // in the staged batch, so insertion cannot lose data.
-            ov.insert(
-                String::from_utf8_lossy(key).into_owned(),
-                Some(value.clone()),
-            );
-        }
-        for key in &pending.buffered_deletes {
-            ov.insert(String::from_utf8_lossy(key).into_owned(), None);
-        }
-        Some(ov)
+        self.pending_index.borrow().clone()
+    }
+
+    /// O(1) point check against the transaction's staged writes without
+    /// cloning the entire overlay map: `Some(true)` = staged write,
+    /// `Some(false)` = staged tombstone, `None` = not staged (fall through to storage).
+    fn pending_lookup_exists(&self, key: &str) -> Option<bool> {
+        self.pending_index
+            .borrow()
+            .as_ref()
+            .and_then(|index| index.get(key).map(Option::is_some))
     }
 
     /// Set query timeout. None = no timeout.
@@ -1282,7 +1310,7 @@ impl SqlExecutor {
         // lock on every INSERT.
         let mut existing_rows = Vec::new();
         let mut occupied_keys = std::collections::HashSet::new();
-        let typed_overlay = if table.row_format == crate::catalog::RowFormat::Legacy {
+        if table.row_format == crate::catalog::RowFormat::Legacy {
             existing_rows = self.load_table_rows_at(&table, read_seq)?;
             for row in &existing_rows {
                 let Some(pk) = row.get(&table.primary_key).cloned().flatten() else {
@@ -1294,10 +1322,7 @@ impl SqlExecutor {
                 let canonical = crate::volcano::canonicalize_pk_key(&table, &pk);
                 occupied_keys.insert(format!("{}{}", table.row_prefix(), canonical));
             }
-            None
-        } else {
-            self.pending_overlay()
-        };
+        }
 
         let index_manager = self.catalog.index_manager();
         let index_catalog = self.dml_index_catalog(read_seq)?;
@@ -1350,9 +1375,8 @@ impl SqlExecutor {
                     .then(|| format!("{}-0", table.row_prefix()));
                 for probe_key in std::iter::once(&key).chain(neg_zero_alias.as_ref()) {
                     self.record_point_read(probe_key);
-                    let exists = match typed_overlay.as_ref().and_then(|ov| ov.get(probe_key)) {
-                        Some(Some(_)) => true,
-                        Some(None) => false,
+                    let exists = match self.pending_lookup_exists(probe_key) {
+                        Some(present) => present,
                         None => self
                             .db
                             .find(probe_key, read_seq)
@@ -1576,36 +1600,51 @@ impl SqlExecutor {
             .iter()
             .any(|c| matches!(c.unwrap_alias(), SelectColumn::WindowFunc { .. }));
 
-        // Resolve output column aliases in ORDER BY (e.g.
+        // Resolve output column labels/aliases in ORDER BY (e.g.
         // `SELECT name, COUNT(*) AS cnt FROM users GROUP BY name ORDER BY cnt DESC`)
-        // to their underlying expression keys before validation and planning.
+        // case-insensitively to their underlying expression keys before validation
+        // and planning, rejecting ambiguous labels like `SELECT a, b AS a ORDER BY a`.
         let mut resolved_order_by = Vec::with_capacity(order_by.len());
         for item in order_by {
-            let matching_aliases: Vec<&SelectColumn> = columns
-                .iter()
-                .filter(|c| c.alias() == Some(item.column.as_str()))
-                .collect();
-            if matching_aliases.len() > 1 {
-                return Err(format!("ORDER BY \"{}\" is ambiguous", item.column));
-            }
-            let mapped = matching_aliases
-                .first()
-                .and_then(|c| match c.unwrap_alias() {
-                    SelectColumn::Named(n) => Some(n.clone()),
-                    SelectColumn::Qualified(t, n) => Some(format!("{t}.{n}")),
-                    SelectColumn::Aggregate(func, target) => {
-                        Some(format!("{}({target})", format!("{func:?}").to_lowercase()))
-                    }
-                    SelectColumn::WindowFunc { func, .. } => Some(
-                        match func {
-                            WindowFuncType::RowNumber => "row_number",
-                            WindowFuncType::Rank => "rank",
-                            WindowFuncType::DenseRank => "dense_rank",
+            let mapped = if item.column.contains('.') {
+                None
+            } else {
+                let mut matched_exprs: Vec<String> = Vec::new();
+                for col in columns {
+                    let output_label = col.alias().or_else(|| match col.unwrap_alias() {
+                        SelectColumn::Named(n) => Some(n.as_str()),
+                        SelectColumn::Qualified(_, n) => Some(n.as_str()),
+                        _ => None,
+                    });
+                    if output_label.is_some_and(|lbl| lbl.eq_ignore_ascii_case(&item.column)) {
+                        let expr_key = match col.unwrap_alias() {
+                            SelectColumn::Named(n) => Some(n.clone()),
+                            SelectColumn::Qualified(t, n) => Some(format!("{t}.{n}")),
+                            SelectColumn::Aggregate(func, target) => {
+                                Some(format!("{}({target})", format!("{func:?}").to_lowercase()))
+                            }
+                            SelectColumn::WindowFunc { func, .. } => Some(
+                                match func {
+                                    WindowFuncType::RowNumber => "row_number",
+                                    WindowFuncType::Rank => "rank",
+                                    WindowFuncType::DenseRank => "dense_rank",
+                                }
+                                .to_string(),
+                            ),
+                            SelectColumn::Star | SelectColumn::Aliased(..) => None,
+                        };
+                        if let Some(key) = expr_key
+                            && !matched_exprs.contains(&key)
+                        {
+                            matched_exprs.push(key);
                         }
-                        .to_string(),
-                    ),
-                    SelectColumn::Star | SelectColumn::Aliased(..) => None,
-                });
+                    }
+                }
+                if matched_exprs.len() > 1 {
+                    return Err(format!("ORDER BY \"{}\" is ambiguous", item.column));
+                }
+                matched_exprs.into_iter().next()
+            };
             resolved_order_by.push(OrderByItem {
                 column: mapped.unwrap_or_else(|| item.column.clone()),
                 desc: item.desc,
@@ -1751,7 +1790,20 @@ impl SqlExecutor {
                     // window's own key. SQL's outer ORDER BY is a separate
                     // clause and must be restored after all window values
                     // have been computed, before projection/limit are applied.
-                    crate::volcano::sort_rows(&mut rows, order_by, &plan_types);
+                    // Ensure window rank columns always sort numerically even if
+                    // a base table happens to have a TEXT column with the same name.
+                    let mut sort_types = plan_types.clone();
+                    for col in columns {
+                        if let SelectColumn::WindowFunc { func, .. } = col.unwrap_alias() {
+                            let key = match func {
+                                WindowFuncType::RowNumber => "row_number",
+                                WindowFuncType::Rank => "rank",
+                                WindowFuncType::DenseRank => "dense_rank",
+                            };
+                            sort_types.insert(key.to_string(), crate::catalog::ColumnType::Integer);
+                        }
+                    }
+                    crate::volcano::sort_rows(&mut rows, order_by, &sort_types);
                 } else if having.is_some() {
                     crate::volcano::sort_rows(&mut rows, order_by, &plan_types);
                 }
@@ -2029,6 +2081,7 @@ impl SqlExecutor {
                 return Err(format!("column \"{col}\" does not exist"));
             }
         }
+        validate_like_patterns(where_clause)?;
         Ok(())
     }
 
@@ -2044,6 +2097,7 @@ impl SqlExecutor {
         for col in extract_where_columns(where_clause) {
             self.check_column_reference(&per_table, &col)?;
         }
+        validate_like_patterns(where_clause)?;
         Ok(())
     }
 
@@ -2060,6 +2114,7 @@ impl SqlExecutor {
         let Some(having) = having else {
             return Ok(());
         };
+        validate_like_patterns(Some(having))?;
         let per_table = self.columns_per_table(from)?;
         self.validate_having_expr(&per_table, group_by, having)
     }
@@ -2234,6 +2289,13 @@ impl SqlExecutor {
                                 "column \"{qual}\" must appear in the GROUP BY clause or be used in an aggregate function"
                             ));
                         }
+                    }
+                    SelectColumn::WindowFunc { order_by: ob, .. }
+                        if !group_by.iter().any(|g| same_column_reference(g, ob)) =>
+                    {
+                        return Err(format!(
+                            "column \"{ob}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                        ));
                     }
                     SelectColumn::Star => {
                         return Err(
@@ -3325,6 +3387,34 @@ fn column_types_of_table(table: &TableDef) -> crate::volcano::ColumnTypeMap {
         map.insert(format!("{}.{}", table.name, c.name), c.col_type.clone());
     }
     map
+}
+
+/// Rejects `LIKE` patterns ending with an unescaped trailing `\` (PostgreSQL
+/// SQLSTATE `22025`: `LIKE pattern must not end with escape character`).
+fn validate_like_patterns(expr: Option<&WhereExpr>) -> Result<(), String> {
+    let Some(expr) = expr else {
+        return Ok(());
+    };
+    match expr {
+        WhereExpr::Comparison {
+            op: crate::sql::CmpOp::Like,
+            value,
+            ..
+        } if !matches!(value, SqlValue::Null) => {
+            let pat = value.as_string();
+            let trailing_escapes = pat.chars().rev().take_while(|&c| c == '\\').count();
+            if trailing_escapes % 2 == 1 {
+                return Err("LIKE pattern must not end with escape character".into());
+            }
+            Ok(())
+        }
+        WhereExpr::And(left, right) | WhereExpr::Or(left, right) => {
+            validate_like_patterns(Some(left))?;
+            validate_like_patterns(Some(right))
+        }
+        WhereExpr::Not(inner) => validate_like_patterns(Some(inner)),
+        _ => Ok(()),
+    }
 }
 
 /// Parse the canonical internal spelling used for aggregate result columns,

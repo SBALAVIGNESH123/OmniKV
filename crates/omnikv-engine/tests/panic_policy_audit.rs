@@ -10,6 +10,12 @@ use std::path::Path;
 const PRODUCTION_FILES: &[&str] = &[
     "src/raft/raft_storage.rs",
     "src/query/catalog.rs",
+    "src/query/optimizer.rs",
+    "src/query/prepared.rs",
+    "src/query/query.rs",
+    "src/query/schema.rs",
+    "src/query/secondary_index.rs",
+    "src/query/sql.rs",
     "src/query/volcano.rs",
     "src/query/plan_exec.rs",
     "src/query/sql_exec.rs",
@@ -21,6 +27,20 @@ const PRODUCTION_FILES: &[&str] = &[
     "src/raft/raft_network.rs",
     "../omnikv-codec/src/lib.rs",
 ];
+
+/// Returns only the production portion of a source file (stopping at the
+/// file-level `#[cfg(test)]` module, if present).
+fn production_lines(content: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "#[cfg(test)]" {
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// Patterns that are allowed (preceded by a SAFETY comment or in an approved form).
 fn is_allowed_unwrap(line: &str, prev_line: &str) -> bool {
@@ -60,7 +80,7 @@ fn no_bare_unwrap_in_production_sources() {
             }
         };
 
-        let lines: Vec<&str> = content.lines().collect();
+        let lines = production_lines(&content);
         for (i, line) in lines.iter().enumerate() {
             let prev = if i > 0 { lines[i - 1] } else { "" };
             if line.contains(".unwrap()") && !is_allowed_unwrap(line, prev) {
@@ -95,11 +115,14 @@ fn lock_acquires_have_expect_messages() {
             continue;
         };
 
-        for (i, line) in content.lines().enumerate() {
-            if (line.contains(".lock().unwrap()")
-                || line.contains(".read().unwrap()")
-                || line.contains(".write().unwrap()"))
-                && !line.contains(".unwrap_or")
+        for (i, line) in production_lines(&content).iter().enumerate() {
+            let stripped = line
+                .replace(".unwrap_or_else", "")
+                .replace(".unwrap_or_default", "")
+                .replace(".unwrap_or", "");
+            if stripped.contains(".lock().unwrap()")
+                || stripped.contains(".read().unwrap()")
+                || stripped.contains(".write().unwrap()")
             {
                 violations.push(format!(
                     "{}:{}: lock acquire uses .unwrap() — use .expect(\"lock poisoned: ...\")\n  {}",
@@ -163,6 +186,9 @@ fn volcano_plan_compilation_has_no_expect_or_unwrap() {
                 if code.contains(".expect(")
                     || code.contains(".unwrap()")
                     || code.contains("panic!(")
+                    || code.contains("todo!(")
+                    || code.contains("unimplemented!(")
+                    || code.contains("unreachable!(")
                 {
                     violations.push(format!("src/query/volcano.rs:{}: {}", i + 1, line.trim()));
                 }
