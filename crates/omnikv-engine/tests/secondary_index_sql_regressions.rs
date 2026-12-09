@@ -238,11 +238,12 @@ fn concurrent_ssi_unique_index_inserts_with_non_ascii_pk_abort_conflicting_txn()
         t1.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = exec1.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, deletes) = batch.into_parts();
+        for (k, v, ttl) in writes {
             t1.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in batch.buffered_deletes {
+        for k in deletes {
             t1.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -253,11 +254,12 @@ fn concurrent_ssi_unique_index_inserts_with_non_ascii_pk_abort_conflicting_txn()
         t2.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = exec2.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, deletes) = batch.into_parts();
+        for (k, v, ttl) in writes {
             t2.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in batch.buffered_deletes {
+        for k in deletes {
             t2.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -1757,11 +1759,12 @@ fn transactional_drop_table_cleans_stage_markers_retired_indexes_and_updates_exp
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(staged) = tx_exec.flush_batch() {
-        for (k, v, ttl) in staged.buffered_writes {
+        let (writes, deletes) = staged.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in staged.buffered_deletes {
+        for k in deletes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -3848,11 +3851,12 @@ fn schema_create_index_ssi_blocks_stale_pre_index_dml_transaction() {
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = tx_exec.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, deletes) = batch.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in batch.buffered_deletes {
+        for k in deletes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -4230,7 +4234,8 @@ fn v0_single_signed_zero_composite_uses_two_exact_ranges_without_spurious_ssi_co
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = tx_exec.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, _) = batch.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
@@ -4298,11 +4303,12 @@ fn typed_float_pk_concurrent_ssi_zero_vs_neg_zero_and_local_delete_reinsert() {
             txn.read_ranges.extend(reads.ranges);
         }
         if let Some(batch) = tx_exec.flush_batch() {
-            for key in batch.buffered_deletes {
+            let (writes, deletes) = batch.into_parts();
+            for key in deletes {
                 txn.write_set
                     .insert(String::from_utf8(key).unwrap(), (None, 0));
             }
-            for (key, value, ttl) in batch.buffered_writes {
+            for (key, value, ttl) in writes {
                 txn.write_set
                     .insert(String::from_utf8(key).unwrap(), (Some(value), ttl));
             }
@@ -5231,11 +5237,12 @@ fn unready_unique_index_after_partial_bind_rebuild_failure_rejects_duplicate_wri
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(staged) = tx_exec.flush_batch() {
-        for (k, v, ttl) in staged.buffered_writes {
+        let (writes, deletes) = staged.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in staged.buffered_deletes {
+        for k in deletes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }

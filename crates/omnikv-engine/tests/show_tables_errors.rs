@@ -225,11 +225,12 @@ fn show_tables_transaction_preserves_staged_create_drop_and_snapshot_visibility(
     // Rebuild the next statement's executor as PgWire does, with staged DDL
     // from earlier statements in the transaction's pending write set.
     let pending = transaction.flush_batch().expect("staged transaction batch");
+    let (writes, deletes) = pending.into_parts();
     let mut staged = HashMap::new();
-    for (key, value, ttl) in pending.buffered_writes {
+    for (key, value, ttl) in writes {
         staged.insert(String::from_utf8(key).unwrap(), (Some(value), ttl));
     }
-    for key in pending.buffered_deletes {
+    for key in deletes {
         staged.insert(String::from_utf8(key).unwrap(), (None, 0));
     }
     execute(&executor, "DROP TABLE keep");

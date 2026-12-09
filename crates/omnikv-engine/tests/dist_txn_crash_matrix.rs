@@ -1687,6 +1687,196 @@ fn coordinator_gc_advances_next_seq_watermark_and_prevents_txn_id_reuse_after_re
     );
 }
 
+#[test]
+fn coordinator_begin_fails_closed_on_malformed_or_noncanonical_logs_and_next_seq_keys() {
+    let _fp_guard = shared_failpoint_guard();
+    let prepare_1_1 = legacy_coord_log_json((1, 1), "PREPARE", &[10], 1_700_000_001);
+    let prepare_1_99 = legacy_coord_log_json((1, 99), "PREPARE", &[10], 1_700_000_001);
+
+    // 1. No persisted NEXT_SEQ watermark: malformed/non-canonical log keys,
+    //    non-canonical/corrupt NEXT_SEQ keys, malformed JSON, and identity
+    //    mismatches must all make new() + begin() fail closed without
+    //    allocating (1, 1) or persisting NEXT_SEQ/1.
+    let single_cases: [(&str, String, &str); 10] = [
+        (
+            "__2PC_LOG__/1_1x/PREPARE",
+            prepare_1_1.clone(),
+            "malformed authoritative 2PC coordinator log key",
+        ),
+        (
+            "__2PC_LOG__/01_1/PREPARE",
+            prepare_1_1.clone(),
+            "malformed authoritative 2PC coordinator log key",
+        ),
+        (
+            "__2PC_LOG__/1_1\u{0080}/PREPARE",
+            prepare_1_1,
+            "malformed authoritative 2PC coordinator log key",
+        ),
+        (
+            "__2PC_LOG__/NEXT_SEQ/01",
+            "5".into(),
+            "malformed authoritative 2PC coordinator log key",
+        ),
+        (
+            "__2PC_LOG__/NEXT_SEQ/1x",
+            "5".into(),
+            "malformed authoritative 2PC coordinator log key",
+        ),
+        (
+            "__2PC_LOG__/NEXT_SEQ/",
+            "5".into(),
+            "malformed authoritative 2PC coordinator log key",
+        ),
+        (
+            "__2PC_LOG__/NEXT_SEQ/1",
+            "not-a-u64".into(),
+            "invalid 2PC NEXT_SEQ watermark",
+        ),
+        (
+            "__2PC_LOG__/NEXT_SEQ/2",
+            "not-a-u64".into(),
+            "invalid 2PC NEXT_SEQ watermark",
+        ),
+        (
+            "__2PC_LOG__/1_5/PREPARE",
+            "{corrupt".into(),
+            "malformed authoritative 2PC coordinator log record",
+        ),
+        (
+            "__2PC_LOG__/1_5/PREPARE",
+            prepare_1_99,
+            "mismatched authoritative 2PC coordinator log identity",
+        ),
+    ];
+    for (bad_key, bad_val, expected_err) in single_cases {
+        let cdir = tempfile::tempdir().expect("cdir");
+        drop(open_db(cdir.path()));
+        append_legacy_wal_batch(cdir.path(), 1, &[(bad_key, bad_val)]);
+        let cdb = open_db(cdir.path());
+        let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+        let err = coord
+            .begin()
+            .expect_err(&format!("begin() must fail closed for '{bad_key}'"));
+        assert!(
+            err.to_string().contains(expected_err),
+            "expected '{expected_err}' for '{bad_key}', got: {err}"
+        );
+        if bad_key != "__2PC_LOG__/NEXT_SEQ/1" {
+            assert_eq!(
+                cdb.find("__2PC_LOG__/NEXT_SEQ/1", cdb.get_seq())
+                    .expect("find NEXT_SEQ"),
+                None,
+                "failed begin() must not persist NEXT_SEQ/1 for '{bad_key}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn coordinator_begin_fails_closed_even_when_valid_next_seq_coexists_with_corrupt_logs() {
+    let _fp_guard = shared_failpoint_guard();
+    let prepare_1_1 = legacy_coord_log_json((1, 1), "PREPARE", &[10], 1_700_000_001);
+    let commit_1_1 = legacy_coord_log_json((1, 1), "COMMIT", &[10], 1_700_000_002);
+    let abort_1_1 = legacy_coord_log_json((1, 1), "ABORT", &[10], 1_700_000_003);
+    let complete_1_1 = legacy_coord_log_json((1, 1), "COMPLETE", &[10], 1_700_000_004);
+
+    for extra in [
+        vec![("__2PC_LOG__/1_1x/PREPARE", prepare_1_1.clone())],
+        vec![
+            ("__2PC_LOG__/1_1/COMMIT", commit_1_1),
+            ("__2PC_LOG__/1_1/ABORT", abort_1_1),
+        ],
+        vec![
+            ("__2PC_LOG__/1_1/PREPARE", prepare_1_1),
+            ("__2PC_LOG__/1_1/COMPLETE", complete_1_1),
+        ],
+    ] {
+        let cdir = tempfile::tempdir().expect("cdir");
+        drop(open_db(cdir.path()));
+        let mut records = vec![("__2PC_LOG__/NEXT_SEQ/1", "5".to_string())];
+        records.extend(extra);
+        append_legacy_wal_batch(cdir.path(), 1, &records);
+        let cdb = open_db(cdir.path());
+        let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+        assert!(
+            coord.begin().is_err(),
+            "begin() must fail closed even when canonical NEXT_SEQ/1 is present"
+        );
+        assert_eq!(
+            cdb.find("__2PC_LOG__/NEXT_SEQ/1", cdb.get_seq())
+                .expect("find NEXT_SEQ"),
+            Some("5".into()),
+            "failed begin() must leave existing NEXT_SEQ/1 untouched"
+        );
+    }
+}
+
+// Decisionless COMPLETE (PREPARE + COMPLETE without COMMIT or ABORT) must
+// fail closed across begin(), recover(), and recover_with(), and be
+// retained by GC.
+#[test]
+fn coordinator_decisionless_complete_fails_closed_across_begin_recover_and_gc() {
+    let _fp_guard = shared_failpoint_guard();
+    let prepare_1_1 = legacy_coord_log_json((1, 1), "PREPARE", &[10], 1_700_000_001);
+    let complete_1_1 = legacy_coord_log_json((1, 1), "COMPLETE", &[10], 1_700_000_004);
+    let cdir = tempfile::tempdir().expect("cdir");
+    drop(open_db(cdir.path()));
+    append_legacy_wal_batch(
+        cdir.path(),
+        1,
+        &[
+            ("__2PC_LOG__/1_1/PREPARE", prepare_1_1),
+            ("__2PC_LOG__/1_1/COMPLETE", complete_1_1),
+        ],
+    );
+    let cdb = open_db(cdir.path());
+    let coord = TwoPhaseCoordinator::new(1, cdb.clone(), 5_000);
+    let err = coord
+        .begin()
+        .expect_err("decisionless COMPLETE must fail closed in begin()");
+    assert!(
+        err.to_string()
+            .contains("COMPLETE without durable COMMIT or ABORT"),
+        "unexpected error: {err}"
+    );
+    let rec_err = coord
+        .recover()
+        .expect_err("decisionless COMPLETE must fail closed in recover()");
+    assert!(
+        rec_err
+            .to_string()
+            .contains("COMPLETE without durable COMMIT or ABORT"),
+        "unexpected recover error: {rec_err}"
+    );
+    let rw_err = coord
+        .recover_with(|_, _, _| {
+            panic!("recover_with must not dispatch on decisionless COMPLETE");
+        })
+        .expect_err("decisionless COMPLETE must fail closed in recover_with()");
+    assert!(
+        rw_err
+            .to_string()
+            .contains("COMPLETE without durable COMMIT or ABORT"),
+        "unexpected recover_with error: {rw_err}"
+    );
+    assert_eq!(
+        coord.gc_completed_logs(0).expect("gc_completed_logs"),
+        0,
+        "GC must retain decisionless COMPLETE records"
+    );
+    assert!(
+        cdb.find("__2PC_LOG__/1_1/PREPARE", cdb.get_seq())
+            .expect("find PREPARE")
+            .is_some()
+            && cdb
+                .find("__2PC_LOG__/1_1/COMPLETE", cdb.get_seq())
+                .expect("find COMPLETE")
+                .is_some(),
+        "decisionless COMPLETE and PREPARE must remain intact after GC"
+    );
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Failpoint-Driven 2PC Crash Matrix (`--features failpoints`)
 // ═══════════════════════════════════════════════════════════════════════════

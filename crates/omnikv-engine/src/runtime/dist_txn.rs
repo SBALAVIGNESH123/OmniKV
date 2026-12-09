@@ -249,19 +249,22 @@ impl Drop for TwoPhaseCoordinator {
 impl TwoPhaseCoordinator {
     /// Creates a new 2PC coordinator.
     pub fn new(node_id: u64, db: Arc<OmniKV>, timeout_ms: u64) -> Self {
-        let next_seq = match Self::load_next_seq(node_id, &db) {
-            Ok(next_seq) => next_seq,
-            Err(error) => {
-                tracing::error!(node_id, ?error, "2PC coordinator sequence recovery failed");
-                0
-            }
-        };
+        if let Err(error) = two_phase_ssi_txn_id((node_id, 1)) {
+            tracing::error!(
+                node_id,
+                ?error,
+                "2PC coordinator node_id exceeds injective SSI identity bound; begin() will fail"
+            );
+        }
+        if let Err(error) = Self::load_next_seq(node_id, &db) {
+            tracing::error!(node_id, ?error, "2PC coordinator sequence recovery failed");
+        }
         let instance_id = NEXT_COORDINATOR_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             node_id,
             instance_id,
             db,
-            next_seq: AtomicU64::new(next_seq),
+            next_seq: AtomicU64::new(0),
             active_txns: Mutex::new(HashMap::new()),
             default_timeout_ms: timeout_ms,
         }
@@ -353,19 +356,56 @@ impl TwoPhaseCoordinator {
 
     fn load_next_seq(node_id: u64, db: &OmniKV) -> Result<u64, OmniError> {
         let seq = db.get_seq();
-        let persisted_hwm = Self::read_persisted_hwm(node_id, db, seq)?.unwrap_or(0);
-        let scan_max = db
-            .scan("__2PC_LOG__/", "__2PC_LOG__/~", seq)?
-            .into_iter()
-            .filter_map(|(key, _)| {
-                let txn = key.strip_prefix("__2PC_LOG__/")?.split('/').next()?;
-                let (coordinator, sequence) = txn.split_once('_')?;
-                let coordinator = coordinator.parse::<u64>().ok()?;
-                let sequence = sequence.parse::<u64>().ok()?;
-                (coordinator == node_id).then_some(sequence)
-            })
-            .max()
-            .unwrap_or(0);
+        let my_hwm_key = format!("__2PC_LOG__/NEXT_SEQ/{node_id}");
+        let mut persisted_hwm = 0u64;
+        let mut scan_max = 0u64;
+        let mut committed_txns: HashSet<GlobalTxnId> = HashSet::new();
+        let mut aborted_txns: HashSet<GlobalTxnId> = HashSet::new();
+        let mut completed_txns: HashSet<GlobalTxnId> = HashSet::new();
+        for (key, value) in db.scan_prefix("__2PC_LOG__/", seq)? {
+            if is_canonical_next_seq_key(&key) {
+                let parsed = value.parse::<u64>().map_err(|error| {
+                    OmniError::IoError(format!("invalid 2PC NEXT_SEQ watermark '{key}': {error}"))
+                })?;
+                if key == my_hwm_key {
+                    persisted_hwm = parsed;
+                }
+                continue;
+            }
+            let (txn_id, entry) = parse_coordinator_log_entry(&key, &value)?;
+            match entry.state.as_str() {
+                "COMMIT" => {
+                    if aborted_txns.contains(&txn_id) {
+                        return Err(OmniError::IoError(format!(
+                            "contradictory durable 2PC coordinator decisions (COMMIT and ABORT) for txn {txn_id:?}"
+                        )));
+                    }
+                    committed_txns.insert(txn_id);
+                }
+                "ABORT" => {
+                    if committed_txns.contains(&txn_id) {
+                        return Err(OmniError::IoError(format!(
+                            "contradictory durable 2PC coordinator decisions (COMMIT and ABORT) for txn {txn_id:?}"
+                        )));
+                    }
+                    aborted_txns.insert(txn_id);
+                }
+                "COMPLETE" => {
+                    completed_txns.insert(txn_id);
+                }
+                _ => {}
+            }
+            if txn_id.0 == node_id {
+                scan_max = scan_max.max(txn_id.1);
+            }
+        }
+        for txn_id in completed_txns {
+            if !committed_txns.contains(&txn_id) && !aborted_txns.contains(&txn_id) {
+                return Err(OmniError::IoError(format!(
+                    "2PC coordinator log for txn {txn_id:?} has COMPLETE without durable COMMIT or ABORT"
+                )));
+            }
+        }
         persisted_hwm
             .max(scan_max)
             .checked_add(1)
@@ -1028,6 +1068,11 @@ impl TwoPhaseCoordinator {
                 )));
             }
             if states.contains_key("COMPLETE") {
+                if !states.contains_key("COMMIT") && !states.contains_key("ABORT") {
+                    return Err(OmniError::IoError(format!(
+                        "2PC coordinator log for txn {txn_id:?} has COMPLETE without durable COMMIT or ABORT"
+                    )));
+                }
                 continue;
             }
             if let Some(entry) = states.get("COMMIT") {
@@ -1129,6 +1174,11 @@ impl TwoPhaseCoordinator {
                     )));
                 }
                 if has_complete {
+                    if commit_entry.is_none() && abort_entry.is_none() {
+                        return Err(OmniError::IoError(format!(
+                            "2PC coordinator log for txn {txn_id:?} has COMPLETE without durable COMMIT or ABORT"
+                        )));
+                    }
                     None
                 } else if let Some(entry) = commit_entry {
                     Some(("COMMIT", entry.participants))
@@ -1342,7 +1392,7 @@ impl TwoPhaseCoordinator {
                         %error,
                         "2PC NEXT_SEQ watermark became corrupt; skipping GC to preserve sequence evidence"
                     );
-                    return Ok(0);
+                    return Ok(purged);
                 }
             };
             let txn_prefix = format!("__2PC_LOG__/{}_{}/", txn_id.0, txn_id.1);
@@ -1367,7 +1417,7 @@ impl TwoPhaseCoordinator {
                     _ => {}
                 }
             }
-            if !valid_all || !still_complete || (has_commit && has_abort) {
+            if !valid_all || !still_complete || (has_commit == has_abort) {
                 continue;
             }
             let min_hwm = max_seq_by_coord
@@ -5261,5 +5311,40 @@ mod tests {
                 vote.vote
             );
         }
+    }
+
+    #[test]
+    fn begin_validates_coordinator_logs_even_if_corrupted_after_new() {
+        let (db, _dir) = test_db();
+        let coord = TwoPhaseCoordinator::new(1, db.clone(), 5_000);
+        let prepare_json = serde_json::to_string(&TwoPhaseLogEntry {
+            txn_id: (1, 1),
+            state: "PREPARE".into(),
+            participants: vec![10],
+            timestamp: 1_700_000_001,
+        })
+        .expect("serialize prepare");
+        let mut seed = WriteBatch::new();
+        seed.set("__2PC_LOG__/NEXT_SEQ/1", "5".into())
+            .expect("stage next_seq");
+        seed.set("__2PC_LOG__/1_1x/PREPARE", prepare_json)
+            .expect("stage malformed key");
+        db.commit_batch_local(&seed)
+            .expect("inject post-new corruption");
+
+        let err = coord
+            .begin()
+            .expect_err("first begin() must fail closed on malformed coordinator log key");
+        assert!(
+            err.to_string()
+                .contains("malformed authoritative 2PC coordinator log key"),
+            "unexpected begin error: {err}"
+        );
+        assert_eq!(
+            db.find_latest_internal("__2PC_LOG__/NEXT_SEQ/1")
+                .expect("find next_seq"),
+            Some("5".into()),
+            "failed begin() must not advance NEXT_SEQ"
+        );
     }
 }

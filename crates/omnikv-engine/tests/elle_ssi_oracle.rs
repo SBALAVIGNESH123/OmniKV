@@ -933,7 +933,7 @@ fn elle_prevents_2pc_and_local_ssi_write_skew_in_all_three_interleavings() {
 #[test]
 fn elle_dropped_transaction_releases_snapshot_and_timeouts_report_only_expired() {
     let (db, _dir) = create_test_db();
-    let tm = TransactionManager::with_timeout(db.clone(), Duration::from_millis(250));
+    let tm = TransactionManager::with_timeout(db.clone(), Duration::from_millis(750));
 
     let mut seed = WriteBatch::new();
     seed.set("life:k", "0".into()).expect("seed");
@@ -969,7 +969,7 @@ fn elle_dropped_transaction_releases_snapshot_and_timeouts_report_only_expired()
     // get()/scan() timeout aborts increment BOTH txns_timed_out and txns_aborted.
     let mut old_txn = tm.begin();
     let mut old_scan_txn = tm.begin();
-    thread::sleep(Duration::from_millis(320));
+    thread::sleep(Duration::from_millis(820));
     let fresh_txn = tm.begin();
     let timed_out = tm.check_timeouts();
     assert!(

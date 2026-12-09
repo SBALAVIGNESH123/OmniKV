@@ -2124,14 +2124,9 @@ fn oversized_key_above_u16_max_rejected_at_staging_and_commit_boundary_while_u16
     );
     assert!(staging.delete(&too_long_str).is_err());
 
-    let direct_write = WriteBatch {
-        buffered_writes: vec![(too_long_bytes.clone(), "v".into(), 0)],
-        buffered_deletes: Vec::new(),
-    };
-    let direct_delete = WriteBatch {
-        buffered_writes: Vec::new(),
-        buffered_deletes: vec![too_long_bytes.clone()],
-    };
+    let direct_write =
+        WriteBatch::from_raw_parts(vec![(too_long_bytes.clone(), "v".into(), 0)], Vec::new());
+    let direct_delete = WriteBatch::from_raw_parts(Vec::new(), vec![too_long_bytes.clone()]);
     assert!(
         db.commit_batch(&direct_write).is_err(),
         "commit_batch must reject direct WriteBatch with key > u16::MAX"

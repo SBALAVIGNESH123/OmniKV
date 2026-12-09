@@ -31,8 +31,9 @@
 //! - **RW-dependency pruning**: Bounded memory usage for the dependency graph.
 //! - **Dangerous structure detection**: PostgreSQL-compatible SSI cycle detection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -397,31 +398,156 @@ impl PreparedKeyState {
 
 #[derive(Default)]
 struct PlainWriteState {
-    /// Durable/published plain-batch write sequences by raw key bytes.
-    committed: HashMap<Vec<u8>, u64>,
+    /// Durable/published plain-batch write sequences ordered by raw key bytes
+    /// so point lookups are O(log N) and SSI range checks visit only keys in
+    /// `[start, end)` in O(log N + k).
+    committed: BTreeMap<Vec<u8>, u64>,
+    /// Secondary `(commit_seq, key)` index over `committed` so `prune()` and
+    /// `max_entries` cap eviction pop only the oldest entries in O(k log N)
+    /// instead of scanning or sorting the entire map on every commit.
+    committed_by_seq: BTreeSet<(u64, Vec<u8>)>,
     /// In-flight plain batches registered during Phase 2 sequence reservation
     /// (keyed by unique `commit_marker_seq`) so concurrent SSI / 2PC checks
     /// cannot slip past them during Phase 3 I/O — even when a racing reader
     /// samples `read_seq >= commit_marker_seq` before memtable publication.
     /// Promoted into `committed` on successful publication or removed
     /// individually on any error via [`PlainWriteGuard`].
-    pending: HashMap<u64, Vec<Vec<u8>>>,
+    pending_batches: HashMap<u64, Vec<Vec<u8>>>,
+    /// Key-ordered index over all keys currently in `pending_batches`:
+    /// `key -> in-flight commit_marker_seqs` for O(log P) point lookups and
+    /// O(log P + k) range lookups under `write_mutex`.
+    pending_by_key: BTreeMap<Vec<u8>, BTreeSet<u64>>,
 }
 
 impl PlainWriteState {
     fn is_empty(&self) -> bool {
-        self.committed.is_empty() && self.pending.is_empty()
+        self.committed.is_empty() && self.pending_batches.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.committed.clear();
+        self.committed_by_seq.clear();
+        self.pending_batches.clear();
+        self.pending_by_key.clear();
+    }
+
+    fn insert_pending(&mut self, commit_seq: u64, keys: Vec<Vec<u8>>) {
+        let _ = self.remove_pending(commit_seq);
+        for key in &keys {
+            self.pending_by_key
+                .entry(key.clone())
+                .or_default()
+                .insert(commit_seq);
+        }
+        self.pending_batches.insert(commit_seq, keys);
+    }
+
+    fn remove_pending(&mut self, commit_seq: u64) -> Option<Vec<Vec<u8>>> {
+        let keys = self.pending_batches.remove(&commit_seq)?;
+        for key in &keys {
+            if let Some(seqs) = self.pending_by_key.get_mut(key) {
+                seqs.remove(&commit_seq);
+                if seqs.is_empty() {
+                    self.pending_by_key.remove(key);
+                }
+            }
+        }
+        Some(keys)
     }
 
     fn pending_seq_for_key(&self, key: &[u8]) -> Option<u64> {
-        self.pending
-            .iter()
-            .filter_map(|(&seq, keys)| keys.iter().any(|k| k.as_slice() == key).then_some(seq))
-            .max()
+        self.pending_by_key
+            .get(key)
+            .and_then(|seqs| seqs.last().copied())
+    }
+
+    fn pending_conflict_in_range(&self, start: &[u8], end: &[u8]) -> Option<(&[u8], u64)> {
+        if start >= end {
+            return None;
+        }
+        self.pending_by_key
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .next()
+            .and_then(|(key, seqs)| seqs.last().map(|&seq| (key.as_slice(), seq)))
     }
 
     fn committed_seq_for_key(&self, key: &[u8]) -> Option<u64> {
         self.committed.get(key).copied()
+    }
+
+    fn committed_conflict_in_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        read_seq: u64,
+    ) -> Option<(&[u8], u64)> {
+        if start >= end {
+            return None;
+        }
+        self.committed
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .find_map(|(key, &seq)| (seq > read_seq).then_some((key.as_slice(), seq)))
+    }
+
+    fn insert_committed(
+        &mut self,
+        keys: impl IntoIterator<Item = Vec<u8>>,
+        commit_seq: u64,
+        max_entries: usize,
+    ) -> Option<u64> {
+        for key in keys {
+            match self.committed.get_mut(&key) {
+                Some(prev) if *prev >= commit_seq => {}
+                Some(prev) => {
+                    let old_seq = *prev;
+                    *prev = commit_seq;
+                    self.committed_by_seq.remove(&(old_seq, key.clone()));
+                    self.committed_by_seq.insert((commit_seq, key));
+                }
+                None => {
+                    self.committed.insert(key.clone(), commit_seq);
+                    self.committed_by_seq.insert((commit_seq, key));
+                }
+            }
+        }
+        if self.committed.len() > max_entries {
+            let target_evict = (self.committed.len() / 4) + 1;
+            let mut cutoff = 0u64;
+            for _ in 0..target_evict {
+                if let Some((seq, key)) = self.committed_by_seq.pop_first() {
+                    self.committed.remove(&key);
+                    cutoff = seq;
+                } else {
+                    break;
+                }
+            }
+            while self
+                .committed_by_seq
+                .first()
+                .is_some_and(|(seq, _)| *seq <= cutoff)
+            {
+                if let Some((_, key)) = self.committed_by_seq.pop_first() {
+                    self.committed.remove(&key);
+                }
+            }
+            return Some(cutoff);
+        }
+        None
+    }
+
+    fn prune_committed(&mut self, min_active_seq: u64) -> Option<u64> {
+        let mut max_pruned = None;
+        while self
+            .committed_by_seq
+            .first()
+            .is_some_and(|(seq, _)| *seq < min_active_seq)
+        {
+            if let Some((seq, key)) = self.committed_by_seq.pop_first() {
+                self.committed.remove(&key);
+                max_pruned = Some(seq);
+            }
+        }
+        max_pruned
     }
 }
 
@@ -448,12 +574,13 @@ impl PlainWriteGuard {
             .plain_write_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(keys) = plain.pending.remove(&self.commit_seq) {
-            self.history.insert_committed_plain_keys_locked(
-                &mut plain.committed,
-                keys,
-                self.commit_seq,
-            );
+        if let Some(keys) = plain.remove_pending(self.commit_seq)
+            && let Some(cutoff) =
+                plain.insert_committed(keys, self.commit_seq, self.history.max_entries)
+        {
+            self.history
+                .plain_evicted_max_seq
+                .fetch_max(cutoff, Ordering::SeqCst);
         }
     }
 }
@@ -466,7 +593,7 @@ impl Drop for PlainWriteGuard {
                 .plain_write_seqs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            plain.pending.remove(&self.commit_seq);
+            let _ = plain.remove_pending(self.commit_seq);
         }
     }
 }
@@ -857,37 +984,28 @@ impl SsiHistory {
                 ));
             }
         }
-        if !txn.read_ranges.is_empty() {
-            for (&seq, keys) in &plain.pending {
-                for key in keys {
-                    for (start, end) in &txn.read_ranges {
-                        if key.as_slice() >= start.as_bytes() && key.as_slice() < end.as_bytes() {
-                            return Some(format!(
-                                "SSI CONFLICT (RANGE): key '{}' has an in-flight plain batch at seq {} inside our read range [{}, {})",
-                                String::from_utf8_lossy(key),
-                                seq,
-                                start,
-                                end
-                            ));
-                        }
-                    }
-                }
+        for (start, end) in &txn.read_ranges {
+            if let Some((key, seq)) =
+                plain.pending_conflict_in_range(start.as_bytes(), end.as_bytes())
+            {
+                return Some(format!(
+                    "SSI CONFLICT (RANGE): key '{}' has an in-flight plain batch at seq {} inside our read range [{}, {})",
+                    String::from_utf8_lossy(key),
+                    seq,
+                    start,
+                    end
+                ));
             }
-            for (key, &seq) in &plain.committed {
-                if seq <= txn.read_seq {
-                    continue;
-                }
-                for (start, end) in &txn.read_ranges {
-                    if key.as_slice() >= start.as_bytes() && key.as_slice() < end.as_bytes() {
-                        return Some(format!(
-                            "SSI CONFLICT (RANGE): key '{}' written by plain batch at seq {} inside our read range [{}, {})",
-                            String::from_utf8_lossy(key),
-                            seq,
-                            start,
-                            end
-                        ));
-                    }
-                }
+            if let Some((key, seq)) =
+                plain.committed_conflict_in_range(start.as_bytes(), end.as_bytes(), txn.read_seq)
+            {
+                return Some(format!(
+                    "SSI CONFLICT (RANGE): key '{}' written by plain batch at seq {} inside our read range [{}, {})",
+                    String::from_utf8_lossy(key),
+                    seq,
+                    start,
+                    end
+                ));
             }
         }
         None
@@ -914,7 +1032,7 @@ impl SsiHistory {
             .plain_write_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        plain.pending.insert(commit_seq, keys);
+        plain.insert_pending(commit_seq, keys);
         Some(PlainWriteGuard {
             history: Arc::clone(self),
             commit_seq,
@@ -948,26 +1066,7 @@ impl SsiHistory {
             .plain_write_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.insert_committed_plain_keys_locked(&mut plain.committed, filtered, commit_seq);
-    }
-
-    fn insert_committed_plain_keys_locked(
-        &self,
-        committed: &mut HashMap<Vec<u8>, u64>,
-        keys: impl IntoIterator<Item = Vec<u8>>,
-        commit_seq: u64,
-    ) {
-        for key in keys {
-            committed
-                .entry(key)
-                .and_modify(|seq| *seq = (*seq).max(commit_seq))
-                .or_insert(commit_seq);
-        }
-        if committed.len() > self.max_entries {
-            let mut seqs: Vec<u64> = committed.values().copied().collect();
-            seqs.sort_unstable();
-            let cutoff = seqs[seqs.len() / 4];
-            committed.retain(|_, seq| *seq > cutoff);
+        if let Some(cutoff) = plain.insert_committed(filtered, commit_seq, self.max_entries) {
             self.plain_evicted_max_seq
                 .fetch_max(cutoff, Ordering::SeqCst);
         }
@@ -1097,8 +1196,7 @@ impl SsiHistory {
         self.plain_evicted_max_seq
             .store(eviction_floor, Ordering::SeqCst);
         committed.clear();
-        plain.committed.clear();
-        plain.pending.clear();
+        plain.clear();
         for (txn_id, commit_seq, record) in entries {
             committed.push(CommittedTxn {
                 txn_id,
@@ -1281,17 +1379,10 @@ impl SsiHistory {
             .plain_write_seqs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(max_plain_pruned) = plain
-            .committed
-            .values()
-            .copied()
-            .filter(|&seq| seq < min_active_seq)
-            .max()
-        {
+        if let Some(max_plain_pruned) = plain.prune_committed(min_active_seq) {
             self.plain_evicted_max_seq
                 .fetch_max(max_plain_pruned, Ordering::SeqCst);
         }
-        plain.committed.retain(|_, seq| *seq >= min_active_seq);
     }
 }
 
@@ -2483,5 +2574,52 @@ mod commit_seq_number_space {
                 .is_some_and(|msg| msg.contains("SSI CONFLICT (RANGE)")),
             "committed non-UTF-8 key b\"m\\xff\" must trigger SSI range conflict"
         );
+    }
+
+    #[test]
+    fn plain_write_state_indexed_ranges_eviction_and_pruning_preserve_invariants() {
+        let mut state = super::PlainWriteState::default();
+        // Inverted/empty ranges must return None without panicking.
+        state.insert_pending(10, vec![b"b".to_vec(), b"b".to_vec()]);
+        assert_eq!(state.pending_seq_for_key(b"b"), Some(10));
+        assert_eq!(state.pending_conflict_in_range(b"z", b"a"), None);
+        assert_eq!(state.pending_conflict_in_range(b"b", b"b"), None);
+        assert_eq!(
+            state.pending_conflict_in_range(b"a", b"c"),
+            Some((b"b".as_slice(), 10))
+        );
+        let promoted = state.remove_pending(10).expect("remove pending");
+        assert_eq!(state.pending_by_key.len(), 0);
+        assert_eq!(state.insert_committed(promoted, 10, 4), None);
+
+        // Overwriting a key updates both committed and committed_by_seq cleanly.
+        assert_eq!(state.insert_committed(vec![b"b".to_vec()], 20, 4), None);
+        assert_eq!(state.committed.len(), 1);
+        assert_eq!(state.committed_by_seq.len(), 1);
+        assert_eq!(state.committed_seq_for_key(b"b"), Some(20));
+
+        // Fill past max_entries=4 to trigger cap eviction.
+        assert_eq!(state.insert_committed(vec![b"a".to_vec()], 5, 4), None);
+        assert_eq!(state.insert_committed(vec![b"c".to_vec()], 12, 4), None);
+        assert_eq!(state.insert_committed(vec![b"d".to_vec()], 15, 4), None);
+        let cutoff = state
+            .insert_committed(vec![b"e".to_vec()], 25, 4)
+            .expect("5th entry must trigger cap eviction");
+        assert_eq!(cutoff, 12);
+        assert_eq!(state.committed.len(), state.committed_by_seq.len());
+        assert_eq!(state.committed_seq_for_key(b"a"), None);
+        assert_eq!(state.committed_seq_for_key(b"c"), None);
+        assert_eq!(state.committed_conflict_in_range(b"z", b"a", 0), None);
+        assert_eq!(
+            state.committed_conflict_in_range(b"b", b"e", 15),
+            Some((b"b".as_slice(), 20))
+        );
+
+        // Prune everything < 20 and verify secondary index stays in lockstep.
+        assert_eq!(state.prune_committed(20), Some(15));
+        assert_eq!(state.committed.len(), 2);
+        assert_eq!(state.committed_by_seq.len(), 2);
+        assert_eq!(state.committed_seq_for_key(b"b"), Some(20));
+        assert_eq!(state.committed_seq_for_key(b"e"), Some(25));
     }
 }

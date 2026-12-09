@@ -363,20 +363,20 @@ impl SqlExecutor {
                     }
                 }
 
-                let mut merged = WriteBatch {
-                    buffered_writes: pending
+                let mut merged = WriteBatch::from_raw_parts(
+                    pending
                         .buffered_writes
                         .iter()
                         .filter(|(k, _, _)| !incoming_keys.contains(k))
                         .cloned()
                         .collect(),
-                    buffered_deletes: pending
+                    pending
                         .buffered_deletes
                         .iter()
                         .filter(|k| !incoming_keys.contains(*k))
                         .cloned()
                         .collect(),
-                };
+                );
                 for (key, value, ttl) in deduped_writes {
                     let key_str = String::from_utf8_lossy(&key).into_owned();
                     merged
