@@ -189,6 +189,8 @@ jobs:
       run: cargo test -p omnikv-engine --test sql_maturity_matrix --locked -- --test-threads=1
     - name: SQL v3 feature coverage
       run: cargo test -p omnikv-engine --test sql_v3_features --locked -- --test-threads=1
+    - name: SQLancer TLP, NoREC, PQS & PgWire fuzz oracle
+      run: cargo test -p omnikv-engine --test sqlancer_oracle --locked -- --test-threads=1 --nocapture
     - name: Ops maturity (24 tests)
       run: cargo test -p omnikv-engine --test ops_maturity --locked -- --test-threads=1 --nocapture
 
@@ -216,6 +218,112 @@ jobs:
       run: cargo test -p omnikv-engine --test pgwire_compat --locked -- --test-threads=1
     - name: Rust client smoke contracts
       run: cargo test -p omni-client client_contract --locked -- --test-threads=1
+
+  test-pg16-differential:
+    name: PostgreSQL 16 Differential Oracle
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pg16diff_ci_password
+          POSTGRES_DB: postgres
+          POSTGRES_INITDB_ARGS: "--locale=C.UTF-8"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@1.100.0
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - uses: actions/cache@v5
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+    - name: Build omnikv-server binary
+      run: cargo build -p omnikv-server --release --locked
+    - name: Install psycopg v3
+      run: python -m pip install "psycopg[binary]>=3.1,<4"
+    - name: Run live PostgreSQL 16 vs OmniKV PgWire differential oracle
+      run: |
+        set -euo pipefail
+        mkdir -p target
+        DATA_DIR="$(mktemp -d)"
+        SERVER_LOG="target/pg16-diff-omnikv-server.log"
+        OMNIKV_MODE=dev \
+        OMNIKV_HTTP_ADDR=127.0.0.1:18081 \
+        OMNIKV_QUIC_ADDR=127.0.0.1:18443 \
+        OMNIKV_TCP_ADDR=127.0.0.1:19001 \
+        OMNIKV_PGWIRE_ADDR=127.0.0.1:15433 \
+        OMNIKV_PGWIRE_TLS=false \
+        OMNIKV_TCP_TLS=false \
+        OMNI_PGWIRE_PASSWORD=omnikv_ci_diff_pass \
+        OMNIKV_RATE_LIMIT_PER_SEC=100000 \
+        OMNIKV_RATE_LIMIT_BURST=100000 \
+        OMNIKV_MANIFEST_PATH="$DATA_DIR/manifest.json" \
+        OMNIKV_WAL_PATH="$DATA_DIR/wal.log" \
+        OMNIKV_JWT_SECRET=ci_diff_jwt_secret_key_for_testing_only_32b \
+        OMNIKV_BOOTSTRAP_ADMIN_KEY=ci_diff_admin_key_for_testing_only \
+        ./target/release/omnikv-server >"$SERVER_LOG" 2>&1 &
+        SERVER_PID=$!
+        cleanup() {
+          rc=$?
+          kill "$SERVER_PID" 2>/dev/null || true
+          wait "$SERVER_PID" 2>/dev/null || true
+          if [ "$rc" -ne 0 ] && [ -f "$SERVER_LOG" ]; then
+            echo "=== omnikv-server log (exit=$rc) ==="
+            cat "$SERVER_LOG"
+          fi
+          rm -rf "$DATA_DIR"
+        }
+        trap cleanup EXIT
+
+        READY=0
+        for _ in $(seq 1 60); do
+          if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "omnikv-server exited prematurely during startup"
+            exit 1
+          fi
+          if python -c "import socket; s=socket.create_connection(('127.0.0.1', 15433), 0.5); s.close()" 2>/dev/null; then
+            READY=1
+            break
+          fi
+          sleep 0.25
+        done
+
+        if [ "$READY" -ne 1 ]; then
+          echo "omnikv-server PgWire port 15433 did not become ready in time"
+          exit 1
+        fi
+
+        python scripts/pg16_diff_oracle.py \
+          --pg-dsn "host=127.0.0.1 port=5432 dbname=postgres user=postgres password=pg16diff_ci_password sslmode=disable" \
+          --omnikv-dsn "host=127.0.0.1 port=15433 dbname=omnikv user=postgres password=omnikv_ci_diff_pass sslmode=disable" \
+          --seed 20260401 \
+          --fuzz-queries 200 \
+          --report-json target/pg16-diff-scorecard.json
+    - name: Upload PostgreSQL 16 differential scorecard artifact
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: omnikv-pg16-diff-scorecard
+        path: |
+          target/pg16-diff-scorecard.json
+          target/pg16-diff-omnikv-server.log
 
   python-embedded-bridge:
     name: Python Embedded Bridge

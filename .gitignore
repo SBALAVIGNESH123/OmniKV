@@ -28,6 +28,7 @@ omni.toml
 # Python scripts
 *.py
 !scripts/ci_all_integration_tests.py
+!scripts/pg16_diff_oracle.py
 
 # WAL files
 wal.bin

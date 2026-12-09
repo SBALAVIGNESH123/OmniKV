@@ -10,6 +10,16 @@ use std::path::Path;
 const PRODUCTION_FILES: &[&str] = &[
     "src/raft/raft_storage.rs",
     "src/query/catalog.rs",
+    "src/query/optimizer.rs",
+    "src/query/prepared.rs",
+    "src/query/query.rs",
+    "src/query/schema.rs",
+    "src/query/secondary_index.rs",
+    "src/query/sql.rs",
+    "src/query/volcano.rs",
+    "src/query/plan_exec.rs",
+    "src/query/sql_exec.rs",
+    "src/query/pgwire.rs",
     "src/storage/transaction.rs",
     "src/storage/core.rs",
     "src/storage/wal.rs",
@@ -17,6 +27,20 @@ const PRODUCTION_FILES: &[&str] = &[
     "src/raft/raft_network.rs",
     "../omnikv-codec/src/lib.rs",
 ];
+
+/// Returns only the production portion of a source file (stopping at the
+/// file-level `#[cfg(test)]` module, if present).
+fn production_lines(content: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "#[cfg(test)]" {
+            break;
+        }
+        out.push(line);
+    }
+    out
+}
 
 /// Patterns that are allowed (preceded by a SAFETY comment or in an approved form).
 fn is_allowed_unwrap(line: &str, prev_line: &str) -> bool {
@@ -56,7 +80,7 @@ fn no_bare_unwrap_in_production_sources() {
             }
         };
 
-        let lines: Vec<&str> = content.lines().collect();
+        let lines = production_lines(&content);
         for (i, line) in lines.iter().enumerate() {
             let prev = if i > 0 { lines[i - 1] } else { "" };
             if line.contains(".unwrap()") && !is_allowed_unwrap(line, prev) {
@@ -91,11 +115,14 @@ fn lock_acquires_have_expect_messages() {
             continue;
         };
 
-        for (i, line) in content.lines().enumerate() {
-            if (line.contains(".lock().unwrap()")
-                || line.contains(".read().unwrap()")
-                || line.contains(".write().unwrap()"))
-                && !line.contains(".unwrap_or")
+        for (i, line) in production_lines(&content).iter().enumerate() {
+            let stripped = line
+                .replace(".unwrap_or_else", "")
+                .replace(".unwrap_or_default", "")
+                .replace(".unwrap_or", "");
+            if stripped.contains(".lock().unwrap()")
+                || stripped.contains(".read().unwrap()")
+                || stripped.contains(".write().unwrap()")
             {
                 violations.push(format!(
                     "{}:{}: lock acquire uses .unwrap() — use .expect(\"lock poisoned: ...\")\n  {}",
@@ -127,5 +154,96 @@ fn panic_policy_doc_exists() {
     assert!(
         content.contains("Startup-Only"),
         "PANIC_POLICY.md must document Startup-Only category"
+    );
+}
+
+#[test]
+fn volcano_plan_compilation_has_no_expect_or_unwrap() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let volcano_path = Path::new(manifest_dir).join("src/query/volcano.rs");
+    let content = fs::read_to_string(&volcano_path).expect("read src/query/volcano.rs");
+    let lines: Vec<&str> = content.lines().collect();
+
+    let fn_prefixes = [
+        "pub fn try_compile_plan(",
+        "pub fn try_compile_plan_with_scan(",
+        "pub fn compile_plan(",
+        "pub fn compile_plan_with_scan(",
+    ];
+
+    let mut checked_fns = 0usize;
+    let mut violations = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if fn_prefixes.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            checked_fns += 1;
+            let mut depth = 0i32;
+            let mut saw_open = false;
+            while i < lines.len() {
+                let line = lines[i];
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains(".expect(")
+                    || code.contains(".unwrap()")
+                    || code.contains("panic!(")
+                    || code.contains("todo!(")
+                    || code.contains("unimplemented!(")
+                    || code.contains("unreachable!(")
+                {
+                    violations.push(format!("src/query/volcano.rs:{}: {}", i + 1, line.trim()));
+                }
+                let mut chars = code.chars().peekable();
+                let mut in_string = false;
+                let mut in_char = false;
+                while let Some(ch) = chars.next() {
+                    if in_string {
+                        if ch == '\\' {
+                            let _ = chars.next();
+                        } else if ch == '"' {
+                            in_string = false;
+                        }
+                    } else if in_char {
+                        if ch == '\\' {
+                            let _ = chars.next();
+                        } else if ch == '\'' {
+                            in_char = false;
+                        }
+                    } else if ch == '"' {
+                        in_string = true;
+                    } else if ch == '\'' && chars.peek().is_some_and(|&next| next != '\'') {
+                        // Distinguish char literals like `'{'` from lifetimes like `'a`.
+                        let mut lookahead = chars.clone();
+                        if lookahead.next() == Some('\\') {
+                            let _ = lookahead.next();
+                        }
+                        if lookahead.peek() == Some(&'\'') {
+                            in_char = true;
+                        }
+                    } else if ch == '{' {
+                        depth += 1;
+                        saw_open = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                i += 1;
+                if saw_open && depth == 0 {
+                    break;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    assert_eq!(
+        checked_fns,
+        fn_prefixes.len(),
+        "expected to audit all four volcano plan compilation entry points"
+    );
+    assert!(
+        violations.is_empty(),
+        "volcano plan compilation must return execution errors instead of panicking:\n{}",
+        violations.join("\n")
     );
 }

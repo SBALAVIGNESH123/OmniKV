@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Live PostgreSQL 16 vs OmniKV PgWire Differential Oracle + SQLancer Fuzzer.
+
+Connects with real `psycopg` v3 to BOTH a live PostgreSQL server (postgres:16 in CI)
+and a live `omnikv-server` PgWire port, executing identical SQL workloads (both Simple
+Query and Extended Query Protocol with bound parameters) and asserting exact semantic
+equivalence on column names, NULLs, typed cell values, transaction visibility, and
+error-recovery session liveness.
+"""
+
+from __future__ import annotations
+
+import argparse
+import decimal
+import json
+import math
+import random
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from psycopg.pq import TransactionStatus
+
+
+# ---------------------------------------------------------------------------
+# Normalization & Comparison
+# ---------------------------------------------------------------------------
+
+
+def normalize_cell(val: Any) -> Any:
+    """Normalize PostgreSQL and OmniKV cell values while preserving SQL types.
+
+    - None stays None (never confused with "NULL" or "").
+    - bool stays bool (checked before int since bool subclasses int in Python).
+    - int stays ("int", int) with exact arbitrary precision (> 2^53 safe).
+    - Decimal stays ("dec", Decimal) with exact precision (safe on NaN/Inf).
+    - float stays ("float", float) (with -0.0 canonicalized to 0.0).
+    - str stays ("str", str) verbatim.
+    """
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, int):
+        return ("int", val)
+    if isinstance(val, decimal.Decimal):
+        if val.is_nan():
+            return ("nan", "NaN")
+        if not val.is_finite():
+            return ("inf", -1 if val.is_signed() else 1)
+        if val == 0:
+            return ("dec", decimal.Decimal(0))
+        return ("dec", val)
+    if isinstance(val, float):
+        if math.isnan(val):
+            return ("nan", "NaN")
+        if math.isinf(val):
+            return ("inf", -1 if val < 0 else 1)
+        if val == 0.0:
+            return ("float", 0.0)
+        return ("float", val)
+    return ("str", str(val))
+
+
+def cells_equal(pg_cell: Any, omni_cell: Any) -> bool:
+    a = normalize_cell(pg_cell)
+    b = normalize_cell(omni_cell)
+    if a is None or b is None:
+        return a is None and b is None
+    ta, va = a
+    tb, vb = b
+    if ta == tb:
+        if ta == "float":
+            return math.isclose(va, vb, rel_tol=1e-6, abs_tol=1e-6)
+        return va == vb
+    # Exact int <-> Decimal equality (PG INT8/BIGINT vs OmniKV i128-safe NUMERIC OID 1700).
+    if {ta, tb} == {"int", "dec"}:
+        iv = va if ta == "int" else vb
+        dv = vb if ta == "int" else va
+        return decimal.Decimal(iv) == dv
+    # Tolerant Decimal <-> float equality (PG NUMERIC AVG/mixed UNION vs OmniKV FLOAT8).
+    if {ta, tb} == {"dec", "float"}:
+        dv = va if ta == "dec" else vb
+        fv = vb if ta == "dec" else va
+        try:
+            f_dv = float(dv)
+        except OverflowError:
+            return False
+        if not math.isfinite(f_dv):
+            return False
+        return math.isclose(f_dv, fv, rel_tol=1e-6, abs_tol=1e-6)
+    # Never equate int with float (would mask INTEGER advertised as FLOAT8 or >2^53 rounding).
+    return False
+
+
+def rows_equal(pg_rows: list[tuple[Any, ...]], omni_rows: list[tuple[Any, ...]]) -> bool:
+    if len(pg_rows) != len(omni_rows):
+        return False
+    for r_pg, r_om in zip(pg_rows, omni_rows):
+        if len(r_pg) != len(r_om):
+            return False
+        if not all(cells_equal(c1, c2) for c1, c2 in zip(r_pg, r_om)):
+            return False
+    return True
+
+
+def sort_rows_canonical(rows: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    def key_fn(row: tuple[Any, ...]) -> tuple[Any, ...]:
+        parts = []
+        for c in row:
+            n = normalize_cell(c)
+            if n is None:
+                parts.append((0, 0))
+            elif n[0] == "inf" and n[1] < 0:
+                parts.append((1, 0))
+            elif n[0] in ("int", "dec", "float"):
+                parts.append((2, decimal.Decimal(n[1])))
+            elif n[0] == "inf" and n[1] > 0:
+                parts.append((3, 0))
+            elif n[0] == "nan":
+                parts.append((4, 0))
+            elif n[0] == "bool":
+                parts.append((5, 1 if n[1] else 0))
+            else:
+                parts.append((6, str(n[1])))
+        return tuple(parts)
+
+    return sorted(rows, key=key_fn)
+
+
+# ---------------------------------------------------------------------------
+# Dual-Engine Harness
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SuiteStats:
+    name: str
+    queries: int = 0
+    passed: int = 0
+    failures: list[dict[str, Any]] = field(default_factory=list)
+
+
+class DiffOracle:
+    def __init__(self, pg_dsn: str, omni_dsn: str) -> None:
+        self.pg_dsn = pg_dsn
+        self.omni_dsn = omni_dsn
+        self.pg = psycopg.connect(pg_dsn, autocommit=True)
+        self.omni = psycopg.connect(omni_dsn, autocommit=True)
+        self.suites: list[SuiteStats] = []
+        self.current: SuiteStats | None = None
+
+    def close(self) -> None:
+        for conn in (self.pg, self.omni):
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def begin_suite(self, name: str) -> SuiteStats:
+        st = SuiteStats(name=name)
+        self.suites.append(st)
+        self.current = st
+        return st
+
+    def _record_pass(self) -> None:
+        assert self.current is not None
+        self.current.queries += 1
+        self.current.passed += 1
+
+    def _record_fail(self, sql: str, reason: str, pg_val: Any = None, omni_val: Any = None) -> None:
+        assert self.current is not None
+        self.current.queries += 1
+        self.current.failures.append(
+            {
+                "suite": self.current.name,
+                "sql": sql,
+                "reason": reason,
+                "pg": repr(pg_val),
+                "omnikv": repr(omni_val),
+            }
+        )
+        print(
+            f"  [FAIL] [{self.current.name}] {sql}\n"
+            f"         reason: {reason}\n"
+            f"         pg16  : {pg_val!r}\n"
+            f"         omnikv: {omni_val!r}",
+            flush=True,
+        )
+
+    def exec_both(self, sql: str, params: tuple[Any, ...] | None = None) -> None:
+        """Execute DDL/DML statement on both engines and assert both succeed."""
+        pg_err = None
+        om_err = None
+        try:
+            with self.pg.cursor() as cur:
+                if params is None:
+                    cur.execute(sql)
+                else:
+                    cur.execute(sql, params)
+        except Exception as exc:
+            pg_err = exc
+        try:
+            with self.omni.cursor() as cur:
+                if params is None:
+                    cur.execute(sql)
+                else:
+                    cur.execute(sql, params)
+        except Exception as exc:
+            om_err = exc
+        if pg_err is not None or om_err is not None:
+            self._record_fail(sql, "DDL/DML execution failed", pg_err, om_err)
+            raise RuntimeError(f"DDL/DML failed on `{sql}`: pg={pg_err!r}, omni={om_err!r}")
+        self._record_pass()
+
+    def check_query(
+        self,
+        sql: str,
+        *,
+        params: tuple[Any, ...] | None = None,
+        ordered: bool = True,
+        check_col_names: bool = False,
+    ) -> None:
+        """Run query on both servers and assert identical rows (and optional column names)."""
+        pg_cols: list[str] = []
+        om_cols: list[str] = []
+        try:
+            with self.pg.cursor() as cur:
+                if params is None:
+                    cur.execute(sql)
+                else:
+                    cur.execute(sql, params)
+                pg_cols = [d.name for d in (cur.description or [])]
+                pg_rows = cur.fetchall()
+        except Exception as exc:
+            self._record_fail(sql, f"PostgreSQL unexpectedly errored: {exc}", exc, None)
+            return
+
+        try:
+            with self.omni.cursor() as cur:
+                if params is None:
+                    cur.execute(sql)
+                else:
+                    cur.execute(sql, params)
+                om_cols = [d.name for d in (cur.description or [])]
+                om_rows = cur.fetchall()
+        except Exception as exc:
+            self._record_fail(sql, f"OmniKV unexpectedly errored: {exc}", pg_rows, exc)
+            return
+
+        if check_col_names and pg_cols != om_cols:
+            self._record_fail(sql, "column name mismatch", pg_cols, om_cols)
+            return
+
+        cmp_pg = pg_rows if ordered else sort_rows_canonical(pg_rows)
+        cmp_om = om_rows if ordered else sort_rows_canonical(om_rows)
+        if not rows_equal(cmp_pg, cmp_om):
+            self._record_fail(
+                sql if params is None else f"{sql}  [params={params!r}]",
+                "result row mismatch",
+                cmp_pg,
+                cmp_om,
+            )
+            return
+        self._record_pass()
+
+    def check_both_error_and_recover(self, bad_sql: str, *, check_sqlstate: bool = True) -> None:
+        """Assert both servers reject `bad_sql` with matching SQLSTATE AND recover cleanly."""
+        pg_err: psycopg.DatabaseError | None = None
+        om_err: psycopg.DatabaseError | None = None
+        try:
+            with self.pg.cursor() as cur:
+                cur.execute(bad_sql)
+        except psycopg.DatabaseError as exc:
+            pg_err = exc
+        try:
+            with self.omni.cursor() as cur:
+                cur.execute(bad_sql)
+        except psycopg.DatabaseError as exc:
+            om_err = exc
+
+        if pg_err is None or om_err is None:
+            self._record_fail(
+                bad_sql,
+                "expected SQL DatabaseError on both engines",
+                f"sqlstate={getattr(pg_err, 'sqlstate', None)}",
+                f"sqlstate={getattr(om_err, 'sqlstate', None)}",
+            )
+            return
+
+        if check_sqlstate and pg_err.sqlstate != om_err.sqlstate:
+            self._record_fail(
+                bad_sql,
+                "SQLSTATE mismatch",
+                f"{pg_err.sqlstate}: {pg_err}",
+                f"{om_err.sqlstate}: {om_err}",
+            )
+            return
+
+        if (
+            self.pg.info.transaction_status != TransactionStatus.IDLE
+            or self.omni.info.transaction_status != TransactionStatus.IDLE
+        ):
+            self._record_fail(
+                bad_sql,
+                "connection did not return to IDLE after autocommit error",
+                self.pg.info.transaction_status,
+                self.omni.info.transaction_status,
+            )
+            return
+
+        # Verify the exact same connections remain usable immediately after error.
+        try:
+            with self.pg.cursor() as cur:
+                cur.execute("SELECT 1")
+                pg_probe = cur.fetchall()
+            with self.omni.cursor() as cur:
+                cur.execute("SELECT 1")
+                om_probe = cur.fetchall()
+            if not rows_equal(pg_probe, om_probe) or not rows_equal(om_probe, [(1,)]):
+                self._record_fail(bad_sql, "post-error SELECT 1 mismatch", pg_probe, om_probe)
+                return
+        except Exception as exc:
+            self._record_fail(bad_sql, f"session failed to recover after error: {exc}", "[(1,)]", exc)
+            return
+
+        self._record_pass()
+
+
+# ---------------------------------------------------------------------------
+# Differential Test Suites (1 - 10)
+# ---------------------------------------------------------------------------
+
+
+def escape_sql(s: str) -> str:
+    return s.replace("'", "''")
+
+
+def run_suite_1_issue_110_literal_select(oracle: DiffOracle) -> None:
+    oracle.begin_suite("1_issue_110_literal_select")
+    oracle.check_query("SELECT 1")
+    oracle.check_query("SELECT 'hello'")
+    oracle.check_query("SELECT NULL")
+    oracle.check_query("SELECT 1 AS health", check_col_names=True)
+    oracle.check_query("SELECT 1 AS a, 'ok' AS b, NULL AS c", check_col_names=True)
+    oracle.check_query("SELECT true AS flag_t, false AS flag_f", check_col_names=True)
+    oracle.check_query("SELECT -42 AS neg, 3.5 AS frac", check_col_names=True)
+    oracle.check_query("SELECT 9007199254740993 AS big_i64", check_col_names=True)
+    oracle.check_query("SELECT %s AS echoed", params=("hello_param",), check_col_names=True)
+    oracle.check_query("SELECT %s AS echoed_null", params=(None,), check_col_names=True)
+
+
+def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
+    oracle.begin_suite("2_issue_111_aggregates_group_by")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_users")
+    oracle.exec_both(
+        "CREATE TABLE diff_users ("
+        "id INTEGER PRIMARY KEY, name TEXT, dept TEXT, score INTEGER, rating DOUBLE PRECISION"
+        ")"
+    )
+    rows = [
+        "(1, 'Alice', 'eng', 100, 4.5)",
+        "(2, 'Bob', 'eng', 80, 3.5)",
+        "(3, 'Cara', 'sales', 90, 4.0)",
+        "(4, 'Dan', 'sales', NULL, NULL)",
+        "(5, 'Eve', 'empty_scores', NULL, NULL)",
+        "(6, 'Frank', 'empty_scores', NULL, NULL)",
+    ]
+    for r in rows:
+        oracle.exec_both(f"INSERT INTO diff_users (id, name, dept, score, rating) VALUES {r}")
+
+    oracle.check_query("SELECT COUNT(*) FROM diff_users")
+    oracle.check_query("SELECT COUNT(*), AVG(score) FROM diff_users")
+    oracle.check_query(
+        "SELECT COUNT(*) AS cnt, COUNT(score) AS scored, SUM(score) AS total, "
+        "MIN(score) AS lo, MAX(score) AS hi, AVG(score) AS avg_s FROM diff_users",
+        check_col_names=True,
+    )
+    oracle.check_query(
+        "SELECT COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score), AVG(score) "
+        "FROM diff_users WHERE dept = 'empty_scores'"
+    )
+    oracle.check_query(
+        "SELECT COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score), AVG(score) "
+        "FROM diff_users WHERE id < 0"
+    )
+    oracle.check_query(
+        "SELECT dept, COUNT(*) AS cnt, SUM(score) AS total, AVG(score) AS mean "
+        "FROM diff_users GROUP BY dept ORDER BY dept ASC",
+        check_col_names=True,
+    )
+    oracle.check_query(
+        "SELECT dept AS d, COUNT(*) AS c FROM diff_users "
+        "GROUP BY dept HAVING COUNT(*) >= 2 ORDER BY c DESC, d ASC",
+        check_col_names=True,
+    )
+    oracle.exec_both("DELETE FROM diff_users WHERE id = 2")
+    oracle.check_query("SELECT COUNT(*), SUM(score) FROM diff_users")
+
+
+def run_suite_3_issue_112_error_recovery(oracle: DiffOracle) -> None:
+    oracle.begin_suite("3_issue_112_error_recovery")
+    for bad_sql in [
+        "SELECT FROM WHERE",
+        "SELECT * FROM table_that_does_not_exist",
+        "SELECT nonexistent_col FROM diff_users",
+        "SELECT dept, COUNT(*) FROM diff_users",
+        "SELECT dept, COUNT(*), RANK() OVER (ORDER BY score) FROM diff_users GROUP BY dept",
+        "SELECT id, score AS id FROM diff_users ORDER BY id",
+        "SELECT id FROM diff_users WHERE name LIKE '%\\'",
+        "SELECT 1 UNION SELECT 1, 2",
+        "INSERT INTO",
+        "INSERT INTO diff_users (id, name) VALUES (1, 'dup_pk')",
+        "SELECT id FROM diff_users WHERE (",
+        "SELECT id FROM diff_users ORDER BY nonexistent_col",
+    ]:
+        oracle.check_both_error_and_recover(bad_sql)
+
+    # Also verify transactional error -> 25P02 aborted state -> ROLLBACK recovery.
+    txn_ok = True
+    for name, conn in [("pg16", oracle.pg), ("omnikv", oracle.omni)]:
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                if not rows_equal(cur.fetchall(), [(1,)]):
+                    oracle._record_fail("SELECT 1 (txn)", f"{name} initial txn probe failed")
+                    txn_ok = False
+                err1: psycopg.DatabaseError | None = None
+                try:
+                    cur.execute("SELECT FROM WHERE")
+                except psycopg.DatabaseError as exc:
+                    err1 = exc
+                if err1 is None or err1.sqlstate != "42601":
+                    oracle._record_fail(
+                        "SELECT FROM WHERE (txn)",
+                        f"{name} expected 42601 inside txn",
+                        "42601",
+                        getattr(err1, "sqlstate", None),
+                    )
+                    txn_ok = False
+                err2: psycopg.DatabaseError | None = None
+                try:
+                    cur.execute("SELECT 1")
+                except psycopg.DatabaseError as exc:
+                    err2 = exc
+                if err2 is None or err2.sqlstate != "25P02":
+                    oracle._record_fail(
+                        "SELECT 1 (aborted txn)",
+                        f"{name} expected 25P02 in aborted txn",
+                        "25P02",
+                        getattr(err2, "sqlstate", None),
+                    )
+                    txn_ok = False
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                if not rows_equal(cur.fetchall(), [(1,)]):
+                    oracle._record_fail("SELECT 1 (post-rollback)", f"{name} post-rollback failed")
+                    txn_ok = False
+            conn.commit()
+        finally:
+            if conn.info.transaction_status != TransactionStatus.IDLE:
+                conn.rollback()
+            conn.autocommit = True
+    if txn_ok:
+        oracle._record_pass()
+
+
+def run_suite_4_3vl_nulls_like_in(oracle: DiffOracle) -> None:
+    oracle.begin_suite("4_three_valued_logic_nulls_like_in")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_3vl")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_sub")
+    oracle.exec_both(
+        "CREATE TABLE diff_3vl ("
+        "id INTEGER PRIMARY KEY, ival BIGINT, fval DOUBLE PRECISION, tval TEXT, bval BOOLEAN"
+        ")"
+    )
+    oracle.exec_both("CREATE TABLE diff_sub (sid INTEGER PRIMARY KEY, grp INTEGER, val BIGINT)")
+
+    seed = [
+        "(1, NULL, NULL, 'a\nb', NULL)",
+        "(2, 0, -0.0, '100%', true)",
+        "(3, 1, 0.0, '100x', false)",
+        "(4, 5, 1.5, 'a_b', true)",
+        "(5, 9007199254740993, -2.5, 'a.b', false)",
+        "(6, 9007199254740994, 10.25, 'axb', true)",
+        "(7, -1, 0.5, '', NULL)",
+        "(8, NULL, 0.0, 'NULL', false)",
+        "(9, 2, NULL, 'it''s', true)",
+    ]
+    for r in seed:
+        oracle.exec_both(f"INSERT INTO diff_3vl (id, ival, fval, tval, bval) VALUES {r}")
+
+    sub_seed = [
+        "(1, 2, NULL)",
+        "(2, 3, NULL)",
+        "(3, 3, 1)",
+        "(4, 3, 5)",
+        "(5, 4, 0)",
+        "(6, 4, 9007199254740993)",
+    ]
+    for r in sub_seed:
+        oracle.exec_both(f"INSERT INTO diff_sub (sid, grp, val) VALUES {r}")
+
+    queries = [
+        "SELECT id FROM diff_3vl WHERE ival = NULL ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival = NULL) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IS NULL ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IS NOT NULL ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival = 9007199254740993 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival > 9007199254740993 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE fval = 0.0 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE fval = -0.0 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval = '' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval = 'NULL' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval = 'it''s' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval LIKE 'a%b' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval LIKE 'a_b' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval LIKE 'a.b' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval LIKE '100\\%' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE tval LIKE 'a\\_b' ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IN (1, NULL) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival IN (1, NULL)) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IN (1, 5) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival IN (1, 5)) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IN (SELECT val FROM diff_sub WHERE grp = 1) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival IN (SELECT val FROM diff_sub WHERE grp = 1)) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IN (SELECT val FROM diff_sub WHERE grp = 2) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival IN (SELECT val FROM diff_sub WHERE grp = 2)) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IN (SELECT val FROM diff_sub WHERE grp = 3) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival IN (SELECT val FROM diff_sub WHERE grp = 3)) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival IN (SELECT val FROM diff_sub WHERE grp = 4) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE NOT (ival IN (SELECT val FROM diff_sub WHERE grp = 4)) ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE (bval = true OR ival > 2) AND NOT (tval IS NULL) ORDER BY id ASC",
+    ]
+    for q in queries:
+        oracle.check_query(q)
+
+
+def run_suite_5_order_limit_offset(oracle: DiffOracle) -> None:
+    oracle.begin_suite("5_order_by_nulls_limit_offset")
+    for q in [
+        "SELECT id, ival FROM diff_3vl ORDER BY ival ASC, id ASC",
+        "SELECT id, ival FROM diff_3vl ORDER BY ival DESC, id ASC",
+        "SELECT id, fval FROM diff_3vl ORDER BY fval ASC, id ASC",
+        "SELECT id, fval FROM diff_3vl ORDER BY fval DESC, id ASC",
+        "SELECT id, tval FROM diff_3vl ORDER BY tval ASC, id ASC LIMIT 4 OFFSET 2",
+        "SELECT id FROM diff_3vl ORDER BY id ASC LIMIT 0",
+        "SELECT id FROM diff_3vl ORDER BY id ASC LIMIT 5 OFFSET 50",
+    ]:
+        oracle.check_query(q)
+
+
+def run_suite_6_joins(oracle: DiffOracle) -> None:
+    oracle.begin_suite("6_joins_inner_left_right")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_jl")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_jr")
+    oracle.exec_both("CREATE TABLE diff_jl (id INTEGER PRIMARY KEY, k INTEGER, lval TEXT)")
+    oracle.exec_both("CREATE TABLE diff_jr (id INTEGER PRIMARY KEY, k INTEGER, rval TEXT)")
+    for r in ["(1, 10, 'L1')", "(2, 10, 'L2')", "(3, 20, 'L3')", "(4, NULL, 'L4')"]:
+        oracle.exec_both(f"INSERT INTO diff_jl (id, k, lval) VALUES {r}")
+    for r in ["(101, 10, 'R1')", "(102, 30, 'R2')", "(103, NULL, 'R3')"]:
+        oracle.exec_both(f"INSERT INTO diff_jr (id, k, rval) VALUES {r}")
+
+    for join_kw in ["INNER JOIN", "LEFT JOIN", "RIGHT JOIN"]:
+        oracle.check_query(
+            f"SELECT diff_jl.id, diff_jl.lval, diff_jr.id, diff_jr.rval "
+            f"FROM diff_jl {join_kw} diff_jr ON diff_jl.k = diff_jr.k "
+            f"ORDER BY diff_jl.id ASC, diff_jr.id ASC"
+        )
+    oracle.check_query(
+        "SELECT diff_jl.k, COUNT(*), COUNT(diff_jr.id) "
+        "FROM diff_jl LEFT JOIN diff_jr ON diff_jl.k = diff_jr.k "
+        "GROUP BY diff_jl.k ORDER BY diff_jl.k ASC"
+    )
+
+
+def run_suite_7_set_operations(oracle: DiffOracle) -> None:
+    oracle.begin_suite("7_set_operations")
+    for op in ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"]:
+        oracle.check_query(
+            f"SELECT ival FROM diff_3vl WHERE id <= 5 {op} SELECT ival FROM diff_3vl WHERE id >= 4",
+            ordered=False,
+        )
+    # Left-associativity & mixed numeric OID widening.
+    oracle.check_query("SELECT 1 EXCEPT SELECT 1 EXCEPT SELECT 1", ordered=False)
+    oracle.check_query("SELECT 1 EXCEPT SELECT 2 UNION SELECT 2", ordered=False)
+    oracle.check_query("SELECT 1 UNION SELECT 1.5", ordered=False)
+
+
+def run_suite_8_window_functions(oracle: DiffOracle) -> None:
+    oracle.begin_suite("8_window_functions")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_win")
+    oracle.exec_both("CREATE TABLE diff_win (id INTEGER PRIMARY KEY, score INTEGER)")
+    for r in ["(1, 10)", "(2, 10)", "(3, 20)", "(4, 30)", "(5, 30)"]:
+        oracle.exec_both(f"INSERT INTO diff_win (id, score) VALUES {r}")
+
+    oracle.check_query(
+        "SELECT score, RANK() OVER (ORDER BY score ASC), DENSE_RANK() OVER (ORDER BY score ASC) "
+        "FROM diff_win ORDER BY score ASC, id ASC"
+    )
+    oracle.check_query(
+        "SELECT score, RANK() OVER (ORDER BY score DESC), DENSE_RANK() OVER (ORDER BY score DESC) "
+        "FROM diff_win ORDER BY score DESC, id ASC"
+    )
+    oracle.check_query(
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) FROM diff_win ORDER BY id ASC"
+    )
+
+
+def run_suite_9_transactions_and_params(oracle: DiffOracle) -> None:
+    oracle.begin_suite("9_transactions_and_extended_protocol")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_tx")
+    oracle.exec_both("CREATE TABLE diff_tx (id INTEGER PRIMARY KEY, val TEXT, n INTEGER)")
+    oracle.exec_both("INSERT INTO diff_tx (id, val, n) VALUES (1, 'init', 10)")
+
+    # Extended Protocol injection resistance & NULL binding.
+    oracle.exec_both(
+        "INSERT INTO diff_tx (id, val, n) VALUES (%s, %s, %s)",
+        params=(2, "' OR 1=1 --", 20),
+    )
+    oracle.exec_both(
+        "INSERT INTO diff_tx (id, val, n) VALUES (%s, %s, %s)",
+        params=(3, "NULL", None),
+    )
+    oracle.exec_both(
+        "INSERT INTO diff_tx (id, val, n) VALUES (%s, %s, %s)",
+        params=(4, "line1\nline2", 40),
+    )
+
+    for p in ["' OR 1=1 --", "NULL", "line1\nline2", "x' UNION SELECT 1 --", None]:
+        oracle.check_query(
+            "SELECT id AS matched_id, val FROM diff_tx WHERE val = %s ORDER BY id ASC",
+            params=(p,),
+            check_col_names=True,
+        )
+
+    # Extended Protocol multi-type binary + text parameter binding & injection immunity.
+    oracle.exec_both("DROP TABLE IF EXISTS diff_tx_types")
+    oracle.exec_both(
+        "CREATE TABLE diff_tx_types ("
+        "id INTEGER PRIMARY KEY, bi BIGINT, fl DOUBLE PRECISION, bl BOOLEAN, tx TEXT"
+        ")"
+    )
+    oracle.exec_both(
+        "INSERT INTO diff_tx_types (id, bi, fl, bl, tx) VALUES (%s, %s, %s, %s, %s)",
+        params=(1, 9007199254740993, -2.5, True, "héllo"),
+    )
+    oracle.exec_both(
+        "INSERT INTO diff_tx_types (id, bi, fl, bl, tx) VALUES (%s, %s, %s, %s, %s)",
+        params=(2, -42, decimal.Decimal("123.45"), False, "a\\b"),
+    )
+    oracle.exec_both(
+        "INSERT INTO diff_tx_types (id, bi, fl, bl, tx) VALUES (%s, %s, %s, %s, %s)",
+        params=(3, None, None, None, None),
+    )
+    oracle.check_query(
+        "SELECT id, bi, fl, bl, tx FROM diff_tx_types ORDER BY id ASC"
+    )
+    oracle.check_query(
+        "SELECT id FROM diff_tx_types WHERE bi = %s AND bl = %s ORDER BY id ASC",
+        params=(9007199254740993, True),
+    )
+    oracle.check_query(
+        "SELECT id FROM diff_tx_types WHERE tx LIKE 'h_llo' ORDER BY id ASC"
+    )
+    oracle.check_query(
+        "SELECT id FROM diff_tx_types WHERE tx LIKE 'a\\\\b' ORDER BY id ASC"
+    )
+
+    # Empty-table aggregates, GROUP BY, windows, and set ops.
+    oracle.exec_both("DROP TABLE IF EXISTS diff_empty")
+    oracle.exec_both("CREATE TABLE diff_empty (id INTEGER PRIMARY KEY, grp TEXT, v INTEGER)")
+    oracle.check_query(
+        "SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM diff_empty"
+    )
+    oracle.check_query("SELECT grp, COUNT(*) FROM diff_empty GROUP BY grp")
+    oracle.check_query(
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) FROM diff_empty ORDER BY id ASC"
+    )
+    oracle.check_query("SELECT id FROM diff_empty UNION SELECT id FROM diff_empty")
+
+    # Transaction COMMIT vs ROLLBACK + RYOW + transactional DDL rollback parity.
+    oracle.exec_both("DROP TABLE IF EXISTS diff_tx_ephemeral")
+    txn_ryow_ok = True
+    for name, conn in [("pg16", oracle.pg), ("omnikv", oracle.omni)]:
+        conn.autocommit = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO diff_tx (id, val, n) VALUES (99, 'rolled_back', 99)")
+                cur.execute("UPDATE diff_tx SET n = 777 WHERE id = 1")
+                cur.execute("SELECT id, n FROM diff_tx WHERE id IN (1, 99) ORDER BY id ASC")
+                ryow = cur.fetchall()
+                if not rows_equal(ryow, [(1, 777), (99, 99)]):
+                    oracle._record_fail(
+                        "RYOW SELECT inside txn",
+                        f"{name} RYOW mismatch",
+                        [(1, 777), (99, 99)],
+                        ryow,
+                    )
+                    txn_ryow_ok = False
+                cur.execute("CREATE TABLE diff_tx_ephemeral (id INTEGER PRIMARY KEY)")
+                cur.execute("INSERT INTO diff_tx_ephemeral (id) VALUES (1)")
+            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO diff_tx (id, val, n) VALUES (5, 'committed', 50)")
+            conn.commit()
+        finally:
+            if conn.info.transaction_status != TransactionStatus.IDLE:
+                conn.rollback()
+            conn.autocommit = True
+    if txn_ryow_ok:
+        oracle._record_pass()
+
+    oracle.check_query("SELECT id, val, n FROM diff_tx ORDER BY id ASC")
+    oracle.check_both_error_and_recover("SELECT * FROM diff_tx_ephemeral")
+    oracle.check_both_error_and_recover("DEALLOCATE no_such_prepared_stmt")
+    oracle.exec_both("DEALLOCATE ALL")
+
+
+def run_suite_10_sqlancer_live_diff_fuzzer(
+    oracle: DiffOracle, seed: int, num_queries: int
+) -> None:
+    oracle.begin_suite("10_sqlancer_live_differential_fuzzer")
+    rng = random.Random(seed)
+    oracle.exec_both("DROP TABLE IF EXISTS fz_t")
+    oracle.exec_both(
+        "CREATE TABLE fz_t ("
+        "id INTEGER PRIMARY KEY, ival BIGINT, fval DOUBLE PRECISION, tval TEXT, bval BOOLEAN"
+        ")"
+    )
+    int_pool = [-100, -1, 0, 1, 2, 5, 42, 9007199254740993, 9007199254740994]
+    float_pool = [-2.5, -0.0, 0.0, 0.5, 1.5, 10.25]
+    text_pool = ["", "alpha", "beta", "a.b", "axb", "a\nb", "100%", "a_b", "it's", "NULL"]
+    like_pool = ["%", "_", "a%b", "a_b", "a.b", "100\\%", "a\\_b", "%ta", "al%"]
+    ops = ["=", "!=", "<", "<=", ">", ">="]
+
+    for row_id in range(1, 36):
+        iv = "NULL" if rng.random() < 0.2 else str(rng.choice(int_pool))
+        fv = "NULL" if rng.random() < 0.2 else repr(rng.choice(float_pool))
+        tv = "NULL" if rng.random() < 0.2 else f"'{escape_sql(rng.choice(text_pool))}'"
+        bv = "NULL" if rng.random() < 0.2 else ("true" if rng.random() < 0.5 else "false")
+        oracle.exec_both(
+            f"INSERT INTO fz_t (id, ival, fval, tval, bval) VALUES ({row_id}, {iv}, {fv}, {tv}, {bv})"
+        )
+
+    # Randomized DML mutations executed identically on both engines.
+    for step in range(15):
+        tid = rng.randint(1, 35)
+        if step % 3 == 0:
+            oracle.exec_both(f"DELETE FROM fz_t WHERE id = {tid}")
+        else:
+            iv = "NULL" if rng.random() < 0.25 else str(rng.choice(int_pool))
+            tv = "NULL" if rng.random() < 0.25 else f"'{escape_sql(rng.choice(text_pool))}'"
+            oracle.exec_both(f"UPDATE fz_t SET ival = {iv}, tval = {tv} WHERE id = {tid}")
+
+    def gen_atom() -> str:
+        kind = rng.randrange(8)
+        if kind == 0:
+            rhs = "NULL" if rng.random() < 0.15 else str(rng.choice(int_pool))
+            return f"ival {rng.choice(ops)} {rhs}"
+        if kind == 1:
+            rhs = "NULL" if rng.random() < 0.15 else repr(rng.choice(float_pool))
+            return f"fval {rng.choice(ops)} {rhs}"
+        if kind == 2:
+            rhs = "NULL" if rng.random() < 0.15 else f"'{escape_sql(rng.choice(text_pool))}'"
+            return f"tval {rng.choice(ops)} {rhs}"
+        if kind == 3:
+            pat = "NULL" if rng.random() < 0.15 else f"'{escape_sql(rng.choice(like_pool))}'"
+            return f"tval LIKE {pat}"
+        if kind == 4:
+            rhs = "NULL" if rng.random() < 0.2 else ("true" if rng.random() < 0.5 else "false")
+            return f"bval = {rhs}"
+        if kind == 5:
+            return f"{rng.choice(['ival', 'fval', 'tval', 'bval'])} IS NULL"
+        if kind == 6:
+            return f"{rng.choice(['ival', 'fval', 'tval', 'bval'])} IS NOT NULL"
+        items = [
+            "NULL" if rng.random() < 0.25 else str(rng.choice(int_pool))
+            for _ in range(rng.randint(1, 4))
+        ]
+        return f"ival IN ({', '.join(items)})"
+
+    def gen_pred(depth: int) -> str:
+        if depth <= 0 or rng.random() < 0.35:
+            return gen_atom()
+        k = rng.randrange(3)
+        if k == 0:
+            return f"NOT ({gen_pred(depth - 1)})"
+        if k == 1:
+            return f"({gen_pred(depth - 1)} AND {gen_pred(depth - 1)})"
+        return f"({gen_pred(depth - 1)} OR {gen_pred(depth - 1)})"
+
+    for i in range(num_queries):
+        pred = gen_pred(2)
+        if i % 5 == 0:
+            # TLP pair: both P and NOT (P) compared directly against PostgreSQL 16.
+            oracle.check_query(f"SELECT id, ival, tval FROM fz_t WHERE {pred} ORDER BY id ASC")
+            oracle.check_query(
+                f"SELECT id, ival, tval FROM fz_t WHERE NOT ({pred}) ORDER BY id ASC"
+            )
+        elif i % 5 == 1:
+            oracle.check_query(
+                f"SELECT COUNT(*), COUNT(ival), SUM(ival), MIN(ival), MAX(ival) "
+                f"FROM fz_t WHERE {pred}"
+            )
+        elif i % 5 == 2:
+            col = rng.choice(["id", "ival", "fval", "tval"])
+            direction = rng.choice(["ASC", "DESC"])
+            lim = rng.randint(1, 12)
+            off = rng.randint(0, 4)
+            oracle.check_query(
+                f"SELECT id, ival, tval FROM fz_t WHERE {pred} "
+                f"ORDER BY {col} {direction}, id ASC LIMIT {lim} OFFSET {off}"
+            )
+        elif i % 5 == 3:
+            grp = rng.choice(["bval", "ival"])
+            oracle.check_query(
+                f"SELECT {grp}, COUNT(*), SUM(ival) FROM fz_t WHERE {pred} "
+                f"GROUP BY {grp} ORDER BY {grp} ASC"
+            )
+        else:
+            op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])
+            pred2 = gen_pred(1)
+            oracle.check_query(
+                f"SELECT id FROM fz_t WHERE {pred} {op} SELECT id FROM fz_t WHERE {pred2}",
+                ordered=False,
+            )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="PostgreSQL 16 vs OmniKV Differential Oracle")
+    parser.add_argument("--pg-dsn", required=True, help="PostgreSQL 16 DSN")
+    parser.add_argument("--omnikv-dsn", required=True, help="OmniKV PgWire DSN")
+    parser.add_argument("--seed", type=int, default=20260401, help="Fuzzer PRNG seed")
+    parser.add_argument(
+        "--fuzz-queries",
+        type=int,
+        default=120,
+        help="Number of randomized SQLancer differential trials",
+    )
+    parser.add_argument("--report-json", default="", help="Optional JSON scorecard output path")
+    args = parser.parse_args()
+
+    start = time.monotonic()
+    oracle = DiffOracle(args.pg_dsn, args.omnikv_dsn)
+    fatal_error: str | None = None
+    try:
+        run_suite_1_issue_110_literal_select(oracle)
+        run_suite_2_issue_111_aggregates(oracle)
+        run_suite_3_issue_112_error_recovery(oracle)
+        run_suite_4_3vl_nulls_like_in(oracle)
+        run_suite_5_order_limit_offset(oracle)
+        run_suite_6_joins(oracle)
+        run_suite_7_set_operations(oracle)
+        run_suite_8_window_functions(oracle)
+        run_suite_9_transactions_and_params(oracle)
+        run_suite_10_sqlancer_live_diff_fuzzer(oracle, args.seed, args.fuzz_queries)
+    except Exception as exc:
+        fatal_error = repr(exc)
+        raise
+    finally:
+        oracle.close()
+        elapsed = round(time.monotonic() - start, 2)
+        total_q = sum(s.queries for s in oracle.suites)
+        total_pass = sum(s.passed for s in oracle.suites)
+        total_fail = sum(len(s.failures) for s in oracle.suites)
+
+        print("\n=== PostgreSQL vs OmniKV Differential Oracle Scorecard ===")
+        for s in oracle.suites:
+            status = "PASS" if not s.failures else f"FAIL ({len(s.failures)})"
+            print(f"  {s.name:<40} {s.passed:>4}/{s.queries:<4}  {status}")
+        print(f"  TOTAL: {total_pass}/{total_q} checks passed in {elapsed}s (seed={args.seed})")
+
+        if args.report_json:
+            report_path = Path(args.report_json)
+            if report_path.parent:
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+            report = {
+                "seed": args.seed,
+                "elapsed_secs": elapsed,
+                "total_queries": total_q,
+                "total_passed": total_pass,
+                "total_failed": total_fail,
+                "fatal_error": fatal_error,
+                "suites": [
+                    {
+                        "name": s.name,
+                        "queries": s.queries,
+                        "passed": s.passed,
+                        "failures": s.failures,
+                    }
+                    for s in oracle.suites
+                ],
+            }
+            with open(report_path, "w", encoding="utf-8") as fh:
+                json.dump(report, fh, indent=2)
+
+    return 0 if total_fail == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -728,7 +728,7 @@ fn handle_connection(
             }
             DESCRIBE_MSG => {
                 let body = read_message_body(&mut stream)?;
-                handle_describe(&mut conn, &mut stream, &body)?;
+                handle_describe(&db, &mut conn, &mut stream, &body)?;
             }
             EXECUTE_MSG => {
                 let body = read_message_body(&mut stream)?;
@@ -1050,6 +1050,79 @@ fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), Strin
 /// finally the legacy KV grammar. Parse rejects anything this returns
 /// false for, at Parse time — the same text the core would reject with
 /// `42601` at first Execute, which is how PostgreSQL reports it.
+fn is_select_version_shortcut(normalized: &str) -> bool {
+    matches!(normalized, "SELECT VERSION()" | "SELECT VERSION ( )")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeallocateTarget {
+    All,
+    Named(String),
+}
+
+/// Parses PostgreSQL DEALLOCATE [ PREPARE ] { name | ALL }.
+///
+/// Unquoted identifiers fold ASCII letters to lowercase (matching PostgreSQL);
+/// double-quoted identifiers preserve case and unescape "" to ".
+/// Standard drivers such as psycopg v3 emit DEALLOCATE ALL on rollback and
+/// DEALLOCATE "<name>" when evicting cached prepared statements.
+fn parse_deallocate_command(sql_trimmed: &str) -> Option<DeallocateTarget> {
+    let mut parts = sql_trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next()?;
+    if !head.eq_ignore_ascii_case("DEALLOCATE") {
+        return None;
+    }
+    let mut rest = parts.next()?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((first, after)) = rest.split_once(char::is_whitespace)
+        && first.eq_ignore_ascii_case("PREPARE")
+    {
+        rest = after.trim();
+        if rest.is_empty() {
+            return None;
+        }
+    }
+    if rest.eq_ignore_ascii_case("ALL") {
+        return Some(DeallocateTarget::All);
+    }
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let mut name = String::new();
+        let mut chars = quoted.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    name.push('"');
+                } else {
+                    closed = true;
+                    break;
+                }
+            } else {
+                name.push(ch);
+            }
+        }
+        if !closed || chars.next().is_some() || name.is_empty() {
+            return None;
+        }
+        return Some(DeallocateTarget::Named(name));
+    }
+    if rest.contains(char::is_whitespace) || rest.eq_ignore_ascii_case("PREPARE") {
+        return None;
+    }
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        return None;
+    }
+    Some(DeallocateTarget::Named(rest.to_ascii_lowercase()))
+}
+
 fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     let normalized = sql_trimmed
         .to_uppercase()
@@ -1097,7 +1170,7 @@ fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     if normalized == "SET" || normalized.starts_with("SET ") {
         return true;
     }
-    if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
+    if is_select_version_shortcut(&normalized) || parse_deallocate_command(sql_trimmed).is_some() {
         return true;
     }
     crate::sql::parse_sql(sql_trimmed).is_ok() || query::parse_query(sql_trimmed).is_ok()
@@ -1148,7 +1221,15 @@ fn handle_parse(
             "Parse message is missing the parameter type count",
         );
     }
-    let param_count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    let raw_param_count = i16::from_be_bytes([rest[0], rest[1]]);
+    let Ok(param_count) = usize::try_from(raw_param_count) else {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Parse message has negative parameter type count",
+        );
+    };
     if rest.len() < 2 + param_count * 4 {
         return extended_protocol_error(
             stream,
@@ -1233,8 +1314,8 @@ fn handle_bind(
         Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
     };
 
-    let sql = match conn.named_statements.get(stmt_name) {
-        Some(stmt) => stmt.sql.clone(),
+    let (sql, stmt_param_oids) = match conn.named_statements.get(stmt_name) {
+        Some(stmt) => (stmt.sql.clone(), stmt.param_oids.clone()),
         None => {
             let msg = format!("prepared statement \"{stmt_name}\" does not exist");
             return extended_protocol_error(stream, conn, "26000", &msg);
@@ -1279,19 +1360,27 @@ fn handle_bind(
             "parameter format code count does not match parameter count",
         );
     }
-    if format_codes.iter().any(Option::is_some) {
-        return extended_protocol_error(
-            stream,
-            conn,
-            "08P01",
-            "binary parameter format is not supported; use text format (0)",
-        );
+    let mut params: Vec<Option<String>> = Vec::with_capacity(raw_values.len());
+    for (idx, raw) in raw_values.into_iter().enumerate() {
+        let Some(bytes) = raw else {
+            params.push(None);
+            continue;
+        };
+        let is_binary = match format_codes.len() {
+            0 => false,
+            1 => format_codes[0].is_some(),
+            _ => format_codes[idx].is_some(),
+        };
+        if !is_binary {
+            params.push(Some(String::from_utf8_lossy(bytes.as_slice()).into_owned()));
+        } else {
+            let oid = stmt_param_oids.get(idx).copied().unwrap_or(0);
+            match decode_binary_pg_param(oid, &bytes) {
+                Ok(decoded) => params.push(Some(decoded)),
+                Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
+            }
+        }
     }
-
-    let params: Vec<Option<String>> = raw_values
-        .into_iter()
-        .map(|v| v.map(|bytes| String::from_utf8_lossy(bytes.as_slice()).into_owned()))
-        .collect();
 
     // Any Bind destroys the unnamed portal (PostgreSQL semantics).
     // The cap counts DISTINCT names only — re-Binding an existing portal
@@ -1345,7 +1434,11 @@ fn read_bind_list<'a>(
             }
             let code = i16::from_be_bytes([rest[0], rest[1]]);
             rest = &rest[2..];
-            out.push(if code == 0 { None } else { Some(vec![1]) });
+            match code {
+                0 => out.push(None),
+                1 => out.push(Some(vec![1])),
+                other => return Err(format!("unsupported {what} code {other}")),
+            }
         } else {
             if rest.len() < 4 {
                 return Err(format!("{what} entry is truncated"));
@@ -1367,11 +1460,295 @@ fn read_bind_list<'a>(
     Ok((out, rest))
 }
 
+/// Decodes a PostgreSQL wire-protocol binary-encoded parameter (format code 1)
+/// into its canonical SQL text representation based on the parameter type OID
+/// declared in Parse.
+fn decode_binary_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str, String)> {
+    match oid {
+        // BOOL
+        16 => match bytes {
+            [0] => Ok("false".to_string()),
+            [1] => Ok("true".to_string()),
+            _ => Err((
+                "22P03",
+                "incorrect binary data format for bool parameter".to_string(),
+            )),
+        },
+        // INT2
+        21 => <[u8; 2]>::try_from(bytes)
+            .map(|b| i16::from_be_bytes(b).to_string())
+            .map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for int2 parameter".to_string(),
+                )
+            }),
+        // INT4
+        23 => <[u8; 4]>::try_from(bytes)
+            .map(|b| i32::from_be_bytes(b).to_string())
+            .map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for int4 parameter".to_string(),
+                )
+            }),
+        // INT8
+        20 => <[u8; 8]>::try_from(bytes)
+            .map(|b| i64::from_be_bytes(b).to_string())
+            .map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for int8 parameter".to_string(),
+                )
+            }),
+        // FLOAT4
+        700 => {
+            let arr = <[u8; 4]>::try_from(bytes).map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for float4 parameter".to_string(),
+                )
+            })?;
+            let val = f32::from_be_bytes(arr);
+            if !val.is_finite() {
+                return Err((
+                    "22P03",
+                    "non-finite float4 binary parameter is not supported".to_string(),
+                ));
+            }
+            Ok(val.to_string())
+        }
+        // FLOAT8
+        701 => {
+            let arr = <[u8; 8]>::try_from(bytes).map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for float8 parameter".to_string(),
+                )
+            })?;
+            let val = f64::from_be_bytes(arr);
+            if !val.is_finite() {
+                return Err((
+                    "22P03",
+                    "non-finite float8 binary parameter is not supported".to_string(),
+                ));
+            }
+            Ok(val.to_string())
+        }
+        // NUMERIC (base-10000 PostgreSQL wire encoding)
+        1700 => decode_binary_pg_numeric(bytes),
+        // TEXT, VARCHAR, BPCHAR, NAME, JSON
+        25 | 1043 | 1042 | 19 | 114 => {
+            std::str::from_utf8(bytes).map(str::to_string).map_err(|_| {
+                (
+                    "22P03",
+                    "invalid UTF-8 in binary text parameter".to_string(),
+                )
+            })
+        }
+        // JSONB (leading version byte 1 + UTF-8 JSON)
+        3802 => {
+            if bytes.first() != Some(&1) {
+                return Err(("22P03", "unsupported binary jsonb version".to_string()));
+            }
+            std::str::from_utf8(&bytes[1..])
+                .map(str::to_string)
+                .map_err(|_| {
+                    (
+                        "22P03",
+                        "invalid UTF-8 in binary jsonb parameter".to_string(),
+                    )
+                })
+        }
+        // UUID (16 raw bytes)
+        2950 => {
+            let b = <[u8; 16]>::try_from(bytes).map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for uuid parameter".to_string(),
+                )
+            })?;
+            Ok(format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15]
+            ))
+        }
+        _ => Err((
+            "08P01",
+            format!("binary parameter format for OID {oid} is not supported; use text format (0)"),
+        )),
+    }
+}
+
+/// Decodes PostgreSQL's binary NUMERIC wire representation (base-10000 digits)
+/// into a decimal string. Rejects NaN/Inf, malformed lengths, and oversized scales.
+fn decode_binary_pg_numeric(bytes: &[u8]) -> Result<String, (&'static str, String)> {
+    const MAX_NUMERIC_DIGITS: usize = 1024;
+    const MAX_NUMERIC_SCALE: usize = 1000;
+    if bytes.len() < 8 {
+        return Err((
+            "22P03",
+            "truncated binary numeric parameter header".to_string(),
+        ));
+    }
+    let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]) as i32;
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
+
+    if ndigits > MAX_NUMERIC_DIGITS || dscale > MAX_NUMERIC_SCALE {
+        return Err((
+            "22P03",
+            "binary numeric parameter exceeds supported precision".to_string(),
+        ));
+    }
+    if bytes.len() != 8 + ndigits * 2 {
+        return Err((
+            "22P03",
+            "incorrect binary data length for numeric parameter".to_string(),
+        ));
+    }
+    let negative = match sign {
+        0x0000 => false,
+        0x4000 => true,
+        _ => {
+            return Err((
+                "22P03",
+                "special numeric values (NaN/Infinity) are not supported".to_string(),
+            ));
+        }
+    };
+
+    let mut digits = Vec::with_capacity(ndigits);
+    for idx in 0..ndigits {
+        let off = 8 + idx * 2;
+        let d = u16::from_be_bytes([bytes[off], bytes[off + 1]]);
+        if d >= 10_000 {
+            return Err((
+                "22P03",
+                "out-of-range base-10000 digit in binary numeric parameter".to_string(),
+            ));
+        }
+        digits.push(d);
+    }
+
+    let mut weight = weight;
+    // Strip leading/trailing zero base-10000 digits (matching PostgreSQL strip_var)
+    // so non-canonical inputs normalize cleanly and zero never carries a '-' sign.
+    let mut start = 0usize;
+    while start < digits.len() && digits[start] == 0 {
+        start += 1;
+        weight -= 1;
+    }
+    let mut end = digits.len();
+    while end > start && digits[end - 1] == 0 {
+        end -= 1;
+    }
+    let trimmed = &digits[start..end];
+
+    if trimmed.is_empty() {
+        return if dscale == 0 {
+            Ok("0".to_string())
+        } else {
+            Ok(format!("0.{}", "0".repeat(dscale)))
+        };
+    }
+
+    if weight > MAX_NUMERIC_DIGITS as i32 || weight < -(MAX_NUMERIC_DIGITS as i32) {
+        return Err((
+            "22P03",
+            "binary numeric weight exceeds supported exponent range".to_string(),
+        ));
+    }
+
+    // Retain all significant fractional digits even if dscale under-reports precision.
+    let min_exp = weight - (trimmed.len() as i32 - 1);
+    let actual_frac_digits = if min_exp < 0 {
+        let last = trimmed[trimmed.len() - 1];
+        let tail_sig = if last % 10 != 0 {
+            4
+        } else if last % 100 != 0 {
+            3
+        } else if last % 1000 != 0 {
+            2
+        } else {
+            1
+        };
+        ((-min_exp - 1) as usize) * 4 + tail_sig
+    } else {
+        0
+    };
+    let effective_scale = dscale.max(actual_frac_digits);
+    if effective_scale > MAX_NUMERIC_SCALE {
+        return Err((
+            "22P03",
+            "binary numeric parameter exceeds supported precision".to_string(),
+        ));
+    }
+
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+
+    // Integer part: groups at exponent weight, weight - 1, ..., 0.
+    if weight < 0 {
+        out.push('0');
+    } else {
+        let int_groups = (weight as usize) + 1;
+        for g in 0..int_groups {
+            let d = trimmed.get(g).copied().unwrap_or(0);
+            if g == 0 {
+                out.push_str(&d.to_string());
+            } else {
+                out.push_str(&format!("{d:04}"));
+            }
+        }
+    }
+
+    // Fractional part: groups at exponent -1, -2, ..., padded to effective_scale.
+    if effective_scale > 0 {
+        out.push('.');
+        let mut frac = String::new();
+        let frac_groups = effective_scale.div_ceil(4);
+        for fg in 0..frac_groups {
+            let exp = -(fg as i32) - 1;
+            let idx = weight - exp;
+            let d = if idx >= 0 {
+                trimmed.get(idx as usize).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            frac.push_str(&format!("{d:04}"));
+        }
+        out.push_str(&frac[..effective_scale]);
+    }
+    Ok(out)
+}
+
 /// Derives a display label for a SELECT column for RowDescription, the
 /// way PostgreSQL names result columns. `Star` and aggregates get their
 /// canonical function labels; named columns keep their name.
 fn select_column_label(col: &crate::sql::SelectColumn) -> String {
     use crate::sql::{AggFunc, SelectColumn, WindowFuncType};
+    if let Some(alias) = col.alias() {
+        return alias.to_string();
+    }
     let func_name = |agg: &AggFunc| match agg {
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",
@@ -1384,13 +1761,329 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
         WindowFuncType::Rank => "rank",
         WindowFuncType::DenseRank => "dense_rank",
     };
-    match col {
+    match col.unwrap_alias() {
         SelectColumn::Star => "?column?".to_string(),
         SelectColumn::Named(name) => name.clone(),
-        SelectColumn::Qualified(table, column) => format!("{table}.{column}"),
+        SelectColumn::Qualified(_, column) => column.clone(),
         SelectColumn::Aggregate(func, arg) => format!("{}({arg})", func_name(func)),
         SelectColumn::WindowFunc { func, .. } => window_name(func).to_string(),
+        SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
     }
+}
+
+fn sql_value_pg_oid(val: &crate::sql::SqlValue) -> i32 {
+    match val {
+        crate::sql::SqlValue::Integer(_) => 20,
+        crate::sql::SqlValue::Float(_) => 701,
+        crate::sql::SqlValue::Boolean(_) => 16,
+        crate::sql::SqlValue::Text(_)
+        | crate::sql::SqlValue::Null
+        | crate::sql::SqlValue::Placeholder(_) => 25,
+    }
+}
+
+fn catalog_for_connection(
+    db: &Arc<OmniKV>,
+    conn: &ConnectionState,
+) -> std::sync::Arc<crate::catalog::Catalog> {
+    if let Some(ref txn) = conn.txn {
+        let catalog = crate::catalog::Catalog::at_snapshot(db.clone(), txn.read_seq);
+        catalog.apply_txn_overlay(&txn.write_set);
+        std::sync::Arc::new(catalog)
+    } else {
+        std::sync::Arc::new(crate::catalog::Catalog::new(db.clone()))
+    }
+}
+
+fn table_column_pg_oid(
+    row_format: crate::catalog::RowFormat,
+    col_type: &crate::catalog::ColumnType,
+) -> i32 {
+    if row_format == crate::catalog::RowFormat::Legacy {
+        return 25;
+    }
+    match col_type {
+        // OmniKV INTEGER columns permit arbitrary-precision i128 values, so
+        // advertise NUMERIC (1700) rather than INT8 (20) to prevent driver-side
+        // i64 overflow while preserving numeric wire typing.
+        crate::catalog::ColumnType::Integer => 1700,
+        crate::catalog::ColumnType::Float => 701,
+        crate::catalog::ColumnType::Boolean => 16,
+        _ => 25,
+    }
+}
+
+fn lookup_column_info_in_from(
+    from: &crate::sql::FromClause,
+    catalog: &crate::catalog::Catalog,
+    target: &str,
+) -> Option<(crate::catalog::RowFormat, crate::catalog::ColumnType)> {
+    let tables: Vec<&str> = match from {
+        crate::sql::FromClause::Table(t) => vec![t.as_str()],
+        crate::sql::FromClause::Join { left, right, .. } => vec![left.as_str(), right.as_str()],
+    };
+    if let Some((qual, col_name)) = target.split_once('.') {
+        let table = tables
+            .into_iter()
+            .find(|t| t.eq_ignore_ascii_case(qual))
+            .and_then(|t| catalog.get_table(t))?;
+        return table
+            .columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .map(|c| (table.row_format, c.col_type.clone()));
+    }
+    for table_name in tables {
+        if let Some(table) = catalog.get_table(table_name)
+            && let Some(col) = table.columns.iter().find(|c| c.name == target)
+        {
+            return Some((table.row_format, col.col_type.clone()));
+        }
+    }
+    None
+}
+
+fn select_column_pg_oid(
+    col: &crate::sql::SelectColumn,
+    from: &crate::sql::FromClause,
+    catalog: &crate::catalog::Catalog,
+) -> i32 {
+    use crate::catalog::ColumnType;
+    use crate::sql::{AggFunc, SelectColumn};
+    match col.unwrap_alias() {
+        SelectColumn::Aggregate(AggFunc::Count, _) | SelectColumn::WindowFunc { .. } => 20,
+        SelectColumn::Aggregate(AggFunc::Avg, _) => 701,
+        SelectColumn::Aggregate(AggFunc::Sum, target) => {
+            match lookup_column_info_in_from(from, catalog, target) {
+                Some((fmt, ty @ (ColumnType::Integer | ColumnType::Float))) => {
+                    table_column_pg_oid(fmt, &ty)
+                }
+                _ => 25,
+            }
+        }
+        SelectColumn::Aggregate(AggFunc::Min | AggFunc::Max, target) => {
+            match lookup_column_info_in_from(from, catalog, target) {
+                Some((
+                    fmt,
+                    ty @ (ColumnType::Integer | ColumnType::Float | ColumnType::Boolean),
+                )) => table_column_pg_oid(fmt, &ty),
+                _ => 25,
+            }
+        }
+        SelectColumn::Named(name) => lookup_column_info_in_from(from, catalog, name)
+            .map_or(25, |(fmt, ty)| table_column_pg_oid(fmt, &ty)),
+        SelectColumn::Qualified(table, name) => {
+            lookup_column_info_in_from(from, catalog, &format!("{table}.{name}"))
+                .map_or(25, |(fmt, ty)| table_column_pg_oid(fmt, &ty))
+        }
+        _ => 25,
+    }
+}
+
+fn select_values_is_null(stmt: &crate::sql::SqlStatement, idx: usize) -> bool {
+    match stmt {
+        crate::sql::SqlStatement::SelectValues { items } => {
+            matches!(items.get(idx), Some((crate::sql::SqlValue::Null, _)))
+        }
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            select_values_is_null(left, idx) && select_values_is_null(right, idx)
+        }
+        _ => false,
+    }
+}
+
+fn describe_sql_statement_columns(
+    stmt: &crate::sql::SqlStatement,
+    catalog: &crate::catalog::Catalog,
+) -> Option<Vec<(String, i32)>> {
+    match stmt {
+        crate::sql::SqlStatement::Select { columns, from, .. } => {
+            let mut described = Vec::new();
+            let from_tables: Vec<&str> = match from {
+                crate::sql::FromClause::Table(t) => vec![t.as_str()],
+                crate::sql::FromClause::Join { left, right, .. } => {
+                    vec![left.as_str(), right.as_str()]
+                }
+            };
+            for col in columns {
+                if matches!(col.unwrap_alias(), crate::sql::SelectColumn::Star) {
+                    let defs: Option<Vec<_>> =
+                        from_tables.iter().map(|t| catalog.get_table(t)).collect();
+                    if let Some(defs) = defs {
+                        for def in defs {
+                            for c in &def.columns {
+                                described.push((
+                                    c.name.clone(),
+                                    table_column_pg_oid(def.row_format, &c.col_type),
+                                ));
+                            }
+                        }
+                    } else {
+                        described.push(("?column?".to_string(), 25));
+                    }
+                } else {
+                    described.push((
+                        select_column_label(col),
+                        select_column_pg_oid(col, from, catalog),
+                    ));
+                }
+            }
+            Some(described)
+        }
+        crate::sql::SqlStatement::SelectValues { items } => Some(
+            items
+                .iter()
+                .map(|(v, alias)| {
+                    (
+                        alias.clone().unwrap_or_else(|| "?column?".to_string()),
+                        sql_value_pg_oid(v),
+                    )
+                })
+                .collect(),
+        ),
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            let left_cols = describe_sql_statement_columns(left, catalog)?;
+            let right_cols = describe_sql_statement_columns(right, catalog);
+            Some(
+                left_cols
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, (name, l_oid))| {
+                        let oid = match right_cols.as_ref().and_then(|rc| rc.get(idx)) {
+                            Some((_, r_oid)) if *r_oid == l_oid => l_oid,
+                            Some((_, r_oid)) if select_values_is_null(left, idx) => *r_oid,
+                            Some(_) if select_values_is_null(right, idx) => l_oid,
+                            Some((_, r_oid))
+                                if matches!((l_oid, *r_oid), (20, 1700) | (1700, 20)) =>
+                            {
+                                1700
+                            }
+                            Some((_, r_oid))
+                                if matches!(
+                                    (l_oid, *r_oid),
+                                    (20 | 1700, 701) | (701, 20 | 1700)
+                                ) =>
+                            {
+                                701
+                            }
+                            Some(_) => 25,
+                            None => l_oid,
+                        };
+                        (name, oid)
+                    })
+                    .collect(),
+            )
+        }
+        crate::sql::SqlStatement::ShowTables => Some(vec![("table_name".to_string(), 25)]),
+        crate::sql::SqlStatement::Explain(_) => Some(vec![("QUERY PLAN".to_string(), 25)]),
+        crate::sql::SqlStatement::ExplainAnalyze(_) => {
+            Some(vec![("QUERY PLAN (ANALYZE)".to_string(), 25)])
+        }
+        crate::sql::SqlStatement::CreateTable { .. }
+        | crate::sql::SqlStatement::DropTable { .. }
+        | crate::sql::SqlStatement::Insert { .. }
+        | crate::sql::SqlStatement::Update { .. }
+        | crate::sql::SqlStatement::Delete { .. } => None,
+    }
+}
+
+type WireColumns = Vec<(String, i32)>;
+type WireRows = Vec<Vec<Option<String>>>;
+
+fn pgwire_row_columns_and_cells(
+    stmt: &crate::sql::SqlStatement,
+    catalog: &crate::catalog::Catalog,
+    columns: Vec<String>,
+    mut rows: WireRows,
+) -> (WireColumns, WireRows) {
+    let described = describe_sql_statement_columns(stmt, catalog);
+    let typed_cols: WireColumns = match described {
+        Some(desc) if desc.len() == columns.len() => columns
+            .into_iter()
+            .zip(desc)
+            .map(|(name, (_, oid))| (name, oid))
+            .collect(),
+        _ => columns.into_iter().map(|c| (c, 25)).collect(),
+    };
+
+    let mut typed_cols = typed_cols;
+    let is_valid_decimal = |val: &str| {
+        let body = val.strip_prefix('-').unwrap_or(val);
+        !body.is_empty()
+            && body.split('.').count() <= 2
+            && body
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+
+    // Guard advertised OIDs against actual cell values (for example if a
+    // table stored an untyped string in an INTEGER/FLOAT/BOOLEAN column) so
+    // typed PostgreSQL drivers never receive unparseable wire payloads.
+    for (col_idx, (_, oid)) in typed_cols.iter_mut().enumerate() {
+        match *oid {
+            20 => {
+                let all_i64 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<i64>().is_ok())
+                });
+                if !all_i64 {
+                    let all_dec = rows.iter().all(|row| {
+                        row.get(col_idx)
+                            .and_then(|c| c.as_deref())
+                            .is_none_or(is_valid_decimal)
+                    });
+                    *oid = if all_dec { 1700 } else { 25 };
+                }
+            }
+            1700 => {
+                let all_dec = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(is_valid_decimal)
+                });
+                if !all_dec {
+                    *oid = 25;
+                }
+            }
+            701 => {
+                let all_f64 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<f64>().is_ok_and(f64::is_finite))
+                });
+                if !all_f64 {
+                    *oid = 25;
+                }
+            }
+            16 => {
+                let all_bool = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| matches!(v, "true" | "false" | "t" | "f"))
+                });
+                if !all_bool {
+                    *oid = 25;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // PostgreSQL wire text format for BOOL (OID 16) is "t"/"f", derived from
+    // each row's own cell value (safe across UNION / multi-row results).
+    for row in &mut rows {
+        for (cell, (_, oid)) in row.iter_mut().zip(typed_cols.iter()) {
+            if *oid == 16 {
+                match cell.as_deref() {
+                    Some("true") => *cell = Some("t".to_string()),
+                    Some("false") => *cell = Some("f".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (typed_cols, rows)
 }
 
 /// Handles Describe ('D'): 'S' describes a statement (ParameterDescription,
@@ -1403,6 +2096,7 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
 /// time and failing at Execute time). Instead the shape is derived from
 /// the parsed statement alone.
 fn handle_describe(
+    db: &Arc<OmniKV>,
     conn: &mut ConnectionState,
     stream: &mut PgStream,
     body: &[u8],
@@ -1458,35 +2152,24 @@ fn handle_describe(
         .collect::<Vec<&str>>()
         .join(" ");
 
-    let row_columns: Option<Vec<(String, i32)>> =
-        if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
-            Some(vec![("version".to_string(), 25)])
-        } else if normalized.starts_with("SELECT") || normalized.starts_with("SHOW") {
-            // Row-returning statements: derive column names from the parse when
-            // possible; fall back to a placeholder text column. Parameters are
-            // irrelevant to shape (they bind as text).
-            match crate::sql::parse_sql(sql_trimmed) {
-                Ok(crate::sql::SqlStatement::Select { columns, .. }) => Some(
-                    columns
-                        .iter()
-                        .map(|c| (select_column_label(c), 25))
-                        .collect(),
-                ),
-                _ => Some(vec![("column".to_string(), 25)]),
-            }
-        } else {
-            // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
-            match query::parse_query(sql_trimmed) {
-                Ok(parsed) => match parsed.action {
-                    query::Action::SelectAll => {
-                        Some(vec![("key".to_string(), 25), ("value".to_string(), 25)])
-                    }
-                    query::Action::SelectCount => Some(vec![("count".to_string(), 20)]),
-                    _ => None,
-                },
-                Err(_) => None,
-            }
-        };
+    let row_columns: Option<Vec<(String, i32)>> = if is_select_version_shortcut(&normalized) {
+        Some(vec![("version".to_string(), 25)])
+    } else if let Ok(stmt) = crate::sql::parse_sql(sql_trimmed) {
+        let catalog = catalog_for_connection(db, conn);
+        describe_sql_statement_columns(&stmt, &catalog)
+    } else {
+        // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
+        match query::parse_query(sql_trimmed) {
+            Ok(parsed) => match parsed.action {
+                query::Action::SelectAll => {
+                    Some(vec![("key".to_string(), 25), ("value".to_string(), 25)])
+                }
+                query::Action::SelectCount => Some(vec![("count".to_string(), 20)]),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    };
 
     // Describe(statement) replies ParameterDescription first — even for
     // zero parameters — exactly like PostgreSQL: "The response is a
@@ -1495,8 +2178,27 @@ fn handle_describe(
     // The count is what the STATEMENT needs: the highest `$n` its text
     // references. Client-declared Parse OIDs are echoed where provided;
     // the rest stay 0 (unspecified — parameters bind as text).
+    if let Some(ref cols) = row_columns
+        && cols.len() > i16::MAX as usize
+    {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "54000",
+            "statement returns too many columns for PostgreSQL wire protocol",
+        );
+    }
+
     if kind == b'S' {
         let n_params = crate::sql::count_statement_params(&sql);
+        if n_params > i16::MAX as usize {
+            return extended_protocol_error(
+                stream,
+                conn,
+                "54000",
+                "statement references too many parameters for PostgreSQL wire protocol",
+            );
+        }
         let oids: Vec<u32> = (1..=n_params)
             .map(|i| stmt_param_oids.get(i - 1).copied().unwrap_or(0))
             .collect();
@@ -1983,6 +2685,12 @@ fn sqlstate_for_exec_error(e: &str) -> &'static str {
         "42703"
     } else if e.contains("is ambiguous") {
         "42702"
+    } else if e.contains("must appear in the GROUP BY clause") {
+        "42803"
+    } else if e.contains("LIKE pattern must not end with escape character") {
+        "22025"
+    } else if e.contains("must have the same number of columns") {
+        "42601"
     } else if e.contains("does not exist") || e.contains("is not in the FROM clause") {
         // A missing FROM-clause entry is an undefined table, not an internal
         // error: PostgreSQL reports it as 42P01 too.
@@ -2013,10 +2721,8 @@ fn execute_non_transactional_statement(
         );
     }
 
-    // ── SELECT 1 / SELECT VERSION — compatibility shortcuts ──
-    // #110 tracks real literal-SELECT support in the parser; until then these
-    // health-check shortcuts answer any case and spacing combination.
-    if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
+    // SELECT VERSION() compatibility shortcut.
+    if is_select_version_shortcut(normalized) {
         return StepOutcome::Rows {
             columns: vec![("version".into(), 25)],
             rows: vec![vec![Some("OmniKV 0.1.0 — Distributed KV Engine".into())]],
@@ -2024,6 +2730,30 @@ fn execute_non_transactional_statement(
         };
     }
 
+    // DEALLOCATE [PREPARE] { name | ALL } - PostgreSQL prepared-statement lifecycle.
+    if let Some(target) = parse_deallocate_command(sql_trimmed) {
+        return match target {
+            DeallocateTarget::All => {
+                conn.named_statements.retain(|k, _| k.is_empty());
+                conn.portals.retain(|_, p| p.source_statement.is_empty());
+                StepOutcome::complete("DEALLOCATE ALL")
+            }
+            DeallocateTarget::Named(name) => {
+                if conn.named_statements.remove(&name).is_some() {
+                    conn.portals.retain(|_, p| p.source_statement != name);
+                    StepOutcome::complete("DEALLOCATE")
+                } else {
+                    if conn.txn.is_some() {
+                        conn.txn_failed = true;
+                    }
+                    StepOutcome::error(
+                        "26000",
+                        format!("prepared statement \"{name}\" does not exist"),
+                    )
+                }
+            }
+        };
+    }
     // Binding ALWAYS runs: a statement carrying $n with an empty Bind
     // value list must fail with the missing-parameter error here, never
     // reach the executor with raw placeholder markers. Bind errors are
@@ -2033,6 +2763,7 @@ fn execute_non_transactional_statement(
     // parser.
     match crate::sql::parse_sql(sql_trimmed) {
         Ok(parsed) => {
+            let describe_stmt = parsed.clone();
             let stmt = match crate::sql::bind_statement_params(parsed, params) {
                 Ok(bound) => bound,
                 Err(msg) => {
@@ -2082,11 +2813,22 @@ fn execute_non_transactional_statement(
                 Ok(crate::sql_exec::ExecResult::Rows { columns, rows }) => {
                     merge_staged_writes_into_txn(&mut executor, conn);
                     let tag = format!("SELECT {}", rows.len());
-                    StepOutcome::Rows {
-                        columns: columns.into_iter().map(|c| (c, 25)).collect(),
-                        rows,
-                        tag,
+                    if columns.len() > i16::MAX as usize {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        return StepOutcome::error(
+                            "54000",
+                            "result contains too many columns for PostgreSQL wire protocol",
+                        );
                     }
+                    let (columns, rows) = pgwire_row_columns_and_cells(
+                        &describe_stmt,
+                        &executor.catalog,
+                        columns,
+                        rows,
+                    );
+                    StepOutcome::Rows { columns, rows, tag }
                 }
                 Ok(crate::sql_exec::ExecResult::Modified { count, command }) => {
                     let _ = count;
@@ -2475,8 +3217,14 @@ fn send_parameter_status(stream: &mut PgStream, key: &str, value: &str) -> std::
 }
 
 fn send_row_description(stream: &mut PgStream, columns: &[(&str, i32)]) -> std::io::Result<()> {
+    let col_count = i16::try_from(columns.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RowDescription column count exceeds i16::MAX",
+        )
+    })?;
     let mut body = Vec::new();
-    body.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+    body.extend_from_slice(&col_count.to_be_bytes());
 
     for (name, oid) in columns {
         body.extend_from_slice(name.as_bytes());
@@ -2499,7 +3247,12 @@ fn send_row_description(stream: &mut PgStream, columns: &[(&str, i32)]) -> std::
 /// Sends a ParameterDescription ('t') frame: int16 parameter count,
 /// then one int32 type OID per parameter.
 fn send_parameter_description(stream: &mut PgStream, oids: &[u32]) -> std::io::Result<()> {
-    let count = i16::try_from(oids.len()).expect("parameter count fits i16");
+    let count = i16::try_from(oids.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ParameterDescription count exceeds i16::MAX",
+        )
+    })?;
     let mut body = Vec::with_capacity(2 + oids.len() * 4);
     body.extend_from_slice(&count.to_be_bytes());
     for oid in oids {
@@ -2513,6 +3266,12 @@ fn send_parameter_description(stream: &mut PgStream, oids: &[u32]) -> std::io::R
 }
 
 fn send_data_row(stream: &mut PgStream, values: &[Option<String>]) -> std::io::Result<()> {
+    if values.len() > i16::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DataRow column count exceeds i16::MAX",
+        ));
+    }
     stream.write_all(&data_row_bytes(values))
 }
 

@@ -354,7 +354,7 @@ impl PlanNode {
                 let mut child_types = ColumnTypeMap::new();
                 child.collect_types(catalog, &mut child_types);
                 for col in aggregates {
-                    match col {
+                    match col.unwrap_alias() {
                         SelectColumn::Named(n) => {
                             if let Some(t) = child_types.get(n) {
                                 map.insert(n.clone(), t.clone());
@@ -531,12 +531,13 @@ pub fn extract_needed_columns(
     let mut needed = Vec::new();
 
     for col in columns {
-        match col {
+        match col.unwrap_alias() {
             SelectColumn::Star => return vec![], // need all columns
             SelectColumn::Named(n) => needed.push(n.clone()),
             SelectColumn::Qualified(_, n) => needed.push(n.clone()),
             SelectColumn::Aggregate(_, target) => needed.push(target.clone()),
             SelectColumn::WindowFunc { order_by: ob, .. } => needed.push(ob.clone()),
+            SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes all alias layers"),
         }
     }
 
@@ -620,7 +621,7 @@ impl Optimizer {
         if !group_by.is_empty()
             || columns
                 .iter()
-                .any(|c| matches!(c, SelectColumn::Aggregate(..)))
+                .any(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(..)))
         {
             let est_groups = if group_by.is_empty() {
                 1

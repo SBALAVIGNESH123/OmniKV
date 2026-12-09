@@ -336,9 +336,10 @@ fn pgwire_extended_protocol_prepare_bind_execute_sync_round_trip() {
         "SELECT 1 declares no parameters"
     );
     let desc = read_until_type(&mut stream, b'T'); // RowDescription
-    assert!(
-        String::from_utf8_lossy(&desc).contains("version"),
-        "SELECT 1 describe must expose the version column"
+    assert_eq!(
+        decode_row_description(&desc),
+        vec![("?column?".to_string(), 20)],
+        "SELECT 1 describe must expose an int8 ?column? column"
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 
@@ -355,9 +356,10 @@ fn pgwire_extended_protocol_prepare_bind_execute_sync_round_trip() {
         frame, b'D',
         "Execute must stream DataRows, never RowDescription (got {frame:#x})"
     );
-    assert!(
-        String::from_utf8_lossy(&rows).contains("OmniKV"),
-        "SELECT 1 must return the version banner row"
+    assert_eq!(
+        decode_data_row(&rows),
+        vec![Some("1".to_string())],
+        "SELECT 1 must return 1, not the version banner"
     );
     let tag = read_command_complete(&mut stream);
     assert_eq!(tag, "SELECT 1");
@@ -1454,8 +1456,9 @@ fn pgwire_extended_protocol_named_statement_close_and_describe_portal() {
     read_until_type(&mut stream, b'1'); // ParseComplete
     read_until_type(&mut stream, b'2'); // BindComplete
     let desc = read_until_type(&mut stream, b'T'); // portal Describe
-    assert!(
-        String::from_utf8_lossy(&desc).contains("version"),
+    assert_eq!(
+        decode_row_description(&desc),
+        vec![("?column?".to_string(), 20)],
         "portal describe must expose the row shape"
     );
     read_until_type(&mut stream, b'D'); // DataRow
@@ -2356,9 +2359,10 @@ fn pgwire_sslrequest_upgrades_the_session_and_encrypts_the_password() {
 
     send_query(&mut stream, "SELECT 1").expect("send query");
     let row = read_until_type(&mut stream, b'D');
-    assert!(
-        String::from_utf8_lossy(&row).contains("OmniKV"),
-        "SELECT 1 must return the version banner over TLS"
+    assert_eq!(
+        decode_data_row(&row),
+        vec![Some("1".to_string())],
+        "SELECT 1 must return 1 over TLS"
     );
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     assert_eq!(read_ready_status(&mut stream), b'I');
@@ -2375,8 +2379,9 @@ fn a_tls_enabled_listener_still_serves_a_client_that_skips_the_sslrequest() {
     complete_handshake(&mut stream).expect("plaintext handshake");
     send_query(&mut stream, "SELECT 1").expect("send query");
     let row = read_until_type(&mut stream, b'D');
-    assert!(
-        String::from_utf8_lossy(&row).contains("OmniKV"),
+    assert_eq!(
+        decode_data_row(&row),
+        vec![Some("1".to_string())],
         "the plaintext path must still serve queries"
     );
 }
@@ -2443,10 +2448,1245 @@ fn a_public_bind_serves_a_client_that_upgrades_to_tls() {
 
     send_query(&mut stream, "SELECT 1").expect("send query");
     let row = read_until_type(&mut stream, b'D');
-    assert!(
-        String::from_utf8_lossy(&row).contains("OmniKV"),
+    assert_eq!(
+        decode_data_row(&row),
+        vec![Some("1".to_string())],
         "a client that upgrades still gets its rows"
     );
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+/// Decodes a `RowDescription` ('T') body into `(column_name, type_oid)` pairs.
+fn decode_row_description(body: &[u8]) -> Vec<(String, i32)> {
+    let count =
+        usize::try_from(i16::from_be_bytes([body[0], body[1]])).expect("non-negative count");
+    let mut cols = Vec::with_capacity(count);
+    let mut pos = 2;
+    for _ in 0..count {
+        let nul = body[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .expect("column name NUL terminator");
+        let name = String::from_utf8(body[pos..pos + nul].to_vec()).expect("utf8 col name");
+        pos += nul + 1;
+        // table_oid (4) + col_num (2) + type_oid (4) + type_size (2) + type_mod (4) + fmt (2)
+        let type_oid = i32::from_be_bytes(body[pos + 6..pos + 10].try_into().expect("oid bytes"));
+        pos += 18;
+        cols.push((name, type_oid));
+    }
+    cols
+}
+
+/// Decodes a `DataRow` ('D') body into nullable text cells (`-1` => `None`).
+fn decode_data_row(body: &[u8]) -> Vec<Option<String>> {
+    let count =
+        usize::try_from(i16::from_be_bytes([body[0], body[1]])).expect("non-negative count");
+    let mut vals = Vec::with_capacity(count);
+    let mut pos = 2;
+    for _ in 0..count {
+        let len = i32::from_be_bytes(body[pos..pos + 4].try_into().expect("len bytes"));
+        pos += 4;
+        if len < 0 {
+            vals.push(None);
+        } else {
+            let len = usize::try_from(len).expect("non-negative cell length");
+            let text = String::from_utf8(body[pos..pos + len].to_vec()).expect("utf8 cell");
+            pos += len;
+            vals.push(Some(text));
+        }
+    }
+    vals
+}
+
+/// Runs a simple query expecting `RowDescription`, zero or more `DataRow`s,
+/// `CommandComplete`, and `ReadyForQuery('I')`.
+type WireQueryResult = (Vec<(String, i32)>, Vec<Vec<Option<String>>>, String);
+
+fn query_rows<S: Read + Write>(stream: &mut S, sql: &str) -> WireQueryResult {
+    send_query(stream, sql).expect("send simple query");
+    let desc = read_until_type(stream, b'T');
+    let cols = decode_row_description(&desc);
+    let mut rows = Vec::new();
+    let tag = loop {
+        let (msg_type, body) = read_message(stream).expect("read frame");
+        match msg_type {
+            b'D' => rows.push(decode_data_row(&body)),
+            b'N' => {}
+            b'C' => {
+                let raw = &body[..body.len().saturating_sub(1)];
+                break String::from_utf8_lossy(raw).to_string();
+            }
+            other => panic!("unexpected frame {other:#x} for query {sql:?}"),
+        }
+    };
+    assert_eq!(read_ready_status(stream), b'I');
+    assert_wire_types_valid(&cols, &rows, sql);
+    (cols, rows, tag)
+}
+
+/// Enforces real PostgreSQL client driver invariants on every returned wire result:
+/// row width matches `RowDescription`, INT8 (20) parses as i64, FLOAT8 (701) parses as
+/// finite f64, BOOL (16) is strictly "t" or "f", and NUMERIC (1700) is a valid decimal.
+fn assert_wire_types_valid(cols: &[(String, i32)], rows: &[Vec<Option<String>>], sql: &str) {
+    for row in rows {
+        assert_eq!(
+            row.len(),
+            cols.len(),
+            "DataRow width must match RowDescription for {sql:?}"
+        );
+        for (cell, (col_name, oid)) in row.iter().zip(cols.iter()) {
+            let Some(val) = cell else { continue };
+            match *oid {
+                20 => {
+                    assert!(
+                        val.parse::<i64>().is_ok(),
+                        "OID 20 (INT8) column {col_name:?} in {sql:?} emitted non-i64 {val:?}"
+                    );
+                }
+                701 => {
+                    assert!(
+                        val.parse::<f64>().is_ok_and(f64::is_finite),
+                        "OID 701 (FLOAT8) column {col_name:?} in {sql:?} emitted non-finite float {val:?}"
+                    );
+                }
+                16 => {
+                    assert!(
+                        matches!(val.as_str(), "t" | "f"),
+                        "OID 16 (BOOL) column {col_name:?} in {sql:?} must be t/f, got {val:?}"
+                    );
+                }
+                1700 => {
+                    let body = val.strip_prefix('-').unwrap_or(val);
+                    let valid_decimal = !body.is_empty()
+                        && body.split('.').count() <= 2
+                        && body.split('.').all(|part| {
+                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        });
+                    assert!(
+                        valid_decimal,
+                        "OID 1700 (NUMERIC) column {col_name:?} in {sql:?} emitted invalid decimal {val:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn pgwire_select_without_from_returns_literals_null_aliases_and_keeps_version() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    let (cols, rows, tag) = query_rows(&mut stream, "SELECT 1");
+    assert_eq!(cols, vec![("?column?".into(), 20)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    assert_eq!(tag, "SELECT 1");
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 'hello'");
+    assert_eq!(cols, vec![("?column?".into(), 25)]);
+    assert_eq!(rows, vec![vec![Some("hello".into())]]);
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT NULL");
+    assert_eq!(cols, vec![("?column?".into(), 25)]);
+    assert_eq!(rows, vec![vec![None]]);
+
+    let (cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT 1 AS health, 'ok' AS status, NULL AS empty, TRUE AS ok, 3.5 AS ratio",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            ("health".into(), 20),
+            ("status".into(), 25),
+            ("empty".into(), 25),
+            ("ok".into(), 16),
+            ("ratio".into(), 701),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("1".into()),
+            Some("ok".into()),
+            None,
+            Some("t".into()),
+            Some("3.5".into()),
+        ]]
+    );
+
+    // SELECT VERSION() keeps returning the server version banner.
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT VERSION()");
+    assert_eq!(cols, vec![("version".into(), 25)]);
+    assert!(
+        rows[0][0].as_deref().unwrap_or("").contains("OmniKV"),
+        "SELECT VERSION() must return version banner, got {rows:?}"
+    );
+
+    // Extended protocol: parameterized SELECT $1 AS echoed.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("", "SELECT $1 AS echoed", &[]),
+    )
+    .expect("send Parse");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "")).expect("send Describe");
+    send_extended(&mut stream, b'B', &bind_body_text_params("", "", &["pong"])).expect("send Bind");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("send Execute");
+    send_extended(&mut stream, b'S', &[]).expect("send Sync");
+    read_until_type(&mut stream, b'1');
+    let pd = read_until_type(&mut stream, b't');
+    assert_eq!(decode_parameter_description(&pd).len(), 1);
+    let desc = read_until_type(&mut stream, b'T');
+    assert_eq!(decode_row_description(&desc), vec![("echoed".into(), 25)]);
+    read_until_type(&mut stream, b'2');
+    let data = read_until_type(&mut stream, b'D');
+    assert_eq!(decode_data_row(&data), vec![Some("pong".into())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_aggregates_and_group_by_return_accurate_values_over_live_tcp() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    for ddl_or_dml in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)",
+        "INSERT INTO users (id, name, score) VALUES (1, 'Alice', 80)",
+        "INSERT INTO users (id, name, score) VALUES (2, 'Bob', 90)",
+        "INSERT INTO users (id, name, score) VALUES (3, 'Alice', 100)",
+        "INSERT INTO users (id, name, score) VALUES (4, 'Bob', NULL)",
+        "INSERT INTO users (id, name, score) VALUES (5, 'Temp', 10)",
+        "DELETE FROM users WHERE id = 5",
+    ] {
+        send_query(&mut stream, ddl_or_dml).expect("send setup");
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Simple query: COUNT(*), COUNT(col), AVG, SUM, MIN, MAX with NULLs present.
+    let (cols, rows, tag) = query_rows(
+        &mut stream,
+        "SELECT COUNT(*), COUNT(score), AVG(score), SUM(score), MIN(score), MAX(score) FROM users",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            ("count(*)".into(), 20),
+            ("count(score)".into(), 20),
+            ("avg(score)".into(), 701),
+            ("sum(score)".into(), 1700),
+            ("min(score)".into(), 1700),
+            ("max(score)".into(), 1700),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("4".into()),
+            Some("3".into()),
+            Some("90".into()),
+            Some("270".into()),
+            Some("80".into()),
+            Some("100".into()),
+        ]]
+    );
+    assert_eq!(tag, "SELECT 1");
+
+    // GROUP BY over live PgWire.
+    let (cols, rows, tag) = query_rows(
+        &mut stream,
+        "SELECT name, COUNT(*), SUM(score) FROM users GROUP BY name ORDER BY name",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            ("name".into(), 25),
+            ("count(*)".into(), 20),
+            ("sum(score)".into(), 1700),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("Alice".into()), Some("2".into()), Some("180".into())],
+            vec![Some("Bob".into()), Some("2".into()), Some("90".into())],
+        ]
+    );
+    assert_eq!(tag, "SELECT 2");
+
+    // Extended protocol parameterized aggregate query.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body(
+            "",
+            "SELECT COUNT(*), AVG(score) FROM users WHERE score >= $1",
+            &[],
+        ),
+    )
+    .expect("Parse agg");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "")).expect("Describe agg");
+    send_extended(&mut stream, b'B', &bind_body_text_params("", "", &["90"])).expect("Bind agg");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute agg");
+    send_extended(&mut stream, b'S', &[]).expect("Sync agg");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    let desc = read_until_type(&mut stream, b'T');
+    assert_eq!(
+        decode_row_description(&desc),
+        vec![("count(*)".into(), 20), ("avg(score)".into(), 701)]
+    );
+    read_until_type(&mut stream, b'2');
+    let data = read_until_type(&mut stream, b'D');
+    assert_eq!(
+        decode_data_row(&data),
+        vec![Some("2".into()), Some("95".into())]
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Empty table: COUNT(*) = 0, AVG/SUM/MIN/MAX = SQL NULL (-1 on the wire).
+    send_query(&mut stream, "DELETE FROM users").expect("clear users");
+    let _ = read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    let (_cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT COUNT(*), AVG(score), SUM(score), MIN(score), MAX(score) FROM users",
+    );
+    assert_eq!(rows, vec![vec![Some("0".into()), None, None, None, None]]);
+}
+
+#[test]
+fn pgwire_malformed_sql_returns_error_and_recovers_on_same_connection() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    // Simple protocol: malformed SQL must return SQLSTATE 42601 + ReadyForQuery('I')
+    // without panicking or dropping the connection.
+    for bad_sql in [
+        "SELECT FROM WHERE",
+        "SELECT * FROM WHERE",
+        "SELECT id, FROM users",
+        "SELECT 'unterminated",
+        "SELECT * FROM users GARBAGE",
+    ] {
+        send_query(&mut stream, bad_sql).expect("send bad sql");
+        let (msg_type, body) = read_message(&mut stream).expect("read error");
+        assert_eq!(msg_type, b'E', "expected ErrorResponse for {bad_sql:?}");
+        let err_text = String::from_utf8_lossy(&body);
+        assert!(
+            err_text.contains("42601"),
+            "expected SQLSTATE 42601 for {bad_sql:?}, got {err_text:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Missing table must return 42P01 without panicking.
+    send_query(&mut stream, "SELECT * FROM no_such_table").expect("send missing table");
+    let (msg_type, body) = read_message(&mut stream).expect("read missing table error");
+    assert_eq!(msg_type, b'E');
+    assert!(
+        String::from_utf8_lossy(&body).contains("42P01"),
+        "expected SQLSTATE 42P01, got {:?}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Extended protocol: malformed SQL reports 42601 at Parse and recovers after Sync.
+    send_extended(&mut stream, b'P', &parse_body("", "SELECT FROM WHERE", &[]))
+        .expect("send bad Parse");
+    send_extended(&mut stream, b'S', &[]).expect("send Sync");
+    let (msg_type, body) = read_message(&mut stream).expect("read parse error");
+    assert_eq!(msg_type, b'E');
+    assert!(
+        String::from_utf8_lossy(&body).contains("42601"),
+        "expected Parse 42601, got {:?}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Same connection immediately executes valid queries after all errors.
+    let (cols, rows, tag) = query_rows(&mut stream, "SELECT 1 AS recovered");
+    assert_eq!(cols, vec![("recovered".into(), 20)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+    assert_eq!(tag, "SELECT 1");
+}
+
+#[test]
+fn pgwire_union_booleans_mixed_types_and_select_aliases_preserve_real_semantics() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    // SELECT TRUE UNION SELECT FALSE must format each row from its own value,
+    // never overwriting row 2 with row 1's literal.
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT TRUE UNION SELECT FALSE");
+    assert_eq!(cols, vec![("?column?".into(), 16)]);
+    assert_eq!(rows, vec![vec![Some("t".into())], vec![Some("f".into())]]);
+
+    // Mixed types across UNION must widen OID to TEXT (25), never emitting INT8 for text.
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1 UNION SELECT 'abc'");
+    assert_eq!(cols, vec![("?column?".into(), 25)]);
+    assert_eq!(rows, vec![vec![Some("1".into())], vec![Some("abc".into())]]);
+
+    // Table & aggregate AS aliases + ORDER BY alias over live TCP PgWire.
+    for stmt in [
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, price INTEGER)",
+        "INSERT INTO items (id, grp, price) VALUES (1, 'a', 10), (2, 'b', 30), (3, 'b', 20)",
+    ] {
+        send_query(&mut stream, stmt).expect("setup");
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let (cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT grp AS bucket, COUNT(*) AS cnt, SUM(price) AS total, AVG(price) AS mean          FROM items GROUP BY grp ORDER BY cnt DESC",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            ("bucket".into(), 25),
+            ("cnt".into(), 20),
+            ("total".into(), 1700),
+            ("mean".into(), 701),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("b".into()),
+                Some("2".into()),
+                Some("50".into()),
+                Some("25".into()),
+            ],
+            vec![
+                Some("a".into()),
+                Some("1".into()),
+                Some("10".into()),
+                Some("10".into()),
+            ],
+        ]
+    );
+
+    // Ungrouped column alongside aggregate must fail with PostgreSQL SQLSTATE 42803.
+    for bad_group in [
+        "SELECT grp, COUNT(*) FROM items",
+        "SELECT grp, price, COUNT(*) FROM items GROUP BY grp",
+        "SELECT *, COUNT(*) FROM items",
+    ] {
+        send_query(&mut stream, bad_group).expect("send invalid grouping");
+        let (msg_type, body) = read_message(&mut stream).expect("read grouping error");
+        assert_eq!(msg_type, b'E', "expected grouping error for {bad_group}");
+        let err_text = String::from_utf8_lossy(&body);
+        assert!(
+            err_text.contains("42803"),
+            "expected SQLSTATE 42803 for {bad_group}, got {err_text:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+}
+
+#[test]
+fn pgwire_extended_describe_expands_star_and_malformed_insert_into_never_corrupts_kv() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)",
+    )
+    .expect("create widgets");
+    let _ = read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Extended protocol Describe of SELECT * must expose all 3 table columns
+    // so real PostgreSQL drivers see matching RowDescription and DataRow arity.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("", "SELECT * FROM widgets", &[]),
+    )
+    .expect("Parse star");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "")).expect("Describe star");
+    send_extended(&mut stream, b'S', &[]).expect("Sync star");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    let desc = read_until_type(&mut stream, b'T');
+    assert_eq!(
+        decode_row_description(&desc),
+        vec![
+            ("id".into(), 1700),
+            ("name".into(), 25),
+            ("qty".into(), 1700),
+        ]
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Extended protocol Describe of legacy KV SELECT * WHERE key >= a exposes (key, value).
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("", "SELECT * WHERE key >= a", &[]),
+    )
+    .expect("Parse kv");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "")).expect("Describe kv");
+    send_extended(&mut stream, b'S', &[]).expect("Sync kv");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    let desc = read_until_type(&mut stream, b'T');
+    assert_eq!(
+        decode_row_description(&desc),
+        vec![("key".into(), 25), ("value".into(), 25)]
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Malformed SQL `INSERT INTO widgets` must return 42601 — never fall back to
+    // legacy KV INSERT writing key "INTO" = "widgets"!
+    for bad_dml in [
+        "INSERT INTO widgets",
+        "INSERT INTO widgets (id) VALUES",
+        "INSERT INTO widgets VALUES (1, 'x'",
+        "CREATE TABLE broken ()",
+        "DROP TABLE widgets GARBAGE",
+    ] {
+        send_query(&mut stream, bad_dml).expect("send bad dml");
+        let (msg_type, body) = read_message(&mut stream).expect("read error");
+        assert_eq!(msg_type, b'E', "expected error for {bad_dml:?}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("42601"),
+            "expected 42601 for {bad_dml:?}, got {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Verify no spurious KV key "INTO" was written by the failed INSERT INTO statements.
+    let (_cols, rows, _) = query_rows(&mut stream, "SELECT * WHERE key = INTO");
+    assert!(
+        rows.is_empty(),
+        "malformed INSERT INTO must not write key INTO to storage: {rows:?}"
+    );
+}
+
+#[test]
+fn pgwire_describe_matches_execute_and_select_version_column_is_not_hijacked() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    for stmt in [
+        "CREATE TABLE releases (id INTEGER PRIMARY KEY, version TEXT, count_big INTEGER)",
+        "INSERT INTO releases (id, version, count_big) VALUES (1, '2.0.0', 9223372036854775808)",
+        "INSERT INTO releases (id, version, count_big) VALUES (2, '2.1.0', 10)",
+    ] {
+        send_query(&mut stream, stmt).expect("setup releases");
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // `SELECT version FROM releases` must query the table, NOT return the OmniKV version banner!
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT version FROM releases ORDER BY id");
+    assert_eq!(cols, vec![("version".into(), 25)]);
+    assert_eq!(
+        rows,
+        vec![vec![Some("2.0.0".into())], vec![Some("2.1.0".into())]]
+    );
+
+    // MIN/MAX/SUM over INTEGER values exceeding i64::MAX must still decode cleanly (OID 1700).
+    let (cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT MAX(count_big) AS mx, SUM(count_big) AS sm FROM releases",
+    );
+    assert_eq!(cols, vec![("mx".into(), 1700), ("sm".into(), 1700)]);
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("9223372036854775808".into()),
+            Some("9223372036854775818".into()),
+        ]]
+    );
+
+    // Extended Describe(S) must match Simple Execute RowDescription 100% (names + OIDs).
+    for sql in [
+        "SELECT 1",
+        "SELECT 1 AS health, NULL AS empty, TRUE AS flag",
+        "SELECT TRUE UNION SELECT FALSE",
+        "SELECT 1 UNION SELECT 'abc'",
+        "SELECT * FROM releases",
+        "SELECT releases.id, releases.version AS ver FROM releases",
+        "SELECT COUNT(*) AS cnt, MAX(count_big) AS mx FROM releases",
+        "EXPLAIN SELECT id FROM releases",
+    ] {
+        let (simple_cols, _, _) = query_rows(&mut stream, sql);
+        send_extended(&mut stream, b'P', &parse_body("", sql, &[])).expect("Parse");
+        send_extended(&mut stream, b'D', &kind_body(b'S', "")).expect("Describe");
+        send_extended(&mut stream, b'S', &[]).expect("Sync");
+        read_until_type(&mut stream, b'1');
+        read_until_type(&mut stream, b't');
+        let desc = read_until_type(&mut stream, b'T');
+        assert_eq!(
+            decode_row_description(&desc),
+            simple_cols,
+            "Describe(S) must match Execute RowDescription for {sql:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // UNION column count mismatch, ambiguous ORDER BY alias, and subtle malformed SQL
+    // must all return clean SQLSTATE errors and keep the connection healthy.
+    for (bad_sql, expected_state) in [
+        ("SELECT 1 UNION SELECT 1, 2", "42601"),
+        (
+            "SELECT id AS x, version AS x FROM releases ORDER BY x",
+            "42702",
+        ),
+        ("INSERT INTO releases () VALUES (3)", "42601"),
+        ("SELECT * FROM releases WHERE id = WHERE", "42601"),
+        ("SELECT * FROM releases WHERE id IN ()", "42601"),
+        ("SELECT 1 UNION DELETE FROM releases", "42601"),
+        ("SHOW GARBAGE", "42601"),
+    ] {
+        send_query(&mut stream, bad_sql).expect("send bad sql");
+        let (msg_type, body) = read_message(&mut stream).expect("read error");
+        assert_eq!(msg_type, b'E', "expected ErrorResponse for {bad_sql:?}");
+        let err = String::from_utf8_lossy(&body);
+        assert!(
+            err.contains(expected_state),
+            "expected SQLSTATE {expected_state} for {bad_sql:?}, got {err:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let (_cols, rows, _) = query_rows(&mut stream, "SELECT 1 AS still_alive");
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+}
+
+#[test]
+fn pgwire_deallocate_all_and_named_statements_match_postgresql() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    // Prepare two named statements and bind portals to each.
+    for (stmt, portal, sql) in [
+        ("_pg3_0", "p0", "SELECT 1"),
+        ("MyStmt", "p1", "SELECT 2"),
+        ("my_lower", "p2", "SELECT 3"),
+    ] {
+        send_extended(&mut stream, b'P', &parse_body(stmt, sql, &[])).expect("Parse");
+        send_extended(&mut stream, b'B', &bind_body_text_params(portal, stmt, &[])).expect("Bind");
+    }
+    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    for _ in 0..3 {
+        read_until_type(&mut stream, b'1');
+        read_until_type(&mut stream, b'2');
+    }
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Quoted DEALLOCATE preserves case ("MyStmt") and cascades its portal ("p1").
+    send_query(&mut stream, "DEALLOCATE PREPARE \"MyStmt\"").expect("deallocate quoted");
+    assert_eq!(read_command_complete(&mut stream), "DEALLOCATE");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Cascaded portal "p1" must no longer exist (SQLSTATE 34000).
+    send_extended(&mut stream, b'D', &kind_body(b'P', "p1")).expect("Describe p1");
+    send_extended(&mut stream, b'S', &[]).expect("Sync p1");
+    let err = read_until_type(&mut stream, b'E');
+    assert!(
+        String::from_utf8_lossy(&err).contains("34000"),
+        "expected 34000 for cascaded portal p1, got {:?}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Escaped quotes inside double-quoted identifier (`DEALLOCATE "a""b"`).
+    send_extended(&mut stream, b'P', &parse_body("a\"b", "SELECT 4", &[])).expect("Parse a\"b");
+    send_extended(&mut stream, b'S', &[]).expect("Sync a\"b");
+    read_until_type(&mut stream, b'1');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    send_query(&mut stream, "DEALLOCATE \"a\"\"b\"").expect("deallocate escaped quote");
+    assert_eq!(read_command_complete(&mut stream), "DEALLOCATE");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Unquoted DEALLOCATE folds ASCII case (MY_LOWER -> my_lower).
+    send_query(&mut stream, "DEALLOCATE MY_LOWER").expect("deallocate unquoted");
+    assert_eq!(read_command_complete(&mut stream), "DEALLOCATE");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Deallocating an already-removed statement must return SQLSTATE 26000.
+    send_query(&mut stream, "DEALLOCATE my_lower").expect("deallocate missing");
+    let (msg_type, body) = read_message(&mut stream).expect("read error");
+    assert_eq!(msg_type, b'E');
+    assert!(
+        String::from_utf8_lossy(&body).contains("26000"),
+        "expected 26000, got {:?}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Malformed DEALLOCATE syntax must return 42601.
+    for bad in [
+        "DEALLOCATE",
+        "DEALLOCATE PREPARE",
+        "DEALLOCATE ALL EXTRA",
+        "DEALLOCATE \"\"",
+        "DEALLOCATE \"unterminated",
+    ] {
+        send_query(&mut stream, bad).expect("send bad deallocate");
+        let (msg_type, body) = read_message(&mut stream).expect("read syntax error");
+        assert_eq!(msg_type, b'E', "expected error for {bad:?}");
+        assert!(
+            String::from_utf8_lossy(&body).contains("42601"),
+            "expected 42601 for {bad:?}, got {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // DEALLOCATE ALL clears remaining named statements (_pg3_0) and returns DEALLOCATE ALL.
+    send_query(&mut stream, "DEALLOCATE ALL").expect("deallocate all");
+    assert_eq!(read_command_complete(&mut stream), "DEALLOCATE ALL");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Binding _pg3_0 after DEALLOCATE ALL must now fail with 26000.
+    send_extended(&mut stream, b'B', &bind_body_text_params("", "_pg3_0", &[])).expect("Bind");
+    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    let err = read_until_type(&mut stream, b'E');
+    assert!(
+        String::from_utf8_lossy(&err).contains("26000"),
+        "expected 26000 after DEALLOCATE ALL, got {:?}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Inside an aborted transaction, DEALLOCATE ALL returns 25P02; after ROLLBACK it succeeds.
+    send_query(&mut stream, "BEGIN").expect("begin");
+    let _ = read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'T');
+    send_query(&mut stream, "SELECT FROM WHERE").expect("fail txn");
+    let _ = read_until_type(&mut stream, b'E');
+    assert_eq!(read_ready_status(&mut stream), b'E');
+    send_query(&mut stream, "DEALLOCATE ALL").expect("deallocate in aborted txn");
+    let err = read_until_type(&mut stream, b'E');
+    assert!(
+        String::from_utf8_lossy(&err).contains("25P02"),
+        "expected 25P02 inside aborted txn, got {:?}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'E');
+    send_query(&mut stream, "ROLLBACK").expect("rollback");
+    let _ = read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    send_query(&mut stream, "DEALLOCATE ALL").expect("deallocate after rollback");
+    assert_eq!(read_command_complete(&mut stream), "DEALLOCATE ALL");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pgwire_binary_parameters_and_typed_column_oids() {
+    fn build_bind_with_formats(
+        portal: &str,
+        stmt: &str,
+        fmt_codes: &[i16],
+        values: &[Option<&[u8]>],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(
+            &i16::try_from(fmt_codes.len())
+                .expect("fmt count fits i16")
+                .to_be_bytes(),
+        );
+        for &code in fmt_codes {
+            body.extend_from_slice(&code.to_be_bytes());
+        }
+        body.extend_from_slice(
+            &i16::try_from(values.len())
+                .expect("value count fits i16")
+                .to_be_bytes(),
+        );
+        for val in values {
+            match val {
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    body.extend_from_slice(
+                        &i32::try_from(bytes.len())
+                            .expect("value len fits i32")
+                            .to_be_bytes(),
+                    );
+                    body.extend_from_slice(bytes);
+                }
+            }
+        }
+        body.extend_from_slice(&0i16.to_be_bytes()); // text result format
+        body
+    }
+
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    send_query(
+        &mut stream,
+        "CREATE TABLE typed_bin (id INTEGER PRIMARY KEY, bi INTEGER, fl FLOAT, bl BOOLEAN, tx TEXT)",
+    )
+    .expect("create typed_bin");
+    let _ = read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Bind binary INT2, INT8, FLOAT8, BOOL, and TEXT parameters (exactly like psycopg v3).
+    let insert_sql = "INSERT INTO typed_bin (id, bi, fl, bl, tx) VALUES ($1, $2, $3, $4, $5)";
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("ins_bin", insert_sql, &[21, 20, 701, 16, 25]),
+    )
+    .expect("Parse ins_bin");
+    let p_id = 1i16.to_be_bytes();
+    let p_bi = 9_007_199_254_740_993i64.to_be_bytes();
+    let p_fl = (-2.5f64).to_be_bytes();
+    let p_bool = [1u8];
+    let p_tx = b"hello_bin";
+    send_extended(
+        &mut stream,
+        b'B',
+        &build_bind_with_formats(
+            "",
+            "ins_bin",
+            &[1, 1, 1, 1, 1],
+            &[
+                Some(&p_id),
+                Some(&p_bi),
+                Some(&p_fl),
+                Some(&p_bool),
+                Some(p_tx),
+            ],
+        ),
+    )
+    .expect("Bind ins_bin");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute ins_bin");
+    send_extended(&mut stream, b'S', &[]).expect("Sync ins_bin");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Bind binary NUMERIC (-123.45: ndigits=2, weight=0, sign=0x4000, dscale=2, digits=[123, 4500]) + NULL.
+    let mut num_bytes = Vec::new();
+    num_bytes.extend_from_slice(&2u16.to_be_bytes());
+    num_bytes.extend_from_slice(&0i16.to_be_bytes());
+    num_bytes.extend_from_slice(&0x4000u16.to_be_bytes());
+    num_bytes.extend_from_slice(&2u16.to_be_bytes());
+    num_bytes.extend_from_slice(&123u16.to_be_bytes());
+    num_bytes.extend_from_slice(&4500u16.to_be_bytes());
+    let p_id2 = 2i32.to_be_bytes();
+    let p_uuid: [u8; 16] = [
+        0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00,
+        0x00,
+    ];
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("ins_num", insert_sql, &[23, 20, 1700, 16, 2950]),
+    )
+    .expect("Parse ins_num");
+    send_extended(
+        &mut stream,
+        b'B',
+        &build_bind_with_formats(
+            "",
+            "ins_num",
+            &[1],
+            &[
+                Some(&p_id2),
+                None,
+                Some(&num_bytes),
+                Some(&[0u8]),
+                Some(&p_uuid),
+            ],
+        ),
+    )
+    .expect("Bind ins_num");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute ins_num");
+    send_extended(&mut stream, b'S', &[]).expect("Sync ins_num");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    assert_eq!(read_command_complete(&mut stream), "INSERT 0 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Verify typed column OIDs (1700, 1700, 701, 16, 25), BOOL t/f wire formatting, and WindowFunc OID 20.
+    let (cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT id, bi, fl, bl, tx, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn FROM typed_bin ORDER BY id ASC",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            ("id".into(), 1700),
+            ("bi".into(), 1700),
+            ("fl".into(), 701),
+            ("bl".into(), 16),
+            ("tx".into(), 25),
+            ("rn".into(), 20),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("1".into()),
+                Some("9007199254740993".into()),
+                Some("-2.5".into()),
+                Some("t".into()),
+                Some("hello_bin".into()),
+                Some("1".into()),
+            ],
+            vec![
+                Some("2".into()),
+                None,
+                Some("-123.45".into()),
+                Some("f".into()),
+                Some("550e8400-e29b-41d4-a716-446655440000".into()),
+                Some("2".into()),
+            ],
+        ]
+    );
+
+    // Invalid binary parameter length (INT4 with 2 bytes) must return 22P03, not panic.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("bad_bin", "SELECT $1", &[23]),
+    )
+    .expect("Parse bad_bin");
+    send_extended(
+        &mut stream,
+        b'B',
+        &build_bind_with_formats("", "bad_bin", &[1], &[Some(&[0u8, 1u8])]),
+    )
+    .expect("Bind bad_bin");
+    send_extended(&mut stream, b'S', &[]).expect("Sync bad_bin");
+    read_until_type(&mut stream, b'1');
+    let err = read_until_type(&mut stream, b'E');
+    assert!(
+        String::from_utf8_lossy(&err).contains("22P03"),
+        "expected 22P03 for truncated INT4 binary param, got {:?}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Invalid format code (2) must return 08P01.
+    send_extended(
+        &mut stream,
+        b'B',
+        &build_bind_with_formats("", "bad_bin", &[2], &[Some(b"1234")]),
+    )
+    .expect("Bind bad fmt");
+    send_extended(&mut stream, b'S', &[]).expect("Sync bad fmt");
+    let err = read_until_type(&mut stream, b'E');
+    assert!(
+        String::from_utf8_lossy(&err).contains("08P01"),
+        "expected 08P01 for invalid format code 2, got {:?}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Untyped string stored in an INTEGER column must safely widen to TEXT (25) rather than
+    // sending unparseable payloads under NUMERIC (1700).
+    send_query(
+        &mut stream,
+        "INSERT INTO typed_bin (id, bi, fl, bl, tx) VALUES (3, 'not_a_number', 'bad_float', 'maybe', 'ok')",
+    )
+    .expect("insert untyped");
+    let _ = read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    let (cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT id, bi, fl, bl FROM typed_bin WHERE id = 3",
+    );
+    assert_eq!(
+        cols,
+        vec![
+            ("id".into(), 1700),
+            ("bi".into(), 25),
+            ("fl".into(), 25),
+            ("bl".into(), 25),
+        ]
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("3".into()),
+            Some("not_a_number".into()),
+            Some("bad_float".into()),
+            Some("maybe".into()),
+        ]]
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
+    fn build_bind(
+        portal: &str,
+        stmt: &str,
+        fmt_codes: &[i16],
+        values: &[Option<&[u8]>],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(
+            &i16::try_from(fmt_codes.len())
+                .expect("fmt count fits i16")
+                .to_be_bytes(),
+        );
+        for &code in fmt_codes {
+            body.extend_from_slice(&code.to_be_bytes());
+        }
+        body.extend_from_slice(
+            &i16::try_from(values.len())
+                .expect("val count fits i16")
+                .to_be_bytes(),
+        );
+        for val in values {
+            match val {
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    body.extend_from_slice(
+                        &i32::try_from(bytes.len())
+                            .expect("val len fits i32")
+                            .to_be_bytes(),
+                    );
+                    body.extend_from_slice(bytes);
+                }
+            }
+        }
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body
+    }
+
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("handshake");
+
+    // 1. P0-1 & P1-1: Unbounded $n placeholders & deep nesting must return 42601, never panic/OOM/stack-overflow.
+    let deep_explain = format!("{}SELECT 1", "EXPLAIN ".repeat(100));
+    let deep_union = format!("{}SELECT 1", "SELECT 1 UNION ".repeat(100));
+    let deep_parens = format!(
+        "SELECT 1 FROM t WHERE {}a = 1{}",
+        "(".repeat(100),
+        ")".repeat(100)
+    );
+    let deep_not = format!("SELECT 1 FROM t WHERE {}a = 1", "NOT ".repeat(100));
+    for bad in [
+        "SELECT $32768",
+        "SELECT $10000000000",
+        "SELECT 1 AS 123",
+        "SELECT 1 AS NULL",
+        deep_explain.as_str(),
+        deep_union.as_str(),
+        deep_parens.as_str(),
+        deep_not.as_str(),
+    ] {
+        send_extended(&mut stream, b'P', &parse_body("", bad, &[])).expect("Parse dos");
+        send_extended(&mut stream, b'S', &[]).expect("Sync dos");
+        let err = read_until_type(&mut stream, b'E');
+        assert!(
+            String::from_utf8_lossy(&err).contains("42601"),
+            "expected 42601 for malformed/DoS SQL, got {:?}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // 2. P1-2: Extended Describe(S) vs Execute on `SELECT TRUE UNION SELECT $1` with $1 = NULL
+    //    must keep consistent OID 25 (TEXT) and NOT rewrite "true" -> "t".
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("u_bool_param", "SELECT TRUE UNION SELECT $1", &[]),
+    )
+    .expect("Parse u_bool_param");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "u_bool_param"))
+        .expect("Describe u_bool_param");
+    send_extended(
+        &mut stream,
+        b'B',
+        &build_bind("", "u_bool_param", &[], &[None]),
+    )
+    .expect("Bind u_bool_param");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute u_bool_param");
+    send_extended(&mut stream, b'S', &[]).expect("Sync u_bool_param");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    let desc = read_until_type(&mut stream, b'T');
+    assert_eq!(decode_row_description(&desc), vec![("?column?".into(), 25)]);
+    read_until_type(&mut stream, b'2');
+    let r1 = decode_data_row(&read_until_type(&mut stream, b'D'));
+    let r2 = decode_data_row(&read_until_type(&mut stream, b'D'));
+    assert_eq!(read_command_complete(&mut stream), "SELECT 2");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    assert!(
+        r1 == vec![Some("true".into())] || r2 == vec![Some("true".into())],
+        "expected literal 'true' (not 't') under OID 25, got {r1:?}, {r2:?}"
+    );
+
+    // 3. P1-4: Binary NUMERIC edge cases (leading zero [0,5]->"5", neg zero [0]->"0",
+    //    under-reported dscale=0 [1,5000]->"1.5", invalid NaN/digit->22P03, unknown OID->08P01).
+    let make_num = |weight: i16, sign: u16, dscale: u16, digits: &[u16]| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(
+            &u16::try_from(digits.len())
+                .expect("digits len")
+                .to_be_bytes(),
+        );
+        b.extend_from_slice(&weight.to_be_bytes());
+        b.extend_from_slice(&sign.to_be_bytes());
+        b.extend_from_slice(&dscale.to_be_bytes());
+        for &d in digits {
+            b.extend_from_slice(&d.to_be_bytes());
+        }
+        b
+    };
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("echo_num", "SELECT $1", &[1700]),
+    )
+    .expect("Parse echo_num");
+    send_extended(&mut stream, b'S', &[]).expect("Sync echo_num");
+    read_until_type(&mut stream, b'1');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    for (raw, expected) in [
+        (make_num(1, 0x0000, 0, &[0, 5]), "5"),
+        (make_num(0, 0x4000, 0, &[0]), "0"),
+        (make_num(0, 0x0000, 0, &[1, 5000]), "1.5"),
+        (make_num(-2, 0x4000, 2, &[5000]), "-0.00005"),
+    ] {
+        send_extended(
+            &mut stream,
+            b'B',
+            &build_bind("", "echo_num", &[1], &[Some(&raw)]),
+        )
+        .expect("Bind echo_num");
+        send_extended(&mut stream, b'E', &execute_body("")).expect("Exec echo_num");
+        send_extended(&mut stream, b'S', &[]).expect("Sync echo_num");
+        read_until_type(&mut stream, b'2');
+        let row = decode_data_row(&read_until_type(&mut stream, b'D'));
+        assert_eq!(row, vec![Some(expected.to_string())]);
+        assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Bad NUMERIC (NaN sign 0xC000 and out-of-range digit 10000) -> 22P03.
+    for bad_num in [
+        make_num(0, 0xC000, 0, &[]),
+        make_num(0, 0x0000, 0, &[10_000]),
+    ] {
+        send_extended(
+            &mut stream,
+            b'B',
+            &build_bind("", "echo_num", &[1], &[Some(&bad_num)]),
+        )
+        .expect("Bind bad_num");
+        send_extended(&mut stream, b'S', &[]).expect("Sync bad_num");
+        let err = read_until_type(&mut stream, b'E');
+        assert!(
+            String::from_utf8_lossy(&err).contains("22P03"),
+            "expected 22P03 for invalid binary NUMERIC, got {:?}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Unsupported binary OID (99999) -> 08P01.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("bad_oid", "SELECT $1", &[99_999]),
+    )
+    .expect("Parse bad_oid");
+    send_extended(
+        &mut stream,
+        b'B',
+        &build_bind("", "bad_oid", &[1], &[Some(&[1u8, 2u8])]),
+    )
+    .expect("Bind bad_oid");
+    send_extended(&mut stream, b'S', &[]).expect("Sync bad_oid");
+    read_until_type(&mut stream, b'1');
+    let err = read_until_type(&mut stream, b'E');
+    assert!(
+        String::from_utf8_lossy(&err).contains("08P01"),
+        "expected 08P01 for unsupported binary OID, got {:?}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 4. P1-5, P2-3, P2-4: Exact +i128 literal, left-associative EXCEPT/UNION, mixed INT+FLOAT OID 701.
+    let (_cols, rows, _) = query_rows(&mut stream, "SELECT +9223372036854775809");
+    assert_eq!(rows, vec![vec![Some("9223372036854775809".into())]]);
+
+    let (_cols, rows, _) = query_rows(&mut stream, "SELECT 1 EXCEPT SELECT 1 EXCEPT SELECT 1");
+    assert!(rows.is_empty(), "left-associative EXCEPT must yield 0 rows");
+
+    let (_cols, rows, _) = query_rows(&mut stream, "SELECT 1 EXCEPT SELECT 2 UNION SELECT 2");
+    assert_eq!(rows.len(), 2);
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1 UNION SELECT 1.5");
+    assert_eq!(cols, vec![("?column?".into(), 701)]);
+    assert_eq!(rows.len(), 2);
+
+    // 5. P2-1, P2-2, P2-5: GROUP BY window check (42803), unaliased+aliased ORDER BY ambiguity (42702),
+    //    case-insensitive ORDER BY alias, and trailing backslash LIKE error (22025).
+    for stmt in [
+        "CREATE TABLE rt_tbl (id INTEGER PRIMARY KEY, grp TEXT, score INTEGER)",
+        "INSERT INTO rt_tbl (id, grp, score) VALUES (1, 'a', 10), (2, 'b', 20)",
+    ] {
+        send_query(&mut stream, stmt).expect("setup rt_tbl");
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let (_cols, rows, _) = query_rows(
+        &mut stream,
+        "SELECT grp, COUNT(*) AS cnt FROM rt_tbl GROUP BY grp ORDER BY CNT DESC, grp ASC",
+    );
+    assert_eq!(rows.len(), 2);
+
+    for (bad_sql, expected_state) in [
+        ("SELECT id, score AS id FROM rt_tbl ORDER BY id", "42702"),
+        (
+            "SELECT grp, COUNT(*), RANK() OVER (ORDER BY score) FROM rt_tbl GROUP BY grp",
+            "42803",
+        ),
+        ("SELECT id FROM rt_tbl WHERE grp LIKE 'abc\\'", "22025"),
+    ] {
+        send_query(&mut stream, bad_sql).expect("send red-team bad sql");
+        let (msg_type, body) = read_message(&mut stream).expect("read error");
+        assert_eq!(msg_type, b'E', "expected ErrorResponse for {bad_sql:?}");
+        let err = String::from_utf8_lossy(&body);
+        assert!(
+            err.contains(expected_state),
+            "expected SQLSTATE {expected_state} for {bad_sql:?}, got {err:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
 }

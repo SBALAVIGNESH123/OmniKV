@@ -40,7 +40,6 @@
     clippy::redundant_else,
     clippy::semicolon_if_nothing_returned,
     clippy::significant_drop_tightening,
-    clippy::single_char_pattern,
     clippy::single_match_else,
     clippy::suboptimal_flops,
     clippy::too_long_first_doc_paragraph,

@@ -478,8 +478,10 @@ impl PlanExecutor {
                 .map(|k| crate::volcano::canonicalize_join_key(&k, probe_key_type.as_ref()));
             match (key.as_deref().and_then(|k| hash_table.get(k)), join_type) {
                 (Some(matches), _) => {
-                    if matches!(join_type, JoinType::Right) {
-                        matched_keys.insert(key.unwrap());
+                    if matches!(join_type, JoinType::Right)
+                        && let Some(matched_key) = key
+                    {
+                        matched_keys.insert(matched_key);
                     }
                     for build_row in matches {
                         let mut combined = Row::new();
@@ -531,11 +533,11 @@ impl PlanExecutor {
         if group_by.is_empty()
             && columns
                 .iter()
-                .any(|c| matches!(c, SelectColumn::Aggregate(..)))
+                .any(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(..)))
         {
             let mut result = Row::new();
             for col in columns {
-                if let SelectColumn::Aggregate(func, target) = col {
+                if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
                     let refs: Vec<&Row> = rows.iter().collect();
                     let (name, val) =
                         compute_aggregate(func, target, &refs, type_lookup(&self.types, target));
@@ -559,7 +561,7 @@ impl PlanExecutor {
         for group_rows in groups.values() {
             let mut row = Row::new();
             for col in columns {
-                match col {
+                match col.unwrap_alias() {
                     SelectColumn::Named(name) => {
                         row.insert(
                             name.clone(),
@@ -595,7 +597,10 @@ impl PlanExecutor {
     // ─── Project ────────────────────────────────────────────────────────
 
     fn exec_project(&self, rows: &[Row], columns: &[SelectColumn]) -> Vec<Row> {
-        if columns.iter().any(|c| matches!(c, SelectColumn::Star)) {
+        if columns
+            .iter()
+            .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
+        {
             return rows
                 .iter()
                 .map(|row| {
@@ -604,7 +609,7 @@ impl PlanExecutor {
                     // it still need validation and must not disappear from
                     // the plan-driven projection.
                     for col in columns {
-                        match col {
+                        match col.unwrap_alias() {
                             SelectColumn::Named(name) => {
                                 if let Some(value) = row_lookup(row, name) {
                                     projected.insert(name.clone(), Some(value.to_string()));
@@ -632,7 +637,7 @@ impl PlanExecutor {
                                     projected.insert(key.to_string(), value.clone());
                                 }
                             }
-                            SelectColumn::Star => {}
+                            SelectColumn::Star | SelectColumn::Aliased(..) => {}
                         }
                     }
                     projected
@@ -643,7 +648,7 @@ impl PlanExecutor {
             .map(|row| {
                 let mut projected = Row::new();
                 for col in columns {
-                    match col {
+                    match col.unwrap_alias() {
                         SelectColumn::Named(n) => {
                             if let Some(v) = crate::volcano::row_lookup(row, n) {
                                 projected.insert(n.clone(), Some(v.to_string()));
@@ -769,9 +774,11 @@ mod tests {
         // The two row formats share the exact same byte pattern for a stored
         // "NULL"; only the table's recorded format decides what it means.
         let stored = r#"{"id":"1","v":"NULL"}"#;
-        let legacy = PlanExecutor::deserialize_row(stored, RowFormat::Legacy).unwrap();
+        let legacy =
+            PlanExecutor::deserialize_row(stored, RowFormat::Legacy).expect("decode legacy row");
         assert!(legacy.get("v").is_some_and(|o| o.is_none()));
-        let typed = PlanExecutor::deserialize_row(stored, RowFormat::Typed).unwrap();
+        let typed =
+            PlanExecutor::deserialize_row(stored, RowFormat::Typed).expect("decode typed row");
         assert_eq!(typed.get("v").and_then(|o| o.as_deref()), Some("NULL"));
     }
 
@@ -779,7 +786,7 @@ mod tests {
     fn json_null_is_null_in_both_formats() {
         let stored = r#"{"id":"2","v":null}"#;
         for fmt in [RowFormat::Legacy, RowFormat::Typed] {
-            let row = PlanExecutor::deserialize_row(stored, fmt).unwrap();
+            let row = PlanExecutor::deserialize_row(stored, fmt).expect("decode JSON null row");
             assert!(
                 row.get("v").is_some_and(|o| o.is_none()),
                 "JSON null is NULL"
