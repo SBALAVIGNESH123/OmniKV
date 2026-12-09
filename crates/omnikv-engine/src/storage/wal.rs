@@ -612,6 +612,8 @@ impl WriteAheadLog {
         writer
             .flush()
             .map_err(|e| OmniError::IoError(format!("WAL flush: {}", e)))?;
+        crate::failpoints::maybe_fail("wal::append_batch")
+            .map_err(|e| OmniError::IoError(format!("WAL append failure point: {e}")))?;
         Ok(())
     }
 

@@ -1114,15 +1114,233 @@ pub fn shard_idx(key: &[u8]) -> usize {
 }
 
 #[derive(Default)]
+struct BatchKeyIndex {
+    positions: HashMap<Vec<u8>, Vec<usize>>,
+    active: bool,
+    indexed_len: usize,
+}
+
+impl BatchKeyIndex {
+    fn clear(&mut self) {
+        self.positions.clear();
+        self.active = false;
+        self.indexed_len = 0;
+    }
+
+    fn invalidate(&mut self) {
+        self.positions.clear();
+        self.active = false;
+        self.indexed_len = 0;
+    }
+
+    fn rebuild<'a>(&mut self, keys: impl ExactSizeIterator<Item = &'a [u8]>) {
+        self.positions.clear();
+        let len = keys.len();
+        for (idx, key) in keys.enumerate() {
+            self.positions.entry(key.to_vec()).or_default().push(idx);
+        }
+        self.active = true;
+        self.indexed_len = len;
+    }
+
+    fn record_push(&mut self, key: &[u8], idx: usize, new_len: usize) -> bool {
+        if !self.active {
+            return true;
+        }
+        if self.indexed_len + 1 != new_len {
+            return false;
+        }
+        self.positions.entry(key.to_vec()).or_default().push(idx);
+        self.indexed_len = new_len;
+        true
+    }
+}
+
+/// A single buffered write entry `(raw_key_bytes, value, expiry_epoch_secs)`.
+pub type BufferedWrite = (Vec<u8>, String, u64);
+
+#[derive(Default)]
 pub struct WriteBatch {
-    pub buffered_writes: Vec<(Vec<u8>, String, u64)>,
-    pub buffered_deletes: Vec<Vec<u8>>,
+    pub(crate) buffered_writes: Vec<BufferedWrite>,
+    pub(crate) buffered_deletes: Vec<Vec<u8>>,
+    write_index: BatchKeyIndex,
+    delete_index: BatchKeyIndex,
 }
 
 impl WriteBatch {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Returns the buffered `(key_bytes, value, expiry)` writes in staging order.
+    pub fn writes(&self) -> &[BufferedWrite] {
+        &self.buffered_writes
+    }
+
+    /// Returns the buffered raw delete keys in staging order.
+    pub fn deletes(&self) -> &[Vec<u8>] {
+        &self.buffered_deletes
+    }
+
+    /// Consumes the batch and returns `(buffered_writes, buffered_deletes)`.
+    pub fn into_parts(self) -> (Vec<BufferedWrite>, Vec<Vec<u8>>) {
+        (self.buffered_writes, self.buffered_deletes)
+    }
+
+    /// Constructs a `WriteBatch` directly from raw write/delete vectors without
+    /// running `set*`/`delete` preflight checks (used for internal merges and
+    /// commit-path validation tests).
+    #[doc(hidden)]
+    pub fn from_raw_parts(
+        buffered_writes: Vec<BufferedWrite>,
+        buffered_deletes: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            buffered_writes,
+            buffered_deletes,
+            write_index: BatchKeyIndex::default(),
+            delete_index: BatchKeyIndex::default(),
+        }
+    }
+
+    pub(crate) fn retain_writes(&mut self, mut predicate: impl FnMut(&[u8]) -> bool) {
+        self.buffered_writes
+            .retain(|(key, _, _)| predicate(key.as_slice()));
+        self.write_index.invalidate();
+    }
+
+    fn rebuild_write_index(&mut self) {
+        self.write_index
+            .rebuild(self.buffered_writes.iter().map(|(k, _, _)| k.as_slice()));
+    }
+
+    fn rebuild_delete_index(&mut self) {
+        self.delete_index
+            .rebuild(self.buffered_deletes.iter().map(Vec::as_slice));
+    }
+
+    fn ensure_write_index(&mut self) {
+        if !self.write_index.active || self.write_index.indexed_len != self.buffered_writes.len() {
+            self.rebuild_write_index();
+        }
+    }
+
+    fn ensure_delete_index(&mut self) {
+        if !self.delete_index.active || self.delete_index.indexed_len != self.buffered_deletes.len()
+        {
+            self.rebuild_delete_index();
+        }
+    }
+
+    fn remove_key_from_writes(&mut self, key_bytes: &[u8]) {
+        let Some(mut indices) = self.write_index.positions.remove(key_bytes) else {
+            return;
+        };
+        indices.sort_unstable();
+        for idx in indices.into_iter().rev() {
+            let Some(last_idx) = self.buffered_writes.len().checked_sub(1) else {
+                self.rebuild_write_index();
+                return;
+            };
+            let matches_idx = self
+                .buffered_writes
+                .get(idx)
+                .is_some_and(|(k, _, _)| k.as_slice() == key_bytes);
+            let safe_swap = matches_idx
+                && (idx == last_idx
+                    || self
+                        .write_index
+                        .positions
+                        .get(&self.buffered_writes[last_idx].0)
+                        .is_some_and(|pos| pos.len() == 1 && pos[0] == last_idx));
+            if !safe_swap {
+                self.buffered_writes
+                    .retain(|(k, _, _)| k.as_slice() != key_bytes);
+                self.rebuild_write_index();
+                return;
+            }
+            self.buffered_writes.swap_remove(idx);
+            if idx != last_idx {
+                let moved_key = &self.buffered_writes[idx].0;
+                if let Some(moved_positions) = self.write_index.positions.get_mut(moved_key) {
+                    moved_positions[0] = idx;
+                }
+            }
+        }
+        self.write_index.indexed_len = self.buffered_writes.len();
+    }
+
+    fn remove_key_from_deletes(&mut self, key_bytes: &[u8]) {
+        let Some(mut indices) = self.delete_index.positions.remove(key_bytes) else {
+            return;
+        };
+        indices.sort_unstable();
+        for idx in indices.into_iter().rev() {
+            let Some(last_idx) = self.buffered_deletes.len().checked_sub(1) else {
+                self.rebuild_delete_index();
+                return;
+            };
+            if self
+                .buffered_deletes
+                .get(idx)
+                .is_none_or(|k| k.as_slice() != key_bytes)
+            {
+                self.buffered_deletes.retain(|k| k.as_slice() != key_bytes);
+                self.rebuild_delete_index();
+                return;
+            }
+            self.buffered_deletes.swap_remove(idx);
+            if idx != last_idx {
+                let moved_key = &self.buffered_deletes[idx];
+                if let Some(moved_positions) = self.delete_index.positions.get_mut(moved_key)
+                    && let Some(slot) = moved_positions.iter_mut().find(|p| **p == last_idx)
+                {
+                    *slot = idx;
+                }
+            }
+        }
+        self.delete_index.indexed_len = self.buffered_deletes.len();
+    }
+
+    fn push_write_inner(
+        &mut self,
+        key: &str,
+        value: String,
+        expiry: u64,
+        enforce_max_ops: bool,
+    ) -> Result<(), OmniError> {
+        validate_key_len(key.as_bytes())?;
+        if value.len() > MAX_VALUE_SIZE {
+            return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        let key_bytes = string_to_key(key);
+        let removed = if self.buffered_deletes.is_empty() {
+            0
+        } else {
+            self.ensure_delete_index();
+            self.delete_index
+                .positions
+                .get(&key_bytes)
+                .map_or(0, Vec::len)
+        };
+        if enforce_max_ops && self.op_count().saturating_sub(removed) >= MAX_BATCH_SIZE {
+            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
+        }
+        if removed > 0 {
+            self.remove_key_from_deletes(&key_bytes);
+        }
+        let write_idx = self.buffered_writes.len();
+        self.buffered_writes.push((key_bytes, value, expiry));
+        let new_len = self.buffered_writes.len();
+        if !self
+            .write_index
+            .record_push(&self.buffered_writes[write_idx].0, write_idx, new_len)
+        {
+            self.rebuild_write_index();
+        }
+        Ok(())
+    }
+
     pub fn set(&mut self, key: &str, value: String) -> Result<(), OmniError> {
         self.set_with_ttl(key, value, 0)
     }
@@ -1132,13 +1350,6 @@ impl WriteBatch {
         value: String,
         ttl_secs: u64,
     ) -> Result<(), OmniError> {
-        if self.buffered_writes.len() + self.buffered_deletes.len() >= MAX_BATCH_SIZE {
-            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
-        }
-        validate_key_len(key.as_bytes())?;
-        if value.len() > MAX_VALUE_SIZE {
-            return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
-        }
         let expiry = if ttl_secs > 0 {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1148,9 +1359,7 @@ impl WriteBatch {
         } else {
             0
         };
-        self.buffered_writes
-            .push((string_to_key(key), value, expiry));
-        Ok(())
+        self.push_write_inner(key, value, expiry, true)
     }
     /// Writes a key with an ABSOLUTE unix-expiry timestamp (0 = never),
     /// the storage-level primitive `set_with_ttl` computes from now.
@@ -1164,16 +1373,7 @@ impl WriteBatch {
         value: String,
         expiry: u64,
     ) -> Result<(), OmniError> {
-        if self.buffered_writes.len() + self.buffered_deletes.len() >= MAX_BATCH_SIZE {
-            return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
-        }
-        validate_key_len(key.as_bytes())?;
-        if value.len() > MAX_VALUE_SIZE {
-            return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
-        }
-        self.buffered_writes
-            .push((string_to_key(key), value, expiry));
-        Ok(())
+        self.push_write_inner(key, value, expiry, true)
     }
 
     /// Appends an internal metadata write (such as Raft's `last_applied`
@@ -1181,20 +1381,36 @@ impl WriteBatch {
     /// the user entry already reached [`MAX_OPS`](Self::MAX_OPS). Still
     /// enforces [`MAX_KEY_SIZE`] and [`MAX_VALUE_SIZE`].
     pub(crate) fn set_internal_meta(&mut self, key: &str, value: String) -> Result<(), OmniError> {
-        validate_key_len(key.as_bytes())?;
-        if value.len() > MAX_VALUE_SIZE {
-            return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
-        }
-        self.buffered_writes.push((string_to_key(key), value, 0));
-        Ok(())
+        self.push_write_inner(key, value, 0, false)
     }
 
     pub fn delete(&mut self, key: &str) -> Result<(), OmniError> {
-        if self.buffered_writes.len() + self.buffered_deletes.len() >= MAX_BATCH_SIZE {
+        validate_key_len(key.as_bytes())?;
+        let key_bytes = string_to_key(key);
+        let removed = if self.buffered_writes.is_empty() {
+            0
+        } else {
+            self.ensure_write_index();
+            self.write_index
+                .positions
+                .get(&key_bytes)
+                .map_or(0, Vec::len)
+        };
+        if self.op_count().saturating_sub(removed) >= MAX_BATCH_SIZE {
             return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
         }
-        validate_key_len(key.as_bytes())?;
-        self.buffered_deletes.push(string_to_key(key));
+        if removed > 0 {
+            self.remove_key_from_writes(&key_bytes);
+        }
+        let del_idx = self.buffered_deletes.len();
+        self.buffered_deletes.push(key_bytes);
+        let new_len = self.buffered_deletes.len();
+        if !self
+            .delete_index
+            .record_push(&self.buffered_deletes[del_idx], del_idx, new_len)
+        {
+            self.rebuild_delete_index();
+        }
         Ok(())
     }
     pub fn is_empty(&self) -> bool {
@@ -1211,6 +1427,8 @@ impl WriteBatch {
     pub fn clear(&mut self) {
         self.buffered_writes.clear();
         self.buffered_deletes.clear();
+        self.write_index.clear();
+        self.delete_index.clear();
     }
 
     /// The op cap every commit path enforces. Raft-side callers that can
@@ -4886,6 +5104,8 @@ impl OmniKV {
     pub(crate) fn commit_2pc_batch_with_ssi(
         &self,
         tx: &WriteBatch,
+        node_id: u64,
+        global_txn_id: crate::dist_txn::GlobalTxnId,
         ssi: crate::transaction::SsiCommitRecord,
     ) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
@@ -4910,9 +5130,11 @@ impl OmniKV {
         let mut committed_guard = self.ssi_history.lock_committed();
         let commit_seq = self.commit_batch_local_locked_skip_prepared(tx)?;
         self.sync_prepared_2pc_from_batch(tx)?;
-        self.ssi_history.record_committed_locked(
+        self.ssi_history.record_2pc_committed_locked(
             &mut committed_guard,
             ssi.txn_id,
+            node_id,
+            global_txn_id,
             commit_seq,
             &ssi,
         );
@@ -4964,20 +5186,30 @@ impl OmniKV {
     /// record missing (or the reverse), and pairing them under the shared lock
     /// is what matches build_snapshot's exclusive capture window.
     pub(crate) fn commit_batch_local_locked(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, false)
+        self.commit_batch_local_locked_inner(tx, false, true, None)
+    }
+
+    pub(crate) fn commit_ssi_batch_local_locked(
+        &self,
+        tx: &WriteBatch,
+        txn: &crate::transaction::Transaction,
+    ) -> Result<u64, OmniError> {
+        self.commit_batch_local_locked_inner(tx, false, false, Some(txn))
     }
 
     pub(crate) fn commit_batch_local_locked_skip_prepared(
         &self,
         tx: &WriteBatch,
     ) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, true)
+        self.commit_batch_local_locked_inner(tx, true, false, None)
     }
 
     fn commit_batch_local_locked_inner(
         &self,
         tx: &WriteBatch,
         skip_prepared_check: bool,
+        record_as_plain: bool,
+        ssi_recheck: Option<&crate::transaction::Transaction>,
     ) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
         // Validate batch size, every key, and every value at the shared commit
@@ -5087,16 +5319,24 @@ impl OmniKV {
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         // PHASE 2: Sequence, heap-offset & in-flight key reservation — WRITE_MUTEX
         // Assigns monotonic sequences, registers keys in `in_flight_write_keys`,
-        // reserves contiguous heap bytes, and records SSI plain-batch history.
+        // reserves contiguous heap bytes, and registers a rollback-safe pending
+        // SSI plain-batch guard.
         // No disk I/O happens here.
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-        let (base_seq, reserved_offset, in_flight_guard) = {
+        let (base_seq, reserved_offset, in_flight_guard, plain_write_guard) = {
             let _guard = self
                 .write_mutex
                 .lock()
                 .map_err(|_| OmniError::LockPoisoned("commit_seq".into()))?;
             self.ensure_writes_not_fenced()?;
-            if !skip_prepared_check
+            if let Some(ssi_txn) = ssi_recheck {
+                if let Some(conflict) = self.ssi_history.check_prepared_txn_conflicts(ssi_txn) {
+                    return Err(OmniError::IoError(conflict));
+                }
+                if let Some(conflict) = self.ssi_history.check_plain_write_conflicts(ssi_txn) {
+                    return Err(OmniError::IoError(conflict));
+                }
+            } else if !skip_prepared_check
                 && let Some(conflict) = self.ssi_history.check_batch_prepared_conflicts(tx)
             {
                 return Err(OmniError::IoError(conflict));
@@ -5160,8 +5400,12 @@ impl OmniKV {
             };
             let offset = self.reserve_heap_offset(effective_heap_bytes)?;
             let in_flight_guard = self.register_in_flight_write(in_flight_entries)?;
-            self.ssi_history.record_plain_batch(tx, commit_marker_seq);
-            (seq, offset, in_flight_guard)
+            let plain_write_guard = if record_as_plain {
+                self.ssi_history.begin_plain_batch(tx, commit_marker_seq)
+            } else {
+                None
+            };
+            (seq, offset, in_flight_guard, plain_write_guard)
         };
         // write_mutex is RELEASED here â€” other batches can now reserve their sequences
 
@@ -5307,6 +5551,12 @@ impl OmniKV {
                         (rec.offset, rec.length, rec.payload_crc32, rec.expiry),
                     );
                 }
+            }
+            // Promote pending plain-write SSI history atomically with memtable
+            // publication; any earlier I/O failure drops the guard and rolls
+            // back only this batch's pending entry.
+            if let Some(guard) = plain_write_guard {
+                guard.commit();
             }
             // Remove per-key in-flight registrations only after every record is
             // visible in the active memtable while still holding `write_mutex`.
@@ -8389,14 +8639,14 @@ mod tests {
         )
         .expect("open");
 
-        let oversized_write = WriteBatch {
-            buffered_writes: vec![(vec![b'k'; MAX_KEY_SIZE + 1], "v".into(), 0)],
-            buffered_deletes: Vec::new(),
-        };
-        let oversized_delete = WriteBatch {
-            buffered_writes: Vec::new(),
-            buffered_deletes: vec![vec![b'd'; MAX_KEY_SIZE + 1]],
-        };
+        let mut oversized_write = WriteBatch::new();
+        oversized_write
+            .buffered_writes
+            .push((vec![b'k'; MAX_KEY_SIZE + 1], "v".into(), 0));
+        let mut oversized_delete = WriteBatch::new();
+        oversized_delete
+            .buffered_deletes
+            .push(vec![b'd'; MAX_KEY_SIZE + 1]);
         assert!(
             db.commit_batch_local(&oversized_write).is_err(),
             "internal commit_batch_local must reject direct WriteBatch key > u16::MAX"
@@ -8425,10 +8675,12 @@ mod tests {
         );
         assert_eq!(meta_batch.buffered_writes[0].2, u64::MAX);
 
-        let oversized_val_batch = WriteBatch {
-            buffered_writes: vec![(b"big_val".to_vec(), "a".repeat(MAX_VALUE_SIZE + 1), 0)],
-            buffered_deletes: Vec::new(),
-        };
+        let mut oversized_val_batch = WriteBatch::new();
+        oversized_val_batch.buffered_writes.push((
+            b"big_val".to_vec(),
+            "a".repeat(MAX_VALUE_SIZE + 1),
+            0,
+        ));
         assert!(
             matches!(
                 db.commit_batch(&oversized_val_batch),
@@ -8444,12 +8696,10 @@ mod tests {
             "commit_batch_local must reject manually constructed WriteBatch with value > MAX_VALUE_SIZE"
         );
 
-        let oversized_count_batch = WriteBatch {
-            buffered_writes: Vec::new(),
-            buffered_deletes: (0..=MAX_BATCH_SIZE)
-                .map(|i| format!("k{i}").into_bytes())
-                .collect(),
-        };
+        let mut oversized_count_batch = WriteBatch::new();
+        oversized_count_batch.buffered_deletes = (0..=MAX_BATCH_SIZE)
+            .map(|i| format!("k{i}").into_bytes())
+            .collect();
         assert!(
             matches!(
                 db.commit_batch(&oversized_count_batch),
@@ -9533,5 +9783,75 @@ mod tests {
         );
         db_b.unregister_snapshot(snap_b);
         drop(guard_b);
+    }
+
+    #[test]
+    fn write_batch_lazy_index_handles_mixed_updates_duplicates_and_external_mutations() {
+        // 1. Write-only and delete-only batches must NOT activate index maps.
+        let mut wo = WriteBatch::new();
+        for i in 0..100 {
+            wo.set(&format!("w:{i}"), "v".into()).expect("set");
+        }
+        assert!(!wo.write_index.active && !wo.delete_index.active);
+
+        let mut do_batch = WriteBatch::new();
+        for i in 0..100 {
+            do_batch.delete(&format!("d:{i}")).expect("delete");
+        }
+        assert!(!do_batch.write_index.active && !do_batch.delete_index.active);
+
+        // 2. Large mixed UPDATE workload (5,000 deletes + 5,000 sets) stays O(1) per op.
+        let mut mixed = WriteBatch::new();
+        for i in 0..5_000 {
+            mixed.delete(&format!("old_idx:{i}")).expect("del old idx");
+            mixed
+                .set(&format!("new_idx:{i}"), format!("row:{i}"))
+                .expect("set new idx");
+        }
+        assert_eq!(mixed.op_count(), 10_000);
+        // Replacing a staged delete on a full 10,000-op batch must succeed (net delta = 0).
+        mixed
+            .set("old_idx:42", "resurrected".into())
+            .expect("replace staged delete at MAX_OPS");
+        assert_eq!(mixed.op_count(), 10_000);
+        assert!(
+            !mixed
+                .buffered_deletes
+                .iter()
+                .any(|k| k.as_slice() == b"old_idx:42")
+        );
+
+        // 3. Duplicate writes preserve relative order while distinct keys still
+        //    use O(1) swap_remove, duplicate deletes clear cleanly, and
+        //    retain_writes() invalidates the index cleanly.
+        let mut dup = WriteBatch::new();
+        dup.set("dup", "v1".into()).expect("set dup1");
+        dup.set("dup", "v2".into()).expect("set dup2");
+        for i in 0..100 {
+            dup.set(&format!("k:{i}"), "v".into()).expect("set k");
+        }
+        dup.delete("ddup").expect("del ddup1");
+        dup.delete("ddup").expect("del ddup2");
+        dup.set("ddup", "revived".into()).expect("revive ddup");
+        assert!(
+            !dup.deletes().iter().any(|k| k.as_slice() == b"ddup"),
+            "all duplicate delete entries for ddup must be cleared on set"
+        );
+        for i in 0..100 {
+            dup.delete(&format!("k:{i}")).expect("del k");
+        }
+        let dup_vals: Vec<&str> = dup
+            .writes()
+            .iter()
+            .filter(|(k, _, _)| k.as_slice() == b"dup")
+            .map(|(_, v, _)| v.as_str())
+            .collect();
+        assert_eq!(dup_vals, vec!["v1", "v2"]);
+
+        dup.retain_writes(|k| k != b"dup");
+        dup.set("ext", "ok".into()).expect("set ext");
+        dup.delete("ext").expect("del ext after retain_writes");
+        assert_eq!(dup.writes().len(), 1); // "ddup" remains
+        assert_eq!(dup.writes()[0].0, b"ddup");
     }
 }

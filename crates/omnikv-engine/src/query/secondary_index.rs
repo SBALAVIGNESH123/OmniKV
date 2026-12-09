@@ -1938,9 +1938,9 @@ impl IndexManager {
                     }
                 })
                 .collect();
-            batch.buffered_writes.retain(|(key, _, _)| {
-                key.as_slice() != cat_key.as_bytes()
-                    && key.as_slice() != ready_key.as_bytes()
+            batch.retain_writes(|key| {
+                key != cat_key.as_bytes()
+                    && key != ready_key.as_bytes()
                     && !key.starts_with(prefix.as_bytes())
             });
             batch.delete(&cat_key)?;
@@ -1977,8 +1977,8 @@ impl IndexManager {
                         }
                     })
                     .collect();
-                batch.buffered_writes.retain(|(key, _, _)| {
-                    key.as_slice() != ret_key.as_bytes() && !key.starts_with(prefix.as_bytes())
+                batch.retain_writes(|key| {
+                    key != ret_key.as_bytes() && !key.starts_with(prefix.as_bytes())
                 });
                 if !batch
                     .buffered_deletes

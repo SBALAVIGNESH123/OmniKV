@@ -238,11 +238,12 @@ fn concurrent_ssi_unique_index_inserts_with_non_ascii_pk_abort_conflicting_txn()
         t1.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = exec1.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, deletes) = batch.into_parts();
+        for (k, v, ttl) in writes {
             t1.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in batch.buffered_deletes {
+        for k in deletes {
             t1.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -253,11 +254,12 @@ fn concurrent_ssi_unique_index_inserts_with_non_ascii_pk_abort_conflicting_txn()
         t2.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = exec2.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, deletes) = batch.into_parts();
+        for (k, v, ttl) in writes {
             t2.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in batch.buffered_deletes {
+        for k in deletes {
             t2.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -1757,11 +1759,12 @@ fn transactional_drop_table_cleans_stage_markers_retired_indexes_and_updates_exp
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(staged) = tx_exec.flush_batch() {
-        for (k, v, ttl) in staged.buffered_writes {
+        let (writes, deletes) = staged.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in staged.buffered_deletes {
+        for k in deletes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -3848,11 +3851,12 @@ fn schema_create_index_ssi_blocks_stale_pre_index_dml_transaction() {
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = tx_exec.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, deletes) = batch.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in batch.buffered_deletes {
+        for k in deletes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }
@@ -4230,7 +4234,8 @@ fn v0_single_signed_zero_composite_uses_two_exact_ranges_without_spurious_ssi_co
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(batch) = tx_exec.flush_batch() {
-        for (k, v, ttl) in batch.buffered_writes {
+        let (writes, _) = batch.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
@@ -4242,6 +4247,146 @@ fn v0_single_signed_zero_composite_uses_two_exact_ranges_without_spurious_ssi_co
     execute(&executor, "INSERT INTO v0_pair_tbl VALUES (4, 0.0, 'b')");
     mgr.commit(&mut txn)
         .expect("single-zero composite unique check should use two exact SSI ranges");
+}
+
+#[test]
+fn typed_float_pk_insert_rejects_preexisting_neg_zero_without_secondary_index() {
+    let (db, _dir, executor) = setup();
+    execute(
+        &executor,
+        "CREATE TABLE float_pk_only (x FLOAT PRIMARY KEY, label TEXT)",
+    );
+
+    // Pre-normalization typed row stored under suffix "-0" with NO secondary unique index.
+    let mut seed = WriteBatch::new();
+    seed.set(
+        "\u{0}T\u{0}float_pk_only\u{0}-0",
+        "{\"x\":\"-0\",\"label\":\"origin\"}".into(),
+    )
+    .unwrap();
+    db.commit_batch(&seed).unwrap();
+
+    for sql in [
+        "INSERT INTO float_pk_only (x, label) VALUES (0.0, 'dup_pos')",
+        "INSERT INTO float_pk_only (x, label) VALUES (-0.0, 'dup_neg')",
+    ] {
+        let stmt = parse_sql(sql).unwrap();
+        let Err(err) = executor.execute(&stmt) else {
+            panic!("typed FLOAT PK insert must reject collision with pre-existing -0 key");
+        };
+        assert!(
+            err.contains("duplicate key value violates primary key"),
+            "expected primary key violation for `{sql}`, got: {err}"
+        );
+    }
+    assert_eq!(
+        db.find("\u{0}T\u{0}float_pk_only\u{0}0", db.get_seq())
+            .unwrap(),
+        None,
+        "rejected insert must not persist a duplicate canonical 0 key"
+    );
+}
+
+#[test]
+fn typed_float_pk_concurrent_ssi_zero_vs_neg_zero_and_local_delete_reinsert() {
+    let (db, _dir, executor) = setup();
+    execute(
+        &executor,
+        "CREATE TABLE float_pk_ssi (x FLOAT PRIMARY KEY, label TEXT)",
+    );
+
+    let mgr = TransactionManager::new(db.clone());
+    let apply_tx_exec = |txn: &mut omni_engine::transaction::Transaction,
+                         tx_exec: &mut SqlExecutor| {
+        if let Some(reads) = tx_exec.drain_reads() {
+            txn.read_set.extend(reads.keys);
+            txn.read_ranges.extend(reads.ranges);
+        }
+        if let Some(batch) = tx_exec.flush_batch() {
+            let (writes, deletes) = batch.into_parts();
+            for key in deletes {
+                txn.write_set
+                    .insert(String::from_utf8(key).unwrap(), (None, 0));
+            }
+            for (key, value, ttl) in writes {
+                txn.write_set
+                    .insert(String::from_utf8(key).unwrap(), (Some(value), ttl));
+            }
+        }
+    };
+
+    // Part 1: Overlapping SSI snapshots inserting 0.0 and -0.0 into a typed
+    // FLOAT PK table must never both commit.
+    let mut t1 = mgr.begin();
+    let mut t2 = mgr.begin();
+    let mut exec1 = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db.clone(), t1.read_seq)),
+        t1.read_seq,
+        &t1.write_set,
+    );
+    execute(
+        &exec1,
+        "INSERT INTO float_pk_ssi (x, label) VALUES (0.0, 'from_t1')",
+    );
+    apply_tx_exec(&mut t1, &mut exec1);
+
+    let mut exec2 = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db.clone(), t2.read_seq)),
+        t2.read_seq,
+        &t2.write_set,
+    );
+    execute(
+        &exec2,
+        "INSERT INTO float_pk_ssi (x, label) VALUES (-0.0, 'from_t2')",
+    );
+    apply_tx_exec(&mut t2, &mut exec2);
+
+    mgr.commit(&mut t1).expect("first float PK insert commits");
+    let conflict = mgr
+        .commit(&mut t2)
+        .expect_err("overlapping -0.0 insert must abort with SSI conflict");
+    assert!(
+        conflict.to_string().contains("SSI CONFLICT"),
+        "expected SSI conflict on overlapping 0/-0 insert, got: {conflict}"
+    );
+    assert_eq!(
+        rows(&executor, "SELECT label FROM float_pk_ssi"),
+        vec![vec![Some("from_t1".into())]]
+    );
+
+    // Part 2: Deleting a typed row and reinserting the same PK (-0.0 alias)
+    // inside the same transaction must observe the pending delete overlay and
+    // commit cleanly.
+    let mut t3 = mgr.begin();
+    let mut del_exec = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db.clone(), t3.read_seq)),
+        t3.read_seq,
+        &t3.write_set,
+    );
+    execute(&del_exec, "DELETE FROM float_pk_ssi WHERE x = 0.0");
+    apply_tx_exec(&mut t3, &mut del_exec);
+
+    let mut reinsert_exec = SqlExecutor::with_transaction(
+        db.clone(),
+        Arc::new(Catalog::at_snapshot(db, t3.read_seq)),
+        t3.read_seq,
+        &t3.write_set,
+    );
+    execute(
+        &reinsert_exec,
+        "INSERT INTO float_pk_ssi (x, label) VALUES (-0.0, 'reinserted')",
+    );
+    apply_tx_exec(&mut t3, &mut reinsert_exec);
+
+    mgr.commit(&mut t3)
+        .expect("delete-then-reinsert in same transaction must commit");
+    assert_eq!(
+        rows(&executor, "SELECT label FROM float_pk_ssi"),
+        vec![vec![Some("reinserted".into())]]
+    );
 }
 
 #[test]
@@ -5092,11 +5237,12 @@ fn unready_unique_index_after_partial_bind_rebuild_failure_rejects_duplicate_wri
         txn.read_ranges.extend(reads.ranges);
     }
     if let Some(staged) = tx_exec.flush_batch() {
-        for (k, v, ttl) in staged.buffered_writes {
+        let (writes, deletes) = staged.into_parts();
+        for (k, v, ttl) in writes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (Some(v), ttl));
         }
-        for k in staged.buffered_deletes {
+        for k in deletes {
             txn.write_set
                 .insert(String::from_utf8(k).unwrap(), (None, 0));
         }

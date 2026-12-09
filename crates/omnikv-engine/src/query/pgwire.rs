@@ -2164,7 +2164,10 @@ fn execute_parsed_kv_query(
             // Build scan range from conditions
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
 
-            let results = overlay_kv_scan(db, conn, &start_key, &end_key, seq);
+            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
+                Ok(results) => results,
+                Err(err) => return kv_scan_error_outcome(conn, err),
+            };
 
             let limit = match bounded_pgwire_query_limit(parsed.limit) {
                 Ok(limit) => limit,
@@ -2195,7 +2198,10 @@ fn execute_parsed_kv_query(
 
         query::Action::SelectCount => {
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
-            let results = overlay_kv_scan(db, conn, &start_key, &end_key, seq);
+            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
+                Ok(results) => results,
+                Err(err) => return kv_scan_error_outcome(conn, err),
+            };
 
             StepOutcome::Rows {
                 columns: vec![("count".into(), 20)],
@@ -2228,7 +2234,10 @@ fn execute_parsed_kv_query(
 
         query::Action::Delete => {
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
-            let results = overlay_kv_scan(db, conn, &start_key, &end_key, seq);
+            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
+                Ok(results) => results,
+                Err(err) => return kv_scan_error_outcome(conn, err),
+            };
 
             let mut batch = WriteBatch::new();
             let mut deleted = 0;
@@ -2278,6 +2287,18 @@ fn stage_kv_write(
     }
 }
 
+fn kv_scan_error_outcome(conn: &mut ConnectionState, err: crate::OmniError) -> StepOutcome {
+    if conn.txn.is_some() {
+        conn.txn_failed = true;
+    }
+    match err {
+        crate::OmniError::StaleSnapshot { .. } => {
+            StepOutcome::error("40001", format!("Scan failed: {err}"))
+        }
+        other => StepOutcome::error("XX000", format!("Scan failed: {other}")),
+    }
+}
+
 /// A range scan with the transaction's staged writes overlaid — the
 /// legacy-KV read-your-own-writes: keys this transaction wrote replace
 /// stored copies, keys it deleted vanish, uncommitted writes are visible
@@ -2288,20 +2309,22 @@ fn overlay_kv_scan(
     start_key: &str,
     end_key: &str,
     seq: u64,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, crate::OmniError> {
     // The range scan itself is an SSI read dependency — a committed
-    // write inside [start, end) after this transaction's snapshot
+    // write inside [start, end] after this transaction's snapshot
     // aborts its COMMIT.
     if let Some(txn) = conn.txn.as_mut() {
-        txn.read_ranges
-            .push((start_key.to_string(), end_key.to_string()));
+        let mut end_exclusive = String::with_capacity(end_key.len() + 1);
+        end_exclusive.push_str(end_key);
+        end_exclusive.push('\0');
+        txn.read_ranges.push((start_key.to_string(), end_exclusive));
     }
-    let mut results = db.scan(start_key, end_key, seq).unwrap_or_default();
+    let mut results = db.scan(start_key, end_key, seq)?;
     if let Some(txn) = conn.txn.as_ref() {
         results.retain(|(key, _)| !txn.write_set.contains_key(key));
         for (key, (value, _ttl)) in &txn.write_set {
             if key.as_str() >= start_key
-                && key.as_str() < end_key
+                && key.as_str() <= end_key
                 && let Some(value) = value
             {
                 results.push((key.clone(), value.clone()));
@@ -2313,7 +2336,7 @@ fn overlay_kv_scan(
     // (reverse iteration for ORDER BY ... DESC, prefix truncation for
     // LIMIT), so the merged view must be re-sorted.
     results.sort_by(|(a, _), (b, _)| a.cmp(b));
-    results
+    Ok(results)
 }
 
 fn bounded_pgwire_query_limit(limit: Option<usize>) -> Result<usize, String> {
@@ -2777,5 +2800,129 @@ mod tests {
         assert!(acquire_pgwire_query_permit(&rate_limiter, "pgwire:ip:127.0.0.1").is_ok());
         assert!(acquire_pgwire_query_permit(&rate_limiter, "pgwire:ip:127.0.0.1").is_err());
         assert!(acquire_pgwire_query_permit(&rate_limiter, "pgwire:ip:127.0.0.2").is_ok());
+    }
+
+    #[test]
+    fn pgwire_overlay_kv_scan_inclusive_end_key_ryow_and_single_predicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OmniKV::open(
+            dir.path()
+                .join("manifest.json")
+                .to_str()
+                .expect("manifest path"),
+            dir.path().join("wal.bin").to_str().expect("wal path"),
+        )
+        .expect("open db");
+        let mut seed = WriteBatch::new();
+        seed.set("a", "sa".into()).expect("seed a");
+        seed.set("m", "sm".into()).expect("seed m");
+        db.commit_batch(&seed).expect("commit seed");
+
+        let tm = TransactionManager::new(db.clone());
+        let mut conn = ConnectionState::new();
+
+        // 1. Staged insert at exact inclusive end_key "z" appears in scan and
+        // records exactly one inclusive predicate ("a", "z\0").
+        let mut t_insert = tm.begin();
+        t_insert
+            .write_set
+            .insert("z".into(), (Some("new-z".into()), 0));
+        let seq1 = t_insert.read_seq;
+        conn.txn = Some(t_insert);
+        assert_eq!(
+            overlay_kv_scan(&db, &mut conn, "a", "z", seq1).expect("insert overlay scan"),
+            vec![
+                ("a".into(), "sa".into()),
+                ("m".into(), "sm".into()),
+                ("z".into(), "new-z".into()),
+            ]
+        );
+        assert_eq!(
+            conn.txn.as_ref().expect("active txn").read_ranges,
+            vec![("a".to_string(), "z\0".to_string())]
+        );
+        tm.abort(conn.txn.as_mut().expect("insert txn"));
+
+        // 2. Disjoint staged write ("w") + scan [a, z] must abort on SSI RANGE
+        // conflict when a concurrent write lands on exact end_key "z".
+        let mut t_pred = tm.begin();
+        t_pred.write_set.insert("w".into(), (Some("vw".into()), 0));
+        let seq2 = t_pred.read_seq;
+        conn.txn = Some(t_pred);
+        let _ = overlay_kv_scan(&db, &mut conn, "a", "z", seq2).expect("pred overlay scan");
+        let mut concurrent = WriteBatch::new();
+        concurrent.set("z", "stored-z".into()).expect("set z");
+        db.commit_batch(&concurrent).expect("commit stored z");
+        let err = tm
+            .commit(conn.txn.as_mut().expect("pred txn"))
+            .expect_err("concurrent write at exact end_key must abort via RANGE predicate");
+        assert!(
+            err.to_string().contains("SSI CONFLICT (RANGE)"),
+            "expected SSI RANGE conflict at inclusive end_key, got: {err}"
+        );
+
+        // 3. Staged overwrite of existing stored key "z" at exact end_key.
+        let mut t_update = tm.begin();
+        t_update
+            .write_set
+            .insert("z".into(), (Some("updated-z".into()), 0));
+        let seq3 = t_update.read_seq;
+        conn.txn = Some(t_update);
+        assert_eq!(
+            overlay_kv_scan(&db, &mut conn, "a", "z", seq3).expect("update overlay scan"),
+            vec![
+                ("a".into(), "sa".into()),
+                ("m".into(), "sm".into()),
+                ("z".into(), "updated-z".into()),
+            ]
+        );
+        tm.abort(conn.txn.as_mut().expect("update txn"));
+
+        // 4. Staged delete of existing stored key "z" keeps "z" absent.
+        let mut t_delete = tm.begin();
+        t_delete.write_set.insert("z".into(), (None, 0));
+        let seq4 = t_delete.read_seq;
+        conn.txn = Some(t_delete);
+        assert_eq!(
+            overlay_kv_scan(&db, &mut conn, "a", "z", seq4).expect("delete overlay scan"),
+            vec![("a".into(), "sa".into()), ("m".into(), "sm".into())]
+        );
+        tm.abort(conn.txn.as_mut().expect("delete txn"));
+    }
+
+    #[test]
+    fn pgwire_overlay_kv_scan_propagates_stale_snapshot_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = OmniKV::open(
+            dir.path()
+                .join("manifest.json")
+                .to_str()
+                .expect("manifest path"),
+            dir.path().join("wal.bin").to_str().expect("wal path"),
+        )
+        .expect("open db");
+        let tm = TransactionManager::new(db.clone());
+        let mut conn = ConnectionState::new();
+        let t_stale = tm.begin();
+        let stale_seq = t_stale.read_seq;
+        conn.txn = Some(t_stale);
+        let mut raised = (**db.load_roots()).clone();
+        raised.read_seq_floor = stale_seq + 10;
+        db.roots.store(Arc::new(raised));
+        assert!(
+            matches!(
+                overlay_kv_scan(&db, &mut conn, "a", "z", stale_seq),
+                Err(crate::OmniError::StaleSnapshot { .. })
+            ),
+            "overlay_kv_scan must propagate StaleSnapshot instead of returning empty"
+        );
+        let parsed = query::parse_query("SELECT * WHERE key >= a AND key <= z").expect("parse");
+        let outcome = execute_parsed_kv_query(&db, &mut conn, &parsed);
+        assert!(conn.txn_failed, "StaleSnapshot scan must mark txn_failed");
+        match outcome {
+            StepOutcome::Error { code, .. } => assert_eq!(code, "40001"),
+            other => panic!("expected 40001 StaleSnapshot error, got {other:?}"),
+        }
+        tm.abort(conn.txn.as_mut().expect("stale txn"));
     }
 }
