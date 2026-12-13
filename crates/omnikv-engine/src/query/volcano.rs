@@ -1720,10 +1720,14 @@ pub fn try_compile_plan_with_scan(
     }
 }
 
-/// Compiles a PlanNode tree into a volcano iterator pipeline.
+/// Compiles a `PlanNode` tree into a volcano iterator pipeline.
 ///
-/// Missing tables return an error-bearing iterator rather than panicking; prefer
-/// [`try_compile_plan`] in new code to surface compilation errors eagerly.
+/// Missing tables return an error-bearing [`ErrorIter`] rather than panicking.
+/// Note that [`RowIterator::next_row`] and [`RowIterator::collect_all`] return
+/// `None` / empty results on an [`ErrorIter`], making compile errors look like
+/// EOF; callers that need to distinguish compilation errors from empty tables
+/// MUST use [`try_compile_plan`], [`RowIterator::check_error`], or
+/// [`RowIterator::try_next_row`].
 pub fn compile_plan(
     plan: &PlanNode,
     db: &Arc<OmniKV>,
@@ -1734,7 +1738,12 @@ pub fn compile_plan(
 
 /// `compile_plan` with a transaction's [`ScanContext`]: every scan in the
 /// plan reads at the transaction's snapshot and sees its own buffered
-/// writes. Unchanged behavior for plans compiled without one.
+/// writes.
+///
+/// Missing tables return an [`ErrorIter`] whose [`RowIterator::next_row`]
+/// yields `None` (so [`RowIterator::collect_all`] appears empty unless
+/// [`RowIterator::check_error`] or [`RowIterator::try_next_row`] is called);
+/// prefer [`try_compile_plan_with_scan`] to surface compilation errors eagerly.
 pub fn compile_plan_with_scan(
     plan: &PlanNode,
     db: &Arc<OmniKV>,

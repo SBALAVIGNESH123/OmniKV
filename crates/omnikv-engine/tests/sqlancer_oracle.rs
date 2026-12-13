@@ -58,7 +58,11 @@ impl Lcg {
     }
 
     fn range(&mut self, bound: usize) -> usize {
-        usize::try_from(self.next_u64() % u64::try_from(bound).expect("bound fits u64"))
+        // Use the upper 32 bits of the 64-bit LCG output so consecutive draws
+        // (such as `order_col` mod 4 followed by `dir_kw` mod 2) never suffer
+        // from mod-2^64 low-bit parity alternation.
+        let high = self.next_u64() >> 32;
+        usize::try_from(high % u64::try_from(bound).expect("bound fits u64"))
             .expect("remainder fits usize")
     }
 
@@ -1872,11 +1876,16 @@ fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
         ]]
     );
 
-    // 2. Window functions (ROW_NUMBER, RANK, DENSE_RANK) with ties on score = 10.
+    // 2. Window functions (distinct ROW_NUMBER ASC/DESC keys + RANK/DENSE_RANK ties on score = 10).
     let win_rows = pg
-        .query("SELECT id, score, ROW_NUMBER() OVER (ORDER BY score ASC), RANK() OVER (ORDER BY score ASC), DENSE_RANK() OVER (ORDER BY score ASC) FROM win_t WHERE score IS NOT NULL ORDER BY score ASC, id ASC")
+        .query("SELECT id, score, ROW_NUMBER() OVER (ORDER BY id ASC) AS rn_up, ROW_NUMBER() OVER (ORDER BY id DESC) AS rn_down, RANK() OVER (ORDER BY score ASC), DENSE_RANK() OVER (ORDER BY score ASC) FROM win_t WHERE score IS NOT NULL ORDER BY score ASC, id ASC")
         .expect("window query");
-    // Scores: (1,10), (2,10), (6,20), (3,30) -> ranks: 1, 1, 3, 4; dense_ranks: 1, 1, 2, 3.
+    // Filtered rows by id: 1(10), 2(10), 3(30), 6(20).
+    // Ordered by score ASC, id ASC:
+    //   id=1(score=10): rn_up=1, rn_down=4, rank=1, dense_rank=1
+    //   id=2(score=10): rn_up=2, rn_down=3, rank=1, dense_rank=1
+    //   id=6(score=20): rn_up=4, rn_down=1, rank=3, dense_rank=2
+    //   id=3(score=30): rn_up=3, rn_down=2, rank=4, dense_rank=3
     assert_eq!(win_rows.len(), 4);
     assert_eq!(
         win_rows,
@@ -1885,6 +1894,7 @@ fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
                 Some("1".into()),
                 Some("10".into()),
                 Some("1".into()),
+                Some("4".into()),
                 Some("1".into()),
                 Some("1".into()),
             ],
@@ -1892,20 +1902,23 @@ fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
                 Some("2".into()),
                 Some("10".into()),
                 Some("2".into()),
+                Some("3".into()),
                 Some("1".into()),
                 Some("1".into()),
             ],
             vec![
                 Some("6".into()),
                 Some("20".into()),
-                Some("3".into()),
+                Some("4".into()),
+                Some("1".into()),
                 Some("3".into()),
                 Some("2".into()),
             ],
             vec![
                 Some("3".into()),
                 Some("30".into()),
-                Some("4".into()),
+                Some("3".into()),
+                Some("2".into()),
                 Some("4".into()),
                 Some("3".into()),
             ],
@@ -1937,4 +1950,308 @@ fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
             "extended query mismatch for param {param:?}"
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() {
+    let (_dir, _db, exec) = create_sql_env();
+
+    // 1. INTERSECT ALL & EXCEPT ALL multiset occurrence semantics (and SQL
+    //    precedence where INTERSECT binds tighter than UNION/EXCEPT).
+    let prec = query_rows(&exec, "SELECT 1 UNION ALL SELECT 1 INTERSECT ALL SELECT 1");
+    assert_eq!(prec, vec![vec![Some("1".into())], vec![Some("1".into())]]);
+
+    let ea = query_rows(&exec, "SELECT 1 UNION ALL SELECT 1 EXCEPT ALL SELECT 1");
+    assert_eq!(ea, vec![vec![Some("1".into())]]);
+
+    run_sql(
+        &exec,
+        "CREATE TABLE bag_l (id INTEGER PRIMARY KEY, v INTEGER)",
+    );
+    run_sql(
+        &exec,
+        "CREATE TABLE bag_r (id INTEGER PRIMARY KEY, v INTEGER)",
+    );
+    run_sql(
+        &exec,
+        "INSERT INTO bag_l (id, v) VALUES (1, 7), (2, 7), (3, 7), (4, 9)",
+    );
+    run_sql(
+        &exec,
+        "INSERT INTO bag_r (id, v) VALUES (1, 7), (2, 7), (3, 8)",
+    );
+    let ia_bag = query_rows(
+        &exec,
+        "SELECT v FROM bag_l INTERSECT ALL SELECT v FROM bag_r",
+    );
+    assert_eq!(
+        ia_bag,
+        vec![vec![Some("7".into())], vec![Some("7".into())]],
+        "INTERSECT ALL of 3 copies vs 2 copies must yield min(3,2) = 2 copies"
+    );
+    let ea_bag = query_rows(&exec, "SELECT v FROM bag_l EXCEPT ALL SELECT v FROM bag_r");
+    assert_eq!(
+        ea_bag.len(),
+        2,
+        "EXCEPT ALL of [7,7,7,9] - [7,7,8] must yield 2 rows ([7, 9]), got {ea_bag:?}"
+    );
+
+    // 2. SELECT * with GROUP BY: valid when all expanded columns are grouped,
+    //    rejected when any expanded column is ungrouped (single table & join).
+    run_sql(
+        &exec,
+        "CREATE TABLE g_pair (id INTEGER PRIMARY KEY, v TEXT)",
+    );
+    run_sql(
+        &exec,
+        "INSERT INTO g_pair (id, v) VALUES (1, 'x'), (2, 'y')",
+    );
+    let star_grouped = query_rows(&exec, "SELECT * FROM g_pair GROUP BY id, v ORDER BY id ASC");
+    assert_eq!(
+        star_grouped,
+        vec![
+            vec![Some("1".into()), Some("x".into())],
+            vec![Some("2".into()), Some("y".into())],
+        ]
+    );
+    let err_partial = exec
+        .execute(&parse_sql("SELECT * FROM g_pair GROUP BY id").expect("parse"))
+        .err()
+        .expect("ungrouped column in SELECT * must fail GROUP BY validation");
+    assert!(
+        err_partial.contains("must appear in the GROUP BY clause"),
+        "unexpected error: {err_partial}"
+    );
+
+    run_sql(
+        &exec,
+        "CREATE TABLE g_other (id INTEGER PRIMARY KEY, w TEXT)",
+    );
+    run_sql(&exec, "INSERT INTO g_other (id, w) VALUES (1, 'z')");
+    let join_star_grouped = query_rows(
+        &exec,
+        "SELECT * FROM g_pair JOIN g_other ON g_pair.id = g_other.id GROUP BY g_pair.id, v, g_other.id, w",
+    );
+    assert_eq!(
+        join_star_grouped,
+        vec![vec![
+            Some("1".into()),
+            Some("x".into()),
+            Some("1".into()),
+            Some("z".into()),
+        ]]
+    );
+
+    // 3. Multiple window expressions keep distinct internal keys & ORDER BY
+    //    only exempts selected window aliases/labels (not unselected `rank`).
+    let multi_win = query_rows(
+        &exec,
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS up, ROW_NUMBER() OVER (ORDER BY id DESC) AS down FROM g_pair ORDER BY down ASC",
+    );
+    assert_eq!(
+        multi_win,
+        vec![
+            vec![Some("2".into()), Some("2".into()), Some("1".into())],
+            vec![Some("1".into()), Some("1".into()), Some("2".into())],
+        ]
+    );
+    let unselected_rank_err = exec
+        .execute(
+            &parse_sql("SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) FROM g_pair ORDER BY rank")
+                .expect("parse"),
+        )
+        .err()
+        .expect("unselected `rank` must be validated as a base column");
+    assert!(
+        unselected_rank_err.contains("does not exist"),
+        "expected undefined column error, got: {unselected_rank_err}"
+    );
+
+    // 4. `SELECT id, g_pair.id FROM g_pair ORDER BY id` resolves to the same
+    //    underlying column without a false ambiguity error.
+    let same_col_order = query_rows(&exec, "SELECT id, g_pair.id FROM g_pair ORDER BY id DESC");
+    assert_eq!(
+        same_col_order,
+        vec![
+            vec![Some("2".into()), Some("2".into())],
+            vec![Some("1".into()), Some("1".into())],
+        ]
+    );
+
+    // 5. Scalar IN subquery preserves leading-zero TEXT values ('001') and
+    //    rejects multi-column subqueries even when they return zero rows.
+    run_sql(
+        &exec,
+        "CREATE TABLE codes (id INTEGER PRIMARY KEY, code TEXT)",
+    );
+    run_sql(
+        &exec,
+        "INSERT INTO codes (id, code) VALUES (1, '001'), (2, '1')",
+    );
+    let text_subq = query_rows(&exec, "SELECT id FROM codes WHERE code IN (SELECT '001')");
+    assert_eq!(text_subq, vec![vec![Some("1".into())]]);
+
+    for bad_subq in [
+        "SELECT id FROM codes WHERE code IN (SELECT '001', '002')",
+        "SELECT id FROM codes WHERE id IN (SELECT id, v FROM g_pair WHERE id < 0)",
+    ] {
+        let subq_err = exec
+            .execute(&parse_sql(bad_subq).expect("parse"))
+            .err()
+            .expect("multi-column IN subquery must fail");
+        assert!(
+            subq_err.contains("subquery must return only one column"),
+            "unexpected error for `{bad_subq}`: {subq_err}"
+        );
+    }
+
+    // 6. Parser guards: missing comma in INSERT VALUES, nested IN-subquery depth
+    //    cap, and EXPLAIN SELECT inherited depth cap.
+    assert!(
+        parse_sql("INSERT INTO g_pair (id, v) VALUES (3, 'a') (4, 'b')").is_err(),
+        "INSERT VALUES tuples without comma separator must be rejected"
+    );
+
+    let mut deep_in = "SELECT 1".to_string();
+    for _ in 0..70 {
+        deep_in = format!("SELECT id FROM g_pair WHERE id IN ({deep_in})");
+    }
+    assert!(
+        parse_sql(&deep_in).is_err(),
+        "nested IN subqueries exceeding MAX_SQL_PARSE_DEPTH must fail cleanly"
+    );
+
+    let mut deep_parens = "id = 1".to_string();
+    for _ in 0..64 {
+        deep_parens = format!("({deep_parens})");
+    }
+    let explain_at_cap = format!("EXPLAIN SELECT id FROM g_pair WHERE {deep_parens}");
+    assert!(
+        parse_sql(&explain_at_cap).is_err(),
+        "EXPLAIN must pass enclosing depth budget into inner SELECT WHERE parser"
+    );
+
+    // 7. Red-Team P0-1: DELETE, UPDATE, and HAVING resolve InSubquery predicates.
+    let del_res = run_sql(
+        &exec,
+        "DELETE FROM g_pair WHERE NOT (id IN (SELECT id FROM g_pair))",
+    );
+    assert!(
+        matches!(del_res, ExecResult::Modified { count: 0, .. }),
+        "DELETE with NOT (id IN (SELECT id FROM g_pair)) must delete 0 rows"
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT id, v FROM g_pair ORDER BY id ASC"),
+        vec![
+            vec![Some("1".into()), Some("x".into())],
+            vec![Some("2".into()), Some("y".into())],
+        ]
+    );
+
+    let upd_res = run_sql(
+        &exec,
+        "UPDATE g_pair SET v = 'updated_x' WHERE id IN (SELECT id FROM g_pair WHERE id = 1)",
+    );
+    assert!(
+        matches!(upd_res, ExecResult::Modified { count: 1, .. }),
+        "UPDATE with IN subquery must update matching row"
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT id, v FROM g_pair ORDER BY id ASC"),
+        vec![
+            vec![Some("1".into()), Some("updated_x".into())],
+            vec![Some("2".into()), Some("y".into())],
+        ]
+    );
+    run_sql(&exec, "UPDATE g_pair SET v = 'x' WHERE id = 1");
+
+    assert_eq!(
+        query_rows(
+            &exec,
+            "SELECT id FROM g_pair GROUP BY id HAVING id IN (SELECT 1)",
+        ),
+        vec![vec![Some("1".into())]]
+    );
+    let bad_having_subq = exec
+        .execute(
+            &parse_sql("SELECT id FROM g_pair GROUP BY id HAVING id IN (SELECT 1, 2)")
+                .expect("parse"),
+        )
+        .err()
+        .expect("multi-column HAVING subquery must fail");
+    assert!(
+        bad_having_subq.contains("subquery must return only one column"),
+        "unexpected HAVING subquery error: {bad_having_subq}"
+    );
+
+    // 8. Red-Team P0-2: Long boolean OR chains fold into balanced trees and enforce cap.
+    let long_or = (1..=600)
+        .rev()
+        .map(|k| format!("id = {k}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let long_or_sql = format!("SELECT id FROM g_pair WHERE {long_or} ORDER BY id ASC");
+    assert_eq!(
+        query_rows(&exec, &long_or_sql),
+        vec![vec![Some("1".into())], vec![Some("2".into())]]
+    );
+
+    let over_cap_or = (1..=4150)
+        .map(|k| format!("id = {k}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let over_cap_err = parse_sql(&format!("SELECT id FROM g_pair WHERE {over_cap_or}"))
+        .expect_err("OR chain exceeding MAX_SQL_BOOLEAN_CHAIN_TERMS must fail");
+    assert!(
+        over_cap_err.contains("boolean expression exceeds maximum term count"),
+        "unexpected cap error: {over_cap_err}"
+    );
+
+    // 9. Red-Team P1-2: SelectColumn::Star participates in ORDER BY ambiguity check.
+    let star_ambig_err = exec
+        .execute(&parse_sql("SELECT *, v AS id FROM g_pair ORDER BY id").expect("parse"))
+        .err()
+        .expect("SELECT *, v AS id ORDER BY id must be ambiguous");
+    assert!(
+        star_ambig_err.contains("ORDER BY \"id\" is ambiguous"),
+        "unexpected ambiguity error: {star_ambig_err}"
+    );
+
+    // 10. Red-Team P1-3: GROUP BY + WindowFunc retains qualified window sort keys.
+    run_sql(
+        &exec,
+        "CREATE TABLE gw_t (a INTEGER PRIMARY KEY, b INTEGER)",
+    );
+    run_sql(&exec, "INSERT INTO gw_t (a, b) VALUES (1, 20), (2, 10)");
+    assert_eq!(
+        query_rows(
+            &exec,
+            "SELECT gw_t.a, RANK() OVER (ORDER BY gw_t.b ASC) FROM gw_t GROUP BY gw_t.a, b ORDER BY gw_t.a ASC",
+        ),
+        vec![
+            vec![Some("1".into()), Some("2".into())],
+            vec![Some("2".into()), Some("1".into())],
+        ]
+    );
+
+    // 11. Red-Team P2-2: Case-insensitive table qualifier preserves numeric MIN/MAX sort affinity.
+    run_sql(
+        &exec,
+        "CREATE TABLE case_agg (dept TEXT PRIMARY KEY, num_col INTEGER)",
+    );
+    run_sql(
+        &exec,
+        "INSERT INTO case_agg (dept, num_col) VALUES ('a', 100), ('b', 20)",
+    );
+    assert_eq!(
+        query_rows(
+            &exec,
+            "SELECT CASE_AGG.dept, MIN(CASE_AGG.num_col) AS m FROM CASE_AGG GROUP BY CASE_AGG.dept ORDER BY m ASC",
+        ),
+        vec![
+            vec![Some("b".into()), Some("20".into())],
+            vec![Some("a".into()), Some("100".into())],
+        ]
+    );
 }

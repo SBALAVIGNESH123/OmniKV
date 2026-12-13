@@ -313,6 +313,7 @@ jobs:
         python scripts/pg16_diff_oracle.py \
           --pg-dsn "host=127.0.0.1 port=5432 dbname=postgres user=postgres password=pg16diff_ci_password sslmode=disable" \
           --omnikv-dsn "host=127.0.0.1 port=15433 dbname=omnikv user=postgres password=omnikv_ci_diff_pass sslmode=disable" \
+          --allow-destructive \
           --seed 20260401 \
           --fuzz-queries 200 \
           --report-json target/pg16-diff-scorecard.json

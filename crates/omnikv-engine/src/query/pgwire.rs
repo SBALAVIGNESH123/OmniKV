@@ -88,9 +88,25 @@ const PORTAL_SUSPENDED: u8 = b's';
 /// parameter type OIDs the client declared, which Describe(statement)
 /// echoes back in ParameterDescription (the true `$n` count is derived
 /// from the statement text itself at Describe time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DescribedShape {
+    NoData,
+    Rows(Vec<(String, i32)>),
+}
+
+impl DescribedShape {
+    fn from_columns(cols: Option<Vec<(String, i32)>>) -> Self {
+        cols.map_or(Self::NoData, Self::Rows)
+    }
+}
+
 struct PreparedStatement {
+    id: u64,
     sql: String,
     param_oids: Vec<u32>,
+    /// Result shape advertised by the most recent `Describe('S')` on this
+    /// prepared statement (`None` if not yet described).
+    described_columns: Option<DescribedShape>,
 }
 
 /// Per-connection transaction state for PgWire sessions.
@@ -117,6 +133,10 @@ struct ConnectionState {
     /// message except Sync (and Terminate) is skipped without execution
     /// until the next Sync, exactly like PostgreSQL's error rule.
     extended_error_pending: bool,
+    /// Monotonic generation counter assigned to every Parse-created statement
+    /// so portals track exact parent statement lineage across overwrites of
+    /// `""` or replaced named statements.
+    next_statement_id: u64,
 }
 
 /// A bound portal: a parsed statement with its Bind-parameter values,
@@ -124,12 +144,17 @@ struct ConnectionState {
 /// or rejected at Bind time.
 struct Portal {
     sql: String,
-    /// Name of the prepared statement this portal was bound from, so
-    /// Close(statement) can implicitly destroy it — PostgreSQL: "closing
-    /// a prepared statement implicitly closes any open portals that were
-    /// constructed from that statement."
+    /// Name and monotonic generation ID of the prepared statement this portal
+    /// was bound from, so `Close('S')` / `DEALLOCATE` / `Describe('S')` match
+    /// only portals belonging to that exact prepared-statement generation.
     source_statement: String,
+    source_statement_id: u64,
     params: Vec<Option<String>>,
+    /// Result shape advertised to the client via `Describe('S')` (inherited at
+    /// `Bind`) or `Describe('P')`. Checked on fresh `Execute` before streaming
+    /// any `DataRow` so concurrent DDL drift or untyped text cells can never
+    /// corrupt a client's typed column decoders.
+    described_columns: Option<DescribedShape>,
     /// Rows retained from a suspended execution, awaiting further Execute
     /// rounds. PostgreSQL's portal holds the executor's output the same
     /// way: a suspended portal resumes by streaming retained rows, never
@@ -154,6 +179,7 @@ impl ConnectionState {
             named_statements: HashMap::new(),
             portals: HashMap::new(),
             extended_error_pending: false,
+            next_statement_id: 1,
         }
     }
 
@@ -180,9 +206,12 @@ enum StepOutcome {
     /// Statement executed; the tag is the CommandComplete tag (e.g.
     /// "BEGIN", "COMMIT", "SELECT 3", "INSERT 0 1").
     Complete(String),
-    /// Statement produced a row set: (columns, rows) with the final
-    /// CommandComplete tag appended by the writer.
+    /// Statement produced a row set: `schema_columns` carries the catalog-level
+    /// `Describe` signature prior to cell-level widening, `columns` carries the
+    /// cell-validated wire description (used by Simple Query), and `rows`
+    /// holds the formatted text cells.
     Rows {
+        schema_columns: Vec<(String, i32)>,
         columns: Vec<(String, i32)>,
         rows: Vec<Vec<Option<String>>>,
         tag: String,
@@ -1051,7 +1080,10 @@ fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), Strin
 /// false for, at Parse time — the same text the core would reject with
 /// `42601` at first Execute, which is how PostgreSQL reports it.
 fn is_select_version_shortcut(normalized: &str) -> bool {
-    matches!(normalized, "SELECT VERSION()" | "SELECT VERSION ( )")
+    matches!(
+        normalized,
+        "SELECT VERSION()" | "SELECT VERSION ()" | "SELECT VERSION( )" | "SELECT VERSION ( )"
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1278,13 +1310,21 @@ fn handle_parse(
         );
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
-    conn.named_statements.insert(
+    let stmt_id = conn.next_statement_id;
+    conn.next_statement_id = conn.next_statement_id.wrapping_add(1);
+    if let Some(replaced) = conn.named_statements.insert(
         name.to_string(),
         PreparedStatement {
+            id: stmt_id,
             sql: sql.to_string(),
             param_oids,
+            described_columns: None,
         },
-    );
+    ) && !name.is_empty()
+    {
+        conn.portals
+            .retain(|_, portal| portal.source_statement_id != replaced.id);
+    }
 
     // Reply ParseComplete: '1' + int32(4).
     let msg = [PARSE_COMPLETE, 0, 0, 0, 4];
@@ -1314,13 +1354,19 @@ fn handle_bind(
         Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
     };
 
-    let (sql, stmt_param_oids) = match conn.named_statements.get(stmt_name) {
-        Some(stmt) => (stmt.sql.clone(), stmt.param_oids.clone()),
-        None => {
-            let msg = format!("prepared statement \"{stmt_name}\" does not exist");
-            return extended_protocol_error(stream, conn, "26000", &msg);
-        }
-    };
+    let (stmt_id, sql, stmt_param_oids, stmt_described_columns) =
+        match conn.named_statements.get(stmt_name) {
+            Some(stmt) => (
+                stmt.id,
+                stmt.sql.clone(),
+                stmt.param_oids.clone(),
+                stmt.described_columns.clone(),
+            ),
+            None => {
+                let msg = format!("prepared statement \"{stmt_name}\" does not exist");
+                return extended_protocol_error(stream, conn, "26000", &msg);
+            }
+        };
 
     // The three Bind lists are each: int16 count, then entries. Format
     // codes are int16 each (0 = text, 1 = binary); values are int32 length
@@ -1398,7 +1444,9 @@ fn handle_bind(
         Portal {
             sql,
             source_statement: stmt_name.to_string(),
+            source_statement_id: stmt_id,
             params,
+            described_columns: stmt_described_columns,
             suspended_rows: None,
         },
     );
@@ -1892,12 +1940,26 @@ fn select_values_is_null(stmt: &crate::sql::SqlStatement, idx: usize) -> bool {
     }
 }
 
+fn sql_statement_needs_catalog_for_describe(stmt: &crate::sql::SqlStatement) -> bool {
+    match stmt {
+        crate::sql::SqlStatement::Select { .. } => true,
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            sql_statement_needs_catalog_for_describe(left)
+                || sql_statement_needs_catalog_for_describe(right)
+        }
+        _ => false,
+    }
+}
+
 fn describe_sql_statement_columns(
     stmt: &crate::sql::SqlStatement,
-    catalog: &crate::catalog::Catalog,
+    catalog: Option<&crate::catalog::Catalog>,
+    literal_oids: Option<&crate::sql::LiteralOidTree>,
 ) -> Option<Vec<(String, i32)>> {
+    let max_wire_cols = i16::MAX as usize;
     match stmt {
         crate::sql::SqlStatement::Select { columns, from, .. } => {
+            let catalog = catalog?;
             let mut described = Vec::new();
             let from_tables: Vec<&str> = match from {
                 crate::sql::FromClause::Table(t) => vec![t.as_str()],
@@ -1916,6 +1978,9 @@ fn describe_sql_statement_columns(
                                     c.name.clone(),
                                     table_column_pg_oid(def.row_format, &c.col_type),
                                 ));
+                                if described.len() > max_wire_cols {
+                                    return Some(described);
+                                }
                             }
                         }
                     } else {
@@ -1927,23 +1992,46 @@ fn describe_sql_statement_columns(
                         select_column_pg_oid(col, from, catalog),
                     ));
                 }
+                if described.len() > max_wire_cols {
+                    return Some(described);
+                }
             }
             Some(described)
         }
-        crate::sql::SqlStatement::SelectValues { items } => Some(
-            items
-                .iter()
-                .map(|(v, alias)| {
-                    (
-                        alias.clone().unwrap_or_else(|| "?column?".to_string()),
-                        sql_value_pg_oid(v),
-                    )
-                })
-                .collect(),
-        ),
+        crate::sql::SqlStatement::SelectValues { items } => {
+            let raw_oids = match literal_oids {
+                Some(crate::sql::LiteralOidTree::SelectValues(oids))
+                    if oids.len() == items.len() =>
+                {
+                    Some(oids.as_slice())
+                }
+                _ => None,
+            };
+            Some(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (v, alias))| {
+                        (
+                            alias.clone().unwrap_or_else(|| "?column?".to_string()),
+                            raw_oids
+                                .and_then(|oids| oids.get(idx).copied())
+                                .unwrap_or_else(|| sql_value_pg_oid(v)),
+                        )
+                    })
+                    .collect(),
+            )
+        }
         crate::sql::SqlStatement::SetOp { left, right, .. } => {
-            let left_cols = describe_sql_statement_columns(left, catalog)?;
-            let right_cols = describe_sql_statement_columns(right, catalog);
+            let (left_lit, right_lit) = match literal_oids {
+                Some(crate::sql::LiteralOidTree::SetOp {
+                    left: l_oids,
+                    right: r_oids,
+                }) => (Some(l_oids.as_ref()), Some(r_oids.as_ref())),
+                _ => (None, None),
+            };
+            let left_cols = describe_sql_statement_columns(left, catalog, left_lit)?;
+            let right_cols = describe_sql_statement_columns(right, catalog, right_lit);
             Some(
                 left_cols
                     .into_iter()
@@ -1993,10 +2081,15 @@ type WireRows = Vec<Vec<Option<String>>>;
 fn pgwire_row_columns_and_cells(
     stmt: &crate::sql::SqlStatement,
     catalog: &crate::catalog::Catalog,
+    literal_oids: Option<&crate::sql::LiteralOidTree>,
     columns: Vec<String>,
     mut rows: WireRows,
-) -> (WireColumns, WireRows) {
-    let described = describe_sql_statement_columns(stmt, catalog);
+) -> (WireColumns, WireColumns, WireRows) {
+    let described = describe_sql_statement_columns(stmt, Some(catalog), literal_oids);
+    let schema_cols: WireColumns = match &described {
+        Some(desc) if desc.len() == columns.len() => desc.clone(),
+        _ => columns.iter().map(|c| (c.clone(), 25)).collect(),
+    };
     let typed_cols: WireColumns = match described {
         Some(desc) if desc.len() == columns.len() => columns
             .into_iter()
@@ -2083,7 +2176,7 @@ fn pgwire_row_columns_and_cells(
             }
         }
     }
-    (typed_cols, rows)
+    (schema_cols, typed_cols, rows)
 }
 
 /// Handles Describe ('D'): 'S' describes a statement (ParameterDescription,
@@ -2155,8 +2248,13 @@ fn handle_describe(
     let row_columns: Option<Vec<(String, i32)>> = if is_select_version_shortcut(&normalized) {
         Some(vec![("version".to_string(), 25)])
     } else if let Ok(stmt) = crate::sql::parse_sql(sql_trimmed) {
-        let catalog = catalog_for_connection(db, conn);
-        describe_sql_statement_columns(&stmt, &catalog)
+        let literal_oids = crate::sql::select_literal_pg_oids(sql_trimmed);
+        if sql_statement_needs_catalog_for_describe(&stmt) {
+            let catalog = catalog_for_connection(db, conn);
+            describe_sql_statement_columns(&stmt, Some(&catalog), literal_oids.as_ref())
+        } else {
+            describe_sql_statement_columns(&stmt, None, literal_oids.as_ref())
+        }
     } else {
         // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
         match query::parse_query(sql_trimmed) {
@@ -2203,6 +2301,29 @@ fn handle_describe(
             .map(|i| stmt_param_oids.get(i - 1).copied().unwrap_or(0))
             .collect();
         send_parameter_description(stream, &oids)?;
+    }
+
+    let described_shape = DescribedShape::from_columns(row_columns.clone());
+    match kind {
+        b'S' => {
+            let target_id = conn.named_statements.get_mut(name).map(|stmt| {
+                stmt.described_columns = Some(described_shape.clone());
+                stmt.id
+            });
+            if let Some(stmt_id) = target_id {
+                for portal in conn.portals.values_mut() {
+                    if portal.source_statement_id == stmt_id && portal.described_columns.is_none() {
+                        portal.described_columns = Some(described_shape.clone());
+                    }
+                }
+            }
+        }
+        b'P' => {
+            if let Some(portal) = conn.portals.get_mut(name) {
+                portal.described_columns = Some(described_shape);
+            }
+        }
+        _ => {}
     }
 
     match row_columns {
@@ -2296,18 +2417,80 @@ fn handle_execute(
                     &format!("rate limit exceeded; retry after {retry_after_ms}ms"),
                 );
             }
-            let portal_sql = conn
+            let (sql, params, expected_desc) = conn
                 .portals
                 .get(portal_name)
-                .map(|p| (p.sql.clone(), p.params.clone()))
+                .map(|p| {
+                    let desc = p.described_columns.clone().or_else(|| {
+                        conn.named_statements
+                            .get(&p.source_statement)
+                            .filter(|s| s.id == p.source_statement_id)
+                            .and_then(|s| s.described_columns.clone())
+                    });
+                    (p.sql.clone(), p.params.clone(), desc)
+                })
                 .expect("portal exists (checked above)");
-            let (sql, params) = portal_sql;
             match execute_statement_with_params(db, tm, conn, &sql, &params) {
-                StepOutcome::Rows { columns, rows, tag } => (columns, rows, tag, 0),
+                StepOutcome::Rows {
+                    schema_columns,
+                    columns,
+                    rows,
+                    tag,
+                } => {
+                    if let Some(expected) = expected_desc {
+                        let DescribedShape::Rows(expected_cols) = expected else {
+                            return extended_protocol_error(
+                                stream,
+                                conn,
+                                "0A000",
+                                "cached plan must not change result type",
+                            );
+                        };
+                        if schema_columns != expected_cols {
+                            return extended_protocol_error(
+                                stream,
+                                conn,
+                                "0A000",
+                                "cached plan must not change result type",
+                            );
+                        }
+                        for ((col_name, actual_oid), (_, expected_oid)) in
+                            columns.iter().zip(expected_cols.iter())
+                        {
+                            if actual_oid != expected_oid {
+                                return extended_protocol_error(
+                                    stream,
+                                    conn,
+                                    "22P02",
+                                    &format!(
+                                        "column \"{col_name}\" contains value incompatible with advertised wire type OID {expected_oid}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    (columns, rows, tag, 0)
+                }
                 StepOutcome::Complete(tag) => {
+                    if matches!(expected_desc, Some(DescribedShape::Rows(_))) {
+                        return extended_protocol_error(
+                            stream,
+                            conn,
+                            "0A000",
+                            "cached plan must not change result type",
+                        );
+                    }
                     return send_command_complete(stream, &tag);
                 }
                 StepOutcome::Warning { code, message, tag } => {
+                    if matches!(expected_desc, Some(DescribedShape::Rows(_))) {
+                        return extended_protocol_error(
+                            stream,
+                            conn,
+                            "0A000",
+                            "cached plan must not change result type",
+                        );
+                    }
                     send_notice(stream, &code, &message)?;
                     return send_command_complete(stream, &tag);
                 }
@@ -2387,9 +2570,9 @@ fn handle_close(
             // only this statement's portals disappear; portals of other
             // statements (even ones with identical SQL text) survive.
             // Closing a nonexistent name stays a silent no-op.
-            if conn.named_statements.remove(name).is_some() {
+            if let Some(removed) = conn.named_statements.remove(name) {
                 conn.portals
-                    .retain(|_, portal| portal.source_statement != name);
+                    .retain(|_, portal| portal.source_statement_id != removed.id);
             }
         }
         b'P' => {
@@ -2442,7 +2625,9 @@ fn handle_query(
 fn write_step_outcome_simple(stream: &mut PgStream, outcome: StepOutcome) -> std::io::Result<()> {
     match outcome {
         StepOutcome::Complete(tag) => send_command_complete(stream, &tag)?,
-        StepOutcome::Rows { columns, rows, tag } => {
+        StepOutcome::Rows {
+            columns, rows, tag, ..
+        } => {
             let col_defs: Vec<(&str, i32)> =
                 columns.iter().map(|(c, oid)| (c.as_str(), *oid)).collect();
             send_row_description(stream, &col_defs)?;
@@ -2689,7 +2874,9 @@ fn sqlstate_for_exec_error(e: &str) -> &'static str {
         "42803"
     } else if e.contains("LIKE pattern must not end with escape character") {
         "22025"
-    } else if e.contains("must have the same number of columns") {
+    } else if e.contains("must have the same number of columns")
+        || e.contains("subquery must return only one column")
+    {
         "42601"
     } else if e.contains("does not exist") || e.contains("is not in the FROM clause") {
         // A missing FROM-clause entry is an undefined table, not an internal
@@ -2723,8 +2910,10 @@ fn execute_non_transactional_statement(
 
     // SELECT VERSION() compatibility shortcut.
     if is_select_version_shortcut(normalized) {
+        let cols = vec![("version".into(), 25)];
         return StepOutcome::Rows {
-            columns: vec![("version".into(), 25)],
+            schema_columns: cols.clone(),
+            columns: cols,
             rows: vec![vec![Some("OmniKV 0.1.0 — Distributed KV Engine".into())]],
             tag: "SELECT 1".into(),
         };
@@ -2739,8 +2928,9 @@ fn execute_non_transactional_statement(
                 StepOutcome::complete("DEALLOCATE ALL")
             }
             DeallocateTarget::Named(name) => {
-                if conn.named_statements.remove(&name).is_some() {
-                    conn.portals.retain(|_, p| p.source_statement != name);
+                if let Some(removed) = conn.named_statements.remove(&name) {
+                    conn.portals
+                        .retain(|_, p| p.source_statement_id != removed.id);
                     StepOutcome::complete("DEALLOCATE")
                 } else {
                     if conn.txn.is_some() {
@@ -2764,6 +2954,7 @@ fn execute_non_transactional_statement(
     match crate::sql::parse_sql(sql_trimmed) {
         Ok(parsed) => {
             let describe_stmt = parsed.clone();
+            let literal_oids = crate::sql::select_literal_pg_oids(sql_trimmed);
             let stmt = match crate::sql::bind_statement_params(parsed, params) {
                 Ok(bound) => bound,
                 Err(msg) => {
@@ -2822,13 +3013,19 @@ fn execute_non_transactional_statement(
                             "result contains too many columns for PostgreSQL wire protocol",
                         );
                     }
-                    let (columns, rows) = pgwire_row_columns_and_cells(
+                    let (schema_columns, columns, rows) = pgwire_row_columns_and_cells(
                         &describe_stmt,
                         &executor.catalog,
+                        literal_oids.as_ref(),
                         columns,
                         rows,
                     );
-                    StepOutcome::Rows { columns, rows, tag }
+                    StepOutcome::Rows {
+                        schema_columns,
+                        columns,
+                        rows,
+                        tag,
+                    }
                 }
                 Ok(crate::sql_exec::ExecResult::Modified { count, command }) => {
                     let _ = count;
@@ -2931,8 +3128,10 @@ fn execute_parsed_kv_query(
             }
 
             let count = rows.len();
+            let cols = vec![("key".into(), 25), ("value".into(), 25)];
             StepOutcome::Rows {
-                columns: vec![("key".into(), 25), ("value".into(), 25)],
+                schema_columns: cols.clone(),
+                columns: cols,
                 rows,
                 tag: format!("SELECT {count}"),
             }
@@ -2945,8 +3144,10 @@ fn execute_parsed_kv_query(
                 Err(err) => return kv_scan_error_outcome(conn, err),
             };
 
+            let cols = vec![("count".into(), 20)];
             StepOutcome::Rows {
-                columns: vec![("count".into(), 20)],
+                schema_columns: cols.clone(),
+                columns: cols,
                 rows: vec![vec![Some(results.len().to_string())]],
                 tag: "SELECT 1".into(),
             }

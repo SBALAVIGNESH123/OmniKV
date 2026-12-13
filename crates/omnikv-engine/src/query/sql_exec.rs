@@ -459,10 +459,21 @@ impl SqlExecutor {
         Ok(())
     }
 
-    /// The staged writes of this transaction as an overlay storage key →
-    /// serialized row (Some) or tombstone (None), consumed by reads.
+    /// The staged writes of this transaction as an owned overlay storage key →
+    /// serialized row (Some) or tombstone (None), consumed by scan contexts
+    /// that store an owned map. Prefer [`Self::with_pending_overlay`] for
+    /// point lookups or read-only inspection to avoid cloning the map.
     fn pending_overlay(&self) -> Option<std::collections::HashMap<String, Option<String>>> {
         self.pending_index.borrow().clone()
+    }
+
+    /// Borrows the incremental staged-write overlay map without cloning it.
+    fn with_pending_overlay<R>(
+        &self,
+        f: impl FnOnce(Option<&std::collections::HashMap<String, Option<String>>>) -> R,
+    ) -> R {
+        let borrow = self.pending_index.borrow();
+        f(borrow.as_ref())
     }
 
     /// O(1) point check against the transaction's staged writes without
@@ -504,12 +515,12 @@ impl SqlExecutor {
         // statement's catalog lookups. The overlay is rebuilt from the
         // pending batch (seeded from the transaction's write set), so
         // CREATEs and DROPs from earlier statements appear here.
-        if self.is_transactional()
-            && let Some(overlay) = self.pending_overlay()
-        {
-            let staged: HashMap<String, (Option<String>, u64)> =
-                overlay.into_iter().map(|(k, v)| (k, (v, 0))).collect();
-            self.catalog.apply_txn_overlay(&staged);
+        if self.is_transactional() {
+            self.with_pending_overlay(|ov| {
+                if let Some(overlay) = ov {
+                    self.catalog.apply_pending_overlay(overlay);
+                }
+            });
         }
 
         let result = if let Some(timeout) = self.query_timeout
@@ -601,10 +612,10 @@ impl SqlExecutor {
                 // Read storage even inside transactions: the cache cannot
                 // represent read/decode errors. Merge staged DDL for the
                 // transaction's read-your-own-CREATE/DROP visibility.
-                let tables = self.catalog.list_tables_with_overlay_at(
-                    self.statement_read_seq(),
-                    self.pending_overlay().as_ref(),
-                )?;
+                let tables = self.with_pending_overlay(|ov| {
+                    self.catalog
+                        .list_tables_with_overlay_at(self.statement_read_seq(), ov)
+                })?;
                 let rows: Vec<Vec<Cell>> = tables.into_iter().map(|t| vec![Some(t)]).collect();
                 Ok(ExecResult::Rows {
                     columns: vec!["table_name".into()],
@@ -618,13 +629,14 @@ impl SqlExecutor {
                     .index_manager()
                     .catalog_snapshot_at(self.statement_read_seq())
                     .map_err(|error| format!("index catalog read failed: {error}"))?;
-                let overlay = self.pending_overlay();
-                let has_staged_rows = overlay
-                    .as_ref()
-                    .is_some_and(|ov| ov.keys().any(|k| k.starts_with("\x00T\x00")));
-                if let Some(overlay) = &overlay {
-                    index_catalog.apply_overlay(overlay);
-                }
+                let has_staged_rows = self.with_pending_overlay(|ov| {
+                    if let Some(overlay) = ov {
+                        index_catalog.apply_overlay(overlay);
+                        overlay.keys().any(|k| k.starts_with("\x00T\x00"))
+                    } else {
+                        false
+                    }
+                });
                 let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
                 let stats = crate::optimizer::gather_stats_at_checked(
                     &self.catalog,
@@ -658,13 +670,14 @@ impl SqlExecutor {
                     .index_manager()
                     .catalog_snapshot_at(self.statement_read_seq())
                     .map_err(|error| format!("index catalog read failed: {error}"))?;
-                let overlay = self.pending_overlay();
-                let has_staged_rows = overlay
-                    .as_ref()
-                    .is_some_and(|ov| ov.keys().any(|k| k.starts_with("\x00T\x00")));
-                if let Some(overlay) = &overlay {
-                    index_catalog.apply_overlay(overlay);
-                }
+                let has_staged_rows = self.with_pending_overlay(|ov| {
+                    if let Some(overlay) = ov {
+                        index_catalog.apply_overlay(overlay);
+                        overlay.keys().any(|k| k.starts_with("\x00T\x00"))
+                    } else {
+                        false
+                    }
+                });
                 let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
                 let stats = crate::optimizer::gather_stats_at_checked(
                     &self.catalog,
@@ -741,30 +754,57 @@ impl SqlExecutor {
                         result
                     }
                     SetOpType::Intersect => {
-                        let right_set: std::collections::HashSet<Vec<Cell>> =
-                            right_rows.into_iter().collect();
-                        let mut result: Vec<Vec<Cell>> = left_rows
-                            .into_iter()
-                            .filter(|r| right_set.contains(r))
-                            .collect();
-                        if !all {
+                        if *all {
+                            let mut right_counts: HashMap<Vec<Cell>, usize> = HashMap::new();
+                            for r in right_rows {
+                                *right_counts.entry(r).or_insert(0) += 1;
+                            }
+                            let mut result = Vec::new();
+                            for r in left_rows {
+                                if let Some(rem) = right_counts.get_mut(&r)
+                                    && *rem > 0
+                                {
+                                    *rem -= 1;
+                                    result.push(r);
+                                }
+                            }
+                            result
+                        } else {
+                            let right_set: std::collections::HashSet<Vec<Cell>> =
+                                right_rows.into_iter().collect();
                             let mut seen = std::collections::HashSet::new();
-                            result.retain(|row| seen.insert(row.clone()));
+                            left_rows
+                                .into_iter()
+                                .filter(|r| right_set.contains(r) && seen.insert(r.clone()))
+                                .collect()
                         }
-                        result
                     }
                     SetOpType::Except => {
-                        let right_set: std::collections::HashSet<Vec<Cell>> =
-                            right_rows.into_iter().collect();
-                        let mut result: Vec<Vec<Cell>> = left_rows
-                            .into_iter()
-                            .filter(|r| !right_set.contains(r))
-                            .collect();
-                        if !all {
+                        if *all {
+                            let mut right_counts: HashMap<Vec<Cell>, usize> = HashMap::new();
+                            for r in right_rows {
+                                *right_counts.entry(r).or_insert(0) += 1;
+                            }
+                            let mut result = Vec::new();
+                            for r in left_rows {
+                                if let Some(rem) = right_counts.get_mut(&r)
+                                    && *rem > 0
+                                {
+                                    *rem -= 1;
+                                } else {
+                                    result.push(r);
+                                }
+                            }
+                            result
+                        } else {
+                            let right_set: std::collections::HashSet<Vec<Cell>> =
+                                right_rows.into_iter().collect();
                             let mut seen = std::collections::HashSet::new();
-                            result.retain(|row| seen.insert(row.clone()));
+                            left_rows
+                                .into_iter()
+                                .filter(|r| !right_set.contains(r) && seen.insert(r.clone()))
+                                .collect()
                         }
-                        result
                     }
                 };
 
@@ -958,20 +998,24 @@ impl SqlExecutor {
             .index_manager()
             .catalog_snapshot_at(seq)
             .map_err(|e| format!("Index catalog snapshot failed: {e}"))?;
-        if let Some(overlay) = self.pending_overlay() {
-            catalog.apply_overlay(&overlay);
-        }
+        self.with_pending_overlay(|ov| {
+            if let Some(overlay) = ov {
+                catalog.apply_overlay(overlay);
+            }
+        });
         Ok(catalog)
     }
 
     fn effective_table(&self, name: &str, seq: u64) -> Result<Option<TableDef>, String> {
         let key = Catalog::catalog_key(name);
-        if let Some(overlay) = self.pending_overlay()
-            && let Some(staged) = overlay.get(&key)
-        {
-            return Ok(staged
-                .as_deref()
-                .and_then(|v| serde_json::from_str::<TableDef>(v).ok()));
+        if let Some(staged_result) = self.with_pending_overlay(|ov| {
+            ov.and_then(|overlay| overlay.get(&key)).map(|staged| {
+                staged
+                    .as_deref()
+                    .and_then(|v| serde_json::from_str::<TableDef>(v).ok())
+            })
+        }) {
+            return Ok(staged_result);
         }
         self.record_point_read(&key);
         Ok(self
@@ -1600,50 +1644,133 @@ impl SqlExecutor {
             .iter()
             .any(|c| matches!(c.unwrap_alias(), SelectColumn::WindowFunc { .. }));
 
+        // Every table referenced by the statement must resolve before the
+        // plan is built: the optimizer estimates rows for unknown tables
+        // with a default, so a missing table only surfaces as a panic deep
+        // inside plan compilation. Fail here with the catalog's error
+        // instead — including tables that were dropped (and not re-created)
+        // earlier in this transaction.
+        self.validate_from_tables(from)?;
+        let per_table_for_alias = self.columns_per_table(from)?;
+
         // Resolve output column labels/aliases in ORDER BY (e.g.
         // `SELECT name, COUNT(*) AS cnt FROM users GROUP BY name ORDER BY cnt DESC`)
         // case-insensitively to their underlying expression keys before validation
-        // and planning, rejecting ambiguous labels like `SELECT a, b AS a ORDER BY a`.
+        // and planning, rejecting genuinely ambiguous labels like
+        // `SELECT a, b AS a ORDER BY a` while treating `SELECT id, t.id FROM t ORDER BY id`
+        // as a single underlying column (matching PostgreSQL).
+        let canonical_col_identity = |col_ref: &str| -> String {
+            if let Some((qual, col_name)) = col_ref.split_once('.') {
+                let canonical_col = per_table_for_alias
+                    .iter()
+                    .find(|(t, _)| t.eq_ignore_ascii_case(qual))
+                    .and_then(|(_, cols)| {
+                        cols.iter()
+                            .find(|c| c.eq_ignore_ascii_case(col_name))
+                            .map(String::as_str)
+                    })
+                    .unwrap_or(col_name);
+                format!(
+                    "col:{}.{}",
+                    qual.to_ascii_lowercase(),
+                    canonical_col.to_ascii_lowercase()
+                )
+            } else {
+                let owners: Vec<(&str, &str)> = per_table_for_alias
+                    .iter()
+                    .filter_map(|(t, cols)| {
+                        cols.iter()
+                            .find(|c| c.eq_ignore_ascii_case(col_ref))
+                            .map(|c| (t.as_str(), c.as_str()))
+                    })
+                    .collect();
+                if owners.len() == 1 {
+                    format!(
+                        "col:{}.{}",
+                        owners[0].0.to_ascii_lowercase(),
+                        owners[0].1.to_ascii_lowercase()
+                    )
+                } else {
+                    format!("col:*.{}", col_ref.to_ascii_lowercase())
+                }
+            }
+        };
         let mut resolved_order_by = Vec::with_capacity(order_by.len());
         for item in order_by {
             let mapped = if item.column.contains('.') {
                 None
             } else {
-                let mut matched_exprs: Vec<String> = Vec::new();
-                for col in columns {
+                let mut matched_identities: Vec<(String, String)> = Vec::new();
+                for (col_idx, col) in columns.iter().enumerate() {
+                    if matches!(col.unwrap_alias(), SelectColumn::Star) {
+                        for (table, cols) in &per_table_for_alias {
+                            for c in cols {
+                                if c.eq_ignore_ascii_case(&item.column) {
+                                    let qual = format!("{table}.{c}");
+                                    let identity = canonical_col_identity(&qual);
+                                    let expr_key = if per_table_for_alias.len() > 1 {
+                                        qual
+                                    } else {
+                                        c.clone()
+                                    };
+                                    if !matched_identities.iter().any(|(id, _)| id == &identity) {
+                                        matched_identities.push((identity, expr_key));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let output_label = col.alias().or_else(|| match col.unwrap_alias() {
                         SelectColumn::Named(n) => Some(n.as_str()),
                         SelectColumn::Qualified(_, n) => Some(n.as_str()),
+                        SelectColumn::WindowFunc { func, .. } => Some(window_default_label(func)),
                         _ => None,
                     });
                     if output_label.is_some_and(|lbl| lbl.eq_ignore_ascii_case(&item.column)) {
-                        let expr_key = match col.unwrap_alias() {
-                            SelectColumn::Named(n) => Some(n.clone()),
-                            SelectColumn::Qualified(t, n) => Some(format!("{t}.{n}")),
-                            SelectColumn::Aggregate(func, target) => {
-                                Some(format!("{}({target})", format!("{func:?}").to_lowercase()))
+                        let pair = match col.unwrap_alias() {
+                            SelectColumn::Named(n) => Some((canonical_col_identity(n), n.clone())),
+                            SelectColumn::Qualified(t, n) => {
+                                let qual = format!("{t}.{n}");
+                                Some((canonical_col_identity(&qual), qual))
                             }
-                            SelectColumn::WindowFunc { func, .. } => Some(
-                                match func {
-                                    WindowFuncType::RowNumber => "row_number",
-                                    WindowFuncType::Rank => "rank",
-                                    WindowFuncType::DenseRank => "dense_rank",
-                                }
-                                .to_string(),
-                            ),
+                            SelectColumn::Aggregate(func, target) => {
+                                let key =
+                                    format!("{}({target})", format!("{func:?}").to_lowercase());
+                                let canonical_target = if target == "*" {
+                                    "*".to_string()
+                                } else {
+                                    canonical_col_identity(target)
+                                };
+                                Some((
+                                    format!(
+                                        "agg:{}({canonical_target})",
+                                        format!("{func:?}").to_lowercase()
+                                    ),
+                                    key,
+                                ))
+                            }
+                            SelectColumn::WindowFunc {
+                                func,
+                                order_by: ob,
+                                desc,
+                            } => Some((
+                                format!("win:{func:?}:{}:{desc}", canonical_col_identity(ob)),
+                                window_internal_key(col_idx),
+                            )),
                             SelectColumn::Star | SelectColumn::Aliased(..) => None,
                         };
-                        if let Some(key) = expr_key
-                            && !matched_exprs.contains(&key)
+                        if let Some((identity, expr_key)) = pair
+                            && !matched_identities.iter().any(|(id, _)| id == &identity)
                         {
-                            matched_exprs.push(key);
+                            matched_identities.push((identity, expr_key));
                         }
                     }
                 }
-                if matched_exprs.len() > 1 {
+                if matched_identities.len() > 1 {
                     return Err(format!("ORDER BY \"{}\" is ambiguous", item.column));
                 }
-                matched_exprs.into_iter().next()
+                matched_identities.into_iter().next().map(|(_, key)| key)
             };
             resolved_order_by.push(OrderByItem {
                 column: mapped.unwrap_or_else(|| item.column.clone()),
@@ -1658,16 +1785,14 @@ impl SqlExecutor {
                 .any(|column| matches!(column.unwrap_alias(), SelectColumn::Aggregate(..)))
             || having.is_some();
 
-        // Every table referenced by the statement must resolve before the
-        // plan is built: the optimizer estimates rows for unknown tables
-        // with a default, so a missing table only surfaces as a panic deep
-        // inside plan compilation. Fail here with the catalog's error
-        // instead — including tables that were dropped (and not re-created)
-        // earlier in this transaction.
-        self.validate_from_tables(from)?;
         self.validate_where_columns(from, where_clause)?;
         self.validate_output_columns(from, columns, order_by, group_by, has_aggregation)?;
         self.validate_having_columns(from, group_by, having)?;
+        let resolved_having = match having {
+            Some(expr) => Some(self.resolve_subqueries(expr)?),
+            None => None,
+        };
+        let having = resolved_having.as_ref();
 
         // When OFFSET is present, fetch limit+offset rows from the pipeline,
         // then skip offset rows in post-processing.
@@ -1691,6 +1816,21 @@ impl SqlExecutor {
         if has_aggregation {
             for group in group_by {
                 append_plan_column(&mut plan_columns, group);
+            }
+            for col in columns {
+                if let SelectColumn::WindowFunc { order_by: ob, .. } = col.unwrap_alias() {
+                    append_plan_column(&mut plan_columns, ob);
+                }
+            }
+            if columns
+                .iter()
+                .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
+            {
+                for (table, cols) in &per_table_for_alias {
+                    for col in cols {
+                        append_plan_column(&mut plan_columns, &format!("{table}.{col}"));
+                    }
+                }
             }
             if let Some(having_expr) = having {
                 append_having_plan_columns(&mut plan_columns, having_expr);
@@ -1721,9 +1861,11 @@ impl SqlExecutor {
             .index_manager()
             .catalog_snapshot_at(self.statement_read_seq())
             .map_err(|error| format!("index catalog read failed: {error}"))?;
-        if let Some(overlay) = self.pending_overlay() {
-            index_catalog.apply_overlay(&overlay);
-        }
+        self.with_pending_overlay(|ov| {
+            if let Some(overlay) = ov {
+                index_catalog.apply_overlay(overlay);
+            }
+        });
         let stats = crate::optimizer::gather_stats_at_checked(
             &self.catalog,
             Some(&index_catalog),
@@ -1793,14 +1935,12 @@ impl SqlExecutor {
                     // Ensure window rank columns always sort numerically even if
                     // a base table happens to have a TEXT column with the same name.
                     let mut sort_types = plan_types.clone();
-                    for col in columns {
-                        if let SelectColumn::WindowFunc { func, .. } = col.unwrap_alias() {
-                            let key = match func {
-                                WindowFuncType::RowNumber => "row_number",
-                                WindowFuncType::Rank => "rank",
-                                WindowFuncType::DenseRank => "dense_rank",
-                            };
-                            sort_types.insert(key.to_string(), crate::catalog::ColumnType::Integer);
+                    for (col_idx, col) in columns.iter().enumerate() {
+                        if matches!(col.unwrap_alias(), SelectColumn::WindowFunc { .. }) {
+                            sort_types.insert(
+                                window_internal_key(col_idx),
+                                crate::catalog::ColumnType::Integer,
+                            );
                         }
                     }
                     crate::volcano::sort_rows(&mut rows, order_by, &sort_types);
@@ -1839,21 +1979,19 @@ impl SqlExecutor {
     fn resolve_subqueries(&self, expr: &WhereExpr) -> Result<WhereExpr, String> {
         match expr {
             WhereExpr::InSubquery(col, sub_stmt) => match self.execute(sub_stmt)? {
-                ExecResult::Rows { rows, .. } => {
+                ExecResult::Rows { columns, rows } => {
+                    if columns.len() != 1 {
+                        return Err("subquery must return only one column".into());
+                    }
                     let values: Vec<SqlValue> = rows
                         .into_iter()
                         .filter_map(|row| row.into_iter().next())
                         .map(|cell| match cell {
                             None => SqlValue::Null,
-                            Some(v) => {
-                                if let Ok(n) = v.parse::<i64>() {
-                                    SqlValue::Integer(n)
-                                } else if let Ok(f) = v.parse::<f64>() {
-                                    SqlValue::Float(f)
-                                } else {
-                                    SqlValue::Text(v)
-                                }
-                            }
+                            // Preserve exact cell text (e.g. '001') for TEXT columns;
+                            // numeric columns compare by declared numeric affinity via
+                            // `cmp_by_affinity` (`smart_cmp`).
+                            Some(v) => SqlValue::Text(v),
                         })
                         .collect();
                     Ok(WhereExpr::In(col.clone(), values))
@@ -1892,13 +2030,14 @@ impl SqlExecutor {
         // before evaluating that expression, rather than sorting once and
         // applying every function to the first window's order. The final
         // query ORDER BY is restored by exec_select after this pass.
-        for col in columns {
+        for (col_idx, col) in columns.iter().enumerate() {
             if let SelectColumn::WindowFunc {
                 func,
                 order_by: ob,
                 desc,
             } = col.unwrap_alias()
             {
+                let win_key = window_internal_key(col_idx);
                 crate::volcano::sort_rows(
                     rows,
                     std::slice::from_ref(&OrderByItem {
@@ -1919,19 +2058,19 @@ impl SqlExecutor {
                     let new_peer = !have_prev || cur_val != prev_val;
                     match func {
                         WindowFuncType::RowNumber => {
-                            row.insert("row_number".into(), Some((i + 1).to_string()));
+                            row.insert(win_key.clone(), Some((i + 1).to_string()));
                         }
                         WindowFuncType::Rank => {
                             if new_peer {
                                 rank = i + 1;
                             }
-                            row.insert("rank".into(), Some(rank.to_string()));
+                            row.insert(win_key.clone(), Some(rank.to_string()));
                         }
                         WindowFuncType::DenseRank => {
                             if new_peer {
                                 dense_rank += 1;
                             }
-                            row.insert("dense_rank".into(), Some(dense_rank.to_string()));
+                            row.insert(win_key.clone(), Some(dense_rank.to_string()));
                         }
                     }
                     prev_val = cur_val;
@@ -2258,11 +2397,9 @@ impl SqlExecutor {
                 if target != "*" {
                     self.check_column_reference(&per_table, &target)?;
                 }
-            } else if has_window
-                && matches!(item.column.as_str(), "row_number" | "rank" | "dense_rank")
-            {
-                // ORDER BY an aliased window expression is evaluated after
-                // window computation.
+            } else if has_window && is_window_internal_key(&item.column) {
+                // ORDER BY a resolved selected window expression is evaluated
+                // after window computation.
             } else {
                 self.check_column_reference(&per_table, &item.column)?;
             }
@@ -2298,18 +2435,28 @@ impl SqlExecutor {
                         ));
                     }
                     SelectColumn::Star => {
-                        return Err(
-                            "column \"*\" must appear in the GROUP BY clause or be used in an aggregate function"
-                                .to_string(),
-                        );
+                        for (table_name, table_cols) in &per_table {
+                            for col_name in table_cols {
+                                let qual = format!("{table_name}.{col_name}");
+                                if !group_by.iter().any(|g| same_column_reference(g, &qual)) {
+                                    let display = if per_table.len() > 1 {
+                                        qual.as_str()
+                                    } else {
+                                        col_name.as_str()
+                                    };
+                                    return Err(format!(
+                                        "column \"{display}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                                    ));
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
             for item in order_by {
                 if parse_aggregate_reference(&item.column).is_none()
-                    && !(has_window
-                        && matches!(item.column.as_str(), "row_number" | "rank" | "dense_rank"))
+                    && !(has_window && is_window_internal_key(&item.column))
                     && !group_by
                         .iter()
                         .any(|g| same_column_reference(g, &item.column))
@@ -2407,17 +2554,23 @@ impl SqlExecutor {
             return self.exec_aggregate_no_group(&rows, columns, &col_types);
         }
 
+        let mut sort_types = col_types;
         if columns
             .iter()
             .any(|column| matches!(column.unwrap_alias(), SelectColumn::WindowFunc { .. }))
         {
             self.apply_window_functions(&mut rows, columns, from);
+            for (col_idx, col) in columns.iter().enumerate() {
+                if matches!(col.unwrap_alias(), SelectColumn::WindowFunc { .. }) {
+                    sort_types.insert(window_internal_key(col_idx), ColumnType::Integer);
+                }
+            }
         }
 
         // Window evaluation temporarily orders rows by each window key. Apply
         // the statement's outer ORDER BY after that pass, just as the
         // optimized executor does.
-        crate::volcano::sort_rows(&mut rows, order_by, &col_types);
+        crate::volcano::sort_rows(&mut rows, order_by, &sort_types);
 
         if let Some(lim) = limit {
             rows.truncate(lim);
@@ -2638,7 +2791,7 @@ impl SqlExecutor {
             // bare key.
             let mut names: Vec<String> = Vec::new();
             let mut keys: Vec<String> = Vec::new();
-            for column in columns {
+            for (col_idx, column) in columns.iter().enumerate() {
                 let alias = column.alias().map(str::to_string);
                 match column.unwrap_alias() {
                     SelectColumn::Star => {
@@ -2663,13 +2816,8 @@ impl SqlExecutor {
                         keys.push(key);
                     }
                     SelectColumn::WindowFunc { func, .. } => {
-                        let name = match func {
-                            WindowFuncType::RowNumber => "row_number",
-                            WindowFuncType::Rank => "rank",
-                            WindowFuncType::DenseRank => "dense_rank",
-                        };
-                        names.push(alias.unwrap_or_else(|| name.to_string()));
-                        keys.push(name.to_string());
+                        names.push(alias.unwrap_or_else(|| window_default_label(func).to_string()));
+                        keys.push(window_internal_key(col_idx));
                     }
                     SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
                 }
@@ -2696,12 +2844,7 @@ impl SqlExecutor {
                     names.push(alias.unwrap_or(default_name));
                 }
                 SelectColumn::WindowFunc { func, .. } => {
-                    let name = match func {
-                        WindowFuncType::RowNumber => "row_number",
-                        WindowFuncType::Rank => "rank",
-                        WindowFuncType::DenseRank => "dense_rank",
-                    };
-                    names.push(alias.unwrap_or_else(|| name.into()));
+                    names.push(alias.unwrap_or_else(|| window_default_label(func).into()));
                 }
                 SelectColumn::Star | SelectColumn::Aliased(..) => {}
             }
@@ -2712,7 +2855,8 @@ impl SqlExecutor {
             .map(|r| {
                 columns
                     .iter()
-                    .map(|c| match c.unwrap_alias() {
+                    .enumerate()
+                    .map(|(col_idx, c)| match c.unwrap_alias() {
                         SelectColumn::Named(n) => r.get(n).cloned().flatten(),
                         SelectColumn::Qualified(t, n) => {
                             crate::volcano::row_lookup(r, &format!("{}.{}", t, n))
@@ -2726,13 +2870,8 @@ impl SqlExecutor {
                             ))
                             .cloned()
                             .flatten(),
-                        SelectColumn::WindowFunc { func, .. } => {
-                            let key = match func {
-                                WindowFuncType::RowNumber => "row_number",
-                                WindowFuncType::Rank => "rank",
-                                WindowFuncType::DenseRank => "dense_rank",
-                            };
-                            r.get(key).cloned().flatten()
+                        SelectColumn::WindowFunc { .. } => {
+                            r.get(&window_internal_key(col_idx)).cloned().flatten()
                         }
                         _ => None,
                     })
@@ -2757,6 +2896,11 @@ impl SqlExecutor {
         let read_seq = self.refresh_statement_seq_after_migration_lock();
         let table = self.resolve_dml_table(table_name, read_seq)?;
         self.validate_where_columns_of(table_name, where_clause)?;
+        let resolved_where = match where_clause {
+            Some(expr) => Some(self.resolve_subqueries(expr)?),
+            None => None,
+        };
+        let where_clause = resolved_where.as_ref();
         // Validate the assignments before filtering: a statement that
         // matches no rows would otherwise skip the loop and silently accept
         // an unknown column.
@@ -3103,6 +3247,11 @@ impl SqlExecutor {
         let read_seq = self.refresh_statement_seq_after_migration_lock();
         let table = self.resolve_dml_table(table_name, read_seq)?;
         self.validate_where_columns_of(table_name, where_clause)?;
+        let resolved_where = match where_clause {
+            Some(expr) => Some(self.resolve_subqueries(expr)?),
+            None => None,
+        };
+        let where_clause = resolved_where.as_ref();
         let mut rows = self.load_table_rows_with_keys_at(&table, read_seq)?;
 
         if let Some(expr) = where_clause {
@@ -3439,10 +3588,29 @@ fn parse_aggregate_reference(reference: &str) -> Option<(AggFunc, String)> {
     Some((func, target.to_string()))
 }
 
+fn window_internal_key(col_idx: usize) -> String {
+    format!("\x00__win_{col_idx}")
+}
+
+fn is_window_internal_key(reference: &str) -> bool {
+    reference.starts_with("\x00__win_")
+}
+
+const fn window_default_label(func: &WindowFuncType) -> &'static str {
+    match func {
+        WindowFuncType::RowNumber => "row_number",
+        WindowFuncType::Rank => "rank",
+        WindowFuncType::DenseRank => "dense_rank",
+    }
+}
+
 /// Add a reference to the internal aggregate projection once. The final
 /// projection still uses the user's original SELECT list, so these entries
 /// are execution-only state for HAVING, sorting, and grouping.
 fn append_plan_column(columns: &mut Vec<SelectColumn>, reference: &str) {
+    if is_window_internal_key(reference) {
+        return;
+    }
     let column = if let Some((func, target)) = parse_aggregate_reference(reference) {
         SelectColumn::Aggregate(func, target)
     } else if let Some((table, name)) = reference.split_once('.') {

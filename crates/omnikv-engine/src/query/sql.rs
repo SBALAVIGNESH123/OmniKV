@@ -435,8 +435,117 @@ fn bind_where(
 }
 
 const MAX_SQL_PARSE_DEPTH: usize = 64;
+const MAX_SQL_BOOLEAN_CHAIN_TERMS: usize = 4096;
 const MAX_SQL_PLACEHOLDER_INDEX: usize = i16::MAX as usize;
 const MAX_SQL_SELECT_COLUMNS: usize = i16::MAX as usize;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LiteralOidTree {
+    SelectValues(Vec<i32>),
+    SetOp { left: Box<Self>, right: Box<Self> },
+    Other,
+}
+
+/// Derives PostgreSQL wire type OIDs for literal `SELECT` items (without `FROM`)
+/// directly from unparsed tokens so unquoted `i128` integers outside `i64`
+/// advertise `NUMERIC` (OID `1700`) while quoted strings advertise `TEXT` (`25`).
+pub(crate) fn select_literal_pg_oids(input: &str) -> Option<LiteralOidTree> {
+    let trimmed = input.trim().trim_end_matches(';');
+    let tokens = tokenize_checked(trimmed).ok()?;
+    select_literal_pg_oids_tokens(&tokens, 0)
+}
+
+fn find_top_level_setop(tokens: &[String]) -> Option<usize> {
+    let mut paren_depth = 0usize;
+    let mut last_union_except = None;
+    let mut last_intersect = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok == "(" {
+            paren_depth += 1;
+        } else if tok == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if paren_depth == 0 {
+            if tok.eq_ignore_ascii_case("UNION") || tok.eq_ignore_ascii_case("EXCEPT") {
+                last_union_except = Some(idx);
+            } else if tok.eq_ignore_ascii_case("INTERSECT") {
+                last_intersect = Some(idx);
+            }
+        }
+    }
+    last_union_except.or(last_intersect)
+}
+
+fn find_top_level_from(tokens: &[String]) -> Option<usize> {
+    let mut paren_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(1) {
+        if tok == "(" {
+            paren_depth += 1;
+        } else if tok == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if paren_depth == 0 && tok.eq_ignore_ascii_case("FROM") {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn select_literal_pg_oids_tokens(tokens: &[String], depth: usize) -> Option<LiteralOidTree> {
+    if depth > MAX_SQL_PARSE_DEPTH || tokens.is_empty() {
+        return None;
+    }
+    if !tokens[0].eq_ignore_ascii_case("SELECT") {
+        return Some(LiteralOidTree::Other);
+    }
+    if let Some(pos) = find_top_level_setop(tokens) {
+        let mut right_start = pos + 1;
+        if tokens
+            .get(right_start)
+            .is_some_and(|t| t.eq_ignore_ascii_case("ALL"))
+        {
+            right_start += 1;
+        }
+        let left = select_literal_pg_oids_tokens(&tokens[..pos], depth + 1)?;
+        let right = select_literal_pg_oids_tokens(&tokens[right_start..], depth + 1)?;
+        return Some(LiteralOidTree::SetOp {
+            left: Box::new(left),
+            right: Box::new(right),
+        });
+    }
+    if find_top_level_from(tokens).is_some() {
+        return Some(LiteralOidTree::Other);
+    }
+    if tokens.len() <= 1 || literal_select_token_pg_oid(&tokens[1]).is_none() {
+        return None;
+    }
+    let mut i = 1;
+    let mut oids = Vec::new();
+    while i < tokens.len() {
+        if !oids.is_empty() {
+            if tokens[i] != "," {
+                return None;
+            }
+            i += 1;
+            if i >= tokens.len() {
+                return None;
+            }
+        }
+        let oid = literal_select_token_pg_oid(&tokens[i])?;
+        i += 1;
+        if i < tokens.len() && tokens[i].eq_ignore_ascii_case("AS") {
+            i += 1;
+            let name = tokens.get(i)?;
+            if !is_valid_identifier(name) {
+                return None;
+            }
+            i += 1;
+        }
+        oids.push(oid);
+        if oids.len() > MAX_SQL_SELECT_COLUMNS {
+            return None;
+        }
+    }
+    Some(LiteralOidTree::SelectValues(oids))
+}
 
 /// Parse a SQL string into a structured statement.
 pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
@@ -462,24 +571,7 @@ fn parse_sql_tokens(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
             // Scan left-to-right recording the *last* occurrence so chained
             // set operations associate left-to-right per SQL/PostgreSQL, with
             // INTERSECT binding tighter than UNION / EXCEPT.
-            let mut paren_depth = 0usize;
-            let mut last_union_except = None;
-            let mut last_intersect = None;
-            for (idx, tok) in tokens.iter().enumerate() {
-                if tok == "(" {
-                    paren_depth += 1;
-                } else if tok == ")" {
-                    paren_depth = paren_depth.saturating_sub(1);
-                } else if paren_depth == 0 {
-                    if tok.eq_ignore_ascii_case("UNION") || tok.eq_ignore_ascii_case("EXCEPT") {
-                        last_union_except = Some(idx);
-                    } else if tok.eq_ignore_ascii_case("INTERSECT") {
-                        last_intersect = Some(idx);
-                    }
-                }
-            }
-
-            if let Some(pos) = last_union_except.or(last_intersect) {
+            if let Some(pos) = find_top_level_setop(tokens) {
                 let op_token = tokens[pos].to_uppercase();
                 let mut right_start = pos + 1;
                 let all = if right_start < tokens.len()
@@ -756,6 +848,34 @@ fn parse_aggregate_expr(
     Ok((func, arg, i))
 }
 
+fn literal_select_token_pg_oid(token: &str) -> Option<i32> {
+    if let Some(rest) = token.strip_prefix('$')
+        && let Ok(n) = rest.parse::<usize>()
+        && (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n)
+    {
+        return Some(25);
+    }
+    if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
+        return Some(25);
+    }
+    if token.eq_ignore_ascii_case("NULL") {
+        return Some(25);
+    }
+    if token.eq_ignore_ascii_case("TRUE") || token.eq_ignore_ascii_case("FALSE") {
+        return Some(16);
+    }
+    if token.parse::<i64>().is_ok() {
+        return Some(20);
+    }
+    if token.parse::<i128>().is_ok() {
+        return Some(1700);
+    }
+    if token.parse::<f64>().is_ok_and(f64::is_finite) && token.bytes().any(|b| b.is_ascii_digit()) {
+        return Some(701);
+    }
+    None
+}
+
 /// Parses a standalone SQL literal or `$n` placeholder for `SELECT` without `FROM`.
 /// Bare identifiers (e.g. `SELECT id users`) return `None` so callers keep
 /// reporting `Expected FROM` rather than treating them as string literals.
@@ -1022,6 +1142,18 @@ fn parse_insert_sql(tokens: &[String]) -> Result<SqlStatement, String> {
 
     let mut all_values = Vec::new();
     while i < tokens.len() {
+        if !all_values.is_empty() {
+            if tokens[i] != "," {
+                return Err(format!(
+                    "Syntax error: expected ',' before '{}' in INSERT VALUES",
+                    tokens[i]
+                ));
+            }
+            i += 1;
+            if tokens.get(i).map(String::as_str) != Some("(") {
+                return Err("Expected '(' after ',' in VALUES".into());
+            }
+        }
         if tokens[i] == "(" {
             i += 1;
             let mut row = Vec::new();
@@ -1055,11 +1187,6 @@ fn parse_insert_sql(tokens: &[String]) -> Result<SqlStatement, String> {
                 return Err("VALUES tuple cannot be empty".into());
             }
             all_values.push(row);
-        } else if tokens[i] == "," && !all_values.is_empty() {
-            i += 1;
-            if tokens.get(i).map(String::as_str) != Some("(") {
-                return Err("Expected '(' after ',' in VALUES".into());
-            }
         } else {
             return Err(format!(
                 "Syntax error: unexpected token '{}' in INSERT VALUES",
@@ -1153,6 +1280,9 @@ fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<Select
         let col = if tokens[i] == "*" {
             i += 1;
             columns.push(SelectColumn::Star);
+            if columns.len() > MAX_SQL_SELECT_COLUMNS {
+                return Err("Syntax error: SELECT list exceeds maximum column count".into());
+            }
             continue;
         } else if (upper == "ROW_NUMBER" || upper == "RANK" || upper == "DENSE_RANK")
             && tokens.get(i + 1).map(String::as_str) == Some("(")
@@ -1261,18 +1391,7 @@ fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<Select
 fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, String> {
     // Locate top-level FROM (outside parentheses) so literal SELECT queries
     // without FROM (`SELECT 1`, `SELECT 'hello'`, `SELECT NULL`) parse cleanly.
-    let mut depth = 0usize;
-    let mut from_pos = None;
-    for (idx, tok) in tokens.iter().enumerate().skip(1) {
-        if tok == "(" {
-            depth += 1;
-        } else if tok == ")" {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && tok.eq_ignore_ascii_case("FROM") {
-            from_pos = Some(idx);
-            break;
-        }
-    }
+    let from_pos = find_top_level_from(tokens);
 
     let Some(from_idx) = from_pos else {
         return parse_select_values(tokens);
@@ -1525,6 +1644,22 @@ fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
     })
 }
 
+fn fold_balanced_where(terms: &mut [Option<WhereExpr>], is_or: bool) -> WhereExpr {
+    debug_assert_ne!(terms.len(), 0);
+    if terms.len() == 1 {
+        return terms[0].take().expect("single boolean term present");
+    }
+    let mid = terms.len() / 2;
+    let (left_slice, right_slice) = terms.split_at_mut(mid);
+    let left = fold_balanced_where(left_slice, is_or);
+    let right = fold_balanced_where(right_slice, is_or);
+    if is_or {
+        WhereExpr::Or(Box::new(left), Box::new(right))
+    } else {
+        WhereExpr::And(Box::new(left), Box::new(right))
+    }
+}
+
 fn parse_where_expr(
     tokens: &[String],
     start: usize,
@@ -1534,22 +1669,28 @@ fn parse_where_expr(
         return Err("Syntax error: query nesting depth limit exceeded".into());
     }
     // OR has LOWEST precedence — this is the top-level entry point.
-    // SQL standard: AND binds tighter than OR.
-    // `a AND b OR c` = `(a AND b) OR c`, NOT `a AND (b OR c)`
-    let (mut left, mut i) = parse_where_and(tokens, start, depth)?;
+    // SQL standard: AND binds tighter than OR (`a AND b OR c` = `(a AND b) OR c`).
+    // Fold associative OR chains into a balanced binary tree (height <= 12) so
+    // long boolean chains never blow the worker thread stack during recursive
+    // AST traversal or Drop.
+    let (first, mut i) = parse_where_and(tokens, start, depth)?;
+    let mut terms = vec![Some(first)];
 
     while i < tokens.len() {
         let upper = tokens[i].to_uppercase();
         if upper == "OR" {
+            if terms.len() >= MAX_SQL_BOOLEAN_CHAIN_TERMS {
+                return Err("Syntax error: boolean expression exceeds maximum term count".into());
+            }
             i += 1;
             let (right, ni) = parse_where_and(tokens, i, depth)?;
             i = ni;
-            left = WhereExpr::Or(Box::new(left), Box::new(right));
+            terms.push(Some(right));
         } else {
             break;
         }
     }
-    Ok((left, i))
+    Ok((fold_balanced_where(&mut terms, true), i))
 }
 
 fn parse_where_and(
@@ -1557,21 +1698,26 @@ fn parse_where_and(
     start: usize,
     depth: usize,
 ) -> Result<(WhereExpr, usize), String> {
-    // AND has HIGHER precedence than OR.
-    let (mut left, mut i) = parse_where_atom(tokens, start, depth)?;
+    // AND has HIGHER precedence than OR. Fold associative AND chains into a
+    // balanced binary tree so AST height stays logarithmic.
+    let (first, mut i) = parse_where_atom(tokens, start, depth)?;
+    let mut terms = vec![Some(first)];
 
     while i < tokens.len() {
         let upper = tokens[i].to_uppercase();
         if upper == "AND" {
+            if terms.len() >= MAX_SQL_BOOLEAN_CHAIN_TERMS {
+                return Err("Syntax error: boolean expression exceeds maximum term count".into());
+            }
             i += 1;
             let (right, ni) = parse_where_atom(tokens, i, depth)?;
             i = ni;
-            left = WhereExpr::And(Box::new(left), Box::new(right));
+            terms.push(Some(right));
         } else {
             break;
         }
     }
-    Ok((left, i))
+    Ok((fold_balanced_where(&mut terms, false), i))
 }
 
 fn parse_where_atom(
@@ -1656,22 +1802,22 @@ fn parse_where_atom(
         // Check if this is a subquery: IN (SELECT ...)
         if i < tokens.len() && tokens[i].to_uppercase() == "SELECT" {
             // Collect all tokens until matching )
-            let mut depth = 1;
+            let mut paren_depth = 1usize;
             let sub_start = i;
             let mut sub_end = i;
             while sub_end < tokens.len() {
                 if tokens[sub_end] == "(" {
-                    depth += 1;
+                    paren_depth += 1;
                 }
                 if tokens[sub_end] == ")" {
-                    depth -= 1;
-                    if depth == 0 {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
                         break;
                     }
                 }
                 sub_end += 1;
             }
-            if depth != 0 {
+            if paren_depth != 0 {
                 return Err("Syntax error: unclosed '(' in IN subquery".into());
             }
             let sub_stmt = parse_sql_tokens(&tokens[sub_start..sub_end], depth + 1)?;

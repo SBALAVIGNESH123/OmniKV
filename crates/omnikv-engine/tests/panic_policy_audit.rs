@@ -1,13 +1,14 @@
 //! Panic policy audit — CI gate for bare `.unwrap()` in production source.
 //!
-//! This test scans production `src/` files and fails if bare `.unwrap()` appears
-//! outside of approved locations.  See `docs/PANIC_POLICY.md` for the full policy.
+//! This test recursively scans all production `src/` files in `omnikv-engine`
+//! and `omnikv-codec` and fails if bare `.unwrap()` appears outside approved
+//! locations. See `docs/PANIC_POLICY.md` for the full policy.
 
 use std::fs;
 use std::path::Path;
 
-/// Source files that must not contain bare `.unwrap()` without justification.
-const PRODUCTION_FILES: &[&str] = &[
+/// Core production files that must always be present in recursive discovery.
+const REQUIRED_PRODUCTION_FILES: &[&str] = &[
     "src/raft/raft_storage.rs",
     "src/query/catalog.rs",
     "src/query/optimizer.rs",
@@ -25,40 +26,464 @@ const PRODUCTION_FILES: &[&str] = &[
     "src/storage/wal.rs",
     "src/storage/backup.rs",
     "src/raft/raft_network.rs",
+    "src/runtime/dist_txn.rs",
+    "src/embedded.rs",
     "../omnikv-codec/src/lib.rs",
 ];
 
-/// Returns only the production portion of a source file (stopping at the
-/// file-level `#[cfg(test)]` module, if present).
-fn production_lines(content: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
+fn collect_rs_under(root: &Path, prefix: &str, out: &mut Vec<String>) {
+    let entries = fs::read_dir(root)
+        .unwrap_or_else(|e| panic!("failed to read source directory {}: {e}", root.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("failed to read dir entry: {e}"));
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let rel = format!("{prefix}/{name_str}");
+        if path.is_dir() {
+            collect_rs_under(&path, &rel, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(rel);
         }
-        out.push(line);
+    }
+}
+
+fn collect_production_files(manifest_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    collect_rs_under(&manifest_dir.join("src"), "src", &mut files);
+    collect_rs_under(
+        &manifest_dir.join("../omnikv-codec/src"),
+        "../omnikv-codec/src",
+        &mut files,
+    );
+    files.sort();
+    for required in REQUIRED_PRODUCTION_FILES {
+        assert!(
+            files.iter().any(|f| f == required),
+            "required production file `{required}` missing from discovered sources"
+        );
+    }
+    files
+}
+
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn try_start_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let r_pos = if bytes[i] == b'r' {
+        i
+    } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'r') {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    let mut j = r_pos + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b'"')).then_some((hashes, j + 1))
+}
+
+fn try_consume_char_literal(src: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    let quote_pos = if bytes[i] == b'\'' {
+        i
+    } else if bytes[i] == b'b'
+        && bytes.get(i + 1) == Some(&b'\'')
+        && (i == 0 || !is_ident_byte(bytes[i - 1]))
+    {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut j = quote_pos + 1;
+    if j >= bytes.len() || bytes[j] == b'\n' {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j = (j + 2).min(bytes.len());
+        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+            j += 1;
+        }
+    } else {
+        let ch_len = src[j..].chars().next().map_or(1, char::len_utf8);
+        j += ch_len;
+    }
+    (bytes.get(j) == Some(&b'\'')).then_some(j + 1)
+}
+
+#[derive(Clone, Copy)]
+enum LexState {
+    Code,
+    BlockComment(usize),
+    String,
+    RawString(usize),
+}
+
+/// Strips comments, string literals (including multi-line normal/raw/byte/C
+/// strings), and char/byte-char literals across an entire Rust source file
+/// while preserving every `\n` line boundary verbatim.
+fn strip_non_code_file(content: &str) -> String {
+    let normalized = content.replace("\r\n", "\n");
+    let bytes = normalized.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut state = LexState::Code;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match state {
+            LexState::BlockComment(depth) => {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if bytes[i..].starts_with(b"/*") {
+                    state = LexState::BlockComment(depth + 1);
+                    out.push_str("  ");
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    state = if depth == 1 {
+                        LexState::Code
+                    } else {
+                        LexState::BlockComment(depth - 1)
+                    };
+                    out.push_str("  ");
+                    i += 2;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            LexState::String => {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if bytes[i] == b'\\' {
+                    out.push(' ');
+                    i += 1;
+                    if i < bytes.len() {
+                        out.push(if bytes[i] == b'\n' { '\n' } else { ' ' });
+                        i += 1;
+                    }
+                } else if bytes[i] == b'"' {
+                    out.push('"');
+                    state = LexState::Code;
+                    i += 1;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            LexState::RawString(hashes) => {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if bytes[i] == b'"'
+                    && i + hashes < bytes.len()
+                    && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                {
+                    out.push('"');
+                    state = LexState::Code;
+                    i += hashes + 1;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            LexState::Code => {
+                if bytes[i..].starts_with(b"//") {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        out.push(' ');
+                        i += 1;
+                    }
+                } else if bytes[i..].starts_with(b"/*") {
+                    state = LexState::BlockComment(1);
+                    out.push_str("  ");
+                    i += 2;
+                } else if let Some((hashes, next_i)) = try_start_raw_string(bytes, i) {
+                    out.push('"');
+                    state = LexState::RawString(hashes);
+                    i = next_i;
+                } else if matches!(bytes[i], b'b' | b'c')
+                    && bytes.get(i + 1) == Some(&b'"')
+                    && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                {
+                    out.push('"');
+                    state = LexState::String;
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    out.push('"');
+                    state = LexState::String;
+                    i += 1;
+                } else if let Some(next_i) = try_consume_char_literal(&normalized, bytes, i) {
+                    out.push_str("' '");
+                    i = next_i;
+                } else {
+                    let ch = normalized[i..].chars().next().unwrap_or(' ');
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
     }
     out
 }
 
+const fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_outer_attr(bytes: &[u8], i: usize) -> Option<usize> {
+    if !bytes[i..].starts_with(b"#[") {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut j = i + 1;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+fn is_cfg_test_attr(bytes: &[u8], start: usize, end: usize) -> bool {
+    let compact: String = bytes[start..end]
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .map(char::from)
+        .collect();
+    compact == "#[cfg(test)]"
+}
+
+fn read_ident(bytes: &[u8], i: usize) -> Option<(&str, usize)> {
+    let start = skip_ws(bytes, i);
+    if start >= bytes.len() || !(bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    std::str::from_utf8(&bytes[start..end])
+        .ok()
+        .map(|w| (w, end))
+}
+
+fn skip_balanced_parens(bytes: &[u8], i: usize) -> usize {
+    let mut j = skip_ws(bytes, i);
+    if bytes.get(j) != Some(&b'(') {
+        return j;
+    }
+    let mut depth = 0i32;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn item_requires_semicolon(bytes: &[u8], start: usize) -> bool {
+    let mut i = start;
+    while let Some((word, next_i)) = read_ident(bytes, i) {
+        i = next_i;
+        match word {
+            "pub" => {
+                i = skip_balanced_parens(bytes, i);
+            }
+            "default" | "unsafe" | "async" => {}
+            "extern" => {
+                let k = skip_ws(bytes, i);
+                if bytes.get(k) == Some(&b'"') {
+                    let mut m = k + 1;
+                    while m < bytes.len() && bytes[m] != b'"' {
+                        m += 1;
+                    }
+                    i = (m + 1).min(bytes.len());
+                }
+            }
+            "const" => {
+                if let Some((next_w, _)) = read_ident(bytes, i)
+                    && matches!(next_w, "fn" | "unsafe" | "extern")
+                {
+                    continue;
+                }
+                return true;
+            }
+            "static" | "type" | "use" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn find_guarded_item_end(bytes: &[u8], mut cur: usize) -> usize {
+    loop {
+        cur = skip_ws(bytes, cur);
+        if let Some(attr_end) = skip_outer_attr(bytes, cur) {
+            cur = attr_end;
+        } else {
+            break;
+        }
+    }
+    let requires_semi = item_requires_semicolon(bytes, cur);
+    let mut brace_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut saw_top_brace = false;
+
+    while cur < bytes.len() {
+        match bytes[cur] {
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    saw_top_brace = true;
+                }
+                brace_depth += 1;
+            }
+            b'}' => {
+                brace_depth -= 1;
+                if !requires_semi
+                    && saw_top_brace
+                    && brace_depth == 0
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                {
+                    return cur + 1;
+                }
+            }
+            b'(' => paren_depth += 1,
+            b')' => paren_depth -= 1,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth -= 1,
+            b';' if brace_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && (requires_semi || !saw_top_brace) =>
+            {
+                return cur + 1;
+            }
+            _ => {}
+        }
+        cur += 1;
+    }
+    bytes.len()
+}
+
+/// Blanks out every single Rust item or module guarded by `#[cfg(test)]`
+/// (preserving `\n` line boundaries so line numbers stay exact) and resumes
+/// auditing subsequent production code even on the same line.
+fn mask_cfg_test_items(stripped: &str) -> String {
+    let bytes = stripped.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(attr_end) = skip_outer_attr(bytes, i) {
+            if is_cfg_test_attr(bytes, i, attr_end) {
+                let item_end = find_guarded_item_end(bytes, attr_end);
+                for b in &mut out[i..item_end] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = item_end;
+            } else {
+                i = attr_end;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("masking ASCII spans preserves UTF-8")
+}
+
+/// Returns `(1-based line_number, code_line, raw_line, prev_raw_line)` for every
+/// line in `content`, where `code_line` has comments, strings, char literals,
+/// and `#[cfg(test)]`-guarded items masked to spaces.
+fn production_lines(content: &str) -> Vec<(usize, String, &str, &str)> {
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let stripped = strip_non_code_file(content);
+    let masked = mask_cfg_test_items(&stripped);
+    let masked_lines: Vec<&str> = masked.split('\n').collect();
+
+    raw_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let code = masked_lines.get(idx).copied().unwrap_or("").to_string();
+            let prev = if idx > 0 { raw_lines[idx - 1] } else { "" };
+            (idx + 1, code, *raw, prev)
+        })
+        .collect()
+}
+
+/// Detects an identifier-bounded macro invocation such as `panic!(...)`,
+/// `panic![...]`, `panic! { ... }`, without matching `my_panic!(...)` or
+/// text inside string literals/comments (when passed code stripped by
+/// `strip_non_code_file`).
+fn contains_macro_call(stripped_code: &str, macro_ident: &str) -> bool {
+    let bytes = stripped_code.as_bytes();
+    let needle = macro_ident.as_bytes();
+    let mut pos = 0usize;
+    while pos + needle.len() < bytes.len() {
+        let Some(rel) = stripped_code[pos..].find(macro_ident) else {
+            return false;
+        };
+        let start = pos + rel;
+        let prev_is_ident = start > 0 && is_ident_byte(bytes[start - 1]);
+        let after = start + needle.len();
+        if !prev_is_ident && after < bytes.len() && bytes[after] == b'!' {
+            let mut k = after + 1;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && matches!(bytes[k], b'(' | b'[' | b'{') {
+                return true;
+            }
+        }
+        pos = start + 1;
+    }
+    false
+}
+
 /// Patterns that are allowed (preceded by a SAFETY comment or in an approved form).
-fn is_allowed_unwrap(line: &str, prev_line: &str) -> bool {
-    // Strip unwrap_or* variants first, then check for bare .unwrap()
-    let stripped = line
+fn is_allowed_unwrap(code_line: &str, prev_raw_line: &str) -> bool {
+    let stripped = code_line
         .replace(".unwrap_or_else", "")
         .replace(".unwrap_or_default", "")
         .replace(".unwrap_or", "");
-    // unwrap_or / unwrap_or_default / unwrap_or_else are fine (when no bare unwrap remains)
-    if !stripped.contains(".unwrap()") && line.contains(".unwrap_or") {
+    if !stripped.contains(".unwrap()") && code_line.contains(".unwrap_or") {
         return true;
     }
-    // Lines preceded by a SAFETY comment
-    if prev_line.trim().starts_with("// SAFETY:") {
+    if prev_raw_line.trim().starts_with("// SAFETY:") {
         return true;
     }
-    // expect() with a message is the required form — not a bare unwrap
-    if !line.contains(".unwrap()") {
+    if !code_line.contains(".unwrap()") {
         return true;
     }
     false
@@ -66,29 +491,27 @@ fn is_allowed_unwrap(line: &str, prev_line: &str) -> bool {
 
 #[test]
 fn no_bare_unwrap_in_production_sources() {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = collect_production_files(manifest_dir);
     let mut violations: Vec<String> = Vec::new();
 
-    for rel_path in PRODUCTION_FILES {
-        let full_path = Path::new(manifest_dir).join(rel_path);
+    for rel_path in &files {
+        let full_path = manifest_dir.join(rel_path);
         let content = match fs::read_to_string(&full_path) {
             Ok(c) => c,
             Err(e) => {
-                // File not found is a violation — production files must exist
                 violations.push(format!("Cannot read {rel_path}: {e}"));
                 continue;
             }
         };
 
-        let lines = production_lines(&content);
-        for (i, line) in lines.iter().enumerate() {
-            let prev = if i > 0 { lines[i - 1] } else { "" };
-            if line.contains(".unwrap()") && !is_allowed_unwrap(line, prev) {
+        for (line_num, code_line, raw_line, prev_raw) in production_lines(&content) {
+            if code_line.contains(".unwrap()") && !is_allowed_unwrap(&code_line, prev_raw) {
                 violations.push(format!(
                     "{}:{}: bare .unwrap() — use .expect(\"reason\") or propagate with ?\n  {}",
                     rel_path,
-                    i + 1,
-                    line.trim()
+                    line_num,
+                    raw_line.trim()
                 ));
             }
         }
@@ -103,11 +526,12 @@ fn no_bare_unwrap_in_production_sources() {
 
 #[test]
 fn lock_acquires_have_expect_messages() {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = collect_production_files(manifest_dir);
     let mut violations: Vec<String> = Vec::new();
 
-    for rel_path in PRODUCTION_FILES {
-        let full_path = Path::new(manifest_dir).join(rel_path);
+    for rel_path in &files {
+        let full_path = manifest_dir.join(rel_path);
         let Ok(content) = fs::read_to_string(&full_path) else {
             violations.push(format!(
                 "{rel_path}: file missing or unreadable — cannot audit lock acquires"
@@ -115,8 +539,8 @@ fn lock_acquires_have_expect_messages() {
             continue;
         };
 
-        for (i, line) in production_lines(&content).iter().enumerate() {
-            let stripped = line
+        for (line_num, code_line, raw_line, _) in production_lines(&content) {
+            let stripped = code_line
                 .replace(".unwrap_or_else", "")
                 .replace(".unwrap_or_default", "")
                 .replace(".unwrap_or", "");
@@ -127,8 +551,8 @@ fn lock_acquires_have_expect_messages() {
                 violations.push(format!(
                     "{}:{}: lock acquire uses .unwrap() — use .expect(\"lock poisoned: ...\")\n  {}",
                     rel_path,
-                    i + 1,
-                    line.trim()
+                    line_num,
+                    raw_line.trim()
                 ));
             }
         }
@@ -162,7 +586,9 @@ fn volcano_plan_compilation_has_no_expect_or_unwrap() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let volcano_path = Path::new(manifest_dir).join("src/query/volcano.rs");
     let content = fs::read_to_string(&volcano_path).expect("read src/query/volcano.rs");
-    let lines: Vec<&str> = content.lines().collect();
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let stripped = strip_non_code_file(&content);
+    let code_lines: Vec<&str> = stripped.split('\n').collect();
 
     let fn_prefixes = [
         "pub fn try_compile_plan(",
@@ -174,52 +600,26 @@ fn volcano_plan_compilation_has_no_expect_or_unwrap() {
     let mut checked_fns = 0usize;
     let mut violations = Vec::new();
     let mut i = 0usize;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
+    while i < raw_lines.len() {
+        let trimmed = raw_lines[i].trim();
         if fn_prefixes.iter().any(|prefix| trimmed.starts_with(prefix)) {
             checked_fns += 1;
             let mut depth = 0i32;
             let mut saw_open = false;
-            while i < lines.len() {
-                let line = lines[i];
-                let code = line.split("//").next().unwrap_or("");
+            while i < raw_lines.len() {
+                let line = raw_lines[i];
+                let code = code_lines.get(i).copied().unwrap_or("");
                 if code.contains(".expect(")
                     || code.contains(".unwrap()")
-                    || code.contains("panic!(")
-                    || code.contains("todo!(")
-                    || code.contains("unimplemented!(")
-                    || code.contains("unreachable!(")
+                    || contains_macro_call(code, "panic")
+                    || contains_macro_call(code, "todo")
+                    || contains_macro_call(code, "unimplemented")
+                    || contains_macro_call(code, "unreachable")
                 {
                     violations.push(format!("src/query/volcano.rs:{}: {}", i + 1, line.trim()));
                 }
-                let mut chars = code.chars().peekable();
-                let mut in_string = false;
-                let mut in_char = false;
-                while let Some(ch) = chars.next() {
-                    if in_string {
-                        if ch == '\\' {
-                            let _ = chars.next();
-                        } else if ch == '"' {
-                            in_string = false;
-                        }
-                    } else if in_char {
-                        if ch == '\\' {
-                            let _ = chars.next();
-                        } else if ch == '\'' {
-                            in_char = false;
-                        }
-                    } else if ch == '"' {
-                        in_string = true;
-                    } else if ch == '\'' && chars.peek().is_some_and(|&next| next != '\'') {
-                        // Distinguish char literals like `'{'` from lifetimes like `'a`.
-                        let mut lookahead = chars.clone();
-                        if lookahead.next() == Some('\\') {
-                            let _ = lookahead.next();
-                        }
-                        if lookahead.peek() == Some(&'\'') {
-                            in_char = true;
-                        }
-                    } else if ch == '{' {
+                for ch in code.chars() {
+                    if ch == '{' {
                         depth += 1;
                         saw_open = true;
                     } else if ch == '}' {
@@ -246,4 +646,81 @@ fn volcano_plan_compilation_has_no_expect_or_unwrap() {
         "volcano plan compilation must return execution errors instead of panicking:\n{}",
         violations.join("\n")
     );
+}
+
+#[test]
+fn production_lines_resumes_after_cfg_test_items_and_macro_scanner_ignores_strings() {
+    let sample = r##"
+pub fn before_test_item() -> i32 {
+    let _multiline = r#"
+#[cfg(test)]
+Some(3).unwrap()
+"#;
+    Some(1).expect("ok")
+}
+
+#[cfg(test)] fn inline_test_fn() { Some(11).unwrap(); }
+
+#[cfg(test)]
+#[allow(dead_code)] pub(crate) fn attr_same_line_fn() -> i32 {
+    Some(42).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+pub(crate) const BLOCK_C: usize = { 1 + 1 };
+
+#[cfg(test)]
+pub(crate) const fn test_only_const_fn() -> char {
+    let _b = b'{';
+    '\''
+}
+
+pub fn after_test_items() -> i32 {
+    let _quote = '\'';
+    Some(7).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        Some(9).unwrap();
+    }
+}
+"##;
+
+    let scanned = production_lines(sample);
+    let unwrapped_lines: Vec<(usize, &str)> = scanned
+        .iter()
+        .filter(|(_, code, _, _)| code.contains(".unwrap()"))
+        .map(|(n, _, raw, _)| (*n, *raw))
+        .collect();
+    assert_eq!(
+        unwrapped_lines.len(),
+        1,
+        "only the production unwrap after all #[cfg(test)] items should be flagged: {unwrapped_lines:?}"
+    );
+    assert!(
+        unwrapped_lines[0].1.contains("Some(7).unwrap()"),
+        "expected production Some(7).unwrap(), got {:?}",
+        unwrapped_lines[0]
+    );
+    assert_eq!(
+        unwrapped_lines[0].0, 31,
+        "exact 1-based line number must be preserved across multi-line strings and cfg(test) items"
+    );
+
+    let escaped_quote = strip_non_code_file(r#"let pair = ('\'', "panic!(not_code)");"#);
+    assert!(!contains_macro_call(&escaped_quote, "panic"));
+    let quoted = strip_non_code_file(r#"let msg = "never call panic!(boom) here";"#);
+    assert!(!contains_macro_call(&quoted, "panic"));
+    let custom = strip_non_code_file("my_panic!(123);");
+    assert!(!contains_macro_call(&custom, "panic"));
+    let real = strip_non_code_file("panic!(\"boom\");");
+    assert!(contains_macro_call(&real, "panic"));
+    let spaced = strip_non_code_file("unreachable! (\"bad\");");
+    assert!(contains_macro_call(&spaced, "unreachable"));
 }

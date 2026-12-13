@@ -356,15 +356,17 @@ impl PlanNode {
                 for col in aggregates {
                     match col.unwrap_alias() {
                         SelectColumn::Named(n) => {
-                            if let Some(t) = child_types.get(n) {
+                            if let Some(t) = crate::volcano::type_lookup(&child_types, n) {
                                 map.insert(n.clone(), t.clone());
                             }
                         }
                         SelectColumn::Qualified(t, n) => {
                             let key = format!("{t}.{n}");
-                            if let Some(v) = child_types.get(&key).or_else(|| child_types.get(n)) {
+                            if let Some(v) = crate::volcano::type_lookup(&child_types, &key)
+                                .or_else(|| crate::volcano::type_lookup(&child_types, n))
+                            {
                                 map.insert(key, v.clone());
-                                map.entry(n.clone()).or_insert(v.clone());
+                                map.entry(n.clone()).or_insert_with(|| v.clone());
                             }
                         }
                         SelectColumn::Aggregate(func, target) => {
@@ -372,12 +374,15 @@ impl PlanNode {
                                 format!("{}({})", format!("{:?}", func).to_lowercase(), target);
                             let ty = match func {
                                 AggFunc::Count => ColumnType::Integer,
-                                AggFunc::Sum | AggFunc::Avg => child_types
-                                    .get(target)
-                                    .cloned()
-                                    .unwrap_or(ColumnType::Integer),
+                                AggFunc::Sum | AggFunc::Avg => {
+                                    crate::volcano::type_lookup(&child_types, target)
+                                        .cloned()
+                                        .unwrap_or(ColumnType::Integer)
+                                }
                                 AggFunc::Min | AggFunc::Max => {
-                                    child_types.get(target).cloned().unwrap_or(ColumnType::Text)
+                                    crate::volcano::type_lookup(&child_types, target)
+                                        .cloned()
+                                        .unwrap_or(ColumnType::Text)
                                 }
                             };
                             map.insert(name, ty);

@@ -637,6 +637,33 @@ impl Catalog {
         }
     }
 
+    /// Zero-clone counterpart to [`Self::apply_txn_overlay`] for an executor's
+    /// borrowed `pending_index` overlay map (`key -> Option<value>`).
+    pub(crate) fn apply_pending_overlay(
+        &self,
+        overlay: &std::collections::HashMap<String, Option<String>>,
+    ) {
+        let mut cache = self
+            .cache
+            .write()
+            .expect("catalog cache RwLock poisoned: fatal invariant");
+        for (key, value) in overlay {
+            let Some(name) = key.strip_prefix(CATALOG_PREFIX) else {
+                continue;
+            };
+            match value {
+                Some(serialized) => {
+                    if let Ok(table) = serde_json::from_str::<TableDef>(serialized) {
+                        cache.insert(table.name.to_lowercase(), table);
+                    }
+                }
+                None => {
+                    cache.remove(name);
+                }
+            }
+        }
+    }
+
     /// Inserts a staged CREATE's table into this statement's cache so the
     /// very statement that created it (and later statements in the same
     /// block, via the overlay) can use it.
