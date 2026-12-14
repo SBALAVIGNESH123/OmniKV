@@ -479,7 +479,7 @@ pub fn estimate_selectivity_with_stats(expr: &WhereExpr, stats: Option<&TableSta
 
 /// The column name without its `table.` qualifier.
 fn bare_name(col: &str) -> &str {
-    col.rsplit('.').next().unwrap_or(col)
+    crate::sql::bare_column_name(col)
 }
 
 /// Split a WHERE clause into conjuncts (AND-separated predicates).
@@ -518,7 +518,7 @@ fn conjuncts_owned_by(where_clause: Option<&WhereExpr>, table: &str) -> Option<W
             let cols = extract_where_columns(Some(pred));
             !cols.is_empty()
                 && cols.iter().all(|c| {
-                    c.split_once('.')
+                    crate::sql::split_unquoted_dot(c)
                         .is_some_and(|(qual, _)| qual.eq_ignore_ascii_case(table))
                 })
         })
@@ -864,7 +864,7 @@ impl Optimizer {
                 value,
             } => {
                 // A qualified name must name this table to claim the lookup.
-                let qualifies = match column.split_once('.') {
+                let qualifies = match crate::sql::split_unquoted_dot(column) {
                     Some((qual, _)) => qual.eq_ignore_ascii_case(table_name),
                     None => true,
                 };
@@ -901,8 +901,7 @@ impl Optimizer {
                             return false;
                         };
                         let (field, field_type) = &index.fields[0];
-                        let qualified = column
-                            .split_once('.')
+                        let qualified = crate::sql::split_unquoted_dot(column)
                             .is_none_or(|(table, _)| table.eq_ignore_ascii_case(table_name));
                         qualified
                             && bare_name(column).eq_ignore_ascii_case(field)

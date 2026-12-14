@@ -29,13 +29,13 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
 
-use omni_engine::OmniKV;
-use omni_engine::catalog::Catalog;
+use omni_engine::catalog::{Catalog, Column, ColumnType, RowFormat, TableDef};
 use omni_engine::hardening::RateLimiter;
 use omni_engine::pgwire::PgWireServer;
 use omni_engine::secondary_index::IndexFieldType;
 use omni_engine::sql::{SqlValue, parse_sql};
 use omni_engine::sql_exec::{ExecResult, SqlExecutor};
+use omni_engine::{OmniKV, WriteBatch};
 use tempfile::TempDir;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1975,7 +1975,7 @@ fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
     reason = "targeted SQL regression suite keeps set-op bags, GROUP BY *, windows, subqueries, ORDER BY aggregates, and legacy quoted-identifier checks together"
 )]
 fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() {
-    let (_dir, _db, exec) = create_sql_env();
+    let (_dir, db, exec) = create_sql_env();
 
     // 1. INTERSECT ALL & EXCEPT ALL multiset occurrence semantics (and SQL
     //    precedence where INTERSECT binds tighter than UNION/EXCEPT).
@@ -2360,4 +2360,163 @@ fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() 
     assert!(parse_sql("CREATE TABLE \"\" (id INTEGER PRIMARY KEY)").is_err());
     assert!(parse_sql("CREATE TABLE \"unclosed (id INTEGER PRIMARY KEY)").is_err());
     assert!(parse_sql("CREATE TABLE \"a\"b\" (id INTEGER PRIMARY KEY)").is_err());
+
+    assert_legacy_numeric_window_peers(&db, &exec);
+    assert_double_quoted_identifiers_and_numeric_setops(&exec);
+}
+
+fn assert_legacy_numeric_window_peers(db: &Arc<OmniKV>, exec: &SqlExecutor) {
+    // Legacy-format numeric column storing noncanonical "007" alongside "7":
+    // RANK() and DENSE_RANK() must use typed SQL peer detection matching sort_rows,
+    // while a TEXT column keeps "007" and "7" in distinct peer groups.
+    let legacy_win = TableDef {
+        name: "legacy_win_num".into(),
+        columns: vec![
+            Column {
+                name: "id".into(),
+                col_type: ColumnType::Integer,
+                nullable: false,
+                primary_key: true,
+                default: None,
+            },
+            Column {
+                name: "score".into(),
+                col_type: ColumnType::Integer,
+                nullable: true,
+                primary_key: false,
+                default: None,
+            },
+            Column {
+                name: "label".into(),
+                col_type: ColumnType::Text,
+                nullable: true,
+                primary_key: false,
+                default: None,
+            },
+        ],
+        primary_key: "id".into(),
+        created_at: 1,
+        row_format: RowFormat::Legacy,
+        table_uid: "legacy_win_num_uid".into(),
+    };
+    let mut seed = WriteBatch::new();
+    let (cat_key, cat_val) =
+        Catalog::staged_create_entry(&legacy_win).expect("serialize legacy window table");
+    seed.set(&cat_key, cat_val).expect("stage legacy catalog");
+    for (pk, score, label) in [
+        ("1", "007", "007"),
+        ("2", "7", "7"),
+        ("3", "8", "8"),
+        ("4", "NULL", "NULL"),
+        ("5", "NULL", "NULL"),
+    ] {
+        seed.set(
+            &format!("\x00T\x00legacy_win_num\x00{pk}"),
+            format!(r#"{{"id":"{pk}","score":"{score}","label":"{label}"}}"#),
+        )
+        .expect("stage legacy row");
+    }
+    db.commit_batch(&seed).expect("commit legacy window rows");
+
+    let num_ranked = query_rows(
+        exec,
+        "SELECT id, RANK() OVER (ORDER BY score ASC), DENSE_RANK() OVER (ORDER BY score ASC) \
+         FROM legacy_win_num ORDER BY id ASC",
+    );
+    assert_eq!(
+        num_ranked,
+        vec![
+            vec![Some("1".into()), Some("1".into()), Some("1".into())],
+            vec![Some("2".into()), Some("1".into()), Some("1".into())],
+            vec![Some("3".into()), Some("3".into()), Some("2".into())],
+            vec![Some("4".into()), Some("4".into()), Some("3".into())],
+            vec![Some("5".into()), Some("4".into()), Some("3".into())],
+        ],
+        "legacy numeric '007' and '7' must share RANK=1/DENSE_RANK=1 and tied NULLs must share peers"
+    );
+
+    let text_ranked = query_rows(
+        exec,
+        "SELECT id, RANK() OVER (ORDER BY label ASC), DENSE_RANK() OVER (ORDER BY label ASC) \
+         FROM legacy_win_num WHERE id <= 3 ORDER BY id ASC",
+    );
+    assert_eq!(
+        text_ranked,
+        vec![
+            vec![Some("1".into()), Some("1".into()), Some("1".into())],
+            vec![Some("2".into()), Some("2".into()), Some("2".into())],
+            vec![Some("3".into()), Some("3".into()), Some("3".into())],
+        ],
+        "TEXT column must keep '007' and '7' as distinct window peer groups"
+    );
+}
+
+fn assert_double_quoted_identifiers_and_numeric_setops(exec: &SqlExecutor) {
+    // Double-quoted identifiers containing spaces, commas, parentheses, dots,
+    // and escaped double quotes ("").
+    run_sql(exec, r#"CREATE TABLE "my table" (id INTEGER PRIMARY KEY)"#);
+    run_sql(exec, r#"INSERT INTO "my table" (id) VALUES (10), (20)"#);
+    assert_eq!(
+        query_rows(
+            exec,
+            r#"SELECT "my table".id FROM "my table" ORDER BY id ASC"#
+        ),
+        vec![vec![Some("10".into())], vec![Some("20".into())]]
+    );
+    run_sql(exec, r#"DROP TABLE "my table""#);
+
+    run_sql(exec, r#"CREATE TABLE "a,b" (id INTEGER PRIMARY KEY)"#);
+    run_sql(exec, r#"INSERT INTO "a,b" (id) VALUES (1)"#);
+    assert_eq!(
+        query_rows(exec, r#"SELECT id FROM "a,b""#),
+        vec![vec![Some("1".into())]]
+    );
+    run_sql(exec, r#"DROP TABLE "a,b""#);
+
+    run_sql(
+        exec,
+        r#"CREATE TABLE "a""b" ("col (1)" INTEGER PRIMARY KEY, "x.y" TEXT)"#,
+    );
+    run_sql(
+        exec,
+        r#"INSERT INTO "a""b" ("col (1)", "x.y") VALUES (1, 'ok'), (2, 'two')"#,
+    );
+    run_sql(
+        exec,
+        r#"UPDATE "a""b" SET "x.y" = 'updated' WHERE "col (1)" = 1"#,
+    );
+    assert_eq!(
+        query_rows(
+            exec,
+            r#"SELECT "a""b"."col (1)", "x.y" FROM "a""b" ORDER BY "col (1)" ASC"#
+        ),
+        vec![
+            vec![Some("1".into()), Some("updated".into())],
+            vec![Some("2".into()), Some("two".into())],
+        ]
+    );
+    run_sql(exec, r#"DELETE FROM "a""b" WHERE "col (1)" = 2"#);
+    assert_eq!(
+        query_rows(exec, r#"SELECT "col (1)" FROM "a""b""#),
+        vec![vec![Some("1".into())]]
+    );
+    run_sql(exec, r#"DROP TABLE "a""b""#);
+
+    // Embedded NUL inside a quoted identifier must always fail parsing.
+    assert!(parse_sql("CREATE TABLE \"bad\0name\" (id INTEGER PRIMARY KEY)").is_err());
+
+    // Exact NUMERIC SetOp deduplication vs quoted-string TEXT semantics.
+    assert_eq!(
+        query_rows(exec, "SELECT 3.5 INTERSECT ALL SELECT 3.50"),
+        vec![vec![Some("3.5".into())]]
+    );
+    assert_eq!(
+        query_rows(exec, "SELECT 1.0 INTERSECT ALL SELECT 1"),
+        vec![vec![Some("1.0".into())]]
+    );
+    let empty_rows: Vec<Vec<Option<String>>> = Vec::new();
+    assert_eq!(
+        query_rows(exec, "SELECT '3.5' INTERSECT ALL SELECT '3.50'"),
+        empty_rows
+    );
 }

@@ -584,7 +584,7 @@ impl SqlExecutor {
                 *limit,
                 *offset,
             ),
-            SqlStatement::SelectValues { items } => {
+            SqlStatement::SelectValues { items, .. } => {
                 let mut columns = Vec::with_capacity(items.len());
                 let mut row = Vec::with_capacity(items.len());
                 for (val, alias) in items {
@@ -857,15 +857,22 @@ impl SqlExecutor {
 
     fn infer_setop_col_types(&self, stmt: &SqlStatement) -> Vec<SetOpColType> {
         match stmt {
-            SqlStatement::SelectValues { items } => items
+            SqlStatement::SelectValues { items, type_oids } => items
                 .iter()
-                .map(|(v, _)| match v {
-                    SqlValue::Integer(_) => SetOpColType::Integer,
-                    SqlValue::Float(_) => SetOpColType::Float,
-                    SqlValue::Boolean(_) => SetOpColType::Boolean,
-                    SqlValue::Null | SqlValue::Text(_) | SqlValue::Placeholder(_) => {
-                        SetOpColType::Unknown
-                    }
+                .enumerate()
+                .map(|(idx, (v, _))| match type_oids.get(idx).copied() {
+                    Some(23 | 20) => SetOpColType::Integer,
+                    Some(1700) => SetOpColType::Numeric,
+                    Some(701) => SetOpColType::Float,
+                    Some(16) => SetOpColType::Boolean,
+                    _ => match v {
+                        SqlValue::Integer(_) => SetOpColType::Integer,
+                        SqlValue::Float(_) => SetOpColType::Float,
+                        SqlValue::Boolean(_) => SetOpColType::Boolean,
+                        SqlValue::Null | SqlValue::Text(_) | SqlValue::Placeholder(_) => {
+                            SetOpColType::Unknown
+                        }
+                    },
                 })
                 .collect(),
             SqlStatement::Select { columns, from, .. } => {
@@ -887,7 +894,16 @@ impl SqlExecutor {
                         }
                         SelectColumn::Aggregate(AggFunc::Count, _)
                         | SelectColumn::WindowFunc { .. } => out.push(SetOpColType::Integer),
-                        SelectColumn::Aggregate(AggFunc::Avg, _) => out.push(SetOpColType::Float),
+                        SelectColumn::Aggregate(AggFunc::Avg, t) => {
+                            let avg_type = match self.lookup_setop_col_type(&tables, t) {
+                                SetOpColType::Integer | SetOpColType::Numeric => {
+                                    SetOpColType::Numeric
+                                }
+                                SetOpColType::Float => SetOpColType::Float,
+                                _ => SetOpColType::Text,
+                            };
+                            out.push(avg_type);
+                        }
                         SelectColumn::Aggregate(AggFunc::Sum | AggFunc::Min | AggFunc::Max, t)
                         | SelectColumn::Named(t) => {
                             out.push(self.lookup_setop_col_type(&tables, t));
@@ -920,7 +936,7 @@ impl SqlExecutor {
     }
 
     fn lookup_setop_col_type(&self, tables: &[&str], target: &str) -> SetOpColType {
-        if let Some((qual, col_name)) = target.split_once('.') {
+        if let Some((qual, col_name)) = crate::sql::split_unquoted_dot(target) {
             return tables
                 .iter()
                 .find(|t| t.eq_ignore_ascii_case(qual))
@@ -1787,7 +1803,7 @@ impl SqlExecutor {
         // `SELECT a, b AS a ORDER BY a` while treating `SELECT id, t.id FROM t ORDER BY id`
         // as a single underlying column (matching PostgreSQL).
         let canonical_col_identity = |col_ref: &str| -> String {
-            if let Some((qual, col_name)) = col_ref.split_once('.') {
+            if let Some((qual, col_name)) = crate::sql::split_unquoted_dot(col_ref) {
                 let canonical_col = per_table_for_alias
                     .iter()
                     .find(|(t, _)| t.eq_ignore_ascii_case(qual))
@@ -1824,7 +1840,7 @@ impl SqlExecutor {
         };
         let mut resolved_order_by = Vec::with_capacity(order_by.len());
         for item in order_by {
-            let mapped = if item.column.contains('.') {
+            let mapped = if crate::sql::split_unquoted_dot(&item.column).is_some() {
                 None
             } else {
                 let mut matched_identities: Vec<(String, String)> = Vec::new();
@@ -2176,6 +2192,7 @@ impl SqlExecutor {
                     }),
                     &col_types,
                 );
+                let peer_col_type = crate::volcano::type_lookup(&col_types, ob).cloned();
                 let mut prev_val: Option<String> = None;
                 // The first row always starts a new peer group, even when its
                 // value is NULL: `None != None` would otherwise call it a tie
@@ -2185,7 +2202,16 @@ impl SqlExecutor {
                 let mut dense_rank = 0usize;
                 for (i, row) in rows.iter_mut().enumerate() {
                     let cur_val = crate::volcano::row_lookup(row, ob).map(str::to_string);
-                    let new_peer = !have_prev || cur_val != prev_val;
+                    let same_peer = have_prev
+                        && match (prev_val.as_deref(), cur_val.as_deref()) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => {
+                                crate::volcano::cmp_by_type(a, b, peer_col_type.as_ref())
+                                    == std::cmp::Ordering::Equal
+                            }
+                            (None, Some(_)) | (Some(_), None) => false,
+                        };
+                    let new_peer = !same_peer;
                     match func {
                         WindowFuncType::RowNumber => {
                             row.insert(win_key.clone(), Some((i + 1).to_string()));
@@ -2304,8 +2330,8 @@ impl SqlExecutor {
                         .catalog
                         .get_table(table)
                         .ok_or_else(|| format!("Table '{table}' does not exist"))?;
-                    let bare = col.rsplit('.').next().unwrap_or(col);
-                    if let Some((qual, _)) = col.split_once('.')
+                    let bare = crate::sql::bare_column_name(col);
+                    if let Some((qual, _)) = crate::sql::split_unquoted_dot(col)
                         && !qual.eq_ignore_ascii_case(table)
                     {
                         return Err(format!(
@@ -2337,7 +2363,7 @@ impl SqlExecutor {
             .collect();
         for col in extract_where_columns(where_clause) {
             // A qualified name must name THIS table.
-            if let Some((qual, bare)) = col.split_once('.') {
+            if let Some((qual, bare)) = crate::sql::split_unquoted_dot(&col) {
                 if !qual.eq_ignore_ascii_case(table_name) {
                     return Err(format!(
                         "table \"{qual}\" is not in the FROM clause of this statement"
@@ -2436,7 +2462,7 @@ impl SqlExecutor {
         per_table: &[(String, Vec<String>)],
         col: &str,
     ) -> Result<(), String> {
-        let Some((qual, bare)) = col.split_once('.') else {
+        let Some((qual, bare)) = crate::sql::split_unquoted_dot(col) else {
             let owners: Vec<&str> = per_table
                 .iter()
                 .filter(|(_, cols)| cols.iter().any(|c| c == col))
@@ -3722,6 +3748,7 @@ fn parse_aggregate_reference(reference: &str) -> Option<(AggFunc, String)> {
 enum SetOpColType {
     Unknown,
     Integer,
+    Numeric,
     Float,
     Boolean,
     Text,
@@ -3746,8 +3773,15 @@ const fn combine_setop_col_type(left: SetOpColType, right: SetOpColType) -> SetO
     match (left, right) {
         (SetOpColType::Unknown, other) | (other, SetOpColType::Unknown) => other,
         (SetOpColType::Integer, SetOpColType::Integer) => SetOpColType::Integer,
-        (SetOpColType::Float | SetOpColType::Integer, SetOpColType::Float)
-        | (SetOpColType::Float, SetOpColType::Integer) => SetOpColType::Float,
+        (SetOpColType::Numeric, SetOpColType::Numeric | SetOpColType::Integer)
+        | (SetOpColType::Integer, SetOpColType::Numeric) => SetOpColType::Numeric,
+        (
+            SetOpColType::Float,
+            SetOpColType::Float | SetOpColType::Numeric | SetOpColType::Integer,
+        )
+        | (SetOpColType::Numeric | SetOpColType::Integer, SetOpColType::Float) => {
+            SetOpColType::Float
+        }
         (SetOpColType::Boolean, SetOpColType::Boolean) => SetOpColType::Boolean,
         _ => SetOpColType::Text,
     }
@@ -3760,6 +3794,23 @@ const fn finalize_setop_col_type(ty: SetOpColType) -> SetOpColType {
     }
 }
 
+fn canonical_numeric_setop_key(s: &str) -> Option<String> {
+    let normalized = crate::sql::normalize_exact_numeric_literal(s.trim())?;
+    let canonical = if normalized.contains('.') {
+        let trimmed = normalized.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() {
+            "0"
+        } else {
+            trimmed
+        }
+    } else if normalized == "-0" {
+        "0"
+    } else {
+        normalized.as_str()
+    };
+    Some(format!("num:{canonical}"))
+}
+
 fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
     let s = cell.as_deref()?;
     match ty {
@@ -3768,6 +3819,9 @@ fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
             .trim()
             .parse::<i128>()
             .map_or_else(|_| Some(format!("raw:{s}")), |n| Some(n.to_string())),
+        SetOpColType::Numeric => {
+            canonical_numeric_setop_key(s).or_else(|| Some(format!("raw:{s}")))
+        }
         SetOpColType::Float => s
             .trim()
             .parse::<f64>()
@@ -3826,6 +3880,9 @@ fn normalize_setop_row(
                         Some(s)
                     }
                 }
+                (Some(s), SetOpColType::Numeric) => {
+                    Some(crate::sql::normalize_exact_numeric_literal(s.trim()).unwrap_or(s))
+                }
                 (Some(s), SetOpColType::Boolean) => {
                     let t = s.trim();
                     if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("t") {
@@ -3867,7 +3924,7 @@ fn append_plan_column(columns: &mut Vec<SelectColumn>, reference: &str) {
     }
     let column = if let Some((func, target)) = parse_aggregate_reference(reference) {
         SelectColumn::Aggregate(func, target)
-    } else if let Some((table, name)) = reference.split_once('.') {
+    } else if let Some((table, name)) = crate::sql::split_unquoted_dot(reference) {
         SelectColumn::Qualified(table.to_string(), name.to_string())
     } else {
         SelectColumn::Named(reference.to_string())
@@ -3896,14 +3953,18 @@ fn same_column_reference(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
-    let left_bare = left.rsplit('.').next().unwrap_or(left);
-    let right_bare = right.rsplit('.').next().unwrap_or(right);
+    let left_bare = crate::sql::bare_column_name(left);
+    let right_bare = crate::sql::bare_column_name(right);
+    let left_split = crate::sql::split_unquoted_dot(left);
+    let right_split = crate::sql::split_unquoted_dot(right);
     left_bare == right_bare
-        && (left.split_once('.').is_none()
-            || right.split_once('.').is_none()
-            || left.split_once('.').zip(right.split_once('.')).is_some_and(
-                |((left_table, _), (right_table, _))| left_table.eq_ignore_ascii_case(right_table),
-            ))
+        && (left_split.is_none()
+            || right_split.is_none()
+            || left_split
+                .zip(right_split)
+                .is_some_and(|((left_table, _), (right_table, _))| {
+                    left_table.eq_ignore_ascii_case(right_table)
+                }))
 }
 
 /// Resolve a user-supplied column name to the table's declared spelling.

@@ -39,6 +39,7 @@ pub enum SqlStatement {
     /// (e.g. `SELECT 1`, `SELECT 'hello'`, `SELECT NULL`, `SELECT 1 AS health`).
     SelectValues {
         items: Vec<(SqlValue, Option<String>)>,
+        type_oids: Vec<i32>,
     },
     Update {
         table: String,
@@ -343,12 +344,15 @@ fn bind_walk(
             limit,
             offset,
         },
-        SqlStatement::SelectValues { items } => {
+        SqlStatement::SelectValues { items, type_oids } => {
             let mut bound_items = Vec::with_capacity(items.len());
             for (v, alias) in items {
                 bound_items.push((bind_val(v)?, alias));
             }
-            SqlStatement::SelectValues { items: bound_items }
+            SqlStatement::SelectValues {
+                items: bound_items,
+                type_oids,
+            }
         }
         SqlStatement::Update {
             table,
@@ -438,22 +442,8 @@ const MAX_SQL_PARSE_DEPTH: usize = 64;
 const MAX_SQL_BOOLEAN_CHAIN_TERMS: usize = 4096;
 const MAX_SQL_PLACEHOLDER_INDEX: usize = i16::MAX as usize;
 const MAX_SQL_SELECT_COLUMNS: usize = i16::MAX as usize;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LiteralOidTree {
-    SelectValues(Vec<i32>),
-    SetOp { left: Box<Self>, right: Box<Self> },
-    Other,
-}
-
-/// Derives PostgreSQL wire type OIDs for literal `SELECT` items (without `FROM`)
-/// directly from unparsed tokens so unquoted `i128` integers outside `i64`
-/// advertise `NUMERIC` (OID `1700`) while quoted strings advertise `TEXT` (`25`).
-pub(crate) fn select_literal_pg_oids(input: &str) -> Option<LiteralOidTree> {
-    let trimmed = input.trim().trim_end_matches(';');
-    let tokens = tokenize_checked(trimmed).ok()?;
-    select_literal_pg_oids_tokens(&tokens, 0)
-}
+const MAX_NUMERIC_LITERAL_LEN: usize = 2048;
+const MAX_NUMERIC_LITERAL_EXP: i32 = 1000;
 
 fn find_top_level_setop(tokens: &[String]) -> Option<usize> {
     let mut paren_depth = 0usize;
@@ -489,62 +479,25 @@ fn find_top_level_from(tokens: &[String]) -> Option<usize> {
     None
 }
 
-fn select_literal_pg_oids_tokens(tokens: &[String], depth: usize) -> Option<LiteralOidTree> {
-    if depth > MAX_SQL_PARSE_DEPTH || tokens.is_empty() {
-        return None;
-    }
-    if !tokens[0].eq_ignore_ascii_case("SELECT") {
-        return Some(LiteralOidTree::Other);
-    }
-    if let Some(pos) = find_top_level_setop(tokens) {
-        let mut right_start = pos + 1;
-        if tokens
-            .get(right_start)
-            .is_some_and(|t| t.eq_ignore_ascii_case("ALL"))
-        {
-            right_start += 1;
-        }
-        let left = select_literal_pg_oids_tokens(&tokens[..pos], depth + 1)?;
-        let right = select_literal_pg_oids_tokens(&tokens[right_start..], depth + 1)?;
-        return Some(LiteralOidTree::SetOp {
-            left: Box::new(left),
-            right: Box::new(right),
-        });
-    }
-    if find_top_level_from(tokens).is_some() {
-        return Some(LiteralOidTree::Other);
-    }
-    if tokens.len() <= 1 || literal_select_token_pg_oid(&tokens[1]).is_none() {
-        return None;
-    }
-    let mut i = 1;
-    let mut oids = Vec::new();
-    while i < tokens.len() {
-        if !oids.is_empty() {
-            if tokens[i] != "," {
-                return None;
-            }
-            i += 1;
-            if i >= tokens.len() {
-                return None;
-            }
-        }
-        let oid = literal_select_token_pg_oid(&tokens[i])?;
-        i += 1;
-        if i < tokens.len() && tokens[i].eq_ignore_ascii_case("AS") {
-            i += 1;
-            let name = tokens.get(i)?;
-            if !is_valid_identifier(name) {
-                return None;
-            }
-            i += 1;
-        }
-        oids.push(oid);
-        if oids.len() > MAX_SQL_SELECT_COLUMNS {
-            return None;
+/// Splits a qualified SQL column reference at the first `.` outside double
+/// quotes so `"a.b"` stays a single identifier while `"my table"."my col"`
+/// splits cleanly into qualifier and column.
+pub(crate) fn split_unquoted_dot(s: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    for (idx, b) in s.bytes().enumerate() {
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b'.' && !in_quotes {
+            return Some((&s[..idx], &s[idx + 1..]));
         }
     }
-    Some(LiteralOidTree::SelectValues(oids))
+    None
+}
+
+/// Returns the bare column name from a possibly table-qualified reference,
+/// preserving dots inside double-quoted identifiers.
+pub(crate) fn bare_column_name(s: &str) -> &str {
+    split_unquoted_dot(s).map_or(s, |(_, bare)| bare)
 }
 
 /// Parse a SQL string into a structured statement.
@@ -643,6 +596,7 @@ fn tokenize_checked(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_string = false;
+    let mut in_ident_quote = false;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -661,29 +615,49 @@ fn tokenize_checked(input: &str) -> Result<Vec<String>, String> {
             } else {
                 current.push(ch);
             }
+        } else if in_ident_quote {
+            if ch == '\0' {
+                return Err("Syntax error: NUL character in quoted identifier".into());
+            }
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push_str("\"\"");
+                } else {
+                    current.push('"');
+                    in_ident_quote = false;
+                    if chars.peek() != Some(&'.') {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+            } else {
+                current.push(ch);
+            }
         } else if ch == '\'' {
             if !current.is_empty() {
-                tokens.push(current.clone());
-                current.clear();
+                tokens.push(std::mem::take(&mut current));
             }
             in_string = true;
+        } else if ch == '"' {
+            if !current.is_empty() && !current.ends_with('.') {
+                tokens.push(std::mem::take(&mut current));
+            }
+            current.push('"');
+            in_ident_quote = true;
         } else if ch == '(' || ch == ')' || ch == ',' || ch == '*' {
             if !current.is_empty() {
-                tokens.push(current.clone());
-                current.clear();
+                tokens.push(std::mem::take(&mut current));
             }
             tokens.push(ch.to_string());
         } else if ch == '!' && chars.peek() == Some(&'=') {
             if !current.is_empty() {
-                tokens.push(current.clone());
-                current.clear();
+                tokens.push(std::mem::take(&mut current));
             }
             chars.next();
             tokens.push("!=".to_string());
         } else if ch == '<' || ch == '>' {
             if !current.is_empty() {
-                tokens.push(current.clone());
-                current.clear();
+                tokens.push(std::mem::take(&mut current));
             }
             match chars.peek() {
                 Some('=') => {
@@ -698,14 +672,12 @@ fn tokenize_checked(input: &str) -> Result<Vec<String>, String> {
             }
         } else if ch == '=' {
             if !current.is_empty() {
-                tokens.push(current.clone());
-                current.clear();
+                tokens.push(std::mem::take(&mut current));
             }
             tokens.push("=".to_string());
         } else if ch.is_whitespace() {
             if !current.is_empty() {
-                tokens.push(current.clone());
-                current.clear();
+                tokens.push(std::mem::take(&mut current));
             }
         } else {
             current.push(ch);
@@ -713,6 +685,9 @@ fn tokenize_checked(input: &str) -> Result<Vec<String>, String> {
     }
     if in_string {
         return Err("Syntax error: unterminated string literal".into());
+    }
+    if in_ident_quote {
+        return Err("Syntax error: unterminated quoted identifier".into());
     }
     if !current.is_empty() {
         tokens.push(current);
@@ -778,16 +753,16 @@ fn is_valid_unquoted_identifier(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-/// Accepts well-formed delimited identifiers (`"t"`, `"a""b"`) to preserve
-/// access to legacy stored catalog names while rejecting empty `""`, unclosed
-/// quotes, lone internal quotes, and control characters.
+/// Accepts well-formed delimited identifiers (`"t"`, `"my table"`, `"a,b"`,
+/// `"a""b"`) containing any non-NUL characters while rejecting empty `""`,
+/// unclosed quotes, lone internal quotes, and NUL bytes.
 fn is_valid_double_quoted_identifier(token: &str) -> bool {
     if token.len() < 3 || !token.starts_with('"') || !token.ends_with('"') {
         return false;
     }
     let mut chars = token[1..token.len() - 1].chars().peekable();
     while let Some(c) = chars.next() {
-        if c.is_control() {
+        if c == '\0' {
             return false;
         }
         if c == '"' {
@@ -806,8 +781,8 @@ fn is_valid_identifier(token: &str) -> bool {
 }
 
 fn is_valid_column_ref(token: &str) -> bool {
-    if let Some((qual, col)) = token.split_once('.') {
-        !col.contains('.') && is_valid_identifier(qual) && is_valid_identifier(col)
+    if let Some((qual, col)) = split_unquoted_dot(token) {
+        split_unquoted_dot(col).is_none() && is_valid_identifier(qual) && is_valid_identifier(col)
     } else {
         is_valid_identifier(token)
     }
@@ -875,68 +850,162 @@ fn parse_aggregate_expr(
     Ok((func, arg, i))
 }
 
-fn literal_select_token_pg_oid(token: &str) -> Option<i32> {
-    if let Some(rest) = token.strip_prefix('$')
-        && let Ok(n) = rest.parse::<usize>()
-        && (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n)
-    {
-        return Some(25);
-    }
-    if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
-        return Some(25);
-    }
-    if token.eq_ignore_ascii_case("NULL") {
-        return Some(25);
-    }
-    if token.eq_ignore_ascii_case("TRUE") || token.eq_ignore_ascii_case("FALSE") {
-        return Some(16);
-    }
-    if token.parse::<i64>().is_ok() {
-        return Some(20);
-    }
-    if token.parse::<i128>().is_ok() {
-        return Some(1700);
-    }
-    if token.parse::<f64>().is_ok_and(f64::is_finite) && token.bytes().any(|b| b.is_ascii_digit()) {
-        return Some(701);
-    }
-    None
+pub(crate) fn is_unquoted_signed_digits(token: &str) -> bool {
+    let digits = token
+        .strip_prefix('+')
+        .or_else(|| token.strip_prefix('-'))
+        .unwrap_or(token);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Parses a standalone SQL literal or `$n` placeholder for `SELECT` without `FROM`.
+pub(crate) fn normalize_exact_integer_digits(token: &str) -> Option<String> {
+    if token.len() > MAX_NUMERIC_LITERAL_LEN || !is_unquoted_signed_digits(token) {
+        return None;
+    }
+    let (negative, digits) = if let Some(rest) = token.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = token.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, token)
+    };
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        Some("0".to_string())
+    } else if negative {
+        Some(format!("-{trimmed}"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Parses and normalizes an exact SQL numeric constant (integer, decimal, or
+/// scientific notation with bounded exponent) into a canonical PostgreSQL
+/// `NUMERIC` text string without ever converting through lossy `f64`.
+pub(crate) fn normalize_exact_numeric_literal(token: &str) -> Option<String> {
+    if token.is_empty() || token.len() > MAX_NUMERIC_LITERAL_LEN {
+        return None;
+    }
+    let (negative, rest) = if let Some(s) = token.strip_prefix('-') {
+        (true, s)
+    } else if let Some(s) = token.strip_prefix('+') {
+        (false, s)
+    } else {
+        (false, token)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (mantissa, exp) = if let Some(e_pos) = rest.find(['e', 'E']) {
+        let mant = &rest[..e_pos];
+        let exp_str = &rest[e_pos + 1..];
+        if !is_unquoted_signed_digits(exp_str) {
+            return None;
+        }
+        let parsed_exp: i32 = exp_str.parse().ok()?;
+        if !(-MAX_NUMERIC_LITERAL_EXP..=MAX_NUMERIC_LITERAL_EXP).contains(&parsed_exp) {
+            return None;
+        }
+        (mant, parsed_exp)
+    } else {
+        (rest, 0)
+    };
+
+    let (int_part, frac_part) = if let Some((i_part, f_part)) = mantissa.split_once('.') {
+        if f_part.contains('.') {
+            return None;
+        }
+        (i_part, f_part)
+    } else {
+        (mantissa, "")
+    };
+
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let mut all_digits = String::with_capacity(int_part.len() + frac_part.len());
+    all_digits.push_str(int_part);
+    all_digits.push_str(frac_part);
+
+    let frac_len = i32::try_from(frac_part.len()).ok()?;
+    let new_frac_len = frac_len.checked_sub(exp)?;
+
+    if new_frac_len <= 0 {
+        let extra_zeros = usize::try_from(-new_frac_len).ok()?;
+        all_digits.extend(std::iter::repeat_n('0', extra_zeros));
+        let trimmed = all_digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            Some("0".to_string())
+        } else if negative {
+            Some(format!("-{trimmed}"))
+        } else {
+            Some(trimmed.to_string())
+        }
+    } else {
+        let nf = usize::try_from(new_frac_len).ok()?;
+        let (int_digits, frac_digits) = if all_digits.len() <= nf {
+            let lead = "0".repeat(nf - all_digits.len());
+            ("0", format!("{lead}{all_digits}"))
+        } else {
+            let split_at = all_digits.len() - nf;
+            let raw_int = all_digits[..split_at].trim_start_matches('0');
+            let int_d = if raw_int.is_empty() { "0" } else { raw_int };
+            (int_d, all_digits[split_at..].to_string())
+        };
+        let is_zero = int_digits == "0" && frac_digits.bytes().all(|b| b == b'0');
+        if negative && !is_zero {
+            Some(format!("-{int_digits}.{frac_digits}"))
+        } else {
+            Some(format!("{int_digits}.{frac_digits}"))
+        }
+    }
+}
+
+/// Parses a standalone SQL literal or `$n` placeholder for `SELECT` without `FROM`,
+/// returning both its `SqlValue` and its PostgreSQL wire type OID:
+/// `INT4` (`23`) for `i32`, `INT8` (`20`) for `i64`, `NUMERIC` (`1700`) for
+/// larger integers and decimal/exponent literals, `BOOL` (`16`), or `TEXT` (`25`).
 /// Bare identifiers (e.g. `SELECT id users`) return `None` so callers keep
 /// reporting `Expected FROM` rather than treating them as string literals.
-fn parse_literal_select_value(token: &str) -> Option<SqlValue> {
+fn parse_literal_select_value(token: &str) -> Option<(SqlValue, i32)> {
     if let Some(rest) = token.strip_prefix('$')
         && let Ok(n) = rest.parse::<usize>()
         && (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n)
     {
-        return Some(SqlValue::Placeholder(n));
+        return Some((SqlValue::Placeholder(n), 25));
     }
     if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
-        return Some(SqlValue::Text(token[1..token.len() - 1].replace("''", "'")));
+        return Some((
+            SqlValue::Text(token[1..token.len() - 1].replace("''", "'")),
+            25,
+        ));
     }
     let upper = token.to_uppercase();
     if upper == "NULL" {
-        return Some(SqlValue::Null);
+        return Some((SqlValue::Null, 25));
     }
     if upper == "TRUE" {
-        return Some(SqlValue::Boolean(true));
+        return Some((SqlValue::Boolean(true), 16));
     }
     if upper == "FALSE" {
-        return Some(SqlValue::Boolean(false));
+        return Some((SqlValue::Boolean(false), 16));
     }
-    if let Ok(i) = token.parse::<i64>() {
-        return Some(SqlValue::Integer(i));
+    if is_unquoted_signed_digits(token) {
+        if let Ok(i) = token.parse::<i32>() {
+            return Some((SqlValue::Integer(i64::from(i)), 23));
+        }
+        if let Ok(i) = token.parse::<i64>() {
+            return Some((SqlValue::Integer(i), 20));
+        }
+        return normalize_exact_integer_digits(token).map(|s| (SqlValue::Text(s), 1700));
     }
-    if let Ok(i) = token.parse::<i128>() {
-        return Some(SqlValue::Text(i.to_string()));
-    }
-    if let Ok(f) = token.parse::<f64>()
-        && f.is_finite()
-        && token.bytes().any(|b| b.is_ascii_digit())
-    {
-        return Some(SqlValue::Float(f));
+    if let Some(exact_dec) = normalize_exact_numeric_literal(token) {
+        return Some((SqlValue::Text(exact_dec), 1700));
     }
     None
 }
@@ -966,16 +1035,24 @@ fn parse_value(token: &str) -> SqlValue {
     if upper == "FALSE" {
         return SqlValue::Boolean(false);
     }
-    if let Ok(i) = token.parse::<i64>() {
-        return SqlValue::Integer(i);
+    if is_unquoted_signed_digits(token) {
+        if let Ok(i) = token.parse::<i64>() {
+            return SqlValue::Integer(i);
+        }
+        // Any integer above i64 (including > i128) retains its exact decimal
+        // digits rather than falling back to lossy f64.
+        if let Some(exact_int) = normalize_exact_integer_digits(token) {
+            return SqlValue::Text(exact_int);
+        }
     }
-    // An integer above the i64 range keeps its exact canonical decimal text:
-    // f64 would round it, and smart_cmp compares this string as i128 anyway.
-    if let Ok(i) = token.parse::<i128>() {
-        return SqlValue::Text(i.to_string());
-    }
-    if let Ok(f) = token.parse::<f64>() {
-        return SqlValue::Float(f);
+    if let Some(exact_dec) = normalize_exact_numeric_literal(token) {
+        if let Ok(f) = token.parse::<f64>()
+            && f.is_finite()
+            && f.to_string() == exact_dec
+        {
+            return SqlValue::Float(f);
+        }
+        return SqlValue::Text(exact_dec);
     }
     SqlValue::Text(token.to_string())
 }
@@ -1242,6 +1319,7 @@ fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
 
     let mut i = 1;
     let mut items = Vec::new();
+    let mut type_oids = Vec::new();
     while i < tokens.len() {
         if !items.is_empty() {
             if tokens[i] != "," {
@@ -1255,7 +1333,7 @@ fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
                 return Err("Syntax error: trailing ',' in SELECT list".into());
             }
         }
-        let val = parse_literal_select_value(&tokens[i])
+        let (val, oid) = parse_literal_select_value(&tokens[i])
             .ok_or_else(|| format!("Syntax error: unexpected token '{}' in SELECT", tokens[i]))?;
         i += 1;
 
@@ -1274,12 +1352,13 @@ fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
         };
 
         items.push((val, alias));
+        type_oids.push(oid);
         if items.len() > MAX_SQL_SELECT_COLUMNS {
             return Err("Syntax error: SELECT list exceeds maximum column count".into());
         }
     }
 
-    Ok(SqlStatement::SelectValues { items })
+    Ok(SqlStatement::SelectValues { items, type_oids })
 }
 
 fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<SelectColumn>, String> {
@@ -1369,16 +1448,13 @@ fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<Select
             let (func, col, next_i) = parse_aggregate_expr(tokens, i)?;
             i = next_i;
             SelectColumn::Aggregate(func, col)
-        } else if tokens[i].contains('.') {
+        } else if let Some((table, col)) = split_unquoted_dot(&tokens[i]) {
             if !is_valid_column_ref(&tokens[i]) {
                 return Err(format!(
                     "Syntax error: invalid qualified column '{}'",
                     tokens[i]
                 ));
             }
-            let (table, col) = tokens[i]
-                .split_once('.')
-                .ok_or_else(|| format!("Syntax error: invalid qualified column '{}'", tokens[i]))?;
             i += 1;
             SelectColumn::Qualified(table.into(), col.into())
         } else if is_valid_identifier(&tokens[i]) {
@@ -1484,16 +1560,8 @@ fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
             }
             i += 1;
 
-            let on_left = on_left_full
-                .split('.')
-                .next_back()
-                .unwrap_or(&on_left_full)
-                .to_string();
-            let on_right = on_right_full
-                .split('.')
-                .next_back()
-                .unwrap_or(&on_right_full)
-                .to_string();
+            let on_left = bare_column_name(&on_left_full).to_string();
+            let on_right = bare_column_name(&on_right_full).to_string();
 
             FromClause::Join {
                 left: left_table,

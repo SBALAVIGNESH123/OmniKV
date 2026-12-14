@@ -338,8 +338,8 @@ fn pgwire_extended_protocol_prepare_bind_execute_sync_round_trip() {
     let desc = read_until_type(&mut stream, b'T'); // RowDescription
     assert_eq!(
         decode_row_description(&desc),
-        vec![("?column?".to_string(), 20)],
-        "SELECT 1 describe must expose an int8 ?column? column"
+        vec![("?column?".to_string(), 23)],
+        "SELECT 1 describe must expose an int4 ?column? column"
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 
@@ -681,13 +681,15 @@ fn pgwire_extended_protocol_explain_binds_inner_statement_parameters() {
     send_extended(&mut stream, b'S', &[]).expect("Sync");
 
     read_until_type(&mut stream, b'1'); // ParseComplete
-    read_until_type(&mut stream, b'2'); // BindComplete
     let (msg_type, body) = read_message(&mut stream).expect("error frame");
-    assert_eq!(msg_type, b'E', "unbound inner $1 must be an error");
+    assert_eq!(
+        msg_type, b'E',
+        "Bind with 0 values for EXPLAIN with inner $1 must fail at Bind without BindComplete"
+    );
     let text = String::from_utf8_lossy(&body);
     assert!(
-        text.contains("no value specified for parameter $1"),
-        "binder must reach inside EXPLAIN, got {text:?}"
+        text.contains("08P01") && text.contains("requires 1"),
+        "Bind must reject missing inner EXPLAIN parameter with 08P01, got {text:?}"
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 
@@ -762,13 +764,15 @@ fn pgwire_extended_protocol_unbound_parameter_is_an_error_not_data() {
     send_extended(&mut stream, b'S', &[]).expect("Sync");
 
     read_until_type(&mut stream, b'1'); // ParseComplete
-    read_until_type(&mut stream, b'2'); // BindComplete
     let (msg_type, body) = read_message(&mut stream).expect("error frame");
-    assert_eq!(msg_type, b'E', "unbound $1 must be an error, not data");
+    assert_eq!(
+        msg_type, b'E',
+        "Bind with 0 values for $1 must fail at Bind without BindComplete"
+    );
     let text = String::from_utf8_lossy(&body);
     assert!(
-        text.contains("no value specified for parameter $1"),
-        "expected the missing-parameter error, got {text:?}"
+        text.contains("08P01") && text.contains("requires 1"),
+        "expected 08P01 parameter-count mismatch at Bind, got {text:?}"
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 }
@@ -1458,7 +1462,7 @@ fn pgwire_extended_protocol_named_statement_close_and_describe_portal() {
     let desc = read_until_type(&mut stream, b'T'); // portal Describe
     assert_eq!(
         decode_row_description(&desc),
-        vec![("?column?".to_string(), 20)],
+        vec![("?column?".to_string(), 23)],
         "portal describe must expose the row shape"
     );
     read_until_type(&mut stream, b'D'); // DataRow
@@ -2542,6 +2546,12 @@ fn assert_wire_types_valid(cols: &[(String, i32)], rows: &[Vec<Option<String>>],
         for (cell, (col_name, oid)) in row.iter().zip(cols.iter()) {
             let Some(val) = cell else { continue };
             match *oid {
+                23 => {
+                    assert!(
+                        val.parse::<i32>().is_ok(),
+                        "OID 23 (INT4) column {col_name:?} in {sql:?} emitted non-i32 {val:?}"
+                    );
+                }
                 20 => {
                     assert!(
                         val.parse::<i64>().is_ok(),
@@ -2585,7 +2595,7 @@ fn pgwire_select_without_from_returns_literals_null_aliases_and_keeps_version() 
     complete_handshake(&mut stream).expect("handshake");
 
     let (cols, rows, tag) = query_rows(&mut stream, "SELECT 1");
-    assert_eq!(cols, vec![("?column?".into(), 20)]);
+    assert_eq!(cols, vec![("?column?".into(), 23)]);
     assert_eq!(rows, vec![vec![Some("1".into())]]);
     assert_eq!(tag, "SELECT 1");
 
@@ -2604,11 +2614,11 @@ fn pgwire_select_without_from_returns_literals_null_aliases_and_keeps_version() 
     assert_eq!(
         cols,
         vec![
-            ("health".into(), 20),
+            ("health".into(), 23),
             ("status".into(), 25),
             ("empty".into(), 25),
             ("ok".into(), 16),
-            ("ratio".into(), 701),
+            ("ratio".into(), 1700),
         ]
     );
     assert_eq!(
@@ -2683,7 +2693,7 @@ fn pgwire_aggregates_and_group_by_return_accurate_values_over_live_tcp() {
         vec![
             ("count(*)".into(), 20),
             ("count(score)".into(), 20),
-            ("avg(score)".into(), 701),
+            ("avg(score)".into(), 1700),
             ("sum(score)".into(), 1700),
             ("min(score)".into(), 1700),
             ("max(score)".into(), 1700),
@@ -2744,7 +2754,7 @@ fn pgwire_aggregates_and_group_by_return_accurate_values_over_live_tcp() {
     let desc = read_until_type(&mut stream, b'T');
     assert_eq!(
         decode_row_description(&desc),
-        vec![("count(*)".into(), 20), ("avg(score)".into(), 701)]
+        vec![("count(*)".into(), 20), ("avg(score)".into(), 1700)]
     );
     read_until_type(&mut stream, b'2');
     let data = read_until_type(&mut stream, b'D');
@@ -2818,7 +2828,7 @@ fn pgwire_malformed_sql_returns_error_and_recovers_on_same_connection() {
 
     // Same connection immediately executes valid queries after all errors.
     let (cols, rows, tag) = query_rows(&mut stream, "SELECT 1 AS recovered");
-    assert_eq!(cols, vec![("recovered".into(), 20)]);
+    assert_eq!(cols, vec![("recovered".into(), 23)]);
     assert_eq!(rows, vec![vec![Some("1".into())]]);
     assert_eq!(tag, "SELECT 1");
 }
@@ -2860,7 +2870,7 @@ fn pgwire_union_booleans_mixed_types_and_select_aliases_preserve_real_semantics(
             ("bucket".into(), 25),
             ("cnt".into(), 20),
             ("total".into(), 1700),
-            ("mean".into(), 701),
+            ("mean".into(), 1700),
         ]
     );
     assert_eq!(
@@ -3662,7 +3672,7 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 
-    // 4. P1-5, P2-3, P2-4: Exact +i128 literal, left-associative EXCEPT/UNION, mixed INT+FLOAT OID 701.
+    // 4. P1-5, P2-3, P2-4: Exact +i128 literal, left-associative EXCEPT/UNION, mixed INT+NUMERIC OID 1700.
     let (_cols, rows, _) = query_rows(&mut stream, "SELECT +9223372036854775809");
     assert_eq!(rows, vec![vec![Some("9223372036854775809".into())]]);
 
@@ -3673,7 +3683,7 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     assert_eq!(rows.len(), 2);
 
     let (cols, rows, _) = query_rows(&mut stream, "SELECT 1 UNION SELECT 1.5");
-    assert_eq!(cols, vec![("?column?".into(), 701)]);
+    assert_eq!(cols, vec![("?column?".into(), 1700)]);
     assert_eq!(rows.len(), 2);
 
     // 5. P2-1, P2-2, P2-5: GROUP BY window check (42803), unaliased+aliased ORDER BY ambiguity (42702),
@@ -4084,4 +4094,252 @@ fn pgwire_duplicate_named_parse_42p05_and_suspended_portal_describe_retains_meta
     send_query(&mut stream, "ROLLBACK").expect("rollback");
     let _ = read_command_complete(&mut stream);
     assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_numeric_literal_oids_and_exact_precision_parity() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    let lit_sql = concat!(
+        "SELECT 1 AS i32_pos, -42 AS i32_neg, 2147483647 AS i32_max, -2147483648 AS i32_min, ",
+        "2147483648 AS i64_hi, -2147483649 AS i64_lo, ",
+        "9223372036854775809 AS num_i128, ",
+        "12345678901234567890123456789012345678901234567890 AS num_50d, ",
+        "3.5 AS dec_basic, +3.50 AS dec_scale, .5 AS dec_lead, 5. AS dec_trail, ",
+        "1e-5 AS sci_small, 1.2345678901234567890123456789 AS dec_29d"
+    );
+    let expected_lit_cols = vec![
+        ("i32_pos".into(), 23),
+        ("i32_neg".into(), 23),
+        ("i32_max".into(), 23),
+        ("i32_min".into(), 23),
+        ("i64_hi".into(), 20),
+        ("i64_lo".into(), 20),
+        ("num_i128".into(), 1700),
+        ("num_50d".into(), 1700),
+        ("dec_basic".into(), 1700),
+        ("dec_scale".into(), 1700),
+        ("dec_lead".into(), 1700),
+        ("dec_trail".into(), 1700),
+        ("sci_small".into(), 1700),
+        ("dec_29d".into(), 1700),
+    ];
+    let expected_lit_row = vec![
+        Some("1".into()),
+        Some("-42".into()),
+        Some("2147483647".into()),
+        Some("-2147483648".into()),
+        Some("2147483648".into()),
+        Some("-2147483649".into()),
+        Some("9223372036854775809".into()),
+        Some("12345678901234567890123456789012345678901234567890".into()),
+        Some("3.5".into()),
+        Some("3.50".into()),
+        Some("0.5".into()),
+        Some("5".into()),
+        Some("0.00001".into()),
+        Some("1.2345678901234567890123456789".into()),
+    ];
+    let (simple_cols, simple_rows, _) = query_rows(&mut stream, lit_sql);
+    assert_eq!(simple_cols, expected_lit_cols);
+    assert_eq!(simple_rows, vec![expected_lit_row.clone()]);
+
+    send_extended(&mut stream, b'P', &parse_body("s_lits", lit_sql, &[])).expect("Parse s_lits");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "s_lits")).expect("Describe s_lits");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("p_lits", "s_lits", &[]),
+    )
+    .expect("Bind p_lits");
+    send_extended(&mut stream, b'E', &execute_body("p_lits")).expect("Execute p_lits");
+    send_extended(&mut stream, b'S', &[]).expect("Sync s_lits");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    assert_eq!(
+        decode_row_description(&read_until_type(&mut stream, b'T')),
+        expected_lit_cols
+    );
+    read_until_type(&mut stream, b'2');
+    assert_eq!(
+        decode_data_row(&read_until_type(&mut stream, b'D')),
+        expected_lit_row
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    let (u_i64_cols, _, _) = query_rows(&mut stream, "SELECT 1 AS n UNION SELECT 2147483648 AS n");
+    assert_eq!(u_i64_cols, vec![("n".into(), 20)]);
+    let (u_num_cols, _, _) = query_rows(&mut stream, "SELECT 1 AS n UNION SELECT 3.5 AS n");
+    assert_eq!(u_num_cols, vec![("n".into(), 1700)]);
+}
+
+#[test]
+fn pgwire_avg_integer_numeric_vs_float_wire_oids() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    for stmt in [
+        "CREATE TABLE avg_parity (id INTEGER PRIMARY KEY, bi BIGINT, fl DOUBLE PRECISION)",
+        "INSERT INTO avg_parity (id, bi, fl) VALUES (1, 9007199254740993, 1.5), (2, 9007199254740994, 2.5)",
+    ] {
+        send_query(&mut stream, stmt).expect("setup avg_parity");
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let avg_sql = "SELECT AVG(bi) AS avg_int, AVG(fl) AS avg_flt FROM avg_parity";
+    let (avg_cols, avg_rows, _) = query_rows(&mut stream, avg_sql);
+    assert_eq!(
+        avg_cols,
+        vec![("avg_int".into(), 1700), ("avg_flt".into(), 701)]
+    );
+    assert_eq!(
+        avg_rows,
+        vec![vec![Some("9007199254740993.5".into()), Some("2".into())]]
+    );
+
+    send_extended(&mut stream, b'P', &parse_body("s_avg", avg_sql, &[])).expect("Parse s_avg");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "s_avg")).expect("Describe s_avg");
+    send_extended(&mut stream, b'S', &[]).expect("Sync s_avg");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    assert_eq!(
+        decode_row_description(&read_until_type(&mut stream, b'T')),
+        vec![("avg_int".into(), 1700), ("avg_flt".into(), 701)]
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    let (empty_cols, empty_rows, _) = query_rows(
+        &mut stream,
+        "SELECT AVG(bi) AS avg_int, AVG(fl) AS avg_flt FROM avg_parity WHERE id < 0",
+    );
+    assert_eq!(
+        empty_cols,
+        vec![("avg_int".into(), 1700), ("avg_flt".into(), 701)]
+    );
+    assert_eq!(empty_rows, vec![vec![None, None]]);
+}
+
+#[test]
+fn pgwire_bind_validates_parameter_count_before_creating_portal() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    send_extended(&mut stream, b'P', &parse_body("s0", "SELECT 1", &[])).expect("Parse s0");
+    send_extended(&mut stream, b'P', &parse_body("s2", "SELECT $1, $2", &[])).expect("Parse s2");
+    send_extended(&mut stream, b'S', &[]).expect("Sync parses");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'1');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    for (stmt_name, supplied, expected) in [
+        ("s0", vec!["extra"], 0usize),
+        ("s2", vec![], 2usize),
+        ("s2", vec!["only_one"], 2usize),
+        ("s2", vec!["a", "b", "c"], 2usize),
+    ] {
+        send_extended(
+            &mut stream,
+            b'B',
+            &bind_body_text_params("bad_p", stmt_name, &supplied),
+        )
+        .expect("Bind bad count");
+        send_extended(&mut stream, b'S', &[]).expect("Sync bad count");
+        let (msg_type, body) = read_message(&mut stream).expect("read count mismatch error");
+        assert_eq!(
+            msg_type,
+            b'E',
+            "Bind supplying {} params for {stmt_name} (requires {expected}) must fail",
+            supplied.len()
+        );
+        let err = String::from_utf8_lossy(&body);
+        assert!(
+            err.contains("08P01") && err.contains(&format!("requires {expected}")),
+            "expected 08P01 param count error, got {err:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+
+        send_extended(&mut stream, b'E', &execute_body("bad_p")).expect("Execute bad_p");
+        send_extended(&mut stream, b'S', &[]).expect("Sync execute bad_p");
+        let (etype, ebody) = read_message(&mut stream).expect("read 34000");
+        assert_eq!(etype, b'E');
+        assert!(
+            String::from_utf8_lossy(&ebody).contains("34000"),
+            "rejected Bind must not leave portal behind"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("ok_p", "s2", &["left", "right"]),
+    )
+    .expect("Bind ok_p");
+    send_extended(&mut stream, b'E', &execute_body("ok_p")).expect("Execute ok_p");
+    send_extended(&mut stream, b'S', &[]).expect("Sync ok_p");
+    read_until_type(&mut stream, b'2');
+    assert_eq!(
+        decode_data_row(&read_until_type(&mut stream, b'D')),
+        vec![Some("left".into()), Some("right".into())]
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_bind_rejects_negative_parameter_lengths_below_minus_one() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    let build_raw_single_len_bind = |portal: &str, stmt: &str, raw_len: i32| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(portal.as_bytes());
+        body.push(0);
+        body.extend_from_slice(stmt.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body.extend_from_slice(&1i16.to_be_bytes());
+        body.extend_from_slice(&raw_len.to_be_bytes());
+        body.extend_from_slice(&0i16.to_be_bytes());
+        body
+    };
+
+    send_extended(&mut stream, b'P', &parse_body("s1", "SELECT $1", &[])).expect("Parse s1");
+    send_extended(&mut stream, b'B', &build_raw_single_len_bind("", "s1", -1))
+        .expect("Bind len -1");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute len -1");
+    send_extended(&mut stream, b'S', &[]).expect("Sync len -1");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    assert_eq!(
+        decode_data_row(&read_until_type(&mut stream, b'D')),
+        vec![None]
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    for bad_len in [-2i32, -10i32] {
+        send_extended(
+            &mut stream,
+            b'B',
+            &build_raw_single_len_bind("", "s1", bad_len),
+        )
+        .expect("Bind bad negative length");
+        send_extended(&mut stream, b'S', &[]).expect("Sync bad negative length");
+        let (etype, ebody) = read_message(&mut stream).expect("read negative length error");
+        assert_eq!(etype, b'E', "length {bad_len} must fail at Bind");
+        let err = String::from_utf8_lossy(&ebody);
+        assert!(
+            err.contains("08P01") && err.contains("invalid negative"),
+            "expected 08P01 invalid negative length for {bad_len}, got {err:?}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1");
+    assert_eq!(cols, vec![("?column?".into(), 23)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
 }

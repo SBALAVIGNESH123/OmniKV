@@ -593,7 +593,7 @@ fn index_bounds(
                 );
             }
             WhereExpr::Comparison { column, op, value } => {
-                let (qualifies, bare_col) = match column.split_once('.') {
+                let (qualifies, bare_col) = match crate::sql::split_unquoted_dot(column) {
                     Some((qual, name)) => (qual.eq_ignore_ascii_case(table_name), name),
                     None => (true, column.as_str()),
                 };
@@ -1781,7 +1781,7 @@ fn cmp_by_affinity(
 /// `table.column` reference against the named table.
 pub(crate) fn join_key_type(catalog: &Catalog, table: &str, col: &str) -> Option<ColumnType> {
     let table_def = catalog.get_table(table)?;
-    let bare = col.rsplit('.').next().unwrap_or(col);
+    let bare = crate::sql::bare_column_name(col);
     table_def
         .columns
         .iter()
@@ -1885,13 +1885,16 @@ pub(crate) fn row_lookup<'a>(row: &'a Row, column: &str) -> Option<&'a str> {
     if let Some(Some(v)) = row.get(column) {
         return Some(v.as_str());
     }
-    let (qual, bare) = column.split_once('.')?;
-    if !row.keys().any(|k| k.contains('.')) {
+    let (qual, bare) = crate::sql::split_unquoted_dot(column)?;
+    if !row
+        .keys()
+        .any(|k| crate::sql::split_unquoted_dot(k).is_some())
+    {
         return row.get(bare).and_then(|v| v.as_deref());
     }
     row.iter()
         .find(|(k, _)| {
-            k.split_once('.')
+            crate::sql::split_unquoted_dot(k)
                 .is_some_and(|(q, b)| q.eq_ignore_ascii_case(qual) && b == bare)
         })
         .and_then(|(_, v)| v.as_deref())
@@ -1903,14 +1906,17 @@ pub(crate) fn type_lookup<'a>(types: &'a ColumnTypeMap, column: &str) -> Option<
     if let Some(t) = types.get(column) {
         return Some(t);
     }
-    let (qual, bare) = column.split_once('.')?;
-    if !types.keys().any(|k| k.contains('.')) {
+    let (qual, bare) = crate::sql::split_unquoted_dot(column)?;
+    if !types
+        .keys()
+        .any(|k| crate::sql::split_unquoted_dot(k).is_some())
+    {
         return types.get(bare);
     }
     types
         .iter()
         .find(|(k, _)| {
-            k.split_once('.')
+            crate::sql::split_unquoted_dot(k)
                 .is_some_and(|(q, b)| q.eq_ignore_ascii_case(qual) && b == bare)
         })
         .map(|(_, v)| v)

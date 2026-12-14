@@ -1401,6 +1401,14 @@ fn handle_bind(
             "parameter format code count does not match parameter count",
         );
     }
+    let expected_params = crate::sql::count_statement_params(&sql);
+    if raw_values.len() != expected_params {
+        let msg = format!(
+            "bind message supplies {} parameters, but prepared statement \"{stmt_name}\" requires {expected_params}",
+            raw_values.len()
+        );
+        return extended_protocol_error(stream, conn, "08P01", &msg);
+    }
     let mut params: Vec<Option<String>> = Vec::with_capacity(raw_values.len());
     for (idx, raw) in raw_values.into_iter().enumerate() {
         let Some(bytes) = raw else {
@@ -1488,15 +1496,19 @@ fn read_bind_list<'a>(
             }
             let len = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
             rest = &rest[4..];
-            if len < 0 {
-                out.push(None);
-            } else {
-                let n = usize::try_from(len).map_err(|_| format!("{what} length is huge"))?;
-                if rest.len() < n {
-                    return Err(format!("{what} entry is truncated"));
+            match len {
+                -1 => out.push(None),
+                n if n < 0 => {
+                    return Err(format!("invalid negative {what} length {n}"));
                 }
-                out.push(Some(rest[..n].to_vec()));
-                rest = &rest[n..];
+                n => {
+                    let n = usize::try_from(n).map_err(|_| format!("{what} length is huge"))?;
+                    if rest.len() < n {
+                        return Err(format!("{what} entry is truncated"));
+                    }
+                    out.push(Some(rest[..n].to_vec()));
+                    rest = &rest[n..];
+                }
             }
         }
     }
@@ -1816,7 +1828,13 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
 
 fn sql_value_pg_oid(val: &crate::sql::SqlValue) -> i32 {
     match val {
-        crate::sql::SqlValue::Integer(_) => 20,
+        crate::sql::SqlValue::Integer(n) => {
+            if i32::try_from(*n).is_ok() {
+                23
+            } else {
+                20
+            }
+        }
         crate::sql::SqlValue::Float(_) => 701,
         crate::sql::SqlValue::Boolean(_) => 16,
         crate::sql::SqlValue::Text(_)
@@ -1865,7 +1883,7 @@ fn lookup_column_info_in_from(
         crate::sql::FromClause::Table(t) => vec![t.as_str()],
         crate::sql::FromClause::Join { left, right, .. } => vec![left.as_str(), right.as_str()],
     };
-    if let Some((qual, col_name)) = target.split_once('.') {
+    if let Some((qual, col_name)) = crate::sql::split_unquoted_dot(target) {
         let table = tables
             .into_iter()
             .find(|t| t.eq_ignore_ascii_case(qual))
@@ -1895,8 +1913,7 @@ fn select_column_pg_oid(
     use crate::sql::{AggFunc, SelectColumn};
     match col.unwrap_alias() {
         SelectColumn::Aggregate(AggFunc::Count, _) | SelectColumn::WindowFunc { .. } => 20,
-        SelectColumn::Aggregate(AggFunc::Avg, _) => 701,
-        SelectColumn::Aggregate(AggFunc::Sum, target) => {
+        SelectColumn::Aggregate(AggFunc::Avg | AggFunc::Sum, target) => {
             match lookup_column_info_in_from(from, catalog, target) {
                 Some((fmt, ty @ (ColumnType::Integer | ColumnType::Float))) => {
                     table_column_pg_oid(fmt, &ty)
@@ -1925,7 +1942,7 @@ fn select_column_pg_oid(
 
 fn select_values_is_null(stmt: &crate::sql::SqlStatement, idx: usize) -> bool {
     match stmt {
-        crate::sql::SqlStatement::SelectValues { items } => {
+        crate::sql::SqlStatement::SelectValues { items, .. } => {
             matches!(items.get(idx), Some((crate::sql::SqlValue::Null, _)))
         }
         crate::sql::SqlStatement::SetOp { left, right, .. } => {
@@ -1941,13 +1958,14 @@ fn select_values_literal_fits_oid(
     target_oid: i32,
 ) -> bool {
     match stmt {
-        crate::sql::SqlStatement::SelectValues { items } => match items.get(idx) {
+        crate::sql::SqlStatement::SelectValues { items, .. } => match items.get(idx) {
             Some((crate::sql::SqlValue::Null, _)) => true,
             Some((crate::sql::SqlValue::Text(s), _)) => {
                 let t = s.trim();
                 match target_oid {
+                    23 => t.parse::<i32>().is_ok(),
                     20 => t.parse::<i64>().is_ok(),
-                    1700 => t.parse::<i128>().is_ok(),
+                    1700 => crate::sql::normalize_exact_numeric_literal(t).is_some(),
                     701 => t.parse::<f64>().is_ok_and(f64::is_finite),
                     16 => {
                         t.eq_ignore_ascii_case("true")
@@ -1982,7 +2000,6 @@ fn sql_statement_needs_catalog_for_describe(stmt: &crate::sql::SqlStatement) -> 
 fn describe_sql_statement_columns(
     stmt: &crate::sql::SqlStatement,
     catalog: Option<&crate::catalog::Catalog>,
-    literal_oids: Option<&crate::sql::LiteralOidTree>,
 ) -> Option<Vec<(String, i32)>> {
     let max_wire_cols = i16::MAX as usize;
     match stmt {
@@ -2026,40 +2043,24 @@ fn describe_sql_statement_columns(
             }
             Some(described)
         }
-        crate::sql::SqlStatement::SelectValues { items } => {
-            let raw_oids = match literal_oids {
-                Some(crate::sql::LiteralOidTree::SelectValues(oids))
-                    if oids.len() == items.len() =>
-                {
-                    Some(oids.as_slice())
-                }
-                _ => None,
-            };
-            Some(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, (v, alias))| {
-                        (
-                            alias.clone().unwrap_or_else(|| "?column?".to_string()),
-                            raw_oids
-                                .and_then(|oids| oids.get(idx).copied())
-                                .unwrap_or_else(|| sql_value_pg_oid(v)),
-                        )
-                    })
-                    .collect(),
-            )
-        }
+        crate::sql::SqlStatement::SelectValues { items, type_oids } => Some(
+            items
+                .iter()
+                .enumerate()
+                .map(|(idx, (v, alias))| {
+                    (
+                        alias.clone().unwrap_or_else(|| "?column?".to_string()),
+                        type_oids
+                            .get(idx)
+                            .copied()
+                            .unwrap_or_else(|| sql_value_pg_oid(v)),
+                    )
+                })
+                .collect(),
+        ),
         crate::sql::SqlStatement::SetOp { left, right, .. } => {
-            let (left_lit, right_lit) = match literal_oids {
-                Some(crate::sql::LiteralOidTree::SetOp {
-                    left: l_oids,
-                    right: r_oids,
-                }) => (Some(l_oids.as_ref()), Some(r_oids.as_ref())),
-                _ => (None, None),
-            };
-            let left_cols = describe_sql_statement_columns(left, catalog, left_lit)?;
-            let right_cols = describe_sql_statement_columns(right, catalog, right_lit);
+            let left_cols = describe_sql_statement_columns(left, catalog)?;
+            let right_cols = describe_sql_statement_columns(right, catalog);
             Some(
                 left_cols
                     .into_iter()
@@ -2083,15 +2084,18 @@ fn describe_sql_statement_columns(
                             {
                                 l_oid
                             }
+                            Some((_, r_oid)) if matches!((l_oid, *r_oid), (23, 20) | (20, 23)) => {
+                                20
+                            }
                             Some((_, r_oid))
-                                if matches!((l_oid, *r_oid), (20, 1700) | (1700, 20)) =>
+                                if matches!((l_oid, *r_oid), (23 | 20, 1700) | (1700, 23 | 20)) =>
                             {
                                 1700
                             }
                             Some((_, r_oid))
                                 if matches!(
                                     (l_oid, *r_oid),
-                                    (20 | 1700, 701) | (701, 20 | 1700)
+                                    (23 | 20 | 1700, 701) | (701, 23 | 20 | 1700)
                                 ) =>
                             {
                                 701
@@ -2123,11 +2127,10 @@ type WireRows = Vec<Vec<Option<String>>>;
 fn pgwire_row_columns_and_cells(
     stmt: &crate::sql::SqlStatement,
     catalog: &crate::catalog::Catalog,
-    literal_oids: Option<&crate::sql::LiteralOidTree>,
     columns: Vec<String>,
     mut rows: WireRows,
 ) -> (WireColumns, WireColumns, WireRows) {
-    let described = describe_sql_statement_columns(stmt, Some(catalog), literal_oids);
+    let described = describe_sql_statement_columns(stmt, Some(catalog));
     let schema_cols: WireColumns = match &described {
         Some(desc) if desc.len() == columns.len() => desc.clone(),
         _ => columns.iter().map(|c| (c.clone(), 25)).collect(),
@@ -2156,6 +2159,30 @@ fn pgwire_row_columns_and_cells(
     // typed PostgreSQL drivers never receive unparseable wire payloads.
     for (col_idx, (_, oid)) in typed_cols.iter_mut().enumerate() {
         match *oid {
+            23 => {
+                let all_i32 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<i32>().is_ok())
+                });
+                if !all_i32 {
+                    let all_i64 = rows.iter().all(|row| {
+                        row.get(col_idx)
+                            .and_then(|c| c.as_deref())
+                            .is_none_or(|v| v.parse::<i64>().is_ok())
+                    });
+                    if all_i64 {
+                        *oid = 20;
+                    } else {
+                        let all_dec = rows.iter().all(|row| {
+                            row.get(col_idx)
+                                .and_then(|c| c.as_deref())
+                                .is_none_or(is_valid_decimal)
+                        });
+                        *oid = if all_dec { 1700 } else { 25 };
+                    }
+                }
+            }
             20 => {
                 let all_i64 = rows.iter().all(|row| {
                     row.get(col_idx)
@@ -2294,12 +2321,11 @@ fn handle_describe(
     } else if is_select_version_shortcut(&normalized) {
         Some(vec![("version".to_string(), 25)])
     } else if let Ok(stmt) = crate::sql::parse_sql(sql_trimmed) {
-        let literal_oids = crate::sql::select_literal_pg_oids(sql_trimmed);
         if sql_statement_needs_catalog_for_describe(&stmt) {
             let catalog = catalog_for_connection(db, conn);
-            describe_sql_statement_columns(&stmt, Some(&catalog), literal_oids.as_ref())
+            describe_sql_statement_columns(&stmt, Some(&catalog))
         } else {
-            describe_sql_statement_columns(&stmt, None, literal_oids.as_ref())
+            describe_sql_statement_columns(&stmt, None)
         }
     } else {
         // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
@@ -3000,7 +3026,6 @@ fn execute_non_transactional_statement(
     match crate::sql::parse_sql(sql_trimmed) {
         Ok(parsed) => {
             let describe_stmt = parsed.clone();
-            let literal_oids = crate::sql::select_literal_pg_oids(sql_trimmed);
             let stmt = match crate::sql::bind_statement_params(parsed, params) {
                 Ok(bound) => bound,
                 Err(msg) => {
@@ -3062,7 +3087,6 @@ fn execute_non_transactional_statement(
                     let (schema_columns, columns, rows) = pgwire_row_columns_and_cells(
                         &describe_stmt,
                         &executor.catalog,
-                        literal_oids.as_ref(),
                         columns,
                         rows,
                     );
