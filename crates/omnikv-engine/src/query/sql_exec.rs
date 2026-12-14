@@ -743,66 +743,105 @@ impl SqlExecutor {
                     ));
                 }
 
+                let left_types = self.infer_setop_col_types(left);
+                let right_types = self.infer_setop_col_types(right);
+                let col_types: Vec<SetOpColType> = (0..left_cols.len())
+                    .map(|i| {
+                        let l = left_types.get(i).copied().unwrap_or(SetOpColType::Text);
+                        let r = right_types.get(i).copied().unwrap_or(SetOpColType::Text);
+                        finalize_setop_col_type(combine_setop_col_type(l, r))
+                    })
+                    .collect();
+
                 let combined_rows = match op {
                     SetOpType::Union => {
-                        let mut result = left_rows;
-                        result.extend(right_rows);
+                        let mut result: Vec<Vec<Cell>> = left_rows
+                            .into_iter()
+                            .map(|r| normalize_setop_row(r, &left_types, &col_types))
+                            .collect();
+                        result.extend(
+                            right_rows
+                                .into_iter()
+                                .map(|r| normalize_setop_row(r, &right_types, &col_types)),
+                        );
                         if !all {
                             let mut seen = std::collections::HashSet::new();
-                            result.retain(|row| seen.insert(row.clone()));
+                            result.retain(|row| {
+                                seen.insert(canonical_setop_row_key(row, &col_types))
+                            });
                         }
                         result
                     }
                     SetOpType::Intersect => {
                         if *all {
-                            let mut right_counts: HashMap<Vec<Cell>, usize> = HashMap::new();
+                            let mut right_counts: HashMap<Vec<Option<String>>, usize> =
+                                HashMap::new();
                             for r in right_rows {
-                                *right_counts.entry(r).or_insert(0) += 1;
+                                let key = canonical_setop_row_key(&r, &col_types);
+                                *right_counts.entry(key).or_insert(0) += 1;
                             }
                             let mut result = Vec::new();
                             for r in left_rows {
-                                if let Some(rem) = right_counts.get_mut(&r)
+                                let key = canonical_setop_row_key(&r, &col_types);
+                                if let Some(rem) = right_counts.get_mut(&key)
                                     && *rem > 0
                                 {
                                     *rem -= 1;
-                                    result.push(r);
+                                    result.push(normalize_setop_row(r, &left_types, &col_types));
                                 }
                             }
                             result
                         } else {
-                            let right_set: std::collections::HashSet<Vec<Cell>> =
-                                right_rows.into_iter().collect();
+                            let right_set: std::collections::HashSet<Vec<Option<String>>> =
+                                right_rows
+                                    .iter()
+                                    .map(|r| canonical_setop_row_key(r, &col_types))
+                                    .collect();
                             let mut seen = std::collections::HashSet::new();
                             left_rows
                                 .into_iter()
-                                .filter(|r| right_set.contains(r) && seen.insert(r.clone()))
+                                .filter_map(|r| {
+                                    let key = canonical_setop_row_key(&r, &col_types);
+                                    (right_set.contains(&key) && seen.insert(key))
+                                        .then(|| normalize_setop_row(r, &left_types, &col_types))
+                                })
                                 .collect()
                         }
                     }
                     SetOpType::Except => {
                         if *all {
-                            let mut right_counts: HashMap<Vec<Cell>, usize> = HashMap::new();
+                            let mut right_counts: HashMap<Vec<Option<String>>, usize> =
+                                HashMap::new();
                             for r in right_rows {
-                                *right_counts.entry(r).or_insert(0) += 1;
+                                let key = canonical_setop_row_key(&r, &col_types);
+                                *right_counts.entry(key).or_insert(0) += 1;
                             }
                             let mut result = Vec::new();
                             for r in left_rows {
-                                if let Some(rem) = right_counts.get_mut(&r)
+                                let key = canonical_setop_row_key(&r, &col_types);
+                                if let Some(rem) = right_counts.get_mut(&key)
                                     && *rem > 0
                                 {
                                     *rem -= 1;
                                 } else {
-                                    result.push(r);
+                                    result.push(normalize_setop_row(r, &left_types, &col_types));
                                 }
                             }
                             result
                         } else {
-                            let right_set: std::collections::HashSet<Vec<Cell>> =
-                                right_rows.into_iter().collect();
+                            let right_set: std::collections::HashSet<Vec<Option<String>>> =
+                                right_rows
+                                    .iter()
+                                    .map(|r| canonical_setop_row_key(r, &col_types))
+                                    .collect();
                             let mut seen = std::collections::HashSet::new();
                             left_rows
                                 .into_iter()
-                                .filter(|r| !right_set.contains(r) && seen.insert(r.clone()))
+                                .filter_map(|r| {
+                                    let key = canonical_setop_row_key(&r, &col_types);
+                                    (!right_set.contains(&key) && seen.insert(key))
+                                        .then(|| normalize_setop_row(r, &left_types, &col_types))
+                                })
                                 .collect()
                         }
                     }
@@ -814,6 +853,94 @@ impl SqlExecutor {
                 })
             }
         }
+    }
+
+    fn infer_setop_col_types(&self, stmt: &SqlStatement) -> Vec<SetOpColType> {
+        match stmt {
+            SqlStatement::SelectValues { items } => items
+                .iter()
+                .map(|(v, _)| match v {
+                    SqlValue::Integer(_) => SetOpColType::Integer,
+                    SqlValue::Float(_) => SetOpColType::Float,
+                    SqlValue::Boolean(_) => SetOpColType::Boolean,
+                    SqlValue::Null | SqlValue::Text(_) | SqlValue::Placeholder(_) => {
+                        SetOpColType::Unknown
+                    }
+                })
+                .collect(),
+            SqlStatement::Select { columns, from, .. } => {
+                let tables: Vec<&str> = match from {
+                    FromClause::Table(t) => vec![t.as_str()],
+                    FromClause::Join { left, right, .. } => vec![left.as_str(), right.as_str()],
+                };
+                let mut out = Vec::new();
+                for col in columns {
+                    match col.unwrap_alias() {
+                        SelectColumn::Star => {
+                            for t in &tables {
+                                if let Some(def) = self.catalog.get_table(t) {
+                                    for c in &def.columns {
+                                        out.push(table_col_to_setop(def.row_format, &c.col_type));
+                                    }
+                                }
+                            }
+                        }
+                        SelectColumn::Aggregate(AggFunc::Count, _)
+                        | SelectColumn::WindowFunc { .. } => out.push(SetOpColType::Integer),
+                        SelectColumn::Aggregate(AggFunc::Avg, _) => out.push(SetOpColType::Float),
+                        SelectColumn::Aggregate(AggFunc::Sum | AggFunc::Min | AggFunc::Max, t)
+                        | SelectColumn::Named(t) => {
+                            out.push(self.lookup_setop_col_type(&tables, t));
+                        }
+                        SelectColumn::Qualified(q, n) => {
+                            out.push(self.lookup_setop_col_type(&tables, &format!("{q}.{n}")));
+                        }
+                        SelectColumn::Aliased(..) => {
+                            unreachable!("unwrap_alias removes alias layers")
+                        }
+                    }
+                }
+                out
+            }
+            SqlStatement::SetOp { left, right, .. } => {
+                let lt = self.infer_setop_col_types(left);
+                let rt = self.infer_setop_col_types(right);
+                let n = lt.len().max(rt.len());
+                (0..n)
+                    .map(|i| {
+                        combine_setop_col_type(
+                            lt.get(i).copied().unwrap_or(SetOpColType::Text),
+                            rt.get(i).copied().unwrap_or(SetOpColType::Text),
+                        )
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn lookup_setop_col_type(&self, tables: &[&str], target: &str) -> SetOpColType {
+        if let Some((qual, col_name)) = target.split_once('.') {
+            return tables
+                .iter()
+                .find(|t| t.eq_ignore_ascii_case(qual))
+                .and_then(|t| self.catalog.get_table(t))
+                .and_then(|def| {
+                    def.columns
+                        .iter()
+                        .find(|c| c.name == col_name)
+                        .map(|c| table_col_to_setop(def.row_format, &c.col_type))
+                })
+                .unwrap_or(SetOpColType::Text);
+        }
+        for t in tables {
+            if let Some(def) = self.catalog.get_table(t)
+                && let Some(c) = def.columns.iter().find(|c| c.name == target)
+            {
+                return table_col_to_setop(def.row_format, &c.col_type);
+            }
+        }
+        SetOpColType::Text
     }
 
     fn exec_create_table(
@@ -1783,7 +1910,10 @@ impl SqlExecutor {
             || columns
                 .iter()
                 .any(|column| matches!(column.unwrap_alias(), SelectColumn::Aggregate(..)))
-            || having.is_some();
+            || having.is_some()
+            || order_by
+                .iter()
+                .any(|item| parse_aggregate_reference(&item.column).is_some());
 
         self.validate_where_columns(from, where_clause)?;
         self.validate_output_columns(from, columns, order_by, group_by, has_aggregation)?;
@@ -3586,6 +3716,130 @@ fn parse_aggregate_reference(reference: &str) -> Option<(AggFunc, String)> {
         return None;
     }
     Some((func, target.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOpColType {
+    Unknown,
+    Integer,
+    Float,
+    Boolean,
+    Text,
+}
+
+const fn table_col_to_setop(
+    row_format: crate::catalog::RowFormat,
+    col_type: &ColumnType,
+) -> SetOpColType {
+    if matches!(row_format, crate::catalog::RowFormat::Legacy) {
+        return SetOpColType::Text;
+    }
+    match col_type {
+        ColumnType::Integer => SetOpColType::Integer,
+        ColumnType::Float => SetOpColType::Float,
+        ColumnType::Boolean => SetOpColType::Boolean,
+        _ => SetOpColType::Text,
+    }
+}
+
+const fn combine_setop_col_type(left: SetOpColType, right: SetOpColType) -> SetOpColType {
+    match (left, right) {
+        (SetOpColType::Unknown, other) | (other, SetOpColType::Unknown) => other,
+        (SetOpColType::Integer, SetOpColType::Integer) => SetOpColType::Integer,
+        (SetOpColType::Float | SetOpColType::Integer, SetOpColType::Float)
+        | (SetOpColType::Float, SetOpColType::Integer) => SetOpColType::Float,
+        (SetOpColType::Boolean, SetOpColType::Boolean) => SetOpColType::Boolean,
+        _ => SetOpColType::Text,
+    }
+}
+
+const fn finalize_setop_col_type(ty: SetOpColType) -> SetOpColType {
+    match ty {
+        SetOpColType::Unknown => SetOpColType::Text,
+        other => other,
+    }
+}
+
+fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
+    let s = cell.as_deref()?;
+    match ty {
+        SetOpColType::Text | SetOpColType::Unknown => Some(s.to_string()),
+        SetOpColType::Integer => s
+            .trim()
+            .parse::<i128>()
+            .map_or_else(|_| Some(format!("raw:{s}")), |n| Some(n.to_string())),
+        SetOpColType::Float => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map_or_else(
+                || Some(format!("raw:{s}")),
+                |f| {
+                    let c = if f == 0.0 { 0.0 } else { f };
+                    Some(format!("f:{:016x}", c.to_bits()))
+                },
+            ),
+        SetOpColType::Boolean => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("t") {
+                Some("b:1".to_string())
+            } else if trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("f") {
+                Some("b:0".to_string())
+            } else {
+                Some(format!("raw:{s}"))
+            }
+        }
+    }
+}
+
+fn canonical_setop_row_key(row: &[Cell], col_types: &[SetOpColType]) -> Vec<Option<String>> {
+    row.iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            canonical_setop_cell(
+                cell,
+                col_types.get(i).copied().unwrap_or(SetOpColType::Text),
+            )
+        })
+        .collect()
+}
+
+fn normalize_setop_row(
+    row: Vec<Cell>,
+    branch_types: &[SetOpColType],
+    resolved_types: &[SetOpColType],
+) -> Vec<Cell> {
+    row.into_iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            let branch = branch_types.get(i).copied().unwrap_or(SetOpColType::Text);
+            let resolved = resolved_types.get(i).copied().unwrap_or(SetOpColType::Text);
+            if branch != SetOpColType::Unknown {
+                return cell;
+            }
+            match (cell, resolved) {
+                (Some(s), SetOpColType::Integer) => {
+                    if let Ok(n) = s.trim().parse::<i128>() {
+                        Some(n.to_string())
+                    } else {
+                        Some(s)
+                    }
+                }
+                (Some(s), SetOpColType::Boolean) => {
+                    let t = s.trim();
+                    if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("t") {
+                        Some("true".to_string())
+                    } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("f") {
+                        Some("false".to_string())
+                    } else {
+                        Some(s)
+                    }
+                }
+                (other, _) => other,
+            }
+        })
+        .collect()
 }
 
 fn window_internal_key(col_idx: usize) -> String {

@@ -712,12 +712,14 @@ impl LivePgClient {
                 payload[pos + 3],
             ]);
             pos += 4;
-            if let Ok(ulen) = usize::try_from(clen) {
+            if clen == -1 {
+                row.push(None);
+            } else {
+                let ulen = usize::try_from(clen)
+                    .unwrap_or_else(|_| panic!("invalid negative DataRow cell length: {clen}"));
                 let val = String::from_utf8_lossy(&payload[pos..pos + ulen]).into_owned();
                 pos += ulen;
                 row.push(Some(val));
-            } else {
-                row.push(None);
             }
         }
         row
@@ -868,7 +870,10 @@ fn spawn_pgwire(db: Arc<OmniKV>) -> String {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end TLP randomized oracle keeps table setup, 3VL predicate loop, and aggregate invariants in one deterministic test"
+)]
 fn sqlancer_tlp_three_valued_logic_and_aggregate_partitioning() {
     let (_dir, db, exec) = create_sql_env();
     run_sql(
@@ -1001,7 +1006,10 @@ fn sqlancer_tlp_three_valued_logic_and_aggregate_partitioning() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "NoREC mirror oracle keeps indexed vs unindexed schema setup, EXPLAIN checks, DML mutations, joins, and set-op trials together"
+)]
 fn sqlancer_norec_indexed_vs_unindexed_mirror_with_dml_joins_and_setops() {
     let (_dir, _db, exec) = create_sql_env();
     run_sql(
@@ -1272,7 +1280,10 @@ fn sqlancer_pqs_pivoted_query_synthesis_embedded_and_live_pgwire() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "live PgWire malformed SQL fuzz corpus keeps all invalid cases, random token soup, and session-recovery assertions together"
+)]
 fn sqlancer_live_pgwire_malformed_fuzz_never_panics_and_preserves_session() {
     let dir = TempDir::new().expect("tempdir");
     let base = dir.keep();
@@ -1631,7 +1642,10 @@ fn sqlancer_subquery_in_three_valued_logic_partitioning() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "randomized DML equivalence and transactional rollback oracle keeps model mutations and live PgWire assertions in one scenario"
+)]
 fn sqlancer_dml_state_equivalence_and_live_pgwire_transactions() {
     let dir = TempDir::new().expect("tempdir");
     let base = dir.keep();
@@ -1829,7 +1843,10 @@ fn sqlancer_dml_state_equivalence_and_live_pgwire_transactions() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "aggregates, window functions, and extended-protocol parameter injection checks share one live PgWire table fixture"
+)]
 fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
     let dir = TempDir::new().expect("tempdir");
     let base = dir.keep();
@@ -1953,7 +1970,10 @@ fn sqlancer_aggregates_windows_and_extended_protocol_param_injection() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "targeted SQL regression suite keeps set-op bags, GROUP BY *, windows, subqueries, ORDER BY aggregates, and legacy quoted-identifier checks together"
+)]
 fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() {
     let (_dir, _db, exec) = create_sql_env();
 
@@ -1990,11 +2010,45 @@ fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() 
         vec![vec![Some("7".into())], vec![Some("7".into())]],
         "INTERSECT ALL of 3 copies vs 2 copies must yield min(3,2) = 2 copies"
     );
-    let ea_bag = query_rows(&exec, "SELECT v FROM bag_l EXCEPT ALL SELECT v FROM bag_r");
+    let mut ea_bag = query_rows(&exec, "SELECT v FROM bag_l EXCEPT ALL SELECT v FROM bag_r");
+    ea_bag.sort();
     assert_eq!(
-        ea_bag.len(),
-        2,
-        "EXCEPT ALL of [7,7,7,9] - [7,7,8] must yield 2 rows ([7, 9]), got {ea_bag:?}"
+        ea_bag,
+        vec![vec![Some("7".into())], vec![Some("9".into())]],
+        "EXCEPT ALL of [7,7,7,9] - [7,7,8] must yield exact multiset [7, 9]"
+    );
+
+    // Typed set-operation comparison: integer vs unknown literal coerces to integer
+    // (`1` == `'01'`), whereas two unknown literals compare as text (`'01'` != `'1'`),
+    // and NULL stays distinct from literal `'NULL'`.
+    assert_eq!(
+        query_rows(&exec, "SELECT 1 INTERSECT ALL SELECT '01'"),
+        vec![vec![Some("1".into())]]
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT '01' INTERSECT ALL SELECT 1"),
+        vec![vec![Some("1".into())]]
+    );
+    let empty_rows: Vec<Vec<Option<String>>> = Vec::new();
+    assert_eq!(
+        query_rows(&exec, "SELECT '01' INTERSECT ALL SELECT '1'"),
+        empty_rows
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT NULL INTERSECT ALL SELECT 'NULL'"),
+        empty_rows
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT NULL INTERSECT ALL SELECT NULL"),
+        vec![vec![None]]
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT 1 EXCEPT ALL SELECT '01'"),
+        empty_rows
+    );
+    assert_eq!(
+        query_rows(&exec, "SELECT 1 UNION SELECT '01'"),
+        vec![vec![Some("1".into())]]
     );
 
     // 2. SELECT * with GROUP BY: valid when all expanded columns are grouped,
@@ -2254,4 +2308,56 @@ fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() 
             vec![Some("a".into()), Some("100".into())],
         ]
     );
+
+    // 12. ORDER BY aggregate enters aggregate scope (rejecting ungrouped columns,
+    //     while allowing grouped queries to order by a non-projected aggregate).
+    let ungrouped_order_agg = exec
+        .execute(&parse_sql("SELECT id FROM g_pair ORDER BY COUNT(*)").expect("parse"))
+        .err()
+        .expect("SELECT id FROM g_pair ORDER BY COUNT(*) must reject ungrouped id");
+    assert!(
+        ungrouped_order_agg.contains("must appear in the GROUP BY clause"),
+        "unexpected ORDER BY COUNT(*) error: {ungrouped_order_agg}"
+    );
+    assert_eq!(
+        query_rows(
+            &exec,
+            "SELECT id FROM g_pair GROUP BY id ORDER BY COUNT(*) DESC, id ASC",
+        ),
+        vec![vec![Some("1".into())], vec![Some("2".into())]]
+    );
+
+    // 13. Legacy stored double-quoted identifiers remain accessible across DDL/DML/SELECT
+    //     while malformed quotes (`""`, `"unclosed`, `"a"b"`) are still rejected.
+    run_sql(
+        &exec,
+        "CREATE TABLE \"legacy_q\" (\"id\" INTEGER PRIMARY KEY, \"v\" TEXT)",
+    );
+    run_sql(
+        &exec,
+        "INSERT INTO \"legacy_q\" (\"id\", \"v\") VALUES (1, 'a'), (2, 'b')",
+    );
+    run_sql(
+        &exec,
+        "UPDATE \"legacy_q\" SET \"v\" = 'a2' WHERE \"id\" = 1",
+    );
+    assert_eq!(
+        query_rows(
+            &exec,
+            "SELECT \"id\", \"v\" FROM \"legacy_q\" ORDER BY \"id\" ASC",
+        ),
+        vec![
+            vec![Some("1".into()), Some("a2".into())],
+            vec![Some("2".into()), Some("b".into())],
+        ]
+    );
+    run_sql(&exec, "DELETE FROM \"legacy_q\" WHERE \"id\" = 2");
+    assert_eq!(
+        query_rows(&exec, "SELECT \"id\" FROM \"legacy_q\""),
+        vec![vec![Some("1".into())]]
+    );
+    run_sql(&exec, "DROP TABLE \"legacy_q\"");
+    assert!(parse_sql("CREATE TABLE \"\" (id INTEGER PRIMARY KEY)").is_err());
+    assert!(parse_sql("CREATE TABLE \"unclosed (id INTEGER PRIMARY KEY)").is_err());
+    assert!(parse_sql("CREATE TABLE \"a\"b\" (id INTEGER PRIMARY KEY)").is_err());
 }

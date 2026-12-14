@@ -47,7 +47,8 @@ const DEFAULT_PGWIRE_RATE_LIMIT_MAX_USERS: usize = 10_000;
 /// retain. Distinct names accumulate until disconnect and each pins its
 /// SQL text, so without a cap one authenticated client can grow session
 /// memory without bound; exceeding the cap is a `54000` protocol error.
-/// Replacing an existing name (and the unnamed statement slot) is free.
+/// Replacing the unnamed statement slot (`""`) is free; redefining an
+/// existing named statement without closing it first returns `42P05`.
 const MAX_PGWIRE_PREPARED_STATEMENTS: usize = 1_000;
 
 /// Maximum number of named portals a single connection may retain. A
@@ -1294,17 +1295,15 @@ fn handle_parse(
     }
 
     // The execution core parses again at Execute time, which keeps
-    // transaction semantics identical between protocols. The unnamed
-    // statement is destroyed by ANY Parse, including a named one. The
-    // cap counts DISTINCT names only — replacing an existing name or
-    // the unnamed slot never grows the session's retained state.
-    if name.is_empty() {
-        conn.named_statements.remove("");
+    // transaction semantics identical between protocols. PostgreSQL rejects
+    // redefining an existing named statement with 42P05 (clients must Close
+    // or DEALLOCATE first), while replacing the unnamed slot `""` is allowed
+    // and never destroys portals bound from prior unnamed statements.
+    if !name.is_empty() && conn.named_statements.contains_key(name) {
+        let msg = format!("prepared statement \"{name}\" already exists");
+        return extended_protocol_error(stream, conn, "42P05", &msg);
     }
-    if !name.is_empty()
-        && !conn.named_statements.contains_key(name)
-        && conn.named_statements.len() >= MAX_PGWIRE_PREPARED_STATEMENTS
-    {
+    if !name.is_empty() && conn.named_statements.len() >= MAX_PGWIRE_PREPARED_STATEMENTS {
         let msg = format!(
             "too many prepared statements (max {MAX_PGWIRE_PREPARED_STATEMENTS}); close some first"
         );
@@ -1312,7 +1311,7 @@ fn handle_parse(
     }
     let stmt_id = conn.next_statement_id;
     conn.next_statement_id = conn.next_statement_id.wrapping_add(1);
-    if let Some(replaced) = conn.named_statements.insert(
+    conn.named_statements.insert(
         name.to_string(),
         PreparedStatement {
             id: stmt_id,
@@ -1320,11 +1319,7 @@ fn handle_parse(
             param_oids,
             described_columns: None,
         },
-    ) && !name.is_empty()
-    {
-        conn.portals
-            .retain(|_, portal| portal.source_statement_id != replaced.id);
-    }
+    );
 
     // Reply ParseComplete: '1' + int32(4).
     let msg = [PARSE_COMPLETE, 0, 0, 0, 4];
@@ -1940,6 +1935,39 @@ fn select_values_is_null(stmt: &crate::sql::SqlStatement, idx: usize) -> bool {
     }
 }
 
+fn select_values_literal_fits_oid(
+    stmt: &crate::sql::SqlStatement,
+    idx: usize,
+    target_oid: i32,
+) -> bool {
+    match stmt {
+        crate::sql::SqlStatement::SelectValues { items } => match items.get(idx) {
+            Some((crate::sql::SqlValue::Null, _)) => true,
+            Some((crate::sql::SqlValue::Text(s), _)) => {
+                let t = s.trim();
+                match target_oid {
+                    20 => t.parse::<i64>().is_ok(),
+                    1700 => t.parse::<i128>().is_ok(),
+                    701 => t.parse::<f64>().is_ok_and(f64::is_finite),
+                    16 => {
+                        t.eq_ignore_ascii_case("true")
+                            || t.eq_ignore_ascii_case("false")
+                            || t.eq_ignore_ascii_case("t")
+                            || t.eq_ignore_ascii_case("f")
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            select_values_literal_fits_oid(left, idx, target_oid)
+                && select_values_literal_fits_oid(right, idx, target_oid)
+        }
+        _ => false,
+    }
+}
+
 fn sql_statement_needs_catalog_for_describe(stmt: &crate::sql::SqlStatement) -> bool {
     match stmt {
         crate::sql::SqlStatement::Select { .. } => true,
@@ -2039,8 +2067,22 @@ fn describe_sql_statement_columns(
                     .map(|(idx, (name, l_oid))| {
                         let oid = match right_cols.as_ref().and_then(|rc| rc.get(idx)) {
                             Some((_, r_oid)) if *r_oid == l_oid => l_oid,
-                            Some((_, r_oid)) if select_values_is_null(left, idx) => *r_oid,
-                            Some(_) if select_values_is_null(right, idx) => l_oid,
+                            Some((_, r_oid))
+                                if select_values_is_null(left, idx)
+                                    || (l_oid == 25
+                                        && *r_oid != 25
+                                        && select_values_literal_fits_oid(left, idx, *r_oid)) =>
+                            {
+                                *r_oid
+                            }
+                            Some((_, r_oid))
+                                if select_values_is_null(right, idx)
+                                    || (*r_oid == 25
+                                        && l_oid != 25
+                                        && select_values_literal_fits_oid(right, idx, l_oid)) =>
+                            {
+                                l_oid
+                            }
                             Some((_, r_oid))
                                 if matches!((l_oid, *r_oid), (20, 1700) | (1700, 20)) =>
                             {
@@ -2211,33 +2253,35 @@ fn handle_describe(
         Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
     };
 
-    let (sql, stmt_param_oids): (String, Vec<u32>) = match kind {
-        b'S' => match conn.named_statements.get(name) {
-            Some(stmt) => (stmt.sql.clone(), stmt.param_oids.clone()),
-            None => {
-                let msg = format!("prepared statement \"{name}\" does not exist");
-                return extended_protocol_error(stream, conn, "26000", &msg);
+    let (sql, stmt_param_oids, suspended_columns): (String, Vec<u32>, Option<WireColumns>) =
+        match kind {
+            b'S' => match conn.named_statements.get(name) {
+                Some(stmt) => (stmt.sql.clone(), stmt.param_oids.clone(), None),
+                None => {
+                    let msg = format!("prepared statement \"{name}\" does not exist");
+                    return extended_protocol_error(stream, conn, "26000", &msg);
+                }
+            },
+            b'P' => match conn.portals.get(name) {
+                Some(portal) => (
+                    portal.sql.clone(),
+                    Vec::new(),
+                    portal.suspended_rows.as_ref().map(|s| s.columns.clone()),
+                ),
+                None => {
+                    let msg = format!("portal \"{name}\" does not exist");
+                    return extended_protocol_error(stream, conn, "34000", &msg);
+                }
+            },
+            other => {
+                let msg = format!("unknown Describe kind {other:#x}");
+                return extended_protocol_error(stream, conn, "08P01", &msg);
             }
-        },
-        b'P' => match conn.portals.get(name) {
-            Some(portal) => (portal.sql.clone(), Vec::new()),
-            None => {
-                let msg = format!("portal \"{name}\" does not exist");
-                return extended_protocol_error(stream, conn, "34000", &msg);
-            }
-        },
-        other => {
-            let msg = format!("unknown Describe kind {other:#x}");
-            return extended_protocol_error(stream, conn, "08P01", &msg);
-        }
-    };
+        };
 
-    // Derive the row shape from the statement text without executing it.
-    // Only SELECT-shaped statements (SQL SELECT, the SELECT 1/VERSION
-    // shortcuts, and legacy KV SELECT forms) produce rows; a column name
-    // cannot be derived without executing for arbitrary expressions, so
-    // row statements reply a single text column like the simple path's
-    // shortcuts do. Everything else replies NoData.
+    // Derive the row shape from the statement text without executing it, except
+    // for an already-suspended portal whose materialized result set retains
+    // the exact column metadata it will resume streaming.
     let sql_trimmed = sql.trim().trim_end_matches(';');
     let normalized = sql_trimmed
         .to_uppercase()
@@ -2245,7 +2289,9 @@ fn handle_describe(
         .collect::<Vec<&str>>()
         .join(" ");
 
-    let row_columns: Option<Vec<(String, i32)>> = if is_select_version_shortcut(&normalized) {
+    let row_columns: Option<Vec<(String, i32)>> = if let Some(retained) = suspended_columns {
+        Some(retained)
+    } else if is_select_version_shortcut(&normalized) {
         Some(vec![("version".to_string(), 25)])
     } else if let Ok(stmt) = crate::sql::parse_sql(sql_trimmed) {
         let literal_oids = crate::sql::select_literal_pg_oids(sql_trimmed);

@@ -155,6 +155,10 @@ class SuiteStats:
     failures: list[dict[str, Any]] = field(default_factory=list)
 
 
+class RecordedOracleFailure(RuntimeError):
+    """Raised when an error has already been recorded on the active SuiteStats."""
+
+
 class DiffOracle:
     def __init__(self, pg_dsn: str, omni_dsn: str) -> None:
         self.pg_dsn = pg_dsn
@@ -183,14 +187,28 @@ class DiffOracle:
             )
         allowed_prefixes = ("diff_", "fz_")
         with self.pg.cursor() as cur:
-            cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+            cur.execute("SELECT current_schema()")
+            active_schema_row = cur.fetchone()
+            active_schema = active_schema_row[0] if active_schema_row else None
+            if active_schema is None:
+                raise RuntimeError(
+                    f"Refusing destructive DDL: PostgreSQL database {self.pg.info.dbname!r} "
+                    "has no active schema on search_path."
+                )
+            cur.execute(
+                "SELECT schemaname, tablename FROM pg_tables "
+                "WHERE schemaname = ANY (current_schemas(false))"
+            )
             pg_foreign = [
-                r[0] for r in cur.fetchall() if not str(r[0]).lower().startswith(allowed_prefixes)
+                f"{schema}.{tbl}"
+                for schema, tbl in cur.fetchall()
+                if not str(tbl).lower().startswith(allowed_prefixes)
             ]
         if pg_foreign:
             raise RuntimeError(
                 f"Refusing destructive DDL: PostgreSQL database {self.pg.info.dbname!r} "
-                f"contains non-oracle tables {pg_foreign!r}; pass --allow-destructive to override."
+                f"(active schema {active_schema!r}) contains non-oracle tables {pg_foreign!r}; "
+                "pass --allow-destructive to override."
             )
         with self.omni.cursor() as cur:
             cur.execute("SHOW TABLES")
@@ -263,7 +281,9 @@ class DiffOracle:
             om_err = exc
         if pg_err is not None or om_err is not None:
             self._record_fail(sql, "DDL/DML execution failed", pg_err, om_err)
-            raise RuntimeError(f"DDL/DML failed on `{sql}`: pg={pg_err!r}, omni={om_err!r}")
+            raise RecordedOracleFailure(
+                f"DDL/DML failed on `{sql}`: pg={pg_err!r}, omni={om_err!r}"
+            )
         self._record_pass()
 
     def check_query(
@@ -477,6 +497,9 @@ def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
     oracle.check_query(
         "SELECT dept FROM diff_users GROUP BY dept HAVING dept IN (SELECT 'eng') ORDER BY dept ASC"
     )
+    oracle.check_query(
+        "SELECT dept FROM diff_users GROUP BY dept ORDER BY COUNT(*) DESC, dept ASC"
+    )
     oracle.exec_both("DELETE FROM diff_users WHERE id = 2")
     oracle.check_query("SELECT COUNT(*), SUM(score) FROM diff_users")
 
@@ -488,6 +511,7 @@ def run_suite_3_issue_112_error_recovery(oracle: DiffOracle) -> None:
         "SELECT * FROM table_that_does_not_exist",
         "SELECT nonexistent_col FROM diff_users",
         "SELECT dept, COUNT(*) FROM diff_users",
+        "SELECT id FROM diff_users ORDER BY COUNT(*)",
         "SELECT dept, COUNT(*), RANK() OVER (ORDER BY score) FROM diff_users GROUP BY dept",
         "SELECT id, score AS id FROM diff_users ORDER BY id",
         "SELECT *, score AS id FROM diff_users ORDER BY id",
@@ -681,6 +705,8 @@ def run_suite_7_set_operations(oracle: DiffOracle) -> None:
     oracle.check_query("SELECT 1 UNION ALL SELECT 1 EXCEPT ALL SELECT 1", ordered=False)
     oracle.check_query("SELECT 1 EXCEPT SELECT 1 EXCEPT SELECT 1", ordered=False)
     oracle.check_query("SELECT 1 EXCEPT SELECT 2 UNION SELECT 2", ordered=False)
+    oracle.check_query("SELECT 1 INTERSECT ALL SELECT '01'", ordered=False)
+    oracle.check_query("SELECT '01' INTERSECT ALL SELECT '1'", ordered=False)
     oracle.check_query("SELECT 1 UNION SELECT 1.5", ordered=False, approx_cols={0})
 
 
@@ -974,6 +1000,7 @@ def main() -> int:
 
     start = time.monotonic()
     oracle: DiffOracle | None = None
+    preflight_suite: SuiteStats | None = None
     fatal_error: str | None = None
     try:
         oracle = DiffOracle(args.pg_dsn, args.omnikv_dsn)
@@ -990,10 +1017,14 @@ def main() -> int:
         run_suite_10_sqlancer_live_diff_fuzzer(oracle, args.seed, args.fuzz_queries)
     except Exception as exc:
         fatal_error = repr(exc)
-        if oracle is not None:
-            target = oracle.current
-            if target is None:
+        if not isinstance(exc, RecordedOracleFailure):
+            if oracle is not None and oracle.current is not None:
+                target = oracle.current
+            elif oracle is not None:
                 target = oracle.begin_suite("0_preflight_and_connection")
+            else:
+                preflight_suite = SuiteStats(name="0_preflight_and_connection")
+                target = preflight_suite
             target.queries += 1
             target.failures.append(
                 {
@@ -1006,17 +1037,19 @@ def main() -> int:
             )
         raise
     finally:
-        suites = oracle.suites if oracle is not None else []
         if oracle is not None:
+            suites = oracle.suites
             oracle.close()
+        elif preflight_suite is not None:
+            suites = [preflight_suite]
+        else:
+            suites = []
         elapsed = round(time.monotonic() - start, 2)
         total_q = sum(s.queries for s in suites)
         total_pass = sum(s.passed for s in suites)
         total_fail = sum(len(s.failures) for s in suites)
 
         print("\n=== PostgreSQL vs OmniKV Differential Oracle Scorecard ===")
-        if fatal_error is not None and not suites:
-            print(f"  0_preflight_and_connection                  0/0     FAIL (fatal: {fatal_error})")
         for s in suites:
             status = "PASS" if not s.failures else f"FAIL ({len(s.failures)})"
             print(f"  {s.name:<40} {s.passed:>4}/{s.queries:<4}  {status}")

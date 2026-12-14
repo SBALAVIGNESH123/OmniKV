@@ -3196,8 +3196,23 @@ fn pgwire_deallocate_all_and_named_statements_match_postgresql() {
     assert_eq!(read_ready_status(&mut stream), b'I');
 }
 
+fn connect_pgwire_with_timeout(addr: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).expect("connect pgwire");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("set write timeout");
+    complete_handshake(&mut stream).expect("handshake");
+    stream
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end binary parameter decoding and typed OID matrix shares one PgWire server and table fixture"
+)]
 fn pgwire_binary_parameters_and_typed_column_oids() {
     fn build_bind_with_formats(
         portal: &str,
@@ -3443,7 +3458,10 @@ fn pgwire_binary_parameters_and_typed_column_oids() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "extended-protocol DoS, NUMERIC edge cases, Describe pinning, and statement lineage share one PgWire session fixture"
+)]
 fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     fn build_bind(
         portal: &str,
@@ -3487,8 +3505,7 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     }
 
     let addr = spawn_pgwire_server().expect("spawn server");
-    let mut stream = TcpStream::connect(&addr).expect("connect");
-    complete_handshake(&mut stream).expect("handshake");
+    let mut stream = connect_pgwire_with_timeout(&addr);
 
     // 1. P0-1 & P1-1: Unbounded $n placeholders & deep nesting must return 42601, never panic/OOM/stack-overflow.
     let deep_explain = format!("{}SELECT 1", "EXPLAIN ".repeat(100));
@@ -3792,8 +3809,7 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 
-    let mut stream2 = TcpStream::connect(&addr).expect("connect stream2");
-    complete_handshake(&mut stream2).expect("handshake stream2");
+    let mut stream2 = connect_pgwire_with_timeout(&addr);
     for stmt in [
         "DROP TABLE drift_t",
         "CREATE TABLE drift_t (id INTEGER PRIMARY KEY, flag TEXT)",
@@ -3881,8 +3897,7 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
 #[test]
 fn pgwire_literal_select_i128_advertises_numeric_oid_and_text_stays_text() {
     let addr = spawn_pgwire_server().expect("spawn server");
-    let mut stream = TcpStream::connect(&addr).expect("connect");
-    complete_handshake(&mut stream).expect("handshake");
+    let mut stream = connect_pgwire_with_timeout(&addr);
 
     // Simple Query: unquoted >i64::MAX literals advertise NUMERIC (1700);
     // quoted digit string remains TEXT (25).
@@ -3958,5 +3973,115 @@ fn pgwire_literal_select_i128_advertises_numeric_oid_and_text_stays_text() {
     assert_eq!(r1, vec![Some("1".into())]);
     assert_eq!(r2, vec![Some("9223372036854775809".into())]);
     assert_eq!(read_command_complete(&mut stream), "SELECT 2");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_duplicate_named_parse_42p05_and_suspended_portal_describe_retains_metadata() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    // 1. Duplicate named Parse must fail with 42P05 without replacing the
+    //    existing prepared statement or destroying its bound portal.
+    send_extended(&mut stream, b'P', &parse_body("dup_s", "SELECT 1", &[])).expect("Parse dup_s 1");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("dup_p", "dup_s", &[]),
+    )
+    .expect("Bind dup_p");
+    send_extended(&mut stream, b'S', &[]).expect("Sync after Bind dup_p");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    send_extended(&mut stream, b'P', &parse_body("dup_s", "SELECT 2", &[]))
+        .expect("Duplicate Parse dup_s");
+    send_extended(&mut stream, b'S', &[]).expect("Sync after duplicate Parse");
+    let (etype, ebody) = read_message(&mut stream).expect("read 42P05 error");
+    assert_eq!(
+        etype, b'E',
+        "duplicate named Parse must return ErrorResponse"
+    );
+    let estr = String::from_utf8_lossy(&ebody);
+    assert!(
+        estr.contains("42P05"),
+        "expected SQLSTATE 42P05 for duplicate named Parse, got {estr:?}"
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Original portal `dup_p` bound from `dup_s` must still exist and return 1.
+    send_extended(&mut stream, b'E', &execute_body("dup_p")).expect("Execute dup_p");
+    send_extended(&mut stream, b'S', &[]).expect("Sync Execute dup_p");
+    let dup_row = decode_data_row(&read_until_type(&mut stream, b'D'));
+    assert_eq!(dup_row, vec![Some("1".into())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 2. Suspended portal Describe('P') must report retained BOOLEAN (16)
+    //    metadata even after intra-transaction DDL recreates the table with
+    //    an INTEGER column.
+    for setup in [
+        "CREATE TABLE susp_t (id INTEGER PRIMARY KEY, flag BOOLEAN)",
+        "INSERT INTO susp_t (id, flag) VALUES (1, true), (2, false)",
+        "BEGIN",
+    ] {
+        send_query(&mut stream, setup).expect("setup susp_t");
+        let _ = read_command_complete(&mut stream);
+        let _ = read_ready_status(&mut stream);
+    }
+
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("susp_s", "SELECT flag FROM susp_t ORDER BY id ASC", &[]),
+    )
+    .expect("Parse susp_s");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("susp_p", "susp_s", &[]),
+    )
+    .expect("Bind susp_p");
+    let mut exec_one = execute_body("susp_p");
+    let n = exec_one.len();
+    exec_one[n - 4..n].copy_from_slice(&1u32.to_be_bytes());
+    send_extended(&mut stream, b'E', &exec_one).expect("Execute susp_p max_rows=1");
+    send_extended(&mut stream, b'S', &[]).expect("Sync suspend susp_p");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    let first_row = decode_data_row(&read_until_type(&mut stream, b'D'));
+    assert_eq!(first_row, vec![Some("t".into())]);
+    read_until_type(&mut stream, b's'); // PortalSuspended
+    assert_eq!(read_ready_status(&mut stream), b'T');
+
+    // Intra-transaction DDL replaces `flag BOOLEAN` with `flag INTEGER`.
+    for ddl in [
+        "DROP TABLE susp_t",
+        "CREATE TABLE susp_t (id INTEGER PRIMARY KEY, flag INTEGER)",
+    ] {
+        send_query(&mut stream, ddl).expect("intra-txn DDL");
+        let _ = read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'T');
+    }
+
+    // Describe('P', "susp_p") must advertise retained BOOLEAN (16), NOT NUMERIC (1700),
+    // and resuming Execute must stream the retained second row ("f").
+    send_extended(&mut stream, b'D', &kind_body(b'P', "susp_p")).expect("Describe suspended");
+    send_extended(&mut stream, b'E', &execute_body("susp_p")).expect("Resume susp_p");
+    send_extended(&mut stream, b'S', &[]).expect("Sync resume susp_p");
+    let susp_desc = decode_row_description(&read_until_type(&mut stream, b'T'));
+    assert_eq!(
+        susp_desc,
+        vec![("flag".into(), 16)],
+        "Describe('P') on suspended portal must return retained BOOLEAN OID 16"
+    );
+    let second_row = decode_data_row(&read_until_type(&mut stream, b'D'));
+    assert_eq!(second_row, vec![Some("f".into())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 2");
+    assert_eq!(read_ready_status(&mut stream), b'T');
+
+    send_query(&mut stream, "ROLLBACK").expect("rollback");
+    let _ = read_command_complete(&mut stream);
     assert_eq!(read_ready_status(&mut stream), b'I');
 }

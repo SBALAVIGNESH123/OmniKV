@@ -761,7 +761,7 @@ fn is_reserved_sql_keyword(token: &str) -> bool {
     )
 }
 
-fn is_valid_identifier(token: &str) -> bool {
+fn is_valid_unquoted_identifier(token: &str) -> bool {
     if token.is_empty()
         || is_reserved_sql_keyword(token)
         || token.eq_ignore_ascii_case("NULL")
@@ -776,6 +776,33 @@ fn is_valid_identifier(token: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Accepts well-formed delimited identifiers (`"t"`, `"a""b"`) to preserve
+/// access to legacy stored catalog names while rejecting empty `""`, unclosed
+/// quotes, lone internal quotes, and control characters.
+fn is_valid_double_quoted_identifier(token: &str) -> bool {
+    if token.len() < 3 || !token.starts_with('"') || !token.ends_with('"') {
+        return false;
+    }
+    let mut chars = token[1..token.len() - 1].chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_control() {
+            return false;
+        }
+        if c == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_identifier(token: &str) -> bool {
+    is_valid_unquoted_identifier(token) || is_valid_double_quoted_identifier(token)
 }
 
 fn is_valid_column_ref(token: &str) -> bool {
