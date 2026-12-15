@@ -734,7 +734,7 @@ fn handle_connection(
 
         match msg_type[0] {
             QUERY_MSG => {
-                let sql = read_query_message(&mut stream)?;
+                let body = read_message_body(&mut stream)?;
                 if let Err(retry_after_ms) = acquire_pgwire_query_permit(&rate_limiter, &client_id)
                 {
                     send_error(
@@ -747,7 +747,16 @@ fn handle_connection(
                     continue;
                 }
                 conn.extended_error_pending = false;
-                handle_query(&db, &tm, &mut conn, &mut stream, &sql)?;
+                match decode_query_message_body(&body) {
+                    Ok(sql) => handle_query(&db, &tm, &mut conn, &mut stream, sql)?,
+                    Err((code, msg)) => {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        send_error(&mut stream, "ERROR", code, &msg)?;
+                        send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                    }
+                }
             }
             PARSE_MSG => {
                 let body = read_message_body(&mut stream)?;
@@ -1043,11 +1052,28 @@ fn send_error_response(stream: &mut PgStream, code: &str, message: &str) -> std:
     stream.write_all(&msg)
 }
 
-/// Read a Query ('Q') message body.
-fn read_query_message(stream: &mut PgStream) -> std::io::Result<String> {
-    let body = read_message_body(stream)?;
-    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    Ok(String::from_utf8_lossy(&body[..end]).to_string())
+/// Decode a Simple Query ('Q') message body: must be a single NUL-terminated
+/// UTF-8 string with no trailing bytes, matching PostgreSQL's `pq_getmsgstring`
+/// (`08P01`) and `pg_client_to_server` (`22021`) checks.
+fn decode_query_message_body(body: &[u8]) -> Result<&str, (&'static str, String)> {
+    let Some(end) = body.iter().position(|&b| b == 0) else {
+        return Err((
+            "08P01",
+            "Query message is missing its null terminator".to_string(),
+        ));
+    };
+    if end + 1 != body.len() {
+        return Err((
+            "08P01",
+            "Query message has unexpected trailing bytes".to_string(),
+        ));
+    }
+    std::str::from_utf8(&body[..end]).map_err(|e| {
+        (
+            "22021",
+            format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+        )
+    })
 }
 
 /// Read a message body (length-prefixed).
@@ -1084,14 +1110,20 @@ fn validate_pgwire_body_len(len: usize, context: &str) -> std::io::Result<usize>
 // Extended Query Protocol (Parse / Bind / Describe / Execute / Sync)
 // =====================================================================
 
-/// Reads a null-terminated string from the front of `buf`, returning the
-/// string and the rest of the buffer. Errors are protocol violations.
-fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), String> {
+/// Reads a null-terminated UTF-8 string from the front of `buf`, returning the
+/// string and the rest of the buffer. Missing NUL reports `08P01`; invalid UTF-8
+/// reports `22021`, matching PostgreSQL.
+fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), (&'static str, String)> {
     let end = buf
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| format!("{what} is missing its null terminator"))?;
-    let s = std::str::from_utf8(&buf[..end]).map_err(|e| format!("{what} is not UTF-8: {e}"))?;
+        .ok_or_else(|| ("08P01", format!("{what} is missing its null terminator")))?;
+    let s = std::str::from_utf8(&buf[..end]).map_err(|e| {
+        (
+            "22021",
+            format!("invalid byte sequence for encoding \"UTF8\" in {what}: {e}"),
+        )
+    })?;
     Ok((s, &buf[end + 1..]))
 }
 
@@ -1262,11 +1294,11 @@ fn handle_parse(
 
     let (name, rest) = match take_cstr(body, "statement name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     let (sql, rest) = match take_cstr(rest, "query text") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     // rest is: int16 parameter-type count, then that many int32 OIDs.
     if rest.len() < 2 {
@@ -1375,11 +1407,11 @@ fn handle_bind(
 
     let (portal_name, rest) = match take_cstr(body, "portal name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     let (stmt_name, rest) = match take_cstr(rest, "statement name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
 
     let (stmt_id, sql, stmt_param_oids, stmt_described_columns) =
@@ -1579,17 +1611,17 @@ fn read_bind_list<'a>(
 
 /// Validates and canonicalizes a text-format (format code 0) Bind parameter
 /// against any parameter type OID explicitly declared in Parse. Unspecified
-/// parameters (`oid == 0`) pass through verbatim.
+/// parameters (`oid == 0`) pass through verbatim after UTF-8 validation.
 fn decode_text_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str, String)> {
-    if oid == 0 {
-        return Ok(String::from_utf8_lossy(bytes).into_owned());
-    }
     let s = std::str::from_utf8(bytes).map_err(|e| {
         (
             "22021",
             format!("invalid byte sequence for encoding \"UTF8\": {e}"),
         )
     })?;
+    if oid == 0 {
+        return Ok(s.to_string());
+    }
     let trimmed = s.trim();
     match oid {
         16 => crate::sql::parse_pg_bool_literal(trimmed)
@@ -1734,10 +1766,10 @@ fn decode_binary_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static st
         1700 => decode_binary_pg_numeric(bytes),
         // TEXT, VARCHAR, BPCHAR, NAME, JSON
         25 | 1043 | 1042 | 19 | 114 => {
-            std::str::from_utf8(bytes).map(str::to_string).map_err(|_| {
+            std::str::from_utf8(bytes).map(str::to_string).map_err(|e| {
                 (
-                    "22P03",
-                    "invalid UTF-8 in binary text parameter".to_string(),
+                    "22021",
+                    format!("invalid byte sequence for encoding \"UTF8\": {e}"),
                 )
             })
         }
@@ -1748,10 +1780,10 @@ fn decode_binary_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static st
             }
             std::str::from_utf8(&bytes[1..])
                 .map(str::to_string)
-                .map_err(|_| {
+                .map_err(|e| {
                     (
-                        "22P03",
-                        "invalid UTF-8 in binary jsonb parameter".to_string(),
+                        "22021",
+                        format!("invalid byte sequence for encoding \"UTF8\": {e}"),
                     )
                 })
         }
@@ -2623,7 +2655,7 @@ fn handle_describe(
     let kind = body[0];
     let (name, rest) = match take_cstr(&body[1..], "describe target name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     if !rest.is_empty() {
         return extended_protocol_error(
@@ -2766,7 +2798,7 @@ fn handle_execute(
     }
     let (portal_name, rest) = match take_cstr(body, "portal name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     // int32 max rows: 0 = unlimited (all rows, then CommandComplete);
     // a nonzero bound streams at most that many rows, and if the portal
@@ -2971,7 +3003,7 @@ fn handle_close(
     let kind = body[0];
     let (name, rest) = match take_cstr(&body[1..], "close target name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     if !rest.is_empty() {
         return extended_protocol_error(

@@ -4560,3 +4560,177 @@ fn pgwire_extended_frames_reject_trailing_bytes_and_bad_result_format_counts() {
     assert_eq!(cols, vec![("?column?".into(), 23)]);
     assert_eq!(rows, vec![vec![Some("1".into())]]);
 }
+
+#[test]
+fn pgwire_rejects_invalid_utf8_across_unspecified_bind_parse_and_simple_query() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    let make_single_bind = |portal: &str, stmt: &str, fmt: i16, val: &[u8]| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(portal.as_bytes());
+        b.push(0);
+        b.extend_from_slice(stmt.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&fmt.to_be_bytes());
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&i32::try_from(val.len()).expect("len").to_be_bytes());
+        b.extend_from_slice(val);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b
+    };
+
+    // 1. Unspecified (OID 0) text Bind parameter with invalid UTF-8 must return 22021
+    //    and must not create a portal.
+    send_extended(&mut stream, b'P', &parse_body("s_u0", "SELECT $1", &[])).expect("Parse s_u0");
+    send_extended(
+        &mut stream,
+        b'B',
+        &make_single_bind("p_u0", "s_u0", 0, &[0xff, 0xfe]),
+    )
+    .expect("Bind invalid utf8 oid 0");
+    send_extended(&mut stream, b'S', &[]).expect("Sync oid 0");
+    read_until_type(&mut stream, b'1');
+    let (etype, ebody) = read_message(&mut stream).expect("read oid 0 utf8 error");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("22021"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    send_extended(&mut stream, b'E', &execute_body("p_u0")).expect("Execute missing p_u0");
+    send_extended(&mut stream, b'S', &[]).expect("Sync missing p_u0");
+    let (etype, ebody) = read_message(&mut stream).expect("read missing portal err");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("34000"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 2. Binary TEXT (OID 25) Bind with invalid UTF-8 must also return 22021.
+    send_extended(&mut stream, b'P', &parse_body("s_b25", "SELECT $1", &[25])).expect("Parse b25");
+    send_extended(
+        &mut stream,
+        b'B',
+        &make_single_bind("p_b25", "s_b25", 1, &[0xff, 0xfe]),
+    )
+    .expect("Bind binary text invalid utf8");
+    send_extended(&mut stream, b'S', &[]).expect("Sync b25");
+    read_until_type(&mut stream, b'1');
+    let (etype, ebody) = read_message(&mut stream).expect("read binary utf8 err");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("22021"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 3. Extended Parse with invalid UTF-8 SQL returns 22021.
+    send_extended(&mut stream, b'P', b"s_bad\0SELECT '\xff'\0\0\0").expect("Parse bad utf8");
+    send_extended(&mut stream, b'S', &[]).expect("Sync parse bad utf8");
+    let (etype, ebody) = read_message(&mut stream).expect("read parse utf8 err");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("22021"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 4. Simple Query ('Q') rejects invalid UTF-8 (22021), missing NUL (08P01),
+    //    and trailing bytes after NUL (08P01), then recovers cleanly.
+    for (raw_q, expected_code) in [
+        (b"SELECT '\xff'\0".as_slice(), "22021"),
+        (b"SELECT 1".as_slice(), "08P01"),
+        (b"SELECT 1\0\xff".as_slice(), "08P01"),
+    ] {
+        send_extended(&mut stream, b'Q', raw_q).expect("send raw Q");
+        let (etype, ebody) = read_message(&mut stream).expect("read raw Q error");
+        assert_eq!(etype, b'E');
+        assert!(
+            String::from_utf8_lossy(&ebody).contains(expected_code),
+            "expected {expected_code}, got {:?}",
+            String::from_utf8_lossy(&ebody)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1");
+    assert_eq!(cols, vec![("?column?".into(), 23)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+}
+
+#[test]
+fn pgwire_rejects_special_non_finite_float_and_numeric_values_deterministically() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    let make_single_bind = |stmt: &str, fmt: i16, val: &[u8]| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(0);
+        b.extend_from_slice(stmt.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&fmt.to_be_bytes());
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&i32::try_from(val.len()).expect("len").to_be_bytes());
+        b.extend_from_slice(val);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b
+    };
+
+    // 1. Text Bind of NaN / Infinity / -Infinity on FLOAT4, FLOAT8, NUMERIC -> 22P02.
+    for (stmt_name, oid) in [("nf_f4", 700u32), ("nf_f8", 701u32), ("nf_num", 1700u32)] {
+        send_extended(
+            &mut stream,
+            b'P',
+            &parse_body(stmt_name, "SELECT $1", &[oid]),
+        )
+        .expect("Parse non-finite stmt");
+        send_extended(&mut stream, b'S', &[]).expect("Sync parse");
+        read_until_type(&mut stream, b'1');
+        assert_eq!(read_ready_status(&mut stream), b'I');
+        for lit in ["NaN", "Infinity", "-Infinity"] {
+            send_extended(
+                &mut stream,
+                b'B',
+                &make_single_bind(stmt_name, 0, lit.as_bytes()),
+            )
+            .expect("Bind text non-finite");
+            send_extended(&mut stream, b'S', &[]).expect("Sync text non-finite");
+            let (etype, ebody) = read_message(&mut stream).expect("read 22P02 err");
+            assert_eq!(etype, b'E');
+            assert!(
+                String::from_utf8_lossy(&ebody).contains("22P02"),
+                "expected 22P02 for oid {oid} text {lit:?}, got {:?}",
+                String::from_utf8_lossy(&ebody)
+            );
+            assert_eq!(read_ready_status(&mut stream), b'I');
+        }
+    }
+
+    // 2. Binary Bind of non-finite IEEE-754 FLOAT4 / FLOAT8 -> 22P03.
+    for (stmt_name, raw_bytes) in [
+        ("nf_f4", f32::NAN.to_be_bytes().as_slice()),
+        ("nf_f8", f64::INFINITY.to_be_bytes().as_slice()),
+        ("nf_f8", f64::NEG_INFINITY.to_be_bytes().as_slice()),
+    ] {
+        send_extended(
+            &mut stream,
+            b'B',
+            &make_single_bind(stmt_name, 1, raw_bytes),
+        )
+        .expect("Bind binary non-finite");
+        send_extended(&mut stream, b'S', &[]).expect("Sync binary non-finite");
+        let (etype, ebody) = read_message(&mut stream).expect("read 22P03 err");
+        assert_eq!(etype, b'E');
+        assert!(String::from_utf8_lossy(&ebody).contains("22P03"));
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // 3. SetOp numeric/float coercion of 'NaN' / 'Infinity' -> 22P02 + clean recovery.
+    for bad_sql in [
+        "SELECT 1.5 UNION SELECT 'NaN'",
+        "SELECT 1.5e0 UNION SELECT 'Infinity'",
+    ] {
+        send_query(&mut stream, bad_sql).expect("send non-finite union");
+        let (etype, ebody) = read_message(&mut stream).expect("read union 22P02");
+        assert_eq!(etype, b'E');
+        assert!(String::from_utf8_lossy(&ebody).contains("22P02"));
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1");
+    assert_eq!(cols, vec![("?column?".into(), 23)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+}

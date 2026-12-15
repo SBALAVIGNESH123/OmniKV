@@ -14,7 +14,9 @@ import argparse
 import decimal
 import json
 import math
+import os
 import random
+import secrets
 import sys
 import time
 from dataclasses import dataclass, field
@@ -228,54 +230,76 @@ class DiffOracle:
             raise
         self.suites: list[SuiteStats] = []
         self.current: SuiteStats | None = None
+        self._pg_ephemeral_schema: str | None = None
 
     def ensure_disposable_targets(self, *, allow_destructive: bool) -> None:
-        """Refuse destructive DROP/CREATE DDL unless targeting dedicated test DBs or explicitly opted in."""
-        if allow_destructive:
-            return
-        pg_dbname = (self.pg.info.dbname or "").lower()
-        if not any(tag in pg_dbname for tag in ("diff", "test", "oracle", "tmp")):
-            raise RuntimeError(
-                f"Refusing destructive DDL against PostgreSQL database {self.pg.info.dbname!r}: "
-                "use a dedicated *_diff / *_test database or pass --allow-destructive."
-            )
-        allowed_prefixes = ("diff_", "fz_")
-        with self.pg.cursor() as cur:
-            cur.execute("SELECT current_schema()")
-            active_schema_row = cur.fetchone()
-            active_schema = active_schema_row[0] if active_schema_row else None
-            if active_schema is None:
+        """Fail closed on non-empty databases unless --allow-destructive is set, and
+        always isolate PostgreSQL tables inside a freshly created ephemeral schema."""
+        if not allow_destructive:
+            pg_dbname = (self.pg.info.dbname or "").lower()
+            if pg_dbname in ("", "postgres", "template0", "template1"):
+                raise RuntimeError(
+                    f"Refusing destructive DDL against system/default PostgreSQL database "
+                    f"{self.pg.info.dbname!r}: use a dedicated empty database or pass "
+                    "--allow-destructive."
+                )
+            with self.pg.cursor() as cur:
+                cur.execute(
+                    "SELECT n.nspname, c.relname "
+                    "FROM pg_catalog.pg_class c "
+                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+                    "  AND n.nspname NOT LIKE 'pg_toast%' "
+                    "  AND n.nspname NOT LIKE 'pg_temp%' "
+                    "  AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+                    "ORDER BY n.nspname, c.relname"
+                )
+                pg_existing = [f"{schema}.{tbl}" for schema, tbl in cur.fetchall()]
+            if pg_existing:
                 raise RuntimeError(
                     f"Refusing destructive DDL: PostgreSQL database {self.pg.info.dbname!r} "
-                    "has no active schema on search_path."
+                    f"is not empty (existing relations: {pg_existing!r}); use an empty "
+                    "dedicated database or pass --allow-destructive."
                 )
-            cur.execute(
-                "SELECT schemaname, tablename FROM pg_tables "
-                "WHERE schemaname = ANY (current_schemas(false))"
-            )
-            pg_foreign = [
-                f"{schema}.{tbl}"
-                for schema, tbl in cur.fetchall()
-                if not str(tbl).lower().startswith(allowed_prefixes)
-            ]
-        if pg_foreign:
-            raise RuntimeError(
-                f"Refusing destructive DDL: PostgreSQL database {self.pg.info.dbname!r} "
-                f"(active schema {active_schema!r}) contains non-oracle tables {pg_foreign!r}; "
-                "pass --allow-destructive to override."
-            )
-        with self.omni.cursor() as cur:
-            cur.execute("SHOW TABLES")
-            omni_foreign = [
-                r[0] for r in cur.fetchall() if not str(r[0]).lower().startswith(allowed_prefixes)
-            ]
-        if omni_foreign:
-            raise RuntimeError(
-                f"Refusing destructive DDL: OmniKV instance contains non-oracle tables "
-                f"{omni_foreign!r}; use a disposable instance or pass --allow-destructive."
-            )
+            with self.omni.cursor() as cur:
+                cur.execute("SHOW TABLES")
+                omni_existing = [r[0] for r in cur.fetchall()]
+            if omni_existing:
+                raise RuntimeError(
+                    f"Refusing destructive DDL: OmniKV instance is not empty "
+                    f"(existing tables: {omni_existing!r}); use an empty disposable "
+                    "instance or pass --allow-destructive."
+                )
+
+        # Always create a fresh, uniquely named schema on PostgreSQL and restrict
+        # search_path solely to it (no `public` fallback) so DROP TABLE IF EXISTS
+        # can never touch pre-existing PostgreSQL tables even with --allow-destructive.
+        schema_name = f"omnikv_pg16_diff_{int(time.time() * 1000)}_{os.getpid()}_{secrets.token_hex(4)}"
+        with self.pg.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA "{schema_name}"')
+            self._pg_ephemeral_schema = schema_name
+            cur.execute(f'SET search_path TO "{schema_name}"')
+            cur.execute("SELECT current_schema()")
+            active_row = cur.fetchone()
+            active = active_row[0] if active_row else None
+            if active != schema_name:
+                raise RuntimeError(
+                    f"Failed to isolate PostgreSQL search_path to {schema_name!r} "
+                    f"(current_schema() returned {active!r})."
+                )
 
     def close(self) -> None:
+        if self._pg_ephemeral_schema is not None:
+            schema = self._pg_ephemeral_schema
+            self._pg_ephemeral_schema = None
+            try:
+                if self.pg.info.transaction_status != TransactionStatus.IDLE:
+                    self.pg.rollback()
+                self.pg.autocommit = True
+                with self.pg.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            except Exception:
+                pass
         for conn in (self.pg, self.omni):
             try:
                 conn.close()
@@ -724,54 +748,68 @@ def run_suite_3_issue_112_error_recovery(oracle: DiffOracle) -> None:
         oracle.check_both_error_and_recover(bad_sql)
 
     # Also verify transactional error -> 25P02 aborted state -> ROLLBACK recovery.
-    txn_ok = True
+    txn_failures: list[tuple[str, str, Any, Any]] = []
     for name, conn in [("pg16", oracle.pg), ("omnikv", oracle.omni)]:
         conn.autocommit = False
         try:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
-                if not rows_equal(cur.fetchall(), [(1,)]):
-                    oracle._record_fail("SELECT 1 (txn)", f"{name} initial txn probe failed")
-                    txn_ok = False
+                got_init = cur.fetchall()
+                if not rows_equal(got_init, [(1,)]):
+                    txn_failures.append(
+                        ("SELECT 1 (txn)", f"{name} initial txn probe failed", [(1,)], got_init)
+                    )
                 err1: psycopg.DatabaseError | None = None
                 try:
                     cur.execute("SELECT FROM WHERE")
                 except psycopg.DatabaseError as exc:
                     err1 = exc
                 if err1 is None or err1.sqlstate != "42601":
-                    oracle._record_fail(
-                        "SELECT FROM WHERE (txn)",
-                        f"{name} expected 42601 inside txn",
-                        "42601",
-                        getattr(err1, "sqlstate", None),
+                    txn_failures.append(
+                        (
+                            "SELECT FROM WHERE (txn)",
+                            f"{name} expected 42601 inside txn",
+                            "42601",
+                            getattr(err1, "sqlstate", None),
+                        )
                     )
-                    txn_ok = False
                 err2: psycopg.DatabaseError | None = None
                 try:
                     cur.execute("SELECT 1")
                 except psycopg.DatabaseError as exc:
                     err2 = exc
                 if err2 is None or err2.sqlstate != "25P02":
-                    oracle._record_fail(
-                        "SELECT 1 (aborted txn)",
-                        f"{name} expected 25P02 in aborted txn",
-                        "25P02",
-                        getattr(err2, "sqlstate", None),
+                    txn_failures.append(
+                        (
+                            "SELECT 1 (aborted txn)",
+                            f"{name} expected 25P02 in aborted txn",
+                            "25P02",
+                            getattr(err2, "sqlstate", None),
+                        )
                     )
-                    txn_ok = False
             conn.rollback()
             with conn.cursor() as cur:
                 cur.execute("SELECT 1")
-                if not rows_equal(cur.fetchall(), [(1,)]):
-                    oracle._record_fail("SELECT 1 (post-rollback)", f"{name} post-rollback failed")
-                    txn_ok = False
+                got_post = cur.fetchall()
+                if not rows_equal(got_post, [(1,)]):
+                    txn_failures.append(
+                        (
+                            "SELECT 1 (post-rollback)",
+                            f"{name} post-rollback failed",
+                            [(1,)],
+                            got_post,
+                        )
+                    )
             conn.commit()
         finally:
             if conn.info.transaction_status != TransactionStatus.IDLE:
                 conn.rollback()
             conn.autocommit = True
-    if txn_ok:
+    if not txn_failures:
         oracle._record_pass()
+    else:
+        first = txn_failures[0]
+        oracle._record_fail(first[0], "; ".join(f[1] for f in txn_failures), first[2], first[3])
 
 
 def run_suite_4_3vl_nulls_like_in(oracle: DiffOracle) -> None:
@@ -1042,7 +1080,7 @@ def run_suite_9_transactions_and_params(oracle: DiffOracle) -> None:
 
     # Transaction COMMIT vs ROLLBACK + RYOW + transactional DDL rollback parity.
     oracle.exec_both("DROP TABLE IF EXISTS diff_tx_ephemeral")
-    txn_ryow_ok = True
+    ryow_failures: list[tuple[str, str, Any, Any]] = []
     for name, conn in [("pg16", oracle.pg), ("omnikv", oracle.omni)]:
         conn.autocommit = False
         try:
@@ -1052,13 +1090,14 @@ def run_suite_9_transactions_and_params(oracle: DiffOracle) -> None:
                 cur.execute("SELECT id, n FROM diff_tx WHERE id IN (1, 99) ORDER BY id ASC")
                 ryow = cur.fetchall()
                 if not rows_equal(ryow, [(1, 777), (99, 99)]):
-                    oracle._record_fail(
-                        "RYOW SELECT inside txn",
-                        f"{name} RYOW mismatch",
-                        [(1, 777), (99, 99)],
-                        ryow,
+                    ryow_failures.append(
+                        (
+                            "RYOW SELECT inside txn",
+                            f"{name} RYOW mismatch",
+                            [(1, 777), (99, 99)],
+                            ryow,
+                        )
                     )
-                    txn_ryow_ok = False
                 cur.execute("CREATE TABLE diff_tx_ephemeral (id INTEGER PRIMARY KEY)")
                 cur.execute("INSERT INTO diff_tx_ephemeral (id) VALUES (1)")
             conn.rollback()
@@ -1069,8 +1108,11 @@ def run_suite_9_transactions_and_params(oracle: DiffOracle) -> None:
             if conn.info.transaction_status != TransactionStatus.IDLE:
                 conn.rollback()
             conn.autocommit = True
-    if txn_ryow_ok:
+    if not ryow_failures:
         oracle._record_pass()
+    else:
+        first = ryow_failures[0]
+        oracle._record_fail(first[0], "; ".join(f[1] for f in ryow_failures), first[2], first[3])
 
     oracle.check_query("SELECT id, val, n FROM diff_tx ORDER BY id ASC")
     oracle.check_both_error_and_recover("SELECT * FROM diff_tx_ephemeral")
@@ -1215,17 +1257,23 @@ def main() -> int:
     parser.add_argument(
         "--allow-destructive",
         action="store_true",
-        help="Allow destructive DROP/CREATE DDL on databases not named *_diff/*_test",
+        help=(
+            "Allow destructive DROP/CREATE DDL when target PostgreSQL/OmniKV instances "
+            "are non-empty (PostgreSQL still runs inside an isolated ephemeral schema)"
+        ),
     )
     args = parser.parse_args()
 
     start = time.monotonic()
     oracle: DiffOracle | None = None
-    preflight_suite: SuiteStats | None = None
+    preflight_suite = SuiteStats(name="0_preflight_and_connection")
     fatal_error: str | None = None
     try:
         oracle = DiffOracle(args.pg_dsn, args.omnikv_dsn)
         oracle.ensure_disposable_targets(allow_destructive=args.allow_destructive)
+        preflight_suite.queries = 1
+        preflight_suite.passed = 1
+        oracle.suites.insert(0, preflight_suite)
         run_suite_1_issue_110_literal_select(oracle)
         run_suite_2_issue_111_aggregates(oracle)
         run_suite_3_issue_112_error_recovery(oracle)
@@ -1241,11 +1289,10 @@ def main() -> int:
         if not isinstance(exc, RecordedOracleFailure):
             if oracle is not None and oracle.current is not None:
                 target = oracle.current
-            elif oracle is not None:
-                target = oracle.begin_suite("0_preflight_and_connection")
             else:
-                preflight_suite = SuiteStats(name="0_preflight_and_connection")
                 target = preflight_suite
+                if oracle is not None and preflight_suite not in oracle.suites:
+                    oracle.suites.insert(0, preflight_suite)
             target.queries += 1
             target.failures.append(
                 {
@@ -1256,15 +1303,12 @@ def main() -> int:
                     "omnikv": None,
                 }
             )
-        raise
     finally:
         if oracle is not None:
             suites = oracle.suites
             oracle.close()
-        elif preflight_suite is not None:
-            suites = [preflight_suite]
         else:
-            suites = []
+            suites = [preflight_suite]
         elapsed = round(time.monotonic() - start, 2)
         total_q = sum(s.queries for s in suites)
         total_pass = sum(s.passed for s in suites)

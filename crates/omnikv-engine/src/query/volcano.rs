@@ -622,7 +622,12 @@ fn index_bounds(
                     && *field_type == crate::secondary_index::IndexFieldType::Float
                     && value
                         .as_f64()
-                        .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+                        .filter(|f| f.is_finite())
+                        .or_else(|| {
+                            value
+                                .as_str()
+                                .and_then(|s| s.parse::<f64>().ok().filter(|f| f.is_finite()))
+                        })
                         .is_some_and(|f| f == 0.0);
                 let (low_val, low_enc, high_val, high_enc) = if is_v0_zero_float {
                     let neg_val = serde_json::Value::String("-0.0".into());
@@ -2425,8 +2430,16 @@ pub fn compute_aggregate(
                 });
                 (name, Some(sum))
             } else {
-                let sum: f64 = values.iter().filter_map(|v| v.parse::<f64>().ok()).sum();
-                (name, Some(sum.to_string()))
+                let parsed: Vec<f64> = values
+                    .iter()
+                    .filter_map(|v| v.parse::<f64>().ok().filter(|f| f.is_finite()))
+                    .collect();
+                if parsed.is_empty() {
+                    (name, None)
+                } else {
+                    let sum: f64 = parsed.iter().sum();
+                    (name, Some(sum.to_string()))
+                }
             }
         }
         AggFunc::Avg => {
@@ -2440,12 +2453,16 @@ pub fn compute_aggregate(
                 });
                 (name, Some(avg_decimal(&sum, values.len())))
             } else {
-                let avg = values
+                let parsed: Vec<f64> = values
                     .iter()
-                    .filter_map(|v| v.parse::<f64>().ok())
-                    .sum::<f64>()
-                    / values.len() as f64;
-                (name, Some(avg.to_string()))
+                    .filter_map(|v| v.parse::<f64>().ok().filter(|f| f.is_finite()))
+                    .collect();
+                if parsed.is_empty() {
+                    (name, None)
+                } else {
+                    let avg = parsed.iter().sum::<f64>() / parsed.len() as f64;
+                    (name, Some(avg.to_string()))
+                }
             }
         }
         AggFunc::Min => {
