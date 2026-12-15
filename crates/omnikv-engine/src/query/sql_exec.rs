@@ -2912,7 +2912,7 @@ impl SqlExecutor {
                             target,
                             group_rows,
                             crate::volcano::type_lookup(col_types, target),
-                        );
+                        )?;
                         col_names.push(alias.unwrap_or(name));
                         result_row.push(val);
                     }
@@ -2949,7 +2949,7 @@ impl SqlExecutor {
                     target,
                     &refs,
                     crate::volcano::type_lookup(col_types, target),
-                );
+                )?;
                 col_names.push(col.alias().map_or(name, str::to_string));
                 result_row.push(val);
             }
@@ -4096,7 +4096,7 @@ fn compute_aggregate(
     target: &str,
     rows: &[&Row],
     col_type: Option<&ColumnType>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     crate::volcano::compute_aggregate(func, target, rows, col_type)
 }
 

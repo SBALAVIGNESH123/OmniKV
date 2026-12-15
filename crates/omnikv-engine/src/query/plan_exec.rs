@@ -540,7 +540,7 @@ impl PlanExecutor {
                 if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
                     let refs: Vec<&Row> = rows.iter().collect();
                     let (name, val) =
-                        compute_aggregate(func, target, &refs, type_lookup(&self.types, target));
+                        compute_aggregate(func, target, &refs, type_lookup(&self.types, target))?;
                     result.insert(name, val);
                 }
             }
@@ -583,7 +583,7 @@ impl PlanExecutor {
                             target,
                             group_rows,
                             type_lookup(&self.types, target),
-                        );
+                        )?;
                         row.insert(name, val);
                     }
                     _ => {}
@@ -718,7 +718,7 @@ fn compute_aggregate(
     target: &str,
     rows: &[&Row],
     col_type: Option<&ColumnType>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     crate::volcano::compute_aggregate(func, target, rows, col_type)
 }
 

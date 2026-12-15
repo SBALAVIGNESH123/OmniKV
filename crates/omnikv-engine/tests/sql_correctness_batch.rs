@@ -1225,3 +1225,65 @@ fn stats_decode_typed_null_rows() {
     );
     assert_eq!(v.distinct_count, 1, "the literal 'x' is the only value");
 }
+
+/// SUM and AVG must fail closed on non-NULL values incompatible with the
+/// column's numeric type instead of silently dropping them, while COUNT still
+/// counts every non-NULL row and valid subsets / whole-number FLOAT averages
+/// succeed cleanly.
+#[test]
+fn sum_and_avg_fail_closed_on_invalid_values_across_executors() {
+    let e = create_env("sum_avg_fail_closed");
+    exec(
+        &e,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, vi INTEGER, vf DOUBLE PRECISION)",
+    );
+    exec(
+        &e,
+        "INSERT INTO t (id, grp, vi, vf) VALUES \
+         (1, 'ok', 10, 2.0), (2, 'ok', 20, 2.0), (3, 'ok', NULL, NULL), \
+         (4, 'bad_i', 'abc', 1.5), (5, 'bad_dec', '1.5', 1.5), (6, 'bad_f', 5, 'nope')",
+    );
+
+    assert_eq!(
+        rows(&e, "SELECT COUNT(vi), COUNT(vf) FROM t"),
+        vec![["5", "5"]]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT COUNT(vi), SUM(vi), AVG(vi), AVG(vf) FROM t WHERE grp = 'ok'"
+        ),
+        vec![["2", "30", "15.0000000000000000", "2"]]
+    );
+
+    for bad_sql in [
+        "SELECT SUM(vi) FROM t",
+        "SELECT AVG(vi) FROM t",
+        "SELECT SUM(vi) FROM t WHERE id > 0",
+        "SELECT grp, SUM(vi) FROM t GROUP BY grp",
+        "SELECT SUM(vi) FROM t WHERE grp = 'bad_dec'",
+        "SELECT AVG(vi) FROM t WHERE grp = 'bad_dec'",
+        "SELECT SUM(vf) FROM t",
+        "SELECT AVG(vf) FROM t WHERE grp = 'bad_f'",
+        "SELECT grp, AVG(vf) FROM t GROUP BY grp",
+    ] {
+        let msg = err(&e, bad_sql);
+        assert!(
+            msg.contains("invalid input syntax"),
+            "expected fail-closed numeric error for `{bad_sql}`, got: {msg}"
+        );
+    }
+
+    exec(
+        &e,
+        "CREATE TABLE ovf (id INTEGER PRIMARY KEY, f DOUBLE PRECISION)",
+    );
+    exec(&e, "INSERT INTO ovf (id, f) VALUES (1, 1e308), (2, 1e308)");
+    for ovf_sql in ["SELECT SUM(f) FROM ovf", "SELECT AVG(f) FROM ovf"] {
+        let msg = err(&e, ovf_sql);
+        assert!(
+            msg.contains("value out of range"),
+            "expected float overflow error for `{ovf_sql}`, got: {msg}"
+        );
+    }
+}

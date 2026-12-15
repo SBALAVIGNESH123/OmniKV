@@ -3330,7 +3330,7 @@ fn sqlstate_for_exec_error(e: &str) -> &'static str {
         "42804"
     } else if e.contains("invalid input syntax for type") {
         "22P02"
-    } else if e.contains("is out of range for type") {
+    } else if e.contains("is out of range for type") || e.contains("value out of range") {
         "22003"
     } else if e.contains("must have the same number of columns")
         || e.contains("subquery must return only one column")

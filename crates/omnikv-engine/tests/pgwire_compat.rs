@@ -4734,3 +4734,65 @@ fn pgwire_rejects_special_non_finite_float_and_numeric_values_deterministically(
     assert_eq!(cols, vec![("?column?".into(), 23)]);
     assert_eq!(rows, vec![vec![Some("1".into())]]);
 }
+
+#[test]
+fn pgwire_sum_and_avg_reject_invalid_values_with_22p02_on_simple_and_extended() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    for setup in [
+        "CREATE TABLE agg_bad (id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO agg_bad (id, v) VALUES (1, 10), (2, 'abc')",
+    ] {
+        send_query(&mut stream, setup).expect("send setup");
+        read_until_type(&mut stream, b'C');
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Simple Query: SUM/AVG fail closed with 22P02 and zero DataRows.
+    for sql in [
+        "SELECT SUM(v) FROM agg_bad",
+        "SELECT AVG(v) FROM agg_bad",
+        "SELECT SUM(v), AVG(v), COUNT(v) FROM agg_bad",
+    ] {
+        send_query(&mut stream, sql).expect("send simple invalid agg");
+        let (msg_type, body) = read_message(&mut stream).expect("read 22P02");
+        assert_eq!(msg_type, b'E', "expected ErrorResponse for `{sql}`");
+        assert!(
+            String::from_utf8_lossy(&body).contains("22P02"),
+            "expected SQLSTATE 22P02 for `{sql}`, got {:?}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Extended Query: Parse + Describe advertises OID 1700, Execute fails with 22P02 before DataRow.
+    for (name, sql) in [
+        ("bad_sum", "SELECT SUM(v) FROM agg_bad"),
+        ("bad_avg", "SELECT AVG(v) FROM agg_bad"),
+    ] {
+        send_extended(&mut stream, b'P', &parse_body(name, sql, &[])).expect("Parse");
+        send_extended(&mut stream, b'B', &bind_body_text_params("", name, &[])).expect("Bind");
+        send_extended(&mut stream, b'D', &kind_body(b'P', "")).expect("Describe");
+        send_extended(&mut stream, b'E', &execute_body("")).expect("Execute");
+        send_extended(&mut stream, b'S', &[]).expect("Sync");
+        read_until_type(&mut stream, b'1');
+        read_until_type(&mut stream, b'2');
+        let row_desc = read_until_type(&mut stream, b'T');
+        let decoded = decode_row_description(&row_desc);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].1, 1700);
+        let (msg_type, body) = read_message(&mut stream).expect("read exec 22P02");
+        assert_eq!(msg_type, b'E', "expected Execute ErrorResponse for `{sql}`");
+        assert!(String::from_utf8_lossy(&body).contains("22P02"));
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Connection recovers cleanly and valid COUNT / filtered SUM succeed.
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT COUNT(v) FROM agg_bad");
+    assert_eq!(cols[0].1, 20);
+    assert_eq!(rows, vec![vec![Some("2".into())]]);
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT SUM(v) FROM agg_bad WHERE id = 1");
+    assert_eq!(cols[0].1, 1700);
+    assert_eq!(rows, vec![vec![Some("10".into())]]);
+}

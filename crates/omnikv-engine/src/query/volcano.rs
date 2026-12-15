@@ -1339,9 +1339,18 @@ impl AggregateIter {
             let mut row = Row::new();
             for col in &agg_columns {
                 if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
-                    let (name, val) =
-                        compute_aggregate(func, target, &refs, type_lookup(&types, target));
-                    row.insert(name, val);
+                    match compute_aggregate(func, target, &refs, type_lookup(&types, target)) {
+                        Ok((name, val)) => {
+                            row.insert(name, val);
+                        }
+                        Err(error) => {
+                            return Self {
+                                result: Vec::new(),
+                                pos: 0,
+                                error: Some(error),
+                            };
+                        }
+                    }
                 }
             }
             return Self {
@@ -1351,35 +1360,54 @@ impl AggregateIter {
             };
         }
 
-        let mut groups: HashMap<String, Vec<Row>> = HashMap::new();
+        let mut groups: HashMap<String, Vec<&Row>> = HashMap::new();
         for row in &all_rows {
             let key: String = group_by
                 .iter()
                 .map(|g| encode_key_part(row_lookup(row, g)))
                 .collect::<Vec<_>>()
                 .join("\u{0}");
-            groups.entry(key).or_default().push(row.clone());
+            groups.entry(key).or_default().push(row);
         }
 
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(groups.len());
         for group_rows in groups.values() {
-            let refs: Vec<&Row> = group_rows.iter().collect();
             let mut row = Row::new();
             for col in &agg_columns {
                 match col.unwrap_alias() {
                     SelectColumn::Named(name) => {
-                        row.insert(name.clone(), row_lookup(refs[0], name).map(str::to_string));
+                        row.insert(
+                            name.clone(),
+                            row_lookup(group_rows[0], name).map(str::to_string),
+                        );
                     }
                     SelectColumn::Qualified(t, n) => {
                         let key = format!("{}.{}", t, n);
-                        row.insert(key.clone(), row_lookup(refs[0], &key).map(str::to_string));
+                        row.insert(
+                            key.clone(),
+                            row_lookup(group_rows[0], &key).map(str::to_string),
+                        );
                         row.entry(n.clone())
-                            .or_insert_with(|| row_lookup(refs[0], &key).map(str::to_string));
+                            .or_insert_with(|| row_lookup(group_rows[0], &key).map(str::to_string));
                     }
                     SelectColumn::Aggregate(func, target) => {
-                        let (name, val) =
-                            compute_aggregate(func, target, &refs, type_lookup(&types, target));
-                        row.insert(name, val);
+                        match compute_aggregate(
+                            func,
+                            target,
+                            group_rows,
+                            type_lookup(&types, target),
+                        ) {
+                            Ok((name, val)) => {
+                                row.insert(name, val);
+                            }
+                            Err(error) => {
+                                return Self {
+                                    result: Vec::new(),
+                                    pos: 0,
+                                    error: Some(error),
+                                };
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2392,12 +2420,96 @@ fn avg_decimal(sum: &str, n: usize) -> String {
     }
 }
 
+/// Running total of a SUM/AVG input: exact decimal digits when every value is
+/// an integer, otherwise an IEEE-754 double.
+enum NumericSum {
+    Exact(String),
+    Float(f64),
+}
+
+/// Exact integer accumulator using a checked `i128` register fast path and
+/// falling back to arbitrary-precision decimal strings only on `i128` overflow.
+fn sum_exact_integers(values: &[&str]) -> NumericSum {
+    let mut acc: i128 = 0;
+    for v in values {
+        let trimmed = v.trim();
+        match trimmed
+            .parse::<i128>()
+            .ok()
+            .and_then(|n| acc.checked_add(n))
+        {
+            Some(next) => acc = next,
+            None => {
+                let sum = values.iter().fold("0".to_string(), |s, value| {
+                    add_signed_decimal(&s, value.trim())
+                });
+                return NumericSum::Exact(sum);
+            }
+        }
+    }
+    NumericSum::Exact(acc.to_string())
+}
+
+/// Validates and sums SUM/AVG inputs in one pass according to the declared
+/// column type. Fails closed (`22P02` / `22003`): any non-NULL value that does
+/// not match the numeric domain returns an error instead of being silently
+/// skipped.
+fn sum_numeric_values(
+    values: &[&str],
+    col_type: Option<&ColumnType>,
+) -> Result<NumericSum, String> {
+    match col_type {
+        Some(ColumnType::Integer) => {
+            for v in values {
+                if !crate::sql::is_unquoted_signed_digits(v.trim()) {
+                    return Err(format!("invalid input syntax for type integer: \"{v}\""));
+                }
+            }
+            Ok(sum_exact_integers(values))
+        }
+        Some(ColumnType::Float) => {
+            let mut float_sum = 0.0f64;
+            for v in values {
+                let Some(f) = v.trim().parse::<f64>().ok().filter(|f| f.is_finite()) else {
+                    return Err(format!(
+                        "invalid input syntax for type double precision: \"{v}\""
+                    ));
+                };
+                float_sum += f;
+            }
+            if !float_sum.is_finite() {
+                return Err("value out of range: overflow".to_string());
+            }
+            Ok(NumericSum::Float(float_sum))
+        }
+        _ => {
+            if values
+                .iter()
+                .all(|v| crate::sql::is_unquoted_signed_digits(v.trim()))
+            {
+                return Ok(sum_exact_integers(values));
+            }
+            let mut float_sum = 0.0f64;
+            for v in values {
+                let Some(f) = v.trim().parse::<f64>().ok().filter(|f| f.is_finite()) else {
+                    return Err(format!("invalid input syntax for type numeric: \"{v}\""));
+                };
+                float_sum += f;
+            }
+            if !float_sum.is_finite() {
+                return Err("value out of range: overflow".to_string());
+            }
+            Ok(NumericSum::Float(float_sum))
+        }
+    }
+}
+
 pub fn compute_aggregate(
     func: &AggFunc,
     target: &str,
     rows: &[&Row],
     col_type: Option<&ColumnType>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     let name = format!("{}({})", format!("{:?}", func).to_lowercase(), target);
     // COUNT(*) tallies rows; COUNT(col) skips nulls, per the SQL standard.
     let values: Vec<&str> = if target == "*" {
@@ -2405,7 +2517,7 @@ pub fn compute_aggregate(
     } else {
         rows.iter().filter_map(|r| row_lookup(r, target)).collect()
     };
-    match func {
+    Ok(match func {
         AggFunc::Count => {
             let n = if target == "*" {
                 rows.len()
@@ -2418,53 +2530,14 @@ pub fn compute_aggregate(
         AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max if values.is_empty() => {
             (name, None)
         }
-        AggFunc::Sum => {
-            if values
-                .iter()
-                .all(|v| crate::sql::is_unquoted_signed_digits(v))
-            {
-                // Decimal accumulation stays exact and cannot panic or wrap
-                // even when individual values or the running sum exceed i128.
-                let sum = values.iter().fold("0".to_string(), |sum, value| {
-                    add_signed_decimal(&sum, value)
-                });
-                (name, Some(sum))
-            } else {
-                let parsed: Vec<f64> = values
-                    .iter()
-                    .filter_map(|v| v.parse::<f64>().ok().filter(|f| f.is_finite()))
-                    .collect();
-                if parsed.is_empty() {
-                    (name, None)
-                } else {
-                    let sum: f64 = parsed.iter().sum();
-                    (name, Some(sum.to_string()))
-                }
-            }
-        }
-        AggFunc::Avg => {
-            if values
-                .iter()
-                .all(|v| crate::sql::is_unquoted_signed_digits(v))
-                && !values.is_empty()
-            {
-                let sum = values.iter().fold("0".to_string(), |sum, value| {
-                    add_signed_decimal(&sum, value)
-                });
-                (name, Some(avg_decimal(&sum, values.len())))
-            } else {
-                let parsed: Vec<f64> = values
-                    .iter()
-                    .filter_map(|v| v.parse::<f64>().ok().filter(|f| f.is_finite()))
-                    .collect();
-                if parsed.is_empty() {
-                    (name, None)
-                } else {
-                    let avg = parsed.iter().sum::<f64>() / parsed.len() as f64;
-                    (name, Some(avg.to_string()))
-                }
-            }
-        }
+        AggFunc::Sum => match sum_numeric_values(&values, col_type)? {
+            NumericSum::Exact(sum) => (name, Some(sum)),
+            NumericSum::Float(sum) => (name, Some(sum.to_string())),
+        },
+        AggFunc::Avg => match sum_numeric_values(&values, col_type)? {
+            NumericSum::Exact(sum) => (name, Some(avg_decimal(&sum, values.len()))),
+            NumericSum::Float(sum) => (name, Some((sum / values.len() as f64).to_string())),
+        },
         AggFunc::Min => {
             // Aggregates skip nulls, so MIN never reports "NULL" as a value.
             let min = values
@@ -2482,5 +2555,5 @@ pub fn compute_aggregate(
                 .map(str::to_string);
             (name, max)
         }
-    }
+    })
 }
