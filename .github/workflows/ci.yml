@@ -258,6 +258,8 @@ jobs:
       run: cargo build -p omnikv-server --release --locked
     - name: Install psycopg v3
       run: python -m pip install "psycopg[binary]>=3.1,<4"
+    - name: Run differential oracle comparator unit tests
+      run: python -m unittest scripts/test_pg16_diff_oracle.py -v
     - name: Run live PostgreSQL 16 vs OmniKV PgWire differential oracle
       run: |
         set -euo pipefail

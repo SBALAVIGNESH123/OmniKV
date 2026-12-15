@@ -23,8 +23,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import psycopg
-from psycopg.pq import TransactionStatus
+try:
+    import psycopg
+    from psycopg.pq import TransactionStatus
+except ImportError:  # pragma: no cover - allows standalone comparator unit tests without psycopg
+    psycopg = None  # type: ignore[assignment]
+    TransactionStatus = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +122,7 @@ def check_oids_match(
     return True
 
 
-def cells_equal(pg_cell: Any, omni_cell: Any, *, allow_dec_float_tol: bool = False) -> bool:
+def cells_equal(pg_cell: Any, omni_cell: Any, *, allow_float_tol: bool = False) -> bool:
     a = normalize_cell(pg_cell)
     b = normalize_cell(omni_cell)
     if a is None or b is None:
@@ -127,7 +131,9 @@ def cells_equal(pg_cell: Any, omni_cell: Any, *, allow_dec_float_tol: bool = Fal
     tb, vb = b
     if ta == tb:
         if ta == "float":
-            return math.isclose(va, vb, rel_tol=1e-6, abs_tol=1e-6)
+            if allow_float_tol:
+                return math.isclose(va, vb, rel_tol=1e-9, abs_tol=1e-9)
+            return va == vb
         if ta == "dec":
             # Same value AND same display scale: Decimal('2') == Decimal('2.0000')
             # in Python, but the NUMERIC wire text differs.
@@ -139,9 +145,8 @@ def cells_equal(pg_cell: Any, omni_cell: Any, *, allow_dec_float_tol: bool = Fal
         dv = vb if ta == "int" else va
         return decimal.Decimal(iv) == dv
     # Tolerant Decimal <-> float equality ONLY for explicitly marked approximate
-    # columns (such as AVG or mixed integer/float UNIONs), never for exact integer
-    # columns or integer SUM/MIN/MAX/COUNT aggregates.
-    if allow_dec_float_tol and {ta, tb} == {"dec", "float"}:
+    # columns (`approx_cols`), never for non-approximate columns.
+    if allow_float_tol and {ta, tb} == {"dec", "float"}:
         dv = va if ta == "dec" else vb
         fv = vb if ta == "dec" else va
         try:
@@ -150,7 +155,7 @@ def cells_equal(pg_cell: Any, omni_cell: Any, *, allow_dec_float_tol: bool = Fal
             return False
         if not math.isfinite(f_dv):
             return False
-        return math.isclose(f_dv, fv, rel_tol=1e-6, abs_tol=1e-6)
+        return math.isclose(f_dv, fv, rel_tol=1e-9, abs_tol=1e-9)
     # Never equate int with float (would mask INTEGER advertised as FLOAT8 or >2^53 rounding).
     return False
 
@@ -160,15 +165,22 @@ def rows_equal(
     omni_rows: list[tuple[Any, ...]],
     *,
     approx_cols: set[int] | None = None,
+    num_cols: int | None = None,
 ) -> bool:
     if len(pg_rows) != len(omni_rows):
         return False
     approx = approx_cols or set()
+    if any(idx < 0 for idx in approx):
+        return False
+    if num_cols is not None and any(idx >= num_cols for idx in approx):
+        return False
     for r_pg, r_om in zip(pg_rows, omni_rows):
         if len(r_pg) != len(r_om):
             return False
+        if any(idx >= len(r_pg) for idx in approx):
+            return False
         if not all(
-            cells_equal(c1, c2, allow_dec_float_tol=(idx in approx))
+            cells_equal(c1, c2, allow_float_tol=(idx in approx))
             for idx, (c1, c2) in enumerate(zip(r_pg, r_om))
         ):
             return False
@@ -218,6 +230,8 @@ class RecordedOracleFailure(RuntimeError):
 
 class DiffOracle:
     def __init__(self, pg_dsn: str, omni_dsn: str) -> None:
+        if psycopg is None:
+            raise RuntimeError("psycopg v3 is required to connect to live servers")
         self.pg_dsn = pg_dsn
         self.omni_dsn = omni_dsn
         self.pg = psycopg.connect(pg_dsn, autocommit=True)
@@ -424,7 +438,7 @@ class DiffOracle:
 
         cmp_pg = pg_rows if ordered else sort_rows_canonical(pg_rows)
         cmp_om = om_rows if ordered else sort_rows_canonical(om_rows)
-        if not rows_equal(cmp_pg, cmp_om, approx_cols=approx_cols):
+        if not rows_equal(cmp_pg, cmp_om, approx_cols=approx_cols, num_cols=len(pg_cols)):
             self._record_fail(
                 sql if params is None else f"{sql}  [params={params!r}]",
                 "result row mismatch",

@@ -1267,10 +1267,11 @@ fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
 /// Handles a Parse ('P') message: parse-check the statement (syntax
 /// errors are reported HERE, at Parse time, like PostgreSQL), store it
 /// under its name (the unnamed statement lives under ""), and reply
-/// ParseComplete. Per PostgreSQL, the unnamed statement is destroyed by
-/// any Parse; named statements are replaced on name collision and capped
-/// per connection. Parameter type OIDs sent by the client are accepted
-/// but not enforced (parameters bind as text); Describe echoes them.
+/// ParseComplete. Per PostgreSQL, the unnamed statement is replaced by
+/// any Parse (destroying unnamed portals); duplicate non-empty statement
+/// names fail with SQLSTATE 42P05, and named statements are capped per
+/// connection. Declared parameter type OIDs are recorded on the statement,
+/// echoed by Describe, and enforced during Bind/Execute.
 fn handle_parse(
     conn: &mut ConnectionState,
     stream: &mut PgStream,

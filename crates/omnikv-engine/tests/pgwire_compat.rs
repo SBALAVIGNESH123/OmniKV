@@ -3315,8 +3315,7 @@ fn pgwire_binary_parameters_and_typed_column_oids() {
     }
 
     let addr = spawn_pgwire_server().expect("spawn server");
-    let mut stream = TcpStream::connect(&addr).expect("connect");
-    complete_handshake(&mut stream).expect("handshake");
+    let mut stream = connect_pgwire_with_timeout(&addr);
 
     send_query(
         &mut stream,
