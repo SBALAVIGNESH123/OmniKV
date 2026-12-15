@@ -444,6 +444,102 @@ const MAX_SQL_PLACEHOLDER_INDEX: usize = i16::MAX as usize;
 const MAX_SQL_SELECT_COLUMNS: usize = i16::MAX as usize;
 const MAX_NUMERIC_LITERAL_LEN: usize = 2048;
 const MAX_NUMERIC_LITERAL_EXP: i32 = 1000;
+/// PostgreSQL `UNKNOWNOID` (`705`) assigned initially to quoted `'...'` and `NULL`
+/// literals before `SetOp` type resolution (finalized to `TEXT` `25` at output).
+pub(crate) const PG_UNKNOWN_OID: i32 = 705;
+/// PostgreSQL `InvalidOid` (`0`) assigned initially to `$n` placeholders without
+/// an explicit `Parse` parameter OID.
+pub(crate) const PG_UNSPECIFIED_OID: i32 = 0;
+
+/// Applies `Parse`-declared parameter OIDs to `$n` slots in `SelectValues`
+/// projections (including nested `SetOp`, `Explain`, and `InSubquery` nodes)
+/// so both `Describe` and `SetOp` type resolution use the declared parameter types.
+pub fn apply_declared_param_oids(stmt: &mut SqlStatement, param_oids: &[u32]) {
+    if param_oids.is_empty() {
+        return;
+    }
+    match stmt {
+        SqlStatement::SelectValues { items, type_oids } => {
+            for (idx, (val, _)) in items.iter().enumerate() {
+                if let SqlValue::Placeholder(n) = val
+                    && let Some(&decl) = param_oids.get(n.saturating_sub(1))
+                    && decl != 0
+                    && let Ok(oid_i32) = i32::try_from(decl)
+                    && let Some(slot) = type_oids.get_mut(idx)
+                {
+                    *slot = oid_i32;
+                }
+            }
+        }
+        SqlStatement::SetOp { left, right, .. } => {
+            apply_declared_param_oids(left, param_oids);
+            apply_declared_param_oids(right, param_oids);
+        }
+        SqlStatement::Explain(inner) | SqlStatement::ExplainAnalyze(inner) => {
+            apply_declared_param_oids(inner, param_oids);
+        }
+        SqlStatement::Select {
+            where_clause,
+            having,
+            ..
+        } => {
+            if let Some(expr) = where_clause {
+                apply_declared_param_oids_where(expr, param_oids);
+            }
+            if let Some(expr) = having {
+                apply_declared_param_oids_where(expr, param_oids);
+            }
+        }
+        SqlStatement::Update { where_clause, .. } | SqlStatement::Delete { where_clause, .. } => {
+            if let Some(expr) = where_clause {
+                apply_declared_param_oids_where(expr, param_oids);
+            }
+        }
+        SqlStatement::CreateTable { .. }
+        | SqlStatement::DropTable { .. }
+        | SqlStatement::Insert { .. }
+        | SqlStatement::ShowTables => {}
+    }
+}
+
+fn apply_declared_param_oids_where(expr: &mut WhereExpr, param_oids: &[u32]) {
+    match expr {
+        WhereExpr::And(l, r) | WhereExpr::Or(l, r) => {
+            apply_declared_param_oids_where(l, param_oids);
+            apply_declared_param_oids_where(r, param_oids);
+        }
+        WhereExpr::Not(inner) => apply_declared_param_oids_where(inner, param_oids),
+        WhereExpr::InSubquery(_, inner) => apply_declared_param_oids(inner, param_oids),
+        WhereExpr::Comparison { .. }
+        | WhereExpr::IsNull(_)
+        | WhereExpr::IsNotNull(_)
+        | WhereExpr::In(_, _) => {}
+    }
+}
+
+/// Parses PostgreSQL boolean text literals (`boolin` standard inputs).
+pub(crate) fn parse_pg_bool_literal(s: &str) -> Option<bool> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("t")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("y")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed == "1"
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("f")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("n")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 fn find_top_level_setop(tokens: &[String]) -> Option<usize> {
     let mut paren_depth = 0usize;
@@ -977,17 +1073,17 @@ fn parse_literal_select_value(token: &str) -> Option<(SqlValue, i32)> {
         && let Ok(n) = rest.parse::<usize>()
         && (1..=MAX_SQL_PLACEHOLDER_INDEX).contains(&n)
     {
-        return Some((SqlValue::Placeholder(n), 25));
+        return Some((SqlValue::Placeholder(n), PG_UNSPECIFIED_OID));
     }
     if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
         return Some((
             SqlValue::Text(token[1..token.len() - 1].replace("''", "'")),
-            25,
+            PG_UNKNOWN_OID,
         ));
     }
     let upper = token.to_uppercase();
     if upper == "NULL" {
-        return Some((SqlValue::Null, 25));
+        return Some((SqlValue::Null, PG_UNKNOWN_OID));
     }
     if upper == "TRUE" {
         return Some((SqlValue::Boolean(true), 16));

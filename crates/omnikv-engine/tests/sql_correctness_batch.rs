@@ -337,8 +337,10 @@ fn min_max_follow_declared_affinity() {
     assert_eq!(rows(&e, "SELECT MAX(v) FROM q WHERE id > 0"), vec![["2"]]);
 }
 
-/// A repeating integer average is rounded, not truncated at six places, and a
-/// terminating one renders exactly.
+/// An integer average follows PostgreSQL's base-10000 `select_div_scale`
+/// (16-20 fractional digits depending on magnitude, half-up rounded at the
+/// last kept digit) and preserves the exact `NUMERIC` display scale including
+/// trailing zeros (e.g. `2.0000000000000000` and `0.00000000000000000000`).
 #[test]
 fn integer_avg_rounds_instead_of_truncating() {
     let e = create_env("avgprec");
@@ -346,7 +348,7 @@ fn integer_avg_rounds_instead_of_truncating() {
     exec(&e, "INSERT INTO t (id, v) VALUES (1, 1), (2, 0), (3, 0)");
     assert_eq!(
         rows(&e, "SELECT AVG(v) FROM t"),
-        vec![["0.333333333333333"]]
+        vec![["0.33333333333333333333"]]
     );
 
     let e = create_env("avground");
@@ -355,10 +357,57 @@ fn integer_avg_rounds_instead_of_truncating() {
     for i in 2..=7 {
         exec(&e, &format!("INSERT INTO t (id, v) VALUES ({i}, 0)"));
     }
-    // 2/7 = 0.2857142857142857... rounds half-up at the last kept place.
+    // 2/7 = 0.2857142857142857142857... rounds half-up at the 20th place.
     assert_eq!(
         rows(&e, "SELECT AVG(v) FROM t"),
-        vec![["0.285714285714286"]]
+        vec![["0.28571428571428571429"]]
+    );
+
+    // Non-zero integer part lowers select_div_scale to 16 digits (5/3).
+    let e = create_env("avgscale16");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, 1), (2, 2), (3, 2)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["1.6666666666666667"]]
+    );
+
+    // Negative repeating average (-1/3) keeps exact sign and 20-digit scale.
+    let e = create_env("avgneg");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, -1), (2, 0), (3, 0)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["-0.33333333333333333333"]]
+    );
+
+    // Larger integer part (weight >= 1 in base 10000: 100000/3) scales to 12 digits.
+    let e = create_env("avgscale12");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(
+        &e,
+        "INSERT INTO t (id, v) VALUES (1, 100000), (2, 0), (3, 0)",
+    );
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["33333.333333333333"]]
+    );
+
+    // Exact terminating averages retain PostgreSQL's display scale (trailing zeros).
+    let e = create_env("avgexact");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, 2), (2, 2), (3, 2)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["2.0000000000000000"]]
+    );
+
+    let e = create_env("avgzero");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, -1), (2, 1)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["0.00000000000000000000"]]
     );
 }
 

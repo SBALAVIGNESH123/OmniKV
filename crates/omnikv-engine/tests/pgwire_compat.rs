@@ -1554,15 +1554,37 @@ fn pgwire_extended_protocol_parameter_binding_substitutes_values() {
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     let _ = read_ready_status(&mut stream);
 
-    // THE INJECTION ATTEMPT: a value containing SQL operators must bind as
-    // a plain text value. Under text substitution, `1 OR id > 0` would
-    // restructure the WHERE clause and return every row; under AST
-    // binding it compares a single text value against id and matches
-    // nothing.
+    // THE INJECTION ATTEMPT (typed INT4 OID): declaring $1 as INT4 (23)
+    // rejects non-integer SQL payload `1 OR id > 0` right at Bind with 22P02.
     send_extended(
         &mut stream,
         b'P',
         &parse_body("", "SELECT id FROM users WHERE id = $1", &[23]),
+    )
+    .expect("Parse typed injection probe");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("", "", &["1 OR id > 0"]),
+    )
+    .expect("Bind typed injection payload");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute");
+    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    read_until_type(&mut stream, b'1');
+    let (etype, ebody) = read_message(&mut stream).expect("read 22P02 bind error");
+    assert_eq!(
+        etype, b'E',
+        "non-integer text bound to OID 23 must fail at Bind"
+    );
+    assert!(String::from_utf8_lossy(&ebody).contains("22P02"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // THE INJECTION ATTEMPT (unspecified/text OID): a value containing SQL
+    // operators must bind as a plain text value into the AST and match nothing.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("", "SELECT id FROM users WHERE id = $1", &[]),
     )
     .expect("Parse injection probe");
     send_extended(
@@ -2546,6 +2568,12 @@ fn assert_wire_types_valid(cols: &[(String, i32)], rows: &[Vec<Option<String>>],
         for (cell, (col_name, oid)) in row.iter().zip(cols.iter()) {
             let Some(val) = cell else { continue };
             match *oid {
+                21 => {
+                    assert!(
+                        val.parse::<i16>().is_ok(),
+                        "OID 21 (INT2) column {col_name:?} in {sql:?} emitted non-i16 {val:?}"
+                    );
+                }
                 23 => {
                     assert!(
                         val.parse::<i32>().is_ok(),
@@ -2556,6 +2584,12 @@ fn assert_wire_types_valid(cols: &[(String, i32)], rows: &[Vec<Option<String>>],
                     assert!(
                         val.parse::<i64>().is_ok(),
                         "OID 20 (INT8) column {col_name:?} in {sql:?} emitted non-i64 {val:?}"
+                    );
+                }
+                700 => {
+                    assert!(
+                        val.parse::<f32>().is_ok_and(f32::is_finite),
+                        "OID 700 (FLOAT4) column {col_name:?} in {sql:?} emitted non-finite float {val:?}"
                     );
                 }
                 701 => {
@@ -2704,7 +2738,7 @@ fn pgwire_aggregates_and_group_by_return_accurate_values_over_live_tcp() {
         vec![vec![
             Some("4".into()),
             Some("3".into()),
-            Some("90".into()),
+            Some("90.0000000000000000".into()),
             Some("270".into()),
             Some("80".into()),
             Some("100".into()),
@@ -2760,7 +2794,7 @@ fn pgwire_aggregates_and_group_by_return_accurate_values_over_live_tcp() {
     let data = read_until_type(&mut stream, b'D');
     assert_eq!(
         decode_data_row(&data),
-        vec![Some("2".into()), Some("95".into())]
+        vec![Some("2".into()), Some("95.0000000000000000".into())]
     );
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     assert_eq!(read_ready_status(&mut stream), b'I');
@@ -2845,10 +2879,21 @@ fn pgwire_union_booleans_mixed_types_and_select_aliases_preserve_real_semantics(
     assert_eq!(cols, vec![("?column?".into(), 16)]);
     assert_eq!(rows, vec![vec![Some("t".into())], vec![Some("f".into())]]);
 
-    // Mixed types across UNION must widen OID to TEXT (25), never emitting INT8 for text.
-    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1 UNION SELECT 'abc'");
-    assert_eq!(cols, vec![("?column?".into(), 25)]);
-    assert_eq!(rows, vec![vec![Some("1".into())], vec![Some("abc".into())]]);
+    // Unknown literal '01' coerces to INT4 (23) across UNION and deduplicates with 1;
+    // uncoercible 'abc' must fail with PostgreSQL SQLSTATE 22P02 and recover cleanly.
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1 UNION SELECT '01'");
+    assert_eq!(cols, vec![("?column?".into(), 23)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+
+    send_query(&mut stream, "SELECT 1 UNION SELECT 'abc'").expect("send bad union");
+    let (etype, ebody) = read_message(&mut stream).expect("read union 22P02 error");
+    assert_eq!(etype, b'E');
+    assert!(
+        String::from_utf8_lossy(&ebody).contains("22P02"),
+        "expected 22P02 for SELECT 1 UNION SELECT 'abc', got {:?}",
+        String::from_utf8_lossy(&ebody)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
 
     // Table & aggregate AS aliases + ORDER BY alias over live TCP PgWire.
     for stmt in [
@@ -2880,13 +2925,13 @@ fn pgwire_union_booleans_mixed_types_and_select_aliases_preserve_real_semantics(
                 Some("b".into()),
                 Some("2".into()),
                 Some("50".into()),
-                Some("25".into()),
+                Some("25.0000000000000000".into()),
             ],
             vec![
                 Some("a".into()),
                 Some("1".into()),
                 Some("10".into()),
-                Some("10".into()),
+                Some("10.0000000000000000".into()),
             ],
         ]
     );
@@ -3035,7 +3080,7 @@ fn pgwire_describe_matches_execute_and_select_version_column_is_not_hijacked() {
         "SELECT 1",
         "SELECT 1 AS health, NULL AS empty, TRUE AS flag",
         "SELECT TRUE UNION SELECT FALSE",
-        "SELECT 1 UNION SELECT 'abc'",
+        "SELECT 1 UNION SELECT '01'",
         "SELECT * FROM releases",
         "SELECT releases.id, releases.version AS ver FROM releases",
         "SELECT COUNT(*) AS cnt, MAX(count_big) AS mx FROM releases",
@@ -3060,6 +3105,10 @@ fn pgwire_describe_matches_execute_and_select_version_column_is_not_hijacked() {
     // must all return clean SQLSTATE errors and keep the connection healthy.
     for (bad_sql, expected_state) in [
         ("SELECT 1 UNION SELECT 1, 2", "42601"),
+        ("SELECT 1 UNION SELECT 'abc'", "22P02"),
+        ("SELECT version FROM releases UNION SELECT 1", "42804"),
+        ("SELECT '1' UNION SELECT '2' UNION SELECT 3", "42804"),
+        ("SELECT NULL UNION SELECT NULL UNION SELECT 3", "42804"),
         (
             "SELECT id AS x, version AS x FROM releases ORDER BY x",
             "42702",
@@ -3547,8 +3596,8 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
         assert_eq!(read_ready_status(&mut stream), b'I');
     }
 
-    // 2. P1-2: Extended Describe(S) vs Execute on `SELECT TRUE UNION SELECT $1` with $1 = NULL
-    //    must keep consistent OID 25 (TEXT) and NOT rewrite "true" -> "t".
+    // 2. Extended Describe(S) vs Execute on `SELECT TRUE UNION SELECT $1` with $1 = NULL
+    //    resolves unspecified $1 to BOOL (OID 16) matching PostgreSQL and formats TRUE as "t".
     send_extended(
         &mut stream,
         b'P',
@@ -3568,16 +3617,16 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     read_until_type(&mut stream, b'1');
     read_until_type(&mut stream, b't');
     let desc = read_until_type(&mut stream, b'T');
-    assert_eq!(decode_row_description(&desc), vec![("?column?".into(), 25)]);
+    assert_eq!(decode_row_description(&desc), vec![("?column?".into(), 16)]);
     read_until_type(&mut stream, b'2');
     let r1 = decode_data_row(&read_until_type(&mut stream, b'D'));
     let r2 = decode_data_row(&read_until_type(&mut stream, b'D'));
     assert_eq!(read_command_complete(&mut stream), "SELECT 2");
     assert_eq!(read_ready_status(&mut stream), b'I');
     assert!(
-        (r1 == vec![Some("true".into())] && r2 == vec![None])
-            || (r1 == vec![None] && r2 == vec![Some("true".into())]),
-        "expected unordered {{Some(\"true\"), None}} under OID 25, got {r1:?}, {r2:?}"
+        (r1 == vec![Some("t".into())] && r2 == vec![None])
+            || (r1 == vec![None] && r2 == vec![Some("t".into())]),
+        "expected unordered {{Some(\"t\"), None}} under OID 16, got {r1:?}, {r2:?}"
     );
 
     // 3. P1-4: Binary NUMERIC edge cases (leading zero [0,5]->"5", neg zero [0]->"0",
@@ -4197,7 +4246,7 @@ fn pgwire_avg_integer_numeric_vs_float_wire_oids() {
     );
     assert_eq!(
         avg_rows,
-        vec![vec![Some("9007199254740993.5".into()), Some("2".into())]]
+        vec![vec![Some("9007199254740993.5000".into()), Some("2".into())]]
     );
 
     send_extended(&mut stream, b'P', &parse_body("s_avg", avg_sql, &[])).expect("Parse s_avg");
@@ -4338,6 +4387,174 @@ fn pgwire_bind_rejects_negative_parameter_lengths_below_minus_one() {
         );
         assert_eq!(read_ready_status(&mut stream), b'I');
     }
+
+    let (cols, rows, _) = query_rows(&mut stream, "SELECT 1");
+    assert_eq!(cols, vec![("?column?".into(), 23)]);
+    assert_eq!(rows, vec![vec![Some("1".into())]]);
+}
+
+#[test]
+fn pgwire_declared_parse_param_oids_propagate_to_select_describe_and_execute() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    // 1. Parse declares [INT4, BOOL, NUMERIC] -> Describe(S), Describe(P), and Execute
+    //    must advertise [23, 16, 1700] and format text-bound values accordingly.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body(
+            "p_typed",
+            "SELECT $1 AS a, $2 AS b, $3 AS c",
+            &[23, 16, 1700],
+        ),
+    )
+    .expect("Parse p_typed");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "p_typed")).expect("Describe(S)");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("port_t", "p_typed", &["42", "true", "123.450"]),
+    )
+    .expect("Bind port_t");
+    send_extended(&mut stream, b'D', &kind_body(b'P', "port_t")).expect("Describe(P)");
+    send_extended(&mut stream, b'E', &execute_body("port_t")).expect("Execute port_t");
+    send_extended(&mut stream, b'S', &[]).expect("Sync");
+
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b't');
+    let expected_cols = vec![("a".into(), 23), ("b".into(), 16), ("c".into(), 1700)];
+    assert_eq!(
+        decode_row_description(&read_until_type(&mut stream, b'T')),
+        expected_cols
+    );
+    read_until_type(&mut stream, b'2');
+    assert_eq!(
+        decode_row_description(&read_until_type(&mut stream, b'T')),
+        expected_cols
+    );
+    let row = decode_data_row(&read_until_type(&mut stream, b'D'));
+    assert_eq!(
+        row,
+        vec![Some("42".into()), Some("t".into()), Some("123.450".into())]
+    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 2. Text Bind value incompatible with Parse-declared OID 23 fails at Bind with 22P02.
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("port_bad", "p_typed", &["abc", "true", "1.0"]),
+    )
+    .expect("Bind invalid int text");
+    send_extended(&mut stream, b'S', &[]).expect("Sync bad bind");
+    let (etype, ebody) = read_message(&mut stream).expect("read bad bind err");
+    assert_eq!(etype, b'E');
+    assert!(
+        String::from_utf8_lossy(&ebody).contains("22P02"),
+        "expected 22P02 for invalid text INT4 param, got {:?}",
+        String::from_utf8_lossy(&ebody)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 3. Parse-declared TEXT ($1 = OID 25) in `SELECT $1 UNION SELECT 1` fails Describe with 42804.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("p_bad_u", "SELECT $1 UNION SELECT 1", &[25]),
+    )
+    .expect("Parse p_bad_u");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "p_bad_u")).expect("Describe p_bad_u");
+    send_extended(&mut stream, b'S', &[]).expect("Sync p_bad_u");
+    read_until_type(&mut stream, b'1');
+    let (etype, ebody) = read_message(&mut stream).expect("read 42804 err");
+    assert_eq!(etype, b'E');
+    assert!(
+        String::from_utf8_lossy(&ebody).contains("42804"),
+        "expected 42804 for TEXT vs INT4 UNION Describe, got {:?}",
+        String::from_utf8_lossy(&ebody)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_extended_frames_reject_trailing_bytes_and_bad_result_format_counts() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    // Prepare a valid statement + portal to exercise every Extended Protocol frame.
+    send_extended(&mut stream, b'P', &parse_body("s_ok", "SELECT 1", &[])).expect("Parse s_ok");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("p_ok", "s_ok", &[]),
+    )
+    .expect("Bind p_ok");
+    send_extended(&mut stream, b'S', &[]).expect("Sync setup");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    let mut parse_extra = parse_body("s_extra", "SELECT 1", &[]);
+    parse_extra.push(0xFF);
+    let mut bind_extra = bind_body_text_params("p_extra", "s_ok", &[]);
+    bind_extra.push(0xFF);
+    let mut desc_extra = kind_body(b'S', "s_ok");
+    desc_extra.push(0xFF);
+    let mut exec_extra = execute_body("p_ok");
+    exec_extra.push(0xFF);
+    let mut close_extra = kind_body(b'P', "p_ok");
+    close_extra.push(0xFF);
+
+    for (msg_type, body, label) in [
+        (b'P', parse_extra, "Parse"),
+        (b'B', bind_extra, "Bind"),
+        (b'D', desc_extra, "Describe"),
+        (b'E', exec_extra, "Execute"),
+        (b'C', close_extra, "Close"),
+        (b'H', vec![0xFF], "Flush"),
+    ] {
+        send_extended(&mut stream, msg_type, &body).expect("send trailing-byte frame");
+        send_extended(&mut stream, b'S', &[]).expect("Sync after trailing bytes");
+        let (etype, ebody) = read_message(&mut stream).expect("read trailing-byte error");
+        assert_eq!(
+            etype, b'E',
+            "{label} trailing bytes must return ErrorResponse"
+        );
+        assert!(
+            String::from_utf8_lossy(&ebody).contains("08P01"),
+            "expected 08P01 for {label} trailing bytes, got {:?}",
+            String::from_utf8_lossy(&ebody)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Sync with trailing bytes emits 08P01 ErrorResponse + ReadyForQuery directly.
+    send_extended(&mut stream, b'S', &[0xFF]).expect("Sync with trailing byte");
+    let (etype, ebody) = read_message(&mut stream).expect("read Sync trailing error");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("08P01"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Bind requesting 2 result format codes for a 1-column statement fails with 08P01.
+    let mut bad_rf = Vec::new();
+    bad_rf.extend_from_slice(b"p_rf\0s_ok\0");
+    bad_rf.extend_from_slice(&0i16.to_be_bytes());
+    bad_rf.extend_from_slice(&0i16.to_be_bytes());
+    bad_rf.extend_from_slice(&2i16.to_be_bytes());
+    bad_rf.extend_from_slice(&0i16.to_be_bytes());
+    bad_rf.extend_from_slice(&0i16.to_be_bytes());
+    send_extended(&mut stream, b'B', &bad_rf).expect("Bind bad result_formats count");
+    send_extended(&mut stream, b'S', &[]).expect("Sync bad result_formats");
+    let (etype, ebody) = read_message(&mut stream).expect("read bad result_formats err");
+    assert_eq!(etype, b'E');
+    assert!(
+        String::from_utf8_lossy(&ebody).contains("08P01"),
+        "expected 08P01 for bad result_formats count, got {:?}",
+        String::from_utf8_lossy(&ebody)
+    );
+    assert_eq!(read_ready_status(&mut stream), b'I');
 
     let (cols, rows, _) = query_rows(&mut stream, "SELECT 1");
     assert_eq!(cols, vec![("?column?".into(), 23)]);

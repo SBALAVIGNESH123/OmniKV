@@ -743,27 +743,34 @@ impl SqlExecutor {
                     ));
                 }
 
-                let left_types = self.infer_setop_col_types(left);
-                let right_types = self.infer_setop_col_types(right);
-                let col_types: Vec<SetOpColType> = (0..left_cols.len())
-                    .map(|i| {
-                        let l = left_types.get(i).copied().unwrap_or(SetOpColType::Text);
-                        let r = right_types.get(i).copied().unwrap_or(SetOpColType::Text);
-                        finalize_setop_col_type(combine_setop_col_type(l, r))
-                    })
-                    .collect();
+                let op_name = match op {
+                    SetOpType::Union => "UNION",
+                    SetOpType::Intersect => "INTERSECT",
+                    SetOpType::Except => "EXCEPT",
+                };
+                let left_types = self.infer_setop_col_types(left)?;
+                let right_types = self.infer_setop_col_types(right)?;
+                let mut col_types = Vec::with_capacity(left_cols.len());
+                for i in 0..left_cols.len() {
+                    let l = left_types.get(i).copied().unwrap_or(SetOpColType::Text);
+                    let r = right_types.get(i).copied().unwrap_or(SetOpColType::Text);
+                    let combined = combine_setop_col_type(l, r, op_name)?;
+                    col_types.push(finalize_setop_col_type(combined));
+                }
+
+                let left_rows: Vec<Vec<Cell>> = left_rows
+                    .into_iter()
+                    .map(|r| coerce_setop_row(r, &left_types, &col_types))
+                    .collect::<Result<_, _>>()?;
+                let right_rows: Vec<Vec<Cell>> = right_rows
+                    .into_iter()
+                    .map(|r| coerce_setop_row(r, &right_types, &col_types))
+                    .collect::<Result<_, _>>()?;
 
                 let combined_rows = match op {
                     SetOpType::Union => {
-                        let mut result: Vec<Vec<Cell>> = left_rows
-                            .into_iter()
-                            .map(|r| normalize_setop_row(r, &left_types, &col_types))
-                            .collect();
-                        result.extend(
-                            right_rows
-                                .into_iter()
-                                .map(|r| normalize_setop_row(r, &right_types, &col_types)),
-                        );
+                        let mut result = left_rows;
+                        result.extend(right_rows);
                         if !all {
                             let mut seen = std::collections::HashSet::new();
                             result.retain(|row| {
@@ -787,7 +794,7 @@ impl SqlExecutor {
                                     && *rem > 0
                                 {
                                     *rem -= 1;
-                                    result.push(normalize_setop_row(r, &left_types, &col_types));
+                                    result.push(r);
                                 }
                             }
                             result
@@ -800,10 +807,9 @@ impl SqlExecutor {
                             let mut seen = std::collections::HashSet::new();
                             left_rows
                                 .into_iter()
-                                .filter_map(|r| {
-                                    let key = canonical_setop_row_key(&r, &col_types);
-                                    (right_set.contains(&key) && seen.insert(key))
-                                        .then(|| normalize_setop_row(r, &left_types, &col_types))
+                                .filter(|r| {
+                                    let key = canonical_setop_row_key(r, &col_types);
+                                    right_set.contains(&key) && seen.insert(key)
                                 })
                                 .collect()
                         }
@@ -824,7 +830,7 @@ impl SqlExecutor {
                                 {
                                     *rem -= 1;
                                 } else {
-                                    result.push(normalize_setop_row(r, &left_types, &col_types));
+                                    result.push(r);
                                 }
                             }
                             result
@@ -837,10 +843,9 @@ impl SqlExecutor {
                             let mut seen = std::collections::HashSet::new();
                             left_rows
                                 .into_iter()
-                                .filter_map(|r| {
-                                    let key = canonical_setop_row_key(&r, &col_types);
-                                    (!right_set.contains(&key) && seen.insert(key))
-                                        .then(|| normalize_setop_row(r, &left_types, &col_types))
+                                .filter(|r| {
+                                    let key = canonical_setop_row_key(r, &col_types);
+                                    !right_set.contains(&key) && seen.insert(key)
                                 })
                                 .collect()
                         }
@@ -855,18 +860,30 @@ impl SqlExecutor {
         }
     }
 
-    fn infer_setop_col_types(&self, stmt: &SqlStatement) -> Vec<SetOpColType> {
+    fn infer_setop_col_types(&self, stmt: &SqlStatement) -> Result<Vec<SetOpColType>, String> {
         match stmt {
-            SqlStatement::SelectValues { items, type_oids } => items
+            SqlStatement::SelectValues { items, type_oids } => Ok(items
                 .iter()
                 .enumerate()
                 .map(|(idx, (v, _))| match type_oids.get(idx).copied() {
-                    Some(23 | 20) => SetOpColType::Integer,
+                    Some(crate::sql::PG_UNSPECIFIED_OID | crate::sql::PG_UNKNOWN_OID) => {
+                        SetOpColType::Unknown
+                    }
+                    Some(21) => SetOpColType::Int2,
+                    Some(23) => SetOpColType::Int4,
+                    Some(20) => SetOpColType::Int8,
                     Some(1700) => SetOpColType::Numeric,
-                    Some(701) => SetOpColType::Float,
+                    Some(700 | 701) => SetOpColType::Float,
                     Some(16) => SetOpColType::Boolean,
-                    _ => match v {
-                        SqlValue::Integer(_) => SetOpColType::Integer,
+                    Some(_) => SetOpColType::Text,
+                    None => match v {
+                        SqlValue::Integer(n) => {
+                            if i32::try_from(*n).is_ok() {
+                                SetOpColType::Int4
+                            } else {
+                                SetOpColType::Int8
+                            }
+                        }
                         SqlValue::Float(_) => SetOpColType::Float,
                         SqlValue::Boolean(_) => SetOpColType::Boolean,
                         SqlValue::Null | SqlValue::Text(_) | SqlValue::Placeholder(_) => {
@@ -874,7 +891,7 @@ impl SqlExecutor {
                         }
                     },
                 })
-                .collect(),
+                .collect()),
             SqlStatement::Select { columns, from, .. } => {
                 let tables: Vec<&str> = match from {
                     FromClause::Table(t) => vec![t.as_str()],
@@ -893,12 +910,14 @@ impl SqlExecutor {
                             }
                         }
                         SelectColumn::Aggregate(AggFunc::Count, _)
-                        | SelectColumn::WindowFunc { .. } => out.push(SetOpColType::Integer),
+                        | SelectColumn::WindowFunc { .. } => out.push(SetOpColType::Int8),
                         SelectColumn::Aggregate(AggFunc::Avg, t) => {
                             let avg_type = match self.lookup_setop_col_type(&tables, t) {
-                                SetOpColType::Integer | SetOpColType::Numeric => {
-                                    SetOpColType::Numeric
-                                }
+                                SetOpColType::Int2
+                                | SetOpColType::Int4
+                                | SetOpColType::Int8
+                                | SetOpColType::Int128
+                                | SetOpColType::Numeric => SetOpColType::Numeric,
                                 SetOpColType::Float => SetOpColType::Float,
                                 _ => SetOpColType::Text,
                             };
@@ -916,22 +935,33 @@ impl SqlExecutor {
                         }
                     }
                 }
-                out
+                Ok(out)
             }
-            SqlStatement::SetOp { left, right, .. } => {
-                let lt = self.infer_setop_col_types(left);
-                let rt = self.infer_setop_col_types(right);
+            SqlStatement::SetOp {
+                op, left, right, ..
+            } => {
+                let op_name = match op {
+                    SetOpType::Union => "UNION",
+                    SetOpType::Intersect => "INTERSECT",
+                    SetOpType::Except => "EXCEPT",
+                };
+                let lt = self.infer_setop_col_types(left)?;
+                let rt = self.infer_setop_col_types(right)?;
                 let n = lt.len().max(rt.len());
-                (0..n)
-                    .map(|i| {
-                        combine_setop_col_type(
-                            lt.get(i).copied().unwrap_or(SetOpColType::Text),
-                            rt.get(i).copied().unwrap_or(SetOpColType::Text),
-                        )
-                    })
-                    .collect()
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let l = lt.get(i).copied().unwrap_or(SetOpColType::Text);
+                    let r = rt.get(i).copied().unwrap_or(SetOpColType::Text);
+                    // PostgreSQL resolves each set-operation node on its own: a
+                    // nested `'1' UNION '2'` becomes TEXT before the outer node
+                    // sees it, so `... UNION SELECT 3` then fails with 42804.
+                    out.push(finalize_setop_col_type(combine_setop_col_type(
+                        l, r, op_name,
+                    )?));
+                }
+                Ok(out)
             }
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -3747,11 +3777,29 @@ fn parse_aggregate_reference(reference: &str) -> Option<(AggFunc, String)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetOpColType {
     Unknown,
-    Integer,
+    Int2,
+    Int4,
+    Int8,
+    Int128,
     Numeric,
     Float,
     Boolean,
     Text,
+}
+
+impl SetOpColType {
+    const fn pg_type_name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Int2 => "smallint",
+            Self::Int4 => "integer",
+            Self::Int8 => "bigint",
+            Self::Int128 | Self::Numeric => "numeric",
+            Self::Float => "double precision",
+            Self::Boolean => "boolean",
+            Self::Text => "text",
+        }
+    }
 }
 
 const fn table_col_to_setop(
@@ -3762,28 +3810,59 @@ const fn table_col_to_setop(
         return SetOpColType::Text;
     }
     match col_type {
-        ColumnType::Integer => SetOpColType::Integer,
+        ColumnType::Integer => SetOpColType::Int128,
         ColumnType::Float => SetOpColType::Float,
         ColumnType::Boolean => SetOpColType::Boolean,
         _ => SetOpColType::Text,
     }
 }
 
-const fn combine_setop_col_type(left: SetOpColType, right: SetOpColType) -> SetOpColType {
+fn combine_setop_col_type(
+    left: SetOpColType,
+    right: SetOpColType,
+    op_name: &str,
+) -> Result<SetOpColType, String> {
     match (left, right) {
-        (SetOpColType::Unknown, other) | (other, SetOpColType::Unknown) => other,
-        (SetOpColType::Integer, SetOpColType::Integer) => SetOpColType::Integer,
-        (SetOpColType::Numeric, SetOpColType::Numeric | SetOpColType::Integer)
-        | (SetOpColType::Integer, SetOpColType::Numeric) => SetOpColType::Numeric,
-        (
-            SetOpColType::Float,
-            SetOpColType::Float | SetOpColType::Numeric | SetOpColType::Integer,
-        )
-        | (SetOpColType::Numeric | SetOpColType::Integer, SetOpColType::Float) => {
-            SetOpColType::Float
+        (SetOpColType::Unknown, other) | (other, SetOpColType::Unknown) => Ok(other),
+        (a, b) if a == b => Ok(a),
+        (SetOpColType::Int2, SetOpColType::Int4) | (SetOpColType::Int4, SetOpColType::Int2) => {
+            Ok(SetOpColType::Int4)
         }
-        (SetOpColType::Boolean, SetOpColType::Boolean) => SetOpColType::Boolean,
-        _ => SetOpColType::Text,
+        (SetOpColType::Int2 | SetOpColType::Int4, SetOpColType::Int8)
+        | (SetOpColType::Int8, SetOpColType::Int2 | SetOpColType::Int4) => Ok(SetOpColType::Int8),
+        (SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8, SetOpColType::Int128)
+        | (SetOpColType::Int128, SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8) => {
+            Ok(SetOpColType::Int128)
+        }
+        (
+            SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8 | SetOpColType::Int128,
+            SetOpColType::Numeric,
+        )
+        | (
+            SetOpColType::Numeric,
+            SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8 | SetOpColType::Int128,
+        ) => Ok(SetOpColType::Numeric),
+        (
+            SetOpColType::Int2
+            | SetOpColType::Int4
+            | SetOpColType::Int8
+            | SetOpColType::Int128
+            | SetOpColType::Numeric,
+            SetOpColType::Float,
+        )
+        | (
+            SetOpColType::Float,
+            SetOpColType::Int2
+            | SetOpColType::Int4
+            | SetOpColType::Int8
+            | SetOpColType::Int128
+            | SetOpColType::Numeric,
+        ) => Ok(SetOpColType::Float),
+        _ => Err(format!(
+            "{op_name} types {} and {} cannot be matched",
+            left.pg_type_name(),
+            right.pg_type_name()
+        )),
     }
 }
 
@@ -3792,6 +3871,24 @@ const fn finalize_setop_col_type(ty: SetOpColType) -> SetOpColType {
         SetOpColType::Unknown => SetOpColType::Text,
         other => other,
     }
+}
+
+fn parse_bounded_setop_int<T>(raw: &str, type_name: &str) -> Result<String, String>
+where
+    T: std::str::FromStr + ToString,
+{
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<T>() {
+        return Ok(n.to_string());
+    }
+    if crate::sql::is_unquoted_signed_digits(trimmed) {
+        return Err(format!(
+            "value \"{raw}\" is out of range for type {type_name}"
+        ));
+    }
+    Err(format!(
+        "invalid input syntax for type {type_name}: \"{raw}\""
+    ))
 }
 
 fn canonical_numeric_setop_key(s: &str) -> Option<String> {
@@ -3815,10 +3912,12 @@ fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
     let s = cell.as_deref()?;
     match ty {
         SetOpColType::Text | SetOpColType::Unknown => Some(s.to_string()),
-        SetOpColType::Integer => s
-            .trim()
-            .parse::<i128>()
-            .map_or_else(|_| Some(format!("raw:{s}")), |n| Some(n.to_string())),
+        SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8 | SetOpColType::Int128 => {
+            s.trim().parse::<i128>().map_or_else(
+                |_| canonical_numeric_setop_key(s).or_else(|| Some(format!("raw:{s}"))),
+                |n| Some(n.to_string()),
+            )
+        }
         SetOpColType::Numeric => {
             canonical_numeric_setop_key(s).or_else(|| Some(format!("raw:{s}")))
         }
@@ -3834,16 +3933,11 @@ fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
                     Some(format!("f:{:016x}", c.to_bits()))
                 },
             ),
-        SetOpColType::Boolean => {
-            let trimmed = s.trim();
-            if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("t") {
-                Some("b:1".to_string())
-            } else if trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("f") {
-                Some("b:0".to_string())
-            } else {
-                Some(format!("raw:{s}"))
-            }
-        }
+        SetOpColType::Boolean => match crate::sql::parse_pg_bool_literal(s) {
+            Some(true) => Some("b:1".to_string()),
+            Some(false) => Some("b:0".to_string()),
+            None => Some(format!("raw:{s}")),
+        },
     }
 }
 
@@ -3859,41 +3953,43 @@ fn canonical_setop_row_key(row: &[Cell], col_types: &[SetOpColType]) -> Vec<Opti
         .collect()
 }
 
-fn normalize_setop_row(
+fn coerce_setop_row(
     row: Vec<Cell>,
     branch_types: &[SetOpColType],
     resolved_types: &[SetOpColType],
-) -> Vec<Cell> {
+) -> Result<Vec<Cell>, String> {
     row.into_iter()
         .enumerate()
         .map(|(i, cell)| {
             let branch = branch_types.get(i).copied().unwrap_or(SetOpColType::Text);
             let resolved = resolved_types.get(i).copied().unwrap_or(SetOpColType::Text);
             if branch != SetOpColType::Unknown {
-                return cell;
+                return Ok(cell);
             }
-            match (cell, resolved) {
-                (Some(s), SetOpColType::Integer) => {
-                    if let Ok(n) = s.trim().parse::<i128>() {
-                        Some(n.to_string())
-                    } else {
-                        Some(s)
-                    }
-                }
-                (Some(s), SetOpColType::Numeric) => {
-                    Some(crate::sql::normalize_exact_numeric_literal(s.trim()).unwrap_or(s))
-                }
-                (Some(s), SetOpColType::Boolean) => {
-                    let t = s.trim();
-                    if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("t") {
-                        Some("true".to_string())
-                    } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("f") {
-                        Some("false".to_string())
-                    } else {
-                        Some(s)
-                    }
-                }
-                (other, _) => other,
+            let Some(s) = cell else {
+                return Ok(None);
+            };
+            match resolved {
+                SetOpColType::Text | SetOpColType::Unknown => Ok(Some(s)),
+                SetOpColType::Int2 => parse_bounded_setop_int::<i16>(&s, "smallint").map(Some),
+                SetOpColType::Int4 => parse_bounded_setop_int::<i32>(&s, "integer").map(Some),
+                SetOpColType::Int8 => parse_bounded_setop_int::<i64>(&s, "bigint").map(Some),
+                SetOpColType::Int128 => parse_bounded_setop_int::<i128>(&s, "numeric").map(Some),
+                SetOpColType::Numeric => crate::sql::normalize_exact_numeric_literal(s.trim())
+                    .map(Some)
+                    .ok_or_else(|| format!("invalid input syntax for type numeric: \"{s}\"")),
+                SetOpColType::Float => s
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| Some(if f == 0.0 { 0.0 } else { f }.to_string()))
+                    .ok_or_else(|| {
+                        format!("invalid input syntax for type double precision: \"{s}\"")
+                    }),
+                SetOpColType::Boolean => crate::sql::parse_pg_bool_literal(&s)
+                    .map(|b| Some(b.to_string()))
+                    .ok_or_else(|| format!("invalid input syntax for type boolean: \"{s}\"")),
             }
         })
         .collect()

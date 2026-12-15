@@ -2114,15 +2114,51 @@ pub(crate) fn encode_key_part(v: Option<&str>) -> String {
     }
 }
 
+fn cmp_exact_signed_decimal(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let norm_a = crate::sql::normalize_exact_numeric_literal(a.trim())?;
+    let norm_b = crate::sql::normalize_exact_numeric_literal(b.trim())?;
+
+    fn split_parts(s: &str) -> (bool, &str, &str) {
+        let (neg, abs) = s.strip_prefix('-').map_or((false, s), |rest| (true, rest));
+        let (int_raw, frac_raw) = abs.split_once('.').unwrap_or((abs, ""));
+        let int_d = int_raw.trim_start_matches('0');
+        let frac_d = frac_raw.trim_end_matches('0');
+        let is_zero = int_d.is_empty() && frac_d.is_empty();
+        (neg && !is_zero, int_d, frac_d)
+    }
+
+    let (neg_a, int_a, frac_a) = split_parts(&norm_a);
+    let (neg_b, int_b, frac_b) = split_parts(&norm_b);
+
+    match (neg_a, neg_b) {
+        (true, false) => Some(std::cmp::Ordering::Less),
+        (false, true) => Some(std::cmp::Ordering::Greater),
+        (same_neg, _) => {
+            let mag = int_a
+                .len()
+                .cmp(&int_b.len())
+                .then_with(|| int_a.cmp(int_b))
+                .then_with(|| frac_a.cmp(frac_b));
+            Some(if same_neg { mag.reverse() } else { mag })
+        }
+    }
+}
+
 pub(crate) fn smart_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<i128>(), b.parse::<i128>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => match (a.parse::<f64>(), b.parse::<f64>()) {
-            (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
-                x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
-            }
-            _ => a.cmp(b),
-        },
+    if let (Ok(x), Ok(y)) = (a.parse::<i128>(), b.parse::<i128>()) {
+        return x.cmp(&y);
+    }
+    // Exact arbitrary-precision signed decimal comparison runs before f64 so
+    // > 2^53 integer-vs-decimal checks (e.g. 9007199254740992 vs .1) and
+    // > i128 integers never collide under IEEE-754 rounding.
+    if let Some(ord) = cmp_exact_signed_decimal(a, b) {
+        return ord;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+            x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        _ => a.cmp(b),
     }
 }
 
@@ -2250,13 +2286,51 @@ fn add_signed_decimal(left: &str, right: &str) -> String {
     }
 }
 
-/// `sum / n` as a decimal string. A terminating fraction renders in full; a
-/// repeating one is rounded half-up at `FRAC_DIGITS` places. The sum is kept
-/// as a decimal string so AVG remains safe when SUM exceeds i128.
+/// Base-10000 (`NBASE`) weight and leading digit matching PostgreSQL's
+/// `NumericVar` representation in `src/backend/utils/adt/numeric.c`.
+fn pg_base10000_weight_and_lead(abs_digits: &str) -> (i32, u32) {
+    if abs_digits == "0" || abs_digits.is_empty() {
+        return (0, 0);
+    }
+    let len = abs_digits.len();
+    let weight = i32::try_from((len - 1) / 4).unwrap_or(i32::MAX / 4);
+    let lead_len = ((len - 1) % 4) + 1;
+    let first_digit = abs_digits[..lead_len]
+        .parse::<u32>()
+        .expect("1..=4 ASCII digits fit u32");
+    (weight, first_digit)
+}
+
+/// PostgreSQL's `select_div_scale` rule for integer `AVG` (`NUMERIC` division):
+/// targets at least `NUMERIC_MIN_SIG_DIGITS = 16` significant digits in base-10000
+/// (`DEC_DIGITS = 4`), clamped to `[0, 1000]`.
+fn pg_select_div_scale(abs_sum: &str, n: usize) -> usize {
+    const NUMERIC_MIN_SIG_DIGITS: i32 = 16;
+    const DEC_DIGITS: i32 = 4;
+    const NUMERIC_MAX_DISPLAY_SCALE: i32 = 1000;
+    let n_str = n.to_string();
+    let (weight1, first_digit1) = pg_base10000_weight_and_lead(abs_sum);
+    let (weight2, first_digit2) = pg_base10000_weight_and_lead(&n_str);
+    let mut qweight = weight1.saturating_sub(weight2);
+    if first_digit1 <= first_digit2 {
+        qweight = qweight.saturating_sub(1);
+    }
+    let rscale = NUMERIC_MIN_SIG_DIGITS
+        .saturating_sub(qweight.saturating_mul(DEC_DIGITS))
+        .clamp(0, NUMERIC_MAX_DISPLAY_SCALE);
+    usize::try_from(rscale).unwrap_or(0)
+}
+
+/// `sum / n` as a decimal string with exactly PostgreSQL's `select_div_scale`
+/// fractional digits, rounded half away from zero. Like `numeric_div`, the
+/// display scale equals the computed scale, so trailing zeros are kept
+/// (`AVG(2, 2, 2)` is `2.0000000000000000`, `AVG(-1, 1)` is
+/// `0.00000000000000000000`). The sum is kept as a decimal string so AVG
+/// remains safe when SUM exceeds i128.
 fn avg_decimal(sum: &str, n: usize) -> String {
-    const FRAC_DIGITS: usize = 15;
     debug_assert!(n > 0);
     let (negative, absolute_sum) = normalized_decimal(sum);
+    let frac_digits = pg_select_div_scale(absolute_sum, n);
     let divisor = n as u128;
     let mut quotient = String::new();
     let mut remainder = 0u128;
@@ -2271,16 +2345,9 @@ fn avg_decimal(sum: &str, n: usize) -> String {
     if quotient.is_empty() {
         quotient.push('0');
     }
-    if remainder == 0 {
-        return if negative && quotient != "0" {
-            format!("-{quotient}")
-        } else {
-            quotient
-        };
-    }
 
-    let mut digits = Vec::with_capacity(FRAC_DIGITS);
-    while remainder != 0 && digits.len() < FRAC_DIGITS {
+    let mut digits = Vec::with_capacity(frac_digits);
+    while digits.len() < frac_digits {
         remainder *= 10;
         digits.push((remainder / divisor) as u8);
         remainder %= divisor;
@@ -2300,12 +2367,8 @@ fn avg_decimal(sum: &str, n: usize) -> String {
             }
             if carried {
                 quotient = add_abs_decimal(&quotient, "1");
-                digits.clear();
             }
         }
-    }
-    while digits.last() == Some(&0) {
-        digits.pop();
     }
     let fraction: String = digits
         .iter()
@@ -2316,7 +2379,8 @@ fn avg_decimal(sum: &str, n: usize) -> String {
     } else {
         format!("{quotient}.{fraction}")
     };
-    if negative && result != "0" {
+    let is_zero = result.bytes().all(|b| b == b'0' || b == b'.');
+    if negative && !is_zero {
         format!("-{result}")
     } else {
         result
@@ -2350,10 +2414,12 @@ pub fn compute_aggregate(
             (name, None)
         }
         AggFunc::Sum => {
-            if values.iter().all(|v| v.parse::<i128>().is_ok()) {
-                // The integer domain is i128, but a valid aggregate can be
-                // wider than one row. Decimal accumulation stays exact and
-                // cannot panic or wrap when the sum exceeds i128.
+            if values
+                .iter()
+                .all(|v| crate::sql::is_unquoted_signed_digits(v))
+            {
+                // Decimal accumulation stays exact and cannot panic or wrap
+                // even when individual values or the running sum exceed i128.
                 let sum = values.iter().fold("0".to_string(), |sum, value| {
                     add_signed_decimal(&sum, value)
                 });
@@ -2364,7 +2430,11 @@ pub fn compute_aggregate(
             }
         }
         AggFunc::Avg => {
-            if values.iter().all(|v| v.parse::<i128>().is_ok()) && !values.is_empty() {
+            if values
+                .iter()
+                .all(|v| crate::sql::is_unquoted_signed_digits(v))
+                && !values.is_empty()
+            {
                 let sum = values.iter().fold("0".to_string(), |sum, value| {
                     add_signed_decimal(&sum, value)
                 });

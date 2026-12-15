@@ -51,8 +51,9 @@ def normalize_cell(val: Any) -> Any:
             return ("nan", "NaN")
         if not val.is_finite():
             return ("inf", -1 if val.is_signed() else 1)
-        if val == 0:
-            return ("dec", decimal.Decimal(0))
+        # Keep the exact Decimal (including its scale): PostgreSQL's NUMERIC
+        # text keeps trailing zeros (AVG -> 2.0000000000000000), and a client
+        # printing the value sees them, so the oracle must compare them too.
         return ("dec", val)
     if isinstance(val, float):
         if math.isnan(val):
@@ -81,6 +82,28 @@ def oids_compatible(pg_oid: int, omni_oid: int, *, strict_oids: bool) -> bool:
     return False
 
 
+def col_names_match(
+    pg_cols: list[str],
+    om_cols: list[str],
+    *,
+    allow_agg_label_arg: bool = False,
+) -> bool:
+    if len(pg_cols) != len(om_cols):
+        return False
+    for pg_c, om_c in zip(pg_cols, om_cols):
+        if pg_c == om_c:
+            continue
+        if (
+            allow_agg_label_arg
+            and pg_c in ("count", "sum", "avg", "min", "max")
+            and om_c.startswith(f"{pg_c}(")
+            and om_c.endswith(")")
+        ):
+            continue
+        return False
+    return True
+
+
 def check_oids_match(
     pg_oids: list[int], omni_oids: list[int], *, strict_oids: bool
 ) -> bool:
@@ -102,6 +125,10 @@ def cells_equal(pg_cell: Any, omni_cell: Any, *, allow_dec_float_tol: bool = Fal
     if ta == tb:
         if ta == "float":
             return math.isclose(va, vb, rel_tol=1e-6, abs_tol=1e-6)
+        if ta == "dec":
+            # Same value AND same display scale: Decimal('2') == Decimal('2.0000')
+            # in Python, but the NUMERIC wire text differs.
+            return va == vb and va.as_tuple().exponent == vb.as_tuple().exponent
         return va == vb
     # Exact int <-> Decimal equality (PG INT8/BIGINT vs OmniKV i128-safe NUMERIC OID 1700).
     if {ta, tb} == {"int", "dec"}:
@@ -319,11 +346,12 @@ class DiffOracle:
         *,
         params: tuple[Any, ...] | None = None,
         ordered: bool = True,
-        check_col_names: bool = False,
+        check_col_names: bool = True,
+        allow_agg_label_arg: bool = False,
         approx_cols: set[int] | None = None,
         strict_oids: bool = False,
     ) -> None:
-        """Run query on both servers and assert identical wire OIDs, rows, and optional names."""
+        """Run query on both servers and assert identical wire names, OIDs, and rows."""
         pg_cols: list[str] = []
         om_cols: list[str] = []
         pg_oids: list[int] = []
@@ -354,7 +382,9 @@ class DiffOracle:
             self._record_fail(sql, f"OmniKV unexpectedly errored: {exc}", pg_rows, exc)
             return
 
-        if check_col_names and pg_cols != om_cols:
+        if check_col_names and not col_names_match(
+            pg_cols, om_cols, allow_agg_label_arg=allow_agg_label_arg
+        ):
             self._record_fail(sql, "column name mismatch", pg_cols, om_cols)
             return
 
@@ -516,6 +546,31 @@ def run_suite_1_issue_110_literal_select(oracle: DiffOracle) -> None:
         check_col_names=True,
         strict_oids=True,
     )
+    # Typed Parse parameter OID propagation into SELECT $1 RowDescription & Execute.
+    for val, alias in [
+        (42, "p_i16"),
+        (2147483648, "p_i64"),
+        (True, "p_bool"),
+        (1.5, "p_f64"),
+        (decimal.Decimal("123.45"), "p_num"),
+    ]:
+        oracle.check_query(
+            f"SELECT %s AS {alias}",
+            params=(val,),
+            strict_oids=True,
+        )
+    oracle.check_query(
+        "SELECT TRUE UNION SELECT %s",
+        params=(None,),
+        ordered=False,
+        strict_oids=True,
+    )
+    oracle.check_query(
+        "SELECT TRUE UNION SELECT %s",
+        params=(False,),
+        ordered=False,
+        strict_oids=True,
+    )
 
 
 def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
@@ -537,8 +592,16 @@ def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
     for r in rows:
         oracle.exec_both(f"INSERT INTO diff_users (id, name, dept, score, rating) VALUES {r}")
 
-    oracle.check_query("SELECT COUNT(*) FROM diff_users", strict_oids=True)
-    oracle.check_query("SELECT COUNT(*), AVG(score) FROM diff_users", strict_oids=True)
+    oracle.check_query(
+        "SELECT COUNT(*) FROM diff_users",
+        allow_agg_label_arg=True,
+        strict_oids=True,
+    )
+    oracle.check_query(
+        "SELECT COUNT(*), AVG(score) FROM diff_users",
+        allow_agg_label_arg=True,
+        strict_oids=True,
+    )
     oracle.check_query(
         "SELECT AVG(score) AS avg_i, AVG(rating) AS avg_f FROM diff_users",
         check_col_names=True,
@@ -552,10 +615,12 @@ def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
     oracle.check_query(
         "SELECT COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score), AVG(score) "
         "FROM diff_users WHERE dept = 'empty_scores'",
+        allow_agg_label_arg=True,
     )
     oracle.check_query(
         "SELECT COUNT(*), COUNT(score), SUM(score), MIN(score), MAX(score), AVG(score) "
         "FROM diff_users WHERE id < 0",
+        allow_agg_label_arg=True,
     )
     oracle.check_query(
         "SELECT dept, COUNT(*) AS cnt, SUM(score) AS total, AVG(score) AS mean "
@@ -582,10 +647,14 @@ def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
         strict_oids=True,
     )
     oracle.exec_both("DELETE FROM diff_users WHERE id = 2")
-    oracle.check_query("SELECT COUNT(*), SUM(score) FROM diff_users")
+    oracle.check_query(
+        "SELECT COUNT(*), SUM(score) FROM diff_users",
+        allow_agg_label_arg=True,
+    )
 
-    # Exact AVG(BIGINT) precision above 2^53 (cannot fit IEEE-754 double):
-    # must match PostgreSQL OID 1700 (NUMERIC) and exact Decimal('9007199254740993.5').
+    # Exact AVG(BIGINT) precision above 2^53 (cannot fit IEEE-754 double) AND
+    # PostgreSQL select_div_scale repeating integer averages (16-20 fractional digits):
+    # must match PostgreSQL OID 1700 (NUMERIC) and exact Decimal equality (no approx_cols).
     oracle.exec_both("DROP TABLE IF EXISTS diff_avg_prec")
     oracle.exec_both("CREATE TABLE diff_avg_prec (id INTEGER PRIMARY KEY, bi BIGINT, fl DOUBLE PRECISION)")
     oracle.exec_both(
@@ -602,6 +671,28 @@ def run_suite_2_issue_111_aggregates(oracle: DiffOracle) -> None:
         check_col_names=True,
         strict_oids=True,
     )
+    oracle.exec_both("DROP TABLE IF EXISTS diff_avg_div")
+    oracle.exec_both("CREATE TABLE diff_avg_div (id INTEGER PRIMARY KEY, grp INTEGER, v BIGINT)")
+    oracle.exec_both(
+        "INSERT INTO diff_avg_div (id, grp, v) VALUES "
+        "(1, 1, 1), (2, 1, 0), (3, 1, 0), "
+        "(4, 2, -1), (5, 2, 0), (6, 2, 0), "
+        "(7, 3, 2), (8, 3, 0), (9, 3, 0), (10, 3, 0), (11, 3, 0), (12, 3, 0), (13, 3, 0), "
+        "(14, 4, 1), (15, 4, 2), (16, 4, 2), "
+        "(17, 5, 100000), (18, 5, 0), (19, 5, 0), "
+        "(20, 6, 1), (21, 6, 0), (22, 6, 0), (23, 6, 0), "
+        "(24, 7, -1), (25, 7, 1), "
+        "(26, 8, 2), (27, 8, 2), (28, 8, 2)"
+    )
+    oracle.check_query(
+        "SELECT grp, AVG(v) AS mean FROM diff_avg_div GROUP BY grp ORDER BY grp ASC",
+        strict_oids=False,
+    )
+    for grp_id in (1, 2, 3, 4, 5, 6, 7, 8):
+        oracle.check_query(
+            f"SELECT AVG(v) AS mean FROM diff_avg_div WHERE grp = {grp_id}",
+            strict_oids=True,
+        )
 
 
 def run_suite_3_issue_112_error_recovery(oracle: DiffOracle) -> None:
@@ -618,6 +709,13 @@ def run_suite_3_issue_112_error_recovery(oracle: DiffOracle) -> None:
         "SELECT id FROM diff_users WHERE id IN (SELECT id, score FROM diff_users)",
         "SELECT id FROM diff_users WHERE name LIKE '%\\'",
         "SELECT 1 UNION SELECT 1, 2",
+        "SELECT 'abc' UNION SELECT 1",
+        "SELECT 1 UNION SELECT 'abc'",
+        "SELECT dept FROM diff_users UNION SELECT 1",
+        "SELECT TRUE UNION SELECT 1",
+        "SELECT TRUE UNION SELECT 'notabool'",
+        "SELECT '1' UNION SELECT '2' UNION SELECT 3",
+        "SELECT NULL UNION SELECT NULL UNION SELECT 3",
         "INSERT INTO",
         "INSERT INTO diff_users (id, name) VALUES (1, 'dup_pk')",
         "SELECT id FROM diff_users WHERE (",
@@ -719,6 +817,9 @@ def run_suite_4_3vl_nulls_like_in(oracle: DiffOracle) -> None:
         "SELECT id FROM diff_3vl WHERE ival IS NOT NULL ORDER BY id ASC",
         "SELECT id FROM diff_3vl WHERE ival = 9007199254740993 ORDER BY id ASC",
         "SELECT id FROM diff_3vl WHERE ival > 9007199254740993 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival = 9007199254740993.1 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival < 9007199254740993.1 ORDER BY id ASC",
+        "SELECT id FROM diff_3vl WHERE ival > 9007199254740993.1 ORDER BY id ASC",
         "SELECT id FROM diff_3vl WHERE fval = 0.0 ORDER BY id ASC",
         "SELECT id FROM diff_3vl WHERE fval = -0.0 ORDER BY id ASC",
         "SELECT id FROM diff_3vl WHERE tval = '' ORDER BY id ASC",
@@ -781,7 +882,8 @@ def run_suite_6_joins(oracle: DiffOracle) -> None:
     oracle.check_query(
         "SELECT diff_jl.k, COUNT(*), COUNT(diff_jr.id) "
         "FROM diff_jl LEFT JOIN diff_jr ON diff_jl.k = diff_jr.k "
-        "GROUP BY diff_jl.k ORDER BY diff_jl.k ASC"
+        "GROUP BY diff_jl.k ORDER BY diff_jl.k ASC",
+        allow_agg_label_arg=True,
     )
 
 
@@ -811,6 +913,7 @@ def run_suite_7_set_operations(oracle: DiffOracle) -> None:
     oracle.check_query("SELECT 3.5 INTERSECT ALL SELECT 3.50", ordered=False, strict_oids=True)
     oracle.check_query("SELECT 1.0 INTERSECT ALL SELECT 1", ordered=False, strict_oids=True)
     oracle.check_query("SELECT '3.5' INTERSECT ALL SELECT '3.50'", ordered=False, strict_oids=True)
+    oracle.check_query("SELECT '1' UNION SELECT 2 UNION SELECT '3'", ordered=False, strict_oids=True)
 
 
 def run_suite_8_window_functions(oracle: DiffOracle) -> None:
@@ -926,8 +1029,12 @@ def run_suite_9_transactions_and_params(oracle: DiffOracle) -> None:
     oracle.exec_both("CREATE TABLE diff_empty (id INTEGER PRIMARY KEY, grp TEXT, v INTEGER)")
     oracle.check_query(
         "SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM diff_empty",
+        allow_agg_label_arg=True,
     )
-    oracle.check_query("SELECT grp, COUNT(*) FROM diff_empty GROUP BY grp")
+    oracle.check_query(
+        "SELECT grp, COUNT(*) FROM diff_empty GROUP BY grp",
+        allow_agg_label_arg=True,
+    )
     oracle.check_query(
         "SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) FROM diff_empty ORDER BY id ASC"
     )
@@ -1065,7 +1172,8 @@ def run_suite_10_sqlancer_live_diff_fuzzer(
         elif i % 5 == 1:
             oracle.check_query(
                 f"SELECT COUNT(*), COUNT(ival), SUM(ival), MIN(ival), MAX(ival) "
-                f"FROM fz_t WHERE {pred}"
+                f"FROM fz_t WHERE {pred}",
+                allow_agg_label_arg=True,
             )
         elif i % 5 == 2:
             col = rng.choice(["id", "ival", "fval", "tval"])
@@ -1080,7 +1188,8 @@ def run_suite_10_sqlancer_live_diff_fuzzer(
             grp = rng.choice(["bval", "ival"])
             oracle.check_query(
                 f"SELECT {grp}, COUNT(*), SUM(ival) FROM fz_t WHERE {pred} "
-                f"GROUP BY {grp} ORDER BY {grp} ASC"
+                f"GROUP BY {grp} ORDER BY {grp} ASC",
+                allow_agg_label_arg=True,
             )
         else:
             op = rng.choice(["UNION", "UNION ALL", "INTERSECT", "EXCEPT"])

@@ -68,7 +68,9 @@ impl ColumnType {
             Self::Integer => value
                 .parse::<i128>()
                 .map(|n| n.to_string())
-                .unwrap_or_else(|_| value.to_string()),
+                .ok()
+                .or_else(|| crate::sql::normalize_exact_integer_digits(value))
+                .unwrap_or_else(|| value.to_string()),
             Self::Float => value
                 .parse::<f64>()
                 .map(|f| {

@@ -573,7 +573,7 @@ fn test_aggregate_null_and_integer_semantics() {
     assert_eq!(rows, vec![vec!["15".to_string()]]);
 
     let (_cols, rows) = exec_rows(&exec, "SELECT AVG(n) FROM agg");
-    assert_eq!(rows, vec![vec!["7.5".to_string()]]);
+    assert_eq!(rows, vec![vec!["7.5000000000000000".to_string()]]);
 
     // Aggregates skip nulls: MIN/MAX never report the NULL row as a value.
     let (_cols, rows) = exec_rows(&exec, "SELECT MIN(n) FROM agg");
@@ -609,9 +609,9 @@ fn test_aggregates_are_null_on_empty_input() {
     assert_eq!(rows, vec![vec!["0".to_string()]]);
 }
 
-/// The fraction is zero-padded before trimming, so interior zeros survive:
-/// 1/32 is 0.03125, not 0.3125. The sign also survives when the whole part
-/// is zero: -1/32 is -0.03125, not 0.03125.
+/// The fraction keeps PostgreSQL `select_div_scale` trailing zeros as well as
+/// interior zeros: 1/32 is `0.03125000000000000000`, not `0.3125`. The sign
+/// also survives when the whole part is zero: -1/32 is `-0.03125000000000000000`.
 #[test]
 fn test_avg_fraction_keeps_interior_zeros_and_sign() {
     let (_db, exec) = create_sql_env("avgfrac");
@@ -626,7 +626,7 @@ fn test_avg_fraction_keeps_interior_zeros_and_sign() {
     }
 
     let (_cols, rows) = exec_rows(&exec, "SELECT AVG(n) FROM pos");
-    assert_eq!(rows, vec![vec!["0.03125".to_string()]]);
+    assert_eq!(rows, vec![vec!["0.03125000000000000000".to_string()]]);
 
     exec_sql(
         &exec,
@@ -638,7 +638,7 @@ fn test_avg_fraction_keeps_interior_zeros_and_sign() {
     }
 
     let (_cols, rows) = exec_rows(&exec, "SELECT AVG(n) FROM neg");
-    assert_eq!(rows, vec![vec!["-0.03125".to_string()]]);
+    assert_eq!(rows, vec![vec!["-0.03125000000000000000".to_string()]]);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

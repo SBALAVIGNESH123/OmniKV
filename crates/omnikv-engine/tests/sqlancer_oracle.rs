@@ -2363,6 +2363,7 @@ fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() 
 
     assert_legacy_numeric_window_peers(&db, &exec);
     assert_double_quoted_identifiers_and_numeric_setops(&exec);
+    assert_exact_decimal_cmp_and_setop_type_errors(&exec);
 }
 
 fn assert_legacy_numeric_window_peers(db: &Arc<OmniKV>, exec: &SqlExecutor) {
@@ -2518,5 +2519,113 @@ fn assert_double_quoted_identifiers_and_numeric_setops(exec: &SqlExecutor) {
     assert_eq!(
         query_rows(exec, "SELECT '3.5' INTERSECT ALL SELECT '3.50'"),
         empty_rows
+    );
+}
+
+fn assert_exact_decimal_cmp_and_setop_type_errors(exec: &SqlExecutor) {
+    // 1. Exact decimal comparison above 2^53 (9007199254740992 vs 9007199254740992.1)
+    //    and adjacent integers beyond i128 must NEVER collapse via lossy f64.
+    run_sql(
+        exec,
+        "CREATE TABLE exact_num_cmp (id INTEGER PRIMARY KEY, v INTEGER)",
+    );
+    let huge_a = "12345678901234567890123456789012345678901234567890";
+    let huge_b = "12345678901234567890123456789012345678901234567891";
+    run_sql(
+        exec,
+        &format!(
+            "INSERT INTO exact_num_cmp (id, v) VALUES \
+             (1, 9007199254740992), (2, 9007199254740993), \
+             (3, {huge_a}), (4, {huge_b})"
+        ),
+    );
+    let empty_rows: Vec<Vec<Option<String>>> = Vec::new();
+    assert_eq!(
+        query_rows(
+            exec,
+            "SELECT id FROM exact_num_cmp WHERE v = 9007199254740992.1",
+        ),
+        empty_rows
+    );
+    assert_eq!(
+        query_rows(
+            exec,
+            "SELECT id FROM exact_num_cmp WHERE v < 9007199254740992.1 ORDER BY id ASC",
+        ),
+        vec![vec![Some("1".into())]]
+    );
+    assert_eq!(
+        query_rows(
+            exec,
+            &format!("SELECT id FROM exact_num_cmp WHERE v = {huge_b}"),
+        ),
+        vec![vec![Some("4".into())]]
+    );
+    assert_eq!(
+        query_rows(
+            exec,
+            "SELECT MIN(v), MAX(v) FROM exact_num_cmp WHERE id IN (3, 4)",
+        ),
+        vec![vec![Some(huge_a.into()), Some(huge_b.into())]]
+    );
+    assert_eq!(
+        query_rows(
+            exec,
+            "SELECT id, RANK() OVER (ORDER BY v ASC), DENSE_RANK() OVER (ORDER BY v ASC) \
+             FROM exact_num_cmp WHERE id IN (3, 4) ORDER BY id ASC",
+        ),
+        vec![
+            vec![Some("3".into()), Some("1".into()), Some("1".into())],
+            vec![Some("4".into()), Some("2".into()), Some("2".into())],
+        ]
+    );
+    run_sql(exec, "DROP TABLE exact_num_cmp");
+
+    // 2. PostgreSQL-compatible SetOp type checks: incompatible typed columns
+    //    fail with a category mismatch error, while uncoercible unknown literals
+    //    fail with invalid input syntax (never silently widening to TEXT).
+    for (bad_sql, expected_substr) in [
+        ("SELECT 'abc' UNION SELECT 1", "invalid input syntax"),
+        ("SELECT 1 UNION SELECT 'abc'", "invalid input syntax"),
+        ("SELECT 1 INTERSECT SELECT 'abc'", "invalid input syntax"),
+        (
+            "SELECT TRUE UNION SELECT 'notabool'",
+            "invalid input syntax",
+        ),
+        (
+            "SELECT 1 UNION SELECT '99999999999999999999'",
+            "out of range",
+        ),
+        ("SELECT v FROM g_pair UNION SELECT 1", "cannot be matched"),
+        ("SELECT TRUE UNION SELECT 1", "cannot be matched"),
+        ("SELECT 1 EXCEPT SELECT FALSE", "cannot be matched"),
+        (
+            "SELECT '1' UNION SELECT '2' UNION SELECT 3",
+            "cannot be matched",
+        ),
+        (
+            "SELECT NULL UNION SELECT NULL UNION SELECT 3",
+            "cannot be matched",
+        ),
+    ] {
+        let err = exec
+            .execute(&parse_sql(bad_sql).expect("parse bad setop"))
+            .err()
+            .unwrap_or_else(|| panic!("expected SetOp error for `{bad_sql}`"));
+        assert!(
+            err.contains(expected_substr),
+            "expected `{expected_substr}` for `{bad_sql}`, got `{err}`"
+        );
+    }
+
+    let mut chained_int = query_rows(exec, "SELECT '1' UNION SELECT 2 UNION SELECT '3'");
+    chained_int.sort();
+    assert_eq!(
+        chained_int,
+        vec![
+            vec![Some("1".into())],
+            vec![Some("2".into())],
+            vec![Some("3".into())],
+        ]
     );
 }
