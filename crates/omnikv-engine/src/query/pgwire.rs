@@ -162,16 +162,17 @@ struct ConnectionState {
     /// All subsequent commands (except ROLLBACK) return error until
     /// the client issues ROLLBACK.
     txn_failed: bool,
+    /// Extended protocol writes commit together at Sync.
+    implicit: bool,
     /// Named prepared statements from the extended protocol's Parse
     /// message. The unnamed statement is stored under the empty name and,
     /// per PostgreSQL semantics, is overwritten by every Parse with an
-    /// empty name and lasts only until the next Parse of any kind.
+    /// empty name or removed by Simple Query.
     /// Each entry retains the parameter type OIDs the Parse carried, so
     /// Describe(statement) can echo them in ParameterDescription.
     named_statements: HashMap<String, PreparedStatement>,
     /// Bound portals awaiting Execute. The unnamed portal is stored under
-    /// the empty name and is destroyed by any Bind (not only an unnamed
-    /// one), matching PostgreSQL.
+    /// the empty name and replaced by another unnamed Bind.
     portals: HashMap<String, Portal>,
     /// After an extended-protocol error, the pipeline is aborted: every
     /// message except Sync (and Terminate) is skipped without execution
@@ -189,7 +190,7 @@ struct ConnectionState {
 struct Portal {
     sql: String,
     /// Name and monotonic generation ID of the prepared statement this portal
-    /// was bound from, so `Close('S')` / `DEALLOCATE` / `Describe('S')` match
+    /// was bound from, so subsequent statement descriptions match
     /// only portals belonging to that exact prepared-statement generation.
     source_statement: String,
     source_statement_id: u64,
@@ -206,6 +207,13 @@ struct Portal {
     /// by re-running the statement (which could re-apply DML or read a
     /// different snapshot).
     suspended_rows: Option<SuspendedRows>,
+    /// None until completion. A completed SELECT may be fetched again.
+    completed: Option<PortalCompletion>,
+}
+
+enum PortalCompletion {
+    Select,
+    Command,
 }
 
 /// The retained unstreamed tail of a partially-consumed portal.
@@ -242,11 +250,31 @@ impl ConnectionState {
         Self {
             txn: None,
             txn_failed: false,
+            implicit: false,
             named_statements: HashMap::new(),
             portals: HashMap::new(),
             extended_error_pending: false,
             next_statement_id: 1,
         }
+    }
+
+    fn finish_implicit(
+        &mut self,
+        tm: &TransactionManager,
+        stream: &mut PgStream,
+    ) -> std::io::Result<()> {
+        if !std::mem::take(&mut self.implicit) {
+            return Ok(());
+        }
+        self.portals.clear();
+        if let Some(mut txn) = self.txn.take() {
+            if std::mem::take(&mut self.txn_failed) {
+                tm.abort(&mut txn);
+            } else if let Err(e) = tm.commit(&mut txn) {
+                send_error(stream, "ERROR", "40001", &format!("COMMIT failed: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn retained_bytes(&self) -> usize {
@@ -796,123 +824,141 @@ fn handle_connection(
         .map(|addr| format!("pgwire:ip:{}", addr.ip()))
         .unwrap_or_else(|_| "pgwire:unknown".to_string());
 
-    // Phase 2: Query loop
-    loop {
-        let mut msg_type = [0u8; 1];
-        if stream.read_exact(&mut msg_type).is_err() {
-            // Client disconnected — clean up any open transaction.
-            // tm.abort unregisters the snapshot AND removes the txn
-            // from the shared manager's active set — a bare unregister
-            // would pin history pruning at this txn's read_seq forever.
-            if let Some(mut txn) = conn.txn.take() {
-                tm.abort(&mut txn);
-            }
-            break;
-        }
-
-        match msg_type[0] {
-            QUERY_MSG => {
-                let body = read_message_body(&mut stream)?;
-                if let Err(retry_after_ms) = acquire_pgwire_query_permit(&rate_limiter, &client_id)
-                {
-                    send_error(
-                        &mut stream,
-                        "ERROR",
-                        "53300",
-                        &format!("rate limit exceeded; retry after {retry_after_ms}ms"),
-                    )?;
-                    send_ready_for_query_status(&mut stream, conn.ready_status())?;
-                    continue;
-                }
-                conn.extended_error_pending = false;
-                match decode_query_message_body(&body) {
-                    Ok(sql) => handle_query(&db, &tm, &mut conn, &mut stream, sql)?,
-                    Err((code, msg)) => {
-                        if conn.txn.is_some() {
-                            conn.txn_failed = true;
-                        }
-                        send_error(&mut stream, "ERROR", code, &msg)?;
-                        send_ready_for_query_status(&mut stream, conn.ready_status())?;
-                    }
-                }
-            }
-            PARSE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_parse(&mut conn, &mut stream, &body, &rate_limiter, &client_id)?;
-            }
-            BIND_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_bind(&db, &mut conn, &mut stream, &body)?;
-            }
-            DESCRIBE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_describe(&db, &mut conn, &mut stream, &body)?;
-            }
-            EXECUTE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_execute(
-                    &db,
-                    &tm,
-                    &mut conn,
-                    &mut stream,
-                    &body,
-                    &rate_limiter,
-                    &client_id,
-                )?;
-            }
-            CLOSE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_close(&mut conn, &mut stream, &body)?;
-            }
-            FLUSH_MSG => {
-                let body = read_message_body(&mut stream)?;
-                if !body.is_empty() {
-                    if !conn.extended_error_pending {
-                        extended_protocol_error(
-                            &mut stream,
-                            &mut conn,
-                            "08P01",
-                            "Flush message has unexpected trailing bytes",
-                        )?;
-                    }
-                } else {
-                    // Flush has no body beyond the length; just drain the socket.
-                    let _ = stream.flush();
-                }
-            }
-            SYNC_MSG => {
-                let body = read_message_body(&mut stream)?;
-                conn.extended_error_pending = false;
-                if !body.is_empty() {
-                    if conn.txn.is_some() {
-                        conn.txn_failed = true;
-                    }
-                    send_error(
-                        &mut stream,
-                        "ERROR",
-                        "08P01",
-                        "Sync message has unexpected trailing bytes",
-                    )?;
-                }
-                send_ready_for_query_status(&mut stream, conn.ready_status())?;
-            }
-            TERMINATE_MSG => {
-                let _ = read_message_body(&mut stream)?;
-                // Clean up any open transaction through the shared
-                // manager so active-txn tracking and metrics stay true.
+    let result = (|| {
+        loop {
+            let mut msg_type = [0u8; 1];
+            if stream.read_exact(&mut msg_type).is_err() {
+                // Client disconnected — clean up any open transaction.
+                // tm.abort unregisters the snapshot AND removes the txn
+                // from the shared manager's active set — a bare unregister
+                // would pin history pruning at this txn's read_seq forever.
                 if let Some(mut txn) = conn.txn.take() {
                     tm.abort(&mut txn);
                 }
                 break;
             }
-            _ => {
-                let _ = read_message_body(&mut stream)?;
-                send_error(&mut stream, "ERROR", "XX000", "Unsupported message type")?;
-                send_ready_for_query_status(&mut stream, conn.ready_status())?;
+
+            if conn.extended_error_pending && !matches!(msg_type[0], SYNC_MSG | TERMINATE_MSG) {
+                read_message_body(&mut stream)?;
+                continue;
+            }
+            match msg_type[0] {
+                QUERY_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    conn.finish_implicit(&tm, &mut stream)?;
+                    conn.named_statements.remove("");
+                    conn.portals.remove("");
+                    if let Err(retry_after_ms) =
+                        acquire_pgwire_query_permit(&rate_limiter, &client_id)
+                    {
+                        conn.txn_failed = conn.txn.is_some();
+                        send_error(
+                            &mut stream,
+                            "ERROR",
+                            "53300",
+                            &format!("rate limit exceeded; retry after {retry_after_ms}ms"),
+                        )?;
+                        send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                        continue;
+                    }
+                    conn.extended_error_pending = false;
+                    match decode_query_message_body(&body) {
+                        Ok(sql) => handle_query(&db, &tm, &mut conn, &mut stream, sql)?,
+                        Err((code, msg)) => {
+                            if conn.txn.is_some() {
+                                conn.txn_failed = true;
+                            }
+                            send_error(&mut stream, "ERROR", code, &msg)?;
+                            send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                        }
+                    }
+                }
+                PARSE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_parse(&mut conn, &mut stream, &body, &rate_limiter, &client_id)?;
+                }
+                BIND_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_bind(&db, &mut conn, &mut stream, &body)?;
+                }
+                DESCRIBE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_describe(&db, &mut conn, &mut stream, &body)?;
+                }
+                EXECUTE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_execute(
+                        &db,
+                        &tm,
+                        &mut conn,
+                        &mut stream,
+                        &body,
+                        &rate_limiter,
+                        &client_id,
+                    )?;
+                }
+                CLOSE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_close(&mut conn, &mut stream, &body)?;
+                }
+                FLUSH_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    if !body.is_empty() {
+                        if !conn.extended_error_pending {
+                            extended_protocol_error(
+                                &mut stream,
+                                &mut conn,
+                                "08P01",
+                                "Flush message has unexpected trailing bytes",
+                            )?;
+                        }
+                    } else {
+                        // Flush has no body beyond the length; just drain the socket.
+                        let _ = stream.flush();
+                    }
+                }
+                SYNC_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    conn.extended_error_pending = false;
+                    if conn.txn.is_none() {
+                        conn.portals.clear();
+                    }
+                    if !body.is_empty() {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        send_error(
+                            &mut stream,
+                            "ERROR",
+                            "08P01",
+                            "Sync message has unexpected trailing bytes",
+                        )?;
+                    }
+                    conn.finish_implicit(&tm, &mut stream)?;
+                    send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                }
+                TERMINATE_MSG => {
+                    let _ = read_message_body(&mut stream)?;
+                    // Clean up any open transaction through the shared
+                    // manager so active-txn tracking and metrics stay true.
+                    if let Some(mut txn) = conn.txn.take() {
+                        tm.abort(&mut txn);
+                    }
+                    break;
+                }
+                _ => {
+                    let _ = read_message_body(&mut stream)?;
+                    send_error(&mut stream, "ERROR", "XX000", "Unsupported message type")?;
+                    send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                }
             }
         }
+        Ok(())
+    })();
+    if let Some(mut txn) = conn.txn.take() {
+        tm.abort(&mut txn);
     }
-    Ok(())
+    result
 }
 
 fn acquire_pgwire_query_permit(rate_limiter: &RateLimiter, client_id: &str) -> Result<(), u64> {
@@ -1342,14 +1388,20 @@ fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     crate::sql::parse_sql(sql_trimmed).is_ok() || query::parse_query(sql_trimmed).is_ok()
 }
 
-/// Handles a Parse ('P') message: parse-check the statement (syntax
-/// errors are reported HERE, at Parse time, like PostgreSQL), store it
-/// under its name (the unnamed statement lives under ""), and reply
-/// ParseComplete. Per PostgreSQL, the unnamed statement is replaced by
-/// any Parse (destroying unnamed portals); duplicate non-empty statement
-/// names fail with SQLSTATE 42P05, and named statements are capped per
-/// connection. Declared parameter type OIDs are recorded on the statement,
-/// echoed by Describe, and enforced during Bind/Execute.
+fn check_failed_transaction(conn: &ConnectionState, sql: &str) -> bool {
+    conn.txn_failed
+        && !matches!(
+            sql.trim_end_matches(';')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase()
+                .as_str(),
+            "COMMIT" | "ROLLBACK" | "END" | "ABORT"
+        )
+}
+
+/// Parse replaces only the unnamed statement. Bound portals keep their own SQL.
 fn handle_parse(
     conn: &mut ConnectionState,
     stream: &mut PgStream,
@@ -1362,6 +1414,7 @@ fn handle_parse(
     }
     if let Err(retry_after_ms) = acquire_pgwire_query_permit(rate_limiter, client_id) {
         conn.extended_error_pending = true;
+        conn.txn_failed = conn.txn.is_some();
         send_error(
             stream,
             "ERROR",
@@ -1425,6 +1478,12 @@ fn handle_parse(
         ]));
     }
 
+    if name.is_empty() {
+        conn.named_statements.remove("");
+    }
+    if check_failed_transaction(conn, sql) {
+        return extended_protocol_error(stream, conn, "25P02", "current transaction is aborted");
+    }
     // Parse-check NOW: PostgreSQL reports statement syntax errors at
     // Parse time, not at first Execute. Acceptance mirrors the shared
     // execution core exactly (see statement_is_accepted_by_core), so
@@ -1446,7 +1505,7 @@ fn handle_parse(
         let msg = format!("prepared statement \"{name}\" already exists");
         return extended_protocol_error(stream, conn, "42P05", &msg);
     }
-    if !name.is_empty() && conn.named_statements.len() >= MAX_PGWIRE_PREPARED_STATEMENTS {
+    if conn.named_statements.len() >= MAX_PGWIRE_PREPARED_STATEMENTS {
         let msg = format!(
             "too many prepared statements (max {MAX_PGWIRE_PREPARED_STATEMENTS}); close some first"
         );
@@ -1484,8 +1543,7 @@ fn handle_parse(
 
 /// Handles a Bind ('B') message: resolve the statement (by name or the
 /// unnamed statement), bind the parameter values into a portal, and reply
-/// BindComplete. Per PostgreSQL, the unnamed portal is destroyed by ANY
-/// Bind, and a Bind of an unknown statement is a 26000 error that aborts
+/// BindComplete. A Bind of an unknown statement is a 26000 error that aborts
 /// the pipeline until Sync.
 fn handle_bind(
     db: &Arc<OmniKV>,
@@ -1520,6 +1578,12 @@ fn handle_bind(
             }
         };
 
+    if !portal_name.is_empty() && conn.portals.contains_key(portal_name) {
+        return extended_protocol_error(stream, conn, "42P03", "portal already exists");
+    }
+    if check_failed_transaction(conn, &sql) {
+        return extended_protocol_error(stream, conn, "25P02", "current transaction is aborted");
+    }
     // The three Bind lists are each: int16 count, then entries. Format
     // codes are int16 each (0 = text, 1 = binary); values are int32 length
     // + bytes with -1 meaning NULL. A format-code count of 0 means "all
@@ -1583,7 +1647,7 @@ fn handle_bind(
             "parameter format code count does not match parameter count",
         );
     }
-    let expected_params = crate::sql::count_statement_params(&sql);
+    let expected_params = crate::sql::count_statement_params(&sql).max(stmt_param_oids.len());
     if raw_values.len() != expected_params {
         let msg = format!(
             "bind message supplies {} parameters, but prepared statement \"{stmt_name}\" requires {expected_params}",
@@ -1592,6 +1656,7 @@ fn handle_bind(
         return extended_protocol_error(stream, conn, "08P01", &msg);
     }
     let mut params: Vec<Option<String>> = Vec::with_capacity(raw_values.len());
+    let mut decoded_bytes = 0usize;
     for (idx, raw) in raw_values.into_iter().enumerate() {
         let Some(bytes) = raw else {
             params.push(None);
@@ -1603,27 +1668,28 @@ fn handle_bind(
             _ => format_codes[idx].is_some(),
         };
         let oid = stmt_param_oids.get(idx).copied().unwrap_or(0);
-        if !is_binary {
-            match decode_text_pg_param(oid, &bytes) {
-                Ok(decoded) => params.push(Some(decoded)),
-                Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
-            }
+        let decoded = if is_binary {
+            decode_binary_pg_param(oid, &bytes)
         } else {
-            match decode_binary_pg_param(oid, &bytes) {
-                Ok(decoded) => params.push(Some(decoded)),
-                Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
+            decode_text_pg_param(oid, &bytes)
+        };
+        match decoded {
+            Ok(value) => {
+                decoded_bytes = decoded_bytes.saturating_add(value.len());
+                if decoded_bytes > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+                    return extended_protocol_error(
+                        stream,
+                        conn,
+                        "54000",
+                        "decoded parameters exceed PgWire memory budget",
+                    );
+                }
+                params.push(Some(value));
             }
+            Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
         }
     }
-
-    // Any Bind destroys the unnamed portal (PostgreSQL semantics).
-    // The cap counts DISTINCT names only — re-Binding an existing portal
-    // (the unnamed round-trip pattern drivers use) never grows state.
-    conn.portals.remove("");
-    if !portal_name.is_empty()
-        && !conn.portals.contains_key(portal_name)
-        && conn.portals.len() >= MAX_PGWIRE_PORTALS
-    {
+    if !conn.portals.contains_key(portal_name) && conn.portals.len() >= MAX_PGWIRE_PORTALS {
         let msg = format!("too many portals (max {MAX_PGWIRE_PORTALS}); close some first");
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
@@ -1635,6 +1701,7 @@ fn handle_bind(
         params,
         described_columns: stmt_described_columns,
         suspended_rows: None,
+        completed: None,
     };
     let freed = conn.portals.get(portal_name).map_or(0, |old| {
         portal_name.len().saturating_add(old.approx_bytes())
@@ -2450,7 +2517,11 @@ fn describe_sql_statement_columns_inner(
             }
             Ok(Some(described))
         }
-        crate::sql::SqlStatement::SelectValues { items, type_oids } => {
+        crate::sql::SqlStatement::SelectValues {
+            items,
+            type_oids,
+            tail,
+        } => {
             let mut out = Vec::with_capacity(items.len());
             for (idx, (v, alias)) in items.iter().enumerate() {
                 let name = alias.clone().unwrap_or_else(|| "?column?".to_string());
@@ -2486,10 +2557,16 @@ fn describe_sql_statement_columns_inner(
                     unknown_literals,
                 });
             }
+            tail.sort_keys(&out.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                .map_err(|e| (sqlstate_for_exec_error(&e), e))?;
             Ok(Some(out))
         }
         crate::sql::SqlStatement::SetOp {
-            op, left, right, ..
+            op,
+            left,
+            right,
+            tail,
+            ..
         } => {
             let op_name = match op {
                 crate::sql::SetOpType::Union => "UNION",
@@ -2519,6 +2596,8 @@ fn describe_sql_statement_columns_inner(
             for (l_col, r_col) in left_cols.into_iter().zip(right_cols) {
                 combined.push(combine_described_setop_col(l_col, r_col, op_name)?);
             }
+            tail.sort_keys(&combined.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                .map_err(|e| (sqlstate_for_exec_error(&e), e))?;
             Ok(Some(combined))
         }
         crate::sql::SqlStatement::ShowTables => Ok(Some(vec![DescribedCol {
@@ -2846,6 +2925,9 @@ fn handle_describe(
             }
         };
 
+    if check_failed_transaction(conn, &sql) {
+        return extended_protocol_error(stream, conn, "25P02", "current transaction is aborted");
+    }
     // Derive the row shape from the statement text without executing it, except
     // for an already-suspended portal whose materialized result set retains
     // the exact column metadata it will resume streaming.
@@ -2876,8 +2958,34 @@ fn handle_describe(
         );
     }
 
+    let described_shape = DescribedShape::from_columns(row_columns.clone());
+    let (old, copies) = if kind == b'S' {
+        let stmt = &conn.named_statements[name];
+        (
+            stmt.described_columns.as_ref(),
+            1 + conn
+                .portals
+                .values()
+                .filter(|p| p.source_statement_id == stmt.id && p.described_columns.is_none())
+                .count(),
+        )
+    } else {
+        (conn.portals[name].described_columns.as_ref(), 1)
+    };
+    let projected = conn
+        .retained_bytes()
+        .saturating_sub(old.map_or(0, DescribedShape::approx_bytes))
+        .saturating_add(copies.saturating_mul(described_shape.approx_bytes()));
+    if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "54000",
+            "Describe exceeds PgWire connection memory budget",
+        );
+    }
     if kind == b'S' {
-        let n_params = crate::sql::count_statement_params(&sql);
+        let n_params = crate::sql::count_statement_params(&sql).max(stmt_param_oids.len());
         if n_params > i16::MAX as usize {
             return extended_protocol_error(
                 stream,
@@ -2892,7 +3000,6 @@ fn handle_describe(
         send_parameter_description(stream, &oids)?;
     }
 
-    let described_shape = DescribedShape::from_columns(row_columns.clone());
     match kind {
         b'S' => {
             let target_id = conn.named_statements.get_mut(name).map(|stmt| {
@@ -2989,6 +3096,23 @@ fn handle_execute(
                 return extended_protocol_error(stream, conn, "34000", &msg);
             }
         };
+        if conn.txn_failed && (portal.completed.is_some() || portal.suspended_rows.is_some()) {
+            return extended_protocol_error(
+                stream,
+                conn,
+                "25P02",
+                "current transaction is aborted",
+            );
+        }
+        if portal.sql.trim().trim_end_matches(';').is_empty() {
+            return stream.write_all(&[b'I', 0, 0, 0, 4]);
+        }
+        if let Some(completion) = &portal.completed {
+            if matches!(completion, PortalCompletion::Select) {
+                return send_command_complete(stream, "SELECT 0");
+            }
+            return extended_protocol_error(stream, conn, "55000", "portal cannot be run");
+        }
         portal.suspended_rows.take()
     };
 
@@ -3026,6 +3150,25 @@ fn handle_execute(
                     (p.sql.clone(), p.param_oids.clone(), p.params.clone(), desc)
                 })
                 .expect("portal exists (checked above)");
+            if let Some(p) = conn.portals.get_mut(portal_name) {
+                p.completed = Some(PortalCompletion::Command);
+            }
+            // A failed pipeline must discard even successful earlier writes.
+            let first = sql
+                .trim_end_matches(';')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if conn.txn.is_none()
+                && matches!(
+                    first.as_str(),
+                    "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "DROP"
+                )
+            {
+                conn.txn = Some(tm.begin());
+                conn.implicit = true;
+            }
             match execute_statement_with_params(db, tm, conn, &sql, &param_oids, &params) {
                 StepOutcome::Rows {
                     schema_columns,
@@ -3103,7 +3246,7 @@ fn handle_execute(
     } else {
         max_rows.min(rows.len())
     };
-    let suspended_now = emit_count < rows.len();
+    let suspended_now = max_rows > 0 && emit_count == max_rows;
     let tail_bytes = if suspended_now {
         64usize
             .saturating_add(tag.len())
@@ -3132,6 +3275,7 @@ fn handle_execute(
         let remaining_rows = rows.split_off(emit_count);
         drop(rows);
         if let Some(p) = conn.portals.get_mut(portal_name) {
+            p.completed = None;
             p.suspended_rows = Some(SuspendedRows {
                 columns,
                 remaining_rows,
@@ -3144,14 +3288,15 @@ fn handle_execute(
         let msg = [PORTAL_SUSPENDED, 0, 0, 0, 4];
         stream.write_all(&msg)
     } else {
-        send_command_complete(stream, &tag)
+        if let Some(portal) = conn.portals.get_mut(portal_name) {
+            portal.completed = Some(PortalCompletion::Select);
+        }
+        send_command_complete(stream, &format!("SELECT {emit_count}"))
     }
 }
 
 /// Handles Close ('C'): destroy a named statement or portal and reply
-/// CloseComplete. Closing a statement implicitly closes the portals
-/// constructed from it. Closing a nonexistent name is NOT an error in
-/// PostgreSQL.
+/// CloseComplete. Bound portals own their statement snapshot.
 fn handle_close(
     conn: &mut ConnectionState,
     stream: &mut PgStream,
@@ -3183,16 +3328,7 @@ fn handle_close(
     }
     match kind {
         b'S' => {
-            // Closing a prepared statement implicitly closes every open
-            // portal constructed from it — PostgreSQL's documented
-            // behavior. Portals remember their source statement name, so
-            // only this statement's portals disappear; portals of other
-            // statements (even ones with identical SQL text) survive.
-            // Closing a nonexistent name stays a silent no-op.
-            if let Some(removed) = conn.named_statements.remove(name) {
-                conn.portals
-                    .retain(|_, portal| portal.source_statement_id != removed.id);
-            }
+            conn.named_statements.remove(name);
         }
         b'P' => {
             conn.portals.remove(name);
@@ -3235,7 +3371,14 @@ fn handle_query(
     stream: &mut PgStream,
     sql: &str,
 ) -> std::io::Result<()> {
-    write_step_outcome_simple(stream, execute_statement_core(db, tm, conn, sql))?;
+    let outcome = execute_statement_core(db, tm, conn, sql);
+    if conn.txn.is_none() {
+        conn.portals.clear();
+    }
+    if matches!(outcome, StepOutcome::Error { .. }) && conn.txn.is_some() {
+        conn.txn_failed = true;
+    }
+    write_step_outcome_simple(stream, outcome)?;
     send_ready_for_query_status(stream, conn.ready_status())
 }
 
@@ -3337,6 +3480,15 @@ fn execute_statement_with_params(
         normalized.as_str()
     };
 
+    if conn.txn_failed
+        && !matches!(
+            normalized.split_whitespace().next(),
+            Some("COMMIT" | "ROLLBACK" | "END" | "ABORT")
+        )
+    {
+        return StepOutcome::error("25P02", "current transaction is aborted");
+    }
+
     // ── SET — always accept silently ──
     if normalized == "SET" || normalized.starts_with("SET ") {
         return StepOutcome::complete("SET");
@@ -3352,6 +3504,10 @@ fn execute_statement_with_params(
         normalized,
         "BEGIN" | "BEGIN WORK" | "BEGIN TRANSACTION" | "START TRANSACTION"
     ) {
+        if conn.implicit {
+            conn.implicit = false;
+            return StepOutcome::complete("BEGIN");
+        }
         if conn.txn.is_some() {
             // Already in a transaction — PostgreSQL sends a WARNING but doesn't fail
             return StepOutcome::Warning {
@@ -3373,6 +3529,8 @@ fn execute_statement_with_params(
         normalized,
         "COMMIT" | "COMMIT WORK" | "COMMIT TRANSACTION" | "END" | "END WORK" | "END TRANSACTION"
     ) {
+        conn.portals.clear();
+        conn.implicit = false;
         if let Some(mut txn) = conn.txn.take() {
             if conn.txn_failed {
                 // Failed transaction — COMMIT acts as ROLLBACK
@@ -3421,6 +3579,8 @@ fn execute_statement_with_params(
             | "ABORT WORK"
             | "ABORT TRANSACTION"
     ) {
+        conn.portals.clear();
+        conn.implicit = false;
         // ── ROLLBACK — abort the current transaction ──
         // PostgreSQL accepts ROLLBACK [WORK|TRANSACTION] and ABORT [WORK|
         // TRANSACTION] (the TRANSACTION spellings are PostgreSQL extensions).
@@ -3484,7 +3644,11 @@ fn merge_staged_writes_into_txn(
 /// 42P01 undefined table, 42P07 duplicate table, and the catch-all
 /// internal-error code.
 fn sqlstate_for_exec_error(e: &str) -> &'static str {
-    if e.contains("duplicate key value violates primary key") {
+    if e.contains("PgWire result budget") || e.contains("query byte budget") {
+        "54000"
+    } else if e.contains("ORDER BY position") {
+        "42P10"
+    } else if e.contains("duplicate key value violates primary key") {
         "23505"
     } else if e.contains("column \"") && e.contains("does not exist") {
         "42703"
@@ -3557,13 +3721,10 @@ fn execute_non_transactional_statement(
         return match target {
             DeallocateTarget::All => {
                 conn.named_statements.retain(|k, _| k.is_empty());
-                conn.portals.retain(|_, p| p.source_statement.is_empty());
                 StepOutcome::complete("DEALLOCATE ALL")
             }
             DeallocateTarget::Named(name) => {
-                if let Some(removed) = conn.named_statements.remove(&name) {
-                    conn.portals
-                        .retain(|_, p| p.source_statement_id != removed.id);
+                if conn.named_statements.remove(&name).is_some() {
                     StepOutcome::complete("DEALLOCATE")
                 } else {
                     if conn.txn.is_some() {
@@ -3595,7 +3756,14 @@ fn execute_non_transactional_statement(
                     if conn.txn.is_some() {
                         conn.txn_failed = true;
                     }
-                    return StepOutcome::error("08P01", msg);
+                    return StepOutcome::error(
+                        if msg.contains("query byte budget") {
+                            "54000"
+                        } else {
+                            "08P01"
+                        },
+                        msg,
+                    );
                 }
             };
             let stmt = match enforce_pgwire_statement_limits(stmt) {
@@ -3634,6 +3802,7 @@ fn execute_non_transactional_statement(
                 crate::sql_exec::SqlExecutor::new(db.clone(), catalog)
             };
 
+            executor.set_result_budget(MAX_PGWIRE_RESULT_ROWS, MAX_PGWIRE_RESULT_BYTES);
             match executor.execute(&stmt) {
                 Ok(crate::sql_exec::ExecResult::Rows { columns, rows }) => {
                     merge_staged_writes_into_txn(&mut executor, conn);
@@ -3655,7 +3824,8 @@ fn execute_non_transactional_statement(
                         rows,
                     );
                     let result_bytes = approx_result_rows_bytes(&columns, &rows);
-                    if result_bytes > MAX_PGWIRE_RESULT_BYTES {
+                    if rows.len() > MAX_PGWIRE_RESULT_ROWS || result_bytes > MAX_PGWIRE_RESULT_BYTES
+                    {
                         if conn.txn.is_some() {
                             conn.txn_failed = true;
                         }
@@ -3688,7 +3858,15 @@ fn execute_non_transactional_statement(
                     // merge moves it into the transaction's write set so
                     // COMMIT applies it and ROLLBACK discards it.
                     merge_staged_writes_into_txn(&mut executor, conn);
-                    StepOutcome::complete(msg)
+                    match stmt {
+                        crate::sql::SqlStatement::CreateTable { .. } => {
+                            StepOutcome::complete("CREATE TABLE")
+                        }
+                        crate::sql::SqlStatement::DropTable { .. } => {
+                            StepOutcome::complete("DROP TABLE")
+                        }
+                        _ => StepOutcome::complete(msg),
+                    }
                 }
                 Err(e) => {
                     if conn.txn.is_some() {
@@ -3703,6 +3881,9 @@ fn execute_non_transactional_statement(
                     StepOutcome::error(code, format!("Exec error: {e}"))
                 }
             }
+        }
+        Err(e) if e.contains("query byte budget") || e.contains("is not in the FROM clause") => {
+            StepOutcome::error(sqlstate_for_exec_error(&e), e)
         }
         Err(_) => {
             // Fall back to legacy KV query parser. Parameterized
@@ -3749,30 +3930,38 @@ fn execute_parsed_kv_query(
             // Build scan range from conditions
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
 
-            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
-                Ok(results) => results,
-                Err(err) => return kv_scan_error_outcome(conn, err),
-            };
-
             let limit = match bounded_pgwire_query_limit(parsed.limit) {
                 Ok(limit) => limit,
                 Err(msg) => return StepOutcome::error("54000", msg),
             };
-            let mut rows = Vec::new();
-
-            let iter: Box<dyn Iterator<Item = &(String, String)>> = if parsed.order_desc {
-                Box::new(results.iter().rev())
-            } else {
-                Box::new(results.iter())
-            };
-
-            for (key, value) in iter {
-                if rows.len() >= limit {
-                    break;
+            let mut selected = std::collections::VecDeque::<(String, String)>::new();
+            let mut bytes = 0usize;
+            let scan = visit_kv_scan(db, conn, &start_key, &end_key, seq, |key, value| {
+                if limit == 0 {
+                    return Ok(false);
                 }
-                rows.push(vec![Some(key.clone()), Some(value.clone())]);
+                if selected.len() == limit
+                    && let Some((k, v)) = selected.pop_front()
+                {
+                    bytes -= 72 + k.len() + v.len();
+                }
+                bytes = bytes.saturating_add(72 + key.len() + value.len());
+                if bytes > MAX_PGWIRE_RESULT_BYTES {
+                    return Err(crate::OmniError::BatchTooLarge(bytes));
+                }
+                selected.push_back((key, value));
+                Ok(parsed.order_desc || selected.len() < limit)
+            });
+            if let Err(err) = scan {
+                return kv_scan_error_outcome(conn, err);
             }
-
+            if parsed.order_desc {
+                selected.make_contiguous().reverse();
+            }
+            let rows: WireRows = selected
+                .into_iter()
+                .map(|(k, v)| vec![Some(k), Some(v)])
+                .collect();
             let count = rows.len();
             let cols = vec![("key".into(), 25), ("value".into(), 25)];
             let result_bytes = approx_result_rows_bytes(&cols, &rows);
@@ -3797,16 +3986,18 @@ fn execute_parsed_kv_query(
 
         query::Action::SelectCount => {
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
-            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
-                Ok(results) => results,
-                Err(err) => return kv_scan_error_outcome(conn, err),
-            };
-
+            let mut count = 0usize;
+            if let Err(err) = visit_kv_scan(db, conn, &start_key, &end_key, seq, |_, _| {
+                count += 1;
+                Ok(true)
+            }) {
+                return kv_scan_error_outcome(conn, err);
+            }
             let cols = vec![("count".into(), 20)];
             StepOutcome::Rows {
                 schema_columns: cols.clone(),
                 columns: cols,
-                rows: vec![vec![Some(results.len().to_string())]],
+                rows: vec![vec![Some(count.to_string())]],
                 tag: "SELECT 1".into(),
             }
         }
@@ -3835,17 +4026,14 @@ fn execute_parsed_kv_query(
 
         query::Action::Delete => {
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
-            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
-                Ok(results) => results,
-                Err(err) => return kv_scan_error_outcome(conn, err),
-            };
-
             let mut batch = WriteBatch::new();
             let mut deleted = 0;
-            for (key, _) in &results {
-                if batch.delete(key).is_ok() {
-                    deleted += 1;
-                }
+            if let Err(err) = visit_kv_scan(db, conn, &start_key, &end_key, seq, |key, _| {
+                batch.delete(&key)?;
+                deleted += 1;
+                Ok(true)
+            }) {
+                return kv_scan_error_outcome(conn, err);
             }
 
             if deleted > 0
@@ -3896,6 +4084,9 @@ fn kv_scan_error_outcome(conn: &mut ConnectionState, err: crate::OmniError) -> S
         crate::OmniError::StaleSnapshot { .. } => {
             StepOutcome::error("40001", format!("Scan failed: {err}"))
         }
+        crate::OmniError::BatchTooLarge(_) => {
+            StepOutcome::error("54000", "KV scan exceeds PgWire budget")
+        }
         other => StepOutcome::error("XX000", format!("Scan failed: {other}")),
     }
 }
@@ -3904,13 +4095,17 @@ fn kv_scan_error_outcome(conn: &mut ConnectionState, err: crate::OmniError) -> S
 /// legacy-KV read-your-own-writes: keys this transaction wrote replace
 /// stored copies, keys it deleted vanish, uncommitted writes are visible
 /// only to this scan. Outside a transaction this is a plain scan.
-fn overlay_kv_scan(
+fn visit_kv_scan(
     db: &Arc<OmniKV>,
     conn: &mut ConnectionState,
     start_key: &str,
     end_key: &str,
     seq: u64,
-) -> Result<Vec<(String, String)>, crate::OmniError> {
+    mut visit: impl FnMut(String, String) -> Result<bool, crate::OmniError>,
+) -> Result<(), crate::OmniError> {
+    if start_key > end_key {
+        return Ok(());
+    }
     // The range scan itself is an SSI read dependency — a committed
     // write inside [start, end] after this transaction's snapshot
     // aborts its COMMIT.
@@ -3920,24 +4115,56 @@ fn overlay_kv_scan(
         end_exclusive.push('\0');
         txn.read_ranges.push((start_key.to_string(), end_exclusive));
     }
-    let mut results = db.scan(start_key, end_key, seq)?;
-    if let Some(txn) = conn.txn.as_ref() {
-        results.retain(|(key, _)| !txn.write_set.contains_key(key));
-        for (key, (value, _ttl)) in &txn.write_set {
-            if key.as_str() >= start_key
-                && key.as_str() <= end_key
-                && let Some(value) = value
-            {
-                results.push((key.clone(), value.clone()));
+    let mut staged = conn
+        .txn
+        .iter()
+        .flat_map(|txn| txn.write_set.iter())
+        .filter(|(k, _)| !k.starts_with('\0') && k.as_str() >= start_key && k.as_str() <= end_key)
+        .filter_map(|(k, (v, _))| v.as_ref().map(|v| (k, v)))
+        .collect::<Vec<_>>();
+    staged.sort_unstable_by_key(|(k, _)| *k);
+    let mut staged = staged.into_iter().peekable();
+    let mut scan = db.scan_iter_inner(start_key, end_key, seq)?;
+    while let Some((key, value)) = scan.try_next()? {
+        if key.starts_with('\0')
+            || conn
+                .txn
+                .as_ref()
+                .is_some_and(|txn| txn.write_set.contains_key(&key))
+        {
+            continue;
+        }
+        while let Some((k, v)) = staged.next_if(|(k, _)| *k < &key) {
+            if !visit(k.clone(), v.clone())? {
+                return Ok(());
             }
         }
+        if !visit(key, value)? {
+            return Ok(());
+        }
     }
-    // The stored scan is key-ordered; the staged writes above were
-    // appended in HashMap iteration order. Callers depend on key order
-    // (reverse iteration for ORDER BY ... DESC, prefix truncation for
-    // LIMIT), so the merged view must be re-sorted.
-    results.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Ok(results)
+    for (k, v) in staged {
+        if !visit(k.clone(), v.clone())? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn overlay_kv_scan(
+    db: &Arc<OmniKV>,
+    conn: &mut ConnectionState,
+    start: &str,
+    end: &str,
+    seq: u64,
+) -> Result<Vec<(String, String)>, crate::OmniError> {
+    let mut rows = Vec::new();
+    visit_kv_scan(db, conn, start, end, seq, |k, v| {
+        rows.push((k, v));
+        Ok(true)
+    })?;
+    Ok(rows)
 }
 
 fn bounded_pgwire_query_limit(limit: Option<usize>) -> Result<usize, String> {
@@ -3971,44 +4198,63 @@ fn bounded_pgwire_sql_limit(limit: Option<usize>, offset: Option<usize>) -> Resu
 }
 
 fn enforce_pgwire_statement_limits(
-    stmt: crate::sql::SqlStatement,
+    mut stmt: crate::sql::SqlStatement,
 ) -> Result<crate::sql::SqlStatement, String> {
-    match stmt {
-        crate::sql::SqlStatement::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-        } => {
-            let limit = Some(bounded_pgwire_sql_limit(limit, offset)?);
-            Ok(crate::sql::SqlStatement::Select {
-                columns,
-                from,
+    use crate::sql::{SqlStatement as S, WhereExpr as W};
+    fn predicate(expr: &mut W) -> Result<(), String> {
+        match expr {
+            W::InSubquery(_, q) => visit(q, false)?,
+            W::And(a, b) | W::Or(a, b) => {
+                predicate(a)?;
+                predicate(b)?;
+            }
+            W::Not(e) => predicate(e)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn visit(s: &mut S, root: bool) -> Result<(), String> {
+        match s {
+            S::Select {
                 where_clause,
-                group_by,
                 having,
-                order_by,
                 limit,
                 offset,
-            })
+                ..
+            } => {
+                let bounded = bounded_pgwire_sql_limit(*limit, *offset)?;
+                if root {
+                    *limit = Some(bounded);
+                }
+                for expr in where_clause.iter_mut().chain(having) {
+                    predicate(expr)?;
+                }
+            }
+            S::SetOp {
+                left, right, tail, ..
+            } => {
+                bounded_pgwire_sql_limit(tail.limit, tail.offset)?;
+                visit(left, false)?;
+                visit(right, false)?;
+            }
+            S::SelectValues { tail, .. } => {
+                bounded_pgwire_sql_limit(tail.limit, tail.offset)?;
+            }
+            S::Update {
+                where_clause: Some(expr),
+                ..
+            }
+            | S::Delete {
+                where_clause: Some(expr),
+                ..
+            } => predicate(expr)?,
+            S::Explain(q) | S::ExplainAnalyze(q) => visit(q, false)?,
+            _ => {}
         }
-        crate::sql::SqlStatement::SetOp {
-            op,
-            left,
-            right,
-            all,
-        } => Ok(crate::sql::SqlStatement::SetOp {
-            op,
-            left: Box::new(enforce_pgwire_statement_limits(*left)?),
-            right: Box::new(enforce_pgwire_statement_limits(*right)?),
-            all,
-        }),
-        other => Ok(other),
+        Ok(())
     }
+    visit(&mut stmt, true)?;
+    Ok(stmt)
 }
 
 /// Build scan range from WHERE conditions.
@@ -4016,19 +4262,13 @@ fn build_scan_range(conditions: &[query::Condition]) -> (String, String) {
     let mut start = String::new();
     let mut end = String::from("\u{10ffff}");
 
-    for cond in conditions {
-        match cond {
-            query::Condition::Key(query::Operator::Eq, val) => {
-                start = val.clone();
-                // For exact match, end is key + 1 byte
-                end = format!("{}~", val);
-            }
-            query::Condition::Key(query::Operator::Gte, val) => {
-                start = val.clone();
-            }
-            query::Condition::Key(query::Operator::Lte, val) => {
-                end = format!("{}~", val);
-            }
+    // Both scan endpoints are inclusive. Intersect every condition.
+    for query::Condition::Key(op, value) in conditions {
+        if matches!(op, query::Operator::Eq | query::Operator::Gte) && value > &start {
+            start.clone_from(value);
+        }
+        if matches!(op, query::Operator::Eq | query::Operator::Lte) && value < &end {
+            end.clone_from(value);
         }
     }
 
@@ -4091,8 +4331,16 @@ fn send_row_description(stream: &mut PgStream, columns: &[(&str, i32)]) -> std::
         body.extend_from_slice(&0i32.to_be_bytes()); // table OID
         body.extend_from_slice(&0i16.to_be_bytes()); // column #
         body.extend_from_slice(&oid.to_be_bytes()); // type OID
-        body.extend_from_slice(&(-1i16).to_be_bytes()); // type size
-        body.extend_from_slice(&0i32.to_be_bytes()); // type modifier
+        let width: i16 = match oid {
+            16 => 1,
+            21 => 2,
+            23 | 26 | 700 | 1082 => 4,
+            20 | 701 | 1114 | 1184 => 8,
+            2950 => 16,
+            _ => -1,
+        };
+        body.extend_from_slice(&width.to_be_bytes());
+        body.extend_from_slice(&(-1i32).to_be_bytes()); // no type modifier
         body.extend_from_slice(&0i16.to_be_bytes()); // format (text)
     }
 
@@ -4189,7 +4437,7 @@ fn send_error(
 fn send_notice(stream: &mut PgStream, code: &str, message: &str) -> std::io::Result<()> {
     let mut payload = Vec::new();
     payload.push(b'S');
-    payload.extend_from_slice(b"WARNING ");
+    payload.extend_from_slice(b"WARNING\0");
     payload.push(b'C');
     payload.extend_from_slice(code.as_bytes());
     payload.push(0);

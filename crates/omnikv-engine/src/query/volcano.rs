@@ -1388,6 +1388,17 @@ impl AggregateIter {
         agg_columns: Vec<SelectColumn>,
         types: ColumnTypeMap,
     ) -> Self {
+        for col in &agg_columns {
+            if let SelectColumn::Aggregate(func, target) = col.unwrap_alias()
+                && let Err(error) = validate_aggregate_type(func, type_lookup(&types, target))
+            {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
+        }
         let (all_rows, error) = match child.try_collect_all() {
             Ok(rows) => (rows, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -1885,6 +1896,15 @@ fn cmp_by_affinity(
     col_type: Option<&ColumnType>,
 ) -> std::cmp::Ordering {
     match col_type {
+        Some(ColumnType::Float) => row_val
+            .parse::<f64>()
+            .ok()
+            .zip(cmp_val.parse::<f64>().ok())
+            .and_then(|(a, b)| a.partial_cmp(&b))
+            .unwrap_or_else(|| smart_cmp(row_val, cmp_val)),
+        Some(ColumnType::Boolean) => crate::sql::parse_pg_bool_literal(row_val)
+            .zip(crate::sql::parse_pg_bool_literal(cmp_val))
+            .map_or_else(|| row_val.cmp(cmp_val), |(a, b)| a.cmp(&b)),
         Some(t) if t.is_numeric() => smart_cmp(row_val, cmp_val),
         Some(_) => row_val.cmp(cmp_val),
         None => cmp_by_literal(row_val, value, cmp_val),
@@ -1932,7 +1952,7 @@ pub(crate) fn pk_lookup_needs_scan_parts(
         return true;
     }
     match pk_type {
-        None | Some(ColumnType::Integer) => true,
+        None | Some(ColumnType::Integer | ColumnType::Boolean) => true,
         Some(ColumnType::Float) => !key_value
             .parse::<f64>()
             .is_ok_and(|f| f.is_finite() && f != 0.0),
@@ -2775,12 +2795,10 @@ fn sum_numeric_values(
     }
 }
 
-pub fn compute_aggregate(
+pub(crate) fn validate_aggregate_type(
     func: &AggFunc,
-    target: &str,
-    rows: &[&Row],
     col_type: Option<&ColumnType>,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(), String> {
     if matches!(func, AggFunc::Sum | AggFunc::Avg)
         && let Some(ct) = col_type
         && !matches!(ct, ColumnType::Integer | ColumnType::Float)
@@ -2799,6 +2817,16 @@ pub fn compute_aggregate(
         };
         return Err(format!("function {fn_name}({ty_name}) does not exist"));
     }
+    Ok(())
+}
+
+pub fn compute_aggregate(
+    func: &AggFunc,
+    target: &str,
+    rows: &[&Row],
+    col_type: Option<&ColumnType>,
+) -> Result<(String, Option<String>), String> {
+    validate_aggregate_type(func, col_type)?;
     let name = format!("{}({})", format!("{:?}", func).to_lowercase(), target);
     // COUNT(*) tallies rows; COUNT(col) skips nulls, per the SQL standard.
     let values: Vec<&str> = if target == "*" {

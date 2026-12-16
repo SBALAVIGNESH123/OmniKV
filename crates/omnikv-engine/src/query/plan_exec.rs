@@ -137,7 +137,12 @@ impl PlanExecutor {
                 ..
             } => {
                 let rows = self.execute_plan(child)?;
-                self.exec_aggregate(&rows, group_by, aggregates)
+                self.exec_aggregate(
+                    &rows,
+                    group_by,
+                    aggregates,
+                    &child.output_types(&self.catalog),
+                )
             }
         }
     }
@@ -532,7 +537,13 @@ impl PlanExecutor {
         rows: &[Row],
         group_by: &[String],
         columns: &[SelectColumn],
+        types: &ColumnTypeMap,
     ) -> Result<Vec<Row>, String> {
+        for col in columns {
+            if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
+                crate::volcano::validate_aggregate_type(func, type_lookup(types, target))?;
+            }
+        }
         if group_by.is_empty()
             && columns
                 .iter()
@@ -543,7 +554,7 @@ impl PlanExecutor {
                 if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
                     let refs: Vec<&Row> = rows.iter().collect();
                     let (name, val) =
-                        compute_aggregate(func, target, &refs, type_lookup(&self.types, target))?;
+                        compute_aggregate(func, target, &refs, type_lookup(types, target))?;
                     result.insert(name, val);
                 }
             }
@@ -585,7 +596,7 @@ impl PlanExecutor {
                             func,
                             target,
                             group_rows,
-                            type_lookup(&self.types, target),
+                            type_lookup(types, target),
                         )?;
                         row.insert(name, val);
                     }

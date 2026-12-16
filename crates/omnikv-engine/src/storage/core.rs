@@ -5902,7 +5902,7 @@ impl OmniKV {
         self.scan_iter_inner(start_key, end_key, read_seq)
     }
 
-    fn scan_iter_inner(
+    pub(crate) fn scan_iter_inner(
         &self,
         start_key: &str,
         end_key: &str,

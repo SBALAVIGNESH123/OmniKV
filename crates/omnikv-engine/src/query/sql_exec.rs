@@ -117,6 +117,9 @@ pub struct SqlExecutor {
     /// lookups in multi-statement transactional `INSERT`s run in O(1) without
     /// copying the entire staged batch.
     pending_index: std::cell::RefCell<Option<HashMap<String, Option<String>>>>,
+    // A PgWire request creates one executor. Branches and subqueries share
+    // its remaining allowance. Moving rows into a union does not charge twice.
+    result_budget: std::cell::Cell<Option<(usize, usize)>>,
     /// Query timeout duration. None = no timeout.
     query_timeout: Option<std::time::Duration>,
     /// Slow query log threshold. Queries exceeding this are logged.
@@ -145,6 +148,7 @@ impl SqlExecutor {
             pending_reads: std::cell::RefCell::new(None),
             pending_batch: std::cell::RefCell::new(None),
             pending_index: std::cell::RefCell::new(None),
+            result_budget: std::cell::Cell::new(None),
             query_timeout: Some(std::time::Duration::from_secs(30)),
             slow_query_threshold: std::time::Duration::from_millis(100),
         }
@@ -162,6 +166,7 @@ impl SqlExecutor {
             pending_reads: std::cell::RefCell::new(None),
             pending_batch: std::cell::RefCell::new(None),
             pending_index: std::cell::RefCell::new(None),
+            result_budget: std::cell::Cell::new(None),
             query_timeout: Some(std::time::Duration::from_secs(30)),
             slow_query_threshold: std::time::Duration::from_millis(100),
         }
@@ -220,6 +225,7 @@ impl SqlExecutor {
             pending_reads: std::cell::RefCell::new(Some(crate::volcano::ReadCollector::default())),
             pending_batch: std::cell::RefCell::new(Some(pending)),
             pending_index: std::cell::RefCell::new(Some(index)),
+            result_budget: std::cell::Cell::new(None),
             query_timeout: Some(std::time::Duration::from_secs(30)),
             slow_query_threshold: std::time::Duration::from_millis(100),
         }
@@ -357,6 +363,7 @@ impl SqlExecutor {
     /// what reads-in-transaction must see. Autocommit executors commit
     /// immediately.
     fn stage_or_commit(&self, batch: WriteBatch) -> Result<(), String> {
+        crate::volcano::check_query_deadline()?;
         let mut pending_slot = self.pending_batch.borrow_mut();
         match pending_slot.as_mut() {
             Some(pending) => {
@@ -486,6 +493,42 @@ impl SqlExecutor {
             .and_then(|index| index.get(key).map(Option::is_some))
     }
 
+    pub(crate) fn set_result_budget(&self, rows: usize, bytes: usize) {
+        self.result_budget.set(Some((rows, bytes)));
+    }
+
+    fn charge(&self, rows: usize, bytes: usize) -> Result<(), String> {
+        if let Some((r, b)) = self.result_budget.get() {
+            if rows > r || bytes > b {
+                return Err("query exceeds PgWire result budget".into());
+            }
+            self.result_budget.set(Some((r - rows, b - bytes)));
+        }
+        Ok(())
+    }
+
+    fn project_rows(
+        &self,
+        rows: &[Row],
+        names: Vec<String>,
+        keys: &[String],
+    ) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
+        self.charge(0, names.iter().map(|n| 24 + n.len()).sum())?;
+        let mut projected = Vec::new();
+        for row in rows {
+            crate::volcano::check_query_deadline()?;
+            self.charge(1, 24)?;
+            let mut values = Vec::with_capacity(keys.len());
+            for k in keys {
+                let value = crate::volcano::row_lookup(row, k);
+                self.charge(0, 24 + value.map_or(0, str::len))?;
+                values.push(value.map(str::to_owned));
+            }
+            projected.push(values);
+        }
+        Ok((names, projected))
+    }
+
     /// Set query timeout. None = no timeout.
     pub fn set_query_timeout(&mut self, timeout: Option<std::time::Duration>) {
         self.query_timeout = timeout;
@@ -532,9 +575,14 @@ impl SqlExecutor {
             } else {
                 let _deadline_guard =
                     crate::volcano::install_query_deadline(start.checked_add(timeout));
+                crate::volcano::check_query_deadline()?;
                 match self.execute_inner(stmt) {
                     Ok(val) => {
-                        crate::volcano::check_query_deadline()?;
+                        // After a successful write cancellation would falsely
+                        // report a durable mutation as failed.
+                        if matches!(val, ExecResult::Rows { .. }) {
+                            crate::volcano::check_query_deadline()?;
+                        }
                         Ok(val)
                     }
                     Err(e) => Err(e),
@@ -597,19 +645,29 @@ impl SqlExecutor {
                 *limit,
                 *offset,
             ),
-            SqlStatement::SelectValues { items, .. } => {
+            SqlStatement::SelectValues { items, tail, .. } => {
+                self.charge(1, 24)?;
                 let mut columns = Vec::with_capacity(items.len());
                 let mut row = Vec::with_capacity(items.len());
                 for (val, alias) in items {
                     columns.push(alias.clone().unwrap_or_else(|| "?column?".to_string()));
+                    self.charge(
+                        0,
+                        48 + columns.last().map_or(0, String::len) + val.as_string().len(),
+                    )?;
                     row.push(match val {
                         SqlValue::Null => None,
                         other => Some(other.as_string()),
                     });
                 }
+                tail.sort_keys(&columns)?;
                 Ok(ExecResult::Rows {
                     columns,
-                    rows: vec![row],
+                    rows: if tail.limit == Some(0) || tail.offset.unwrap_or(0) > 0 {
+                        vec![]
+                    } else {
+                        vec![row]
+                    },
                 })
             }
             SqlStatement::Update {
@@ -629,7 +687,13 @@ impl SqlExecutor {
                     self.catalog
                         .list_tables_with_overlay_at(self.statement_read_seq(), ov)
                 })?;
-                let rows: Vec<Vec<Cell>> = tables.into_iter().map(|t| vec![Some(t)]).collect();
+                let rows: Vec<Vec<Cell>> = tables
+                    .into_iter()
+                    .map(|t| {
+                        self.charge(1, 48 + t.len())?;
+                        Ok::<_, String>(vec![Some(t)])
+                    })
+                    .collect::<Result<_, _>>()?;
                 Ok(ExecResult::Rows {
                     columns: vec!["table_name".into()],
                     rows,
@@ -735,6 +799,7 @@ impl SqlExecutor {
                 left,
                 right,
                 all,
+                tail,
             } => {
                 let left_result = self.execute(left)?;
                 let right_result = self.execute(right)?;
@@ -773,15 +838,15 @@ impl SqlExecutor {
 
                 let left_rows: Vec<Vec<Cell>> = left_rows
                     .into_iter()
-                    .map(|r| coerce_setop_row(r, &left_types, &col_types))
+                    .map(|r| coerce_setop_row(self, r, &left_types, &col_types))
                     .collect::<Result<_, _>>()?;
                 let right_rows: Vec<Vec<Cell>> = right_rows
                     .into_iter()
-                    .map(|r| coerce_setop_row(r, &right_types, &col_types))
+                    .map(|r| coerce_setop_row(self, r, &right_types, &col_types))
                     .collect::<Result<_, _>>()?;
 
                 crate::volcano::check_query_deadline()?;
-                let combined_rows = match op {
+                let mut combined_rows = match op {
                     SetOpType::Union => {
                         let mut result = left_rows;
                         result.extend(right_rows);
@@ -866,6 +931,41 @@ impl SqlExecutor {
                     }
                 };
 
+                let keys = tail.sort_keys(&left_cols)?;
+                if !keys.is_empty() {
+                    combined_rows.sort_by(|a, b| {
+                        use std::cmp::Ordering;
+                        for &(i, desc) in &keys {
+                            let cmp = match (&a[i], &b[i]) {
+                                (None, None) => Ordering::Equal,
+                                (None, Some(_)) => Ordering::Greater,
+                                (Some(_), None) => Ordering::Less,
+                                (Some(x), Some(y)) => match col_types[i] {
+                                    SetOpColType::Int2
+                                    | SetOpColType::Int4
+                                    | SetOpColType::Int8
+                                    | SetOpColType::Int128
+                                    | SetOpColType::Numeric
+                                    | SetOpColType::Float4
+                                    | SetOpColType::Float => crate::volcano::smart_cmp(x, y),
+                                    SetOpColType::Boolean => crate::sql::parse_pg_bool_literal(x)
+                                        .cmp(&crate::sql::parse_pg_bool_literal(y)),
+                                    _ => x.cmp(y),
+                                },
+                            };
+                            if cmp != Ordering::Equal {
+                                return if desc { cmp.reverse() } else { cmp };
+                            }
+                        }
+                        Ordering::Equal
+                    });
+                }
+                if let Some(off) = tail.offset {
+                    combined_rows.drain(..off.min(combined_rows.len()));
+                }
+                if let Some(limit) = tail.limit {
+                    combined_rows.truncate(limit);
+                }
                 Ok(ExecResult::Rows {
                     columns: left_cols,
                     rows: combined_rows,
@@ -876,7 +976,9 @@ impl SqlExecutor {
 
     fn infer_setop_col_types(&self, stmt: &SqlStatement) -> Result<Vec<SetOpColType>, String> {
         match stmt {
-            SqlStatement::SelectValues { items, type_oids } => Ok(items
+            SqlStatement::SelectValues {
+                items, type_oids, ..
+            } => Ok(items
                 .iter()
                 .enumerate()
                 .map(|(idx, (v, _))| match type_oids.get(idx).copied() {
@@ -887,7 +989,8 @@ impl SqlExecutor {
                     Some(23) => SetOpColType::Int4,
                     Some(20) => SetOpColType::Int8,
                     Some(1700) => SetOpColType::Numeric,
-                    Some(700 | 701) => SetOpColType::Float,
+                    Some(700) => SetOpColType::Float4,
+                    Some(701) => SetOpColType::Float,
                     Some(16) => SetOpColType::Boolean,
                     Some(114) => SetOpColType::Json,
                     Some(3802) => SetOpColType::Jsonb,
@@ -1101,6 +1204,7 @@ impl SqlExecutor {
         // table lock above, so clear that stale entry before Catalog's own
         // duplicate check.
         self.catalog.remove_staged(name);
+        crate::volcano::check_query_deadline()?;
         self.catalog.create_table(table)?;
         Ok(ExecResult::Ok(format!("CREATE TABLE {}", name)))
     }
@@ -1174,6 +1278,7 @@ impl SqlExecutor {
             self.catalog.remove_staged(name);
             return Ok(ExecResult::Ok(format!("DROP TABLE {}", name)));
         }
+        crate::volcano::check_query_deadline()?;
         self.catalog.drop_table(name)?;
         Ok(ExecResult::Ok(format!("DROP TABLE {}", name)))
     }
@@ -1545,7 +1650,12 @@ impl SqlExecutor {
         // lock on every INSERT.
         let mut existing_rows = Vec::new();
         let mut occupied_keys = std::collections::HashSet::new();
-        if table.row_format == crate::catalog::RowFormat::Legacy {
+        // Older typed tables can contain multiple spellings for Boolean keys.
+        let boolean_pk = table
+            .columns
+            .iter()
+            .any(|c| c.name == table.primary_key && c.col_type == ColumnType::Boolean);
+        if boolean_pk || table.row_format == crate::catalog::RowFormat::Legacy {
             existing_rows = self.load_table_rows_at(&table, read_seq)?;
             for row in &existing_rows {
                 let Some(pk) = row.get(&table.primary_key).cloned().flatten() else {
@@ -1555,7 +1665,15 @@ impl SqlExecutor {
                     ));
                 };
                 let canonical = crate::volcano::canonicalize_pk_key(&table, &pk);
-                occupied_keys.insert(format!("{}{}", table.row_prefix(), canonical));
+                occupied_keys.insert(format!(
+                    "{}{}",
+                    table.row_prefix(),
+                    if boolean_pk {
+                        canonical_boolean(&canonical)
+                    } else {
+                        canonical
+                    }
+                ));
             }
         }
 
@@ -1588,6 +1706,7 @@ impl SqlExecutor {
                             .find(|c| c.name.eq_ignore_ascii_case(col))
                             .map(|c| &c.col_type);
                         Some(match col_type {
+                            Some(ColumnType::Boolean) => canonical_boolean(&v.as_string()),
                             Some(t) => t.canonicalize(&v.as_string()),
                             None => v.as_string(),
                         })
@@ -1843,6 +1962,24 @@ impl SqlExecutor {
         // earlier in this transaction.
         self.validate_from_tables(from)?;
         let per_table_for_alias = self.columns_per_table(from)?;
+        // An explicitly grouped primary key determines its entire row.
+        // Include those columns in the physical grouping so they are also
+        // available to projection, HAVING and sorting.
+        let mut expanded_group = group_by.to_vec();
+        if !group_by.is_empty()
+            && let FromClause::Table(name) = from
+            && let Some(table) = self.catalog.get_table(name)
+            && table.columns.iter().any(|c| {
+                c.primary_key && group_by.iter().any(|g| same_column_reference(g, &c.name))
+            })
+        {
+            for col in &table.columns {
+                if !group_by.iter().any(|g| same_column_reference(g, &col.name)) {
+                    expanded_group.push(col.name.clone());
+                }
+            }
+        }
+        let group_by = expanded_group.as_slice();
 
         // Resolve output column labels/aliases in ORDER BY (e.g.
         // `SELECT name, COUNT(*) AS cnt FROM users GROUP BY name ORDER BY cnt DESC`)
@@ -2091,7 +2228,19 @@ impl SqlExecutor {
 
                 iter.check_error()?;
                 let mut rows: Vec<Row> = Vec::new();
+                let mut buffered_bytes = 0usize;
                 while let Some(row) = iter.try_next_row()? {
+                    if let Some((r, b)) = self.result_budget.get() {
+                        buffered_bytes = buffered_bytes.saturating_add(
+                            24 + row
+                                .values()
+                                .map(|v| 24 + v.as_ref().map_or(0, String::len))
+                                .sum::<usize>(),
+                        );
+                        if rows.len() >= r || buffered_bytes > b {
+                            return Err("query exceeds PgWire result budget".into());
+                        }
+                    }
                     if rows.len().trailing_zeros() >= 6 {
                         crate::volcano::check_query_deadline()?;
                     }
@@ -2129,7 +2278,7 @@ impl SqlExecutor {
                 }
 
                 if has_window {
-                    self.apply_window_functions(&mut rows, columns, from);
+                    self.apply_window_functions(&mut rows, columns, from)?;
                     // Window evaluation temporarily orders the input by each
                     // window's own key. SQL's outer ORDER BY is a separate
                     // clause and must be restored after all window values
@@ -2170,6 +2319,7 @@ impl SqlExecutor {
                     rows: result_rows,
                 })
             }
+            Err(e) if self.result_budget.get().is_some() => Err(e),
             Err(_) => {
                 self.exec_select_legacy(columns, from, where_clause, group_by, order_by, limit)
             }
@@ -2225,7 +2375,16 @@ impl SqlExecutor {
         rows: &mut [Row],
         columns: &[SelectColumn],
         from: &FromClause,
-    ) {
+    ) -> Result<(), String> {
+        let count = columns
+            .iter()
+            .filter(|col| matches!(col.unwrap_alias(), SelectColumn::WindowFunc { .. }))
+            .count();
+        if let Some((_, bytes)) = self.result_budget.get()
+            && rows.len().saturating_mul(count).saturating_mul(24) > bytes
+        {
+            return Err("windows exceed PgWire result budget".into());
+        }
         let col_types = self.column_types_for_from(from);
 
         // Each window expression has its own ordering. Sort immediately
@@ -2239,6 +2398,7 @@ impl SqlExecutor {
                 desc,
             } = col.unwrap_alias()
             {
+                crate::volcano::check_query_deadline()?;
                 let win_key = window_internal_key(col_idx);
                 crate::volcano::sort_rows(
                     rows,
@@ -2290,6 +2450,7 @@ impl SqlExecutor {
                 }
             }
         }
+        Ok(())
     }
 
     /// Build the declared type map used by filtering and sorting for every
@@ -2778,7 +2939,7 @@ impl SqlExecutor {
             .iter()
             .any(|column| matches!(column.unwrap_alias(), SelectColumn::WindowFunc { .. }))
         {
-            self.apply_window_functions(&mut rows, columns, from);
+            self.apply_window_functions(&mut rows, columns, from)?;
             for (col_idx, col) in columns.iter().enumerate() {
                 if matches!(col.unwrap_alias(), SelectColumn::WindowFunc { .. }) {
                     sort_types.insert(window_internal_key(col_idx), ColumnType::Integer);
@@ -2999,106 +3160,39 @@ impl SqlExecutor {
         columns: &[SelectColumn],
         from: &FromClause,
     ) -> Result<(Vec<String>, Vec<Vec<Cell>>), String> {
-        if columns
-            .iter()
-            .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
-        {
-            // Expand per table in FROM order, reading each column by its
-            // qualified key. A join row carries both tables under
-            // `table.column`, so this emits every column of both tables
-            // instead of collapsing two same-named ones into a single
-            // bare key.
-            let mut names: Vec<String> = Vec::new();
-            let mut keys: Vec<String> = Vec::new();
-            for (col_idx, column) in columns.iter().enumerate() {
-                let alias = column.alias().map(str::to_string);
-                match column.unwrap_alias() {
-                    SelectColumn::Star => {
-                        for (table, cols) in &self.columns_per_table(from)? {
-                            for col in cols {
-                                names.push(col.clone());
-                                keys.push(format!("{table}.{col}"));
-                            }
-                        }
-                    }
-                    SelectColumn::Named(name) => {
-                        names.push(alias.unwrap_or_else(|| name.clone()));
-                        keys.push(name.clone());
-                    }
-                    SelectColumn::Qualified(table, name) => {
-                        names.push(alias.unwrap_or_else(|| name.clone()));
-                        keys.push(format!("{table}.{name}"));
-                    }
-                    SelectColumn::Aggregate(func, target) => {
-                        let key = format!("{}({})", format!("{:?}", func).to_lowercase(), target);
-                        names.push(alias.unwrap_or_else(|| key.clone()));
-                        keys.push(key);
-                    }
-                    SelectColumn::WindowFunc { func, .. } => {
-                        names.push(alias.unwrap_or_else(|| window_default_label(func).to_string()));
-                        keys.push(window_internal_key(col_idx));
-                    }
-                    SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
-                }
-            }
-            let result: Vec<Vec<Cell>> = rows
-                .iter()
-                .map(|r| {
-                    keys.iter()
-                        .map(|k| crate::volcano::row_lookup(r, k).map(str::to_string))
-                        .collect()
-                })
-                .collect();
-            return Ok((names, result));
-        }
-
         let mut names = Vec::new();
-        for c in columns {
-            let alias = c.alias().map(str::to_string);
-            match c.unwrap_alias() {
-                SelectColumn::Named(n) => names.push(alias.unwrap_or_else(|| n.clone())),
-                SelectColumn::Qualified(_, n) => names.push(alias.unwrap_or_else(|| n.clone())),
+        let mut keys = Vec::new();
+        for (idx, col) in columns.iter().enumerate() {
+            let (key, label) = match col.unwrap_alias() {
+                SelectColumn::Star => {
+                    for (table, cols) in self.columns_per_table(from)? {
+                        for c in cols {
+                            if self.result_budget.get().is_some() && keys.len() >= i16::MAX as usize
+                            {
+                                return Err("column count exceeds PgWire result budget".into());
+                            }
+                            keys.push(format!("{table}.{c}"));
+                            names.push(c);
+                        }
+                    }
+                    continue;
+                }
+                SelectColumn::Named(n) => (n.clone(), n.clone()),
+                SelectColumn::Qualified(t, n) => (format!("{t}.{n}"), n.clone()),
                 SelectColumn::Aggregate(f, t) => {
-                    let default_name = format!("{}({})", format!("{:?}", f).to_lowercase(), t);
-                    names.push(alias.unwrap_or(default_name));
+                    let key = format!("{}({t})", format!("{f:?}").to_lowercase());
+                    (key.clone(), key)
                 }
-                SelectColumn::WindowFunc { func, .. } => {
-                    names.push(alias.unwrap_or_else(|| window_default_label(func).into()));
-                }
-                SelectColumn::Star | SelectColumn::Aliased(..) => {}
-            }
+                SelectColumn::WindowFunc { func, .. } => (
+                    window_internal_key(idx),
+                    window_default_label(func).to_string(),
+                ),
+                SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
+            };
+            names.push(col.alias().map_or(label, str::to_owned));
+            keys.push(key);
         }
-
-        let result: Vec<Vec<Cell>> = rows
-            .iter()
-            .map(|r| {
-                columns
-                    .iter()
-                    .enumerate()
-                    .map(|(col_idx, c)| match c.unwrap_alias() {
-                        SelectColumn::Named(n) => r.get(n).cloned().flatten(),
-                        SelectColumn::Qualified(t, n) => {
-                            crate::volcano::row_lookup(r, &format!("{}.{}", t, n))
-                                .map(str::to_string)
-                        }
-                        SelectColumn::Aggregate(func, target) => r
-                            .get(&format!(
-                                "{}({})",
-                                format!("{:?}", func).to_lowercase(),
-                                target
-                            ))
-                            .cloned()
-                            .flatten(),
-                        SelectColumn::WindowFunc { .. } => {
-                            r.get(&window_internal_key(col_idx)).cloned().flatten()
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .collect();
-
-        Ok((names, result))
+        self.project_rows(rows, names, &keys)
     }
 
     fn exec_update(
@@ -3159,6 +3253,10 @@ impl SqlExecutor {
         let mut available_keys = std::collections::HashSet::with_capacity(
             untouched_rows_with_keys.len().saturating_mul(2),
         );
+        let boolean_pk = table
+            .columns
+            .iter()
+            .any(|c| c.name == table.primary_key && c.col_type == ColumnType::Boolean);
         let mut untouched_rows = Vec::with_capacity(untouched_rows_with_keys.len());
         for (raw_stored_pk, row) in untouched_rows_with_keys {
             let pk = row
@@ -3171,6 +3269,9 @@ impl SqlExecutor {
                 table.row_prefix(),
                 crate::volcano::canonicalize_pk_key(&table, &pk)
             ));
+            if boolean_pk {
+                available_keys.insert(format!("{}{}", table.row_prefix(), canonical_boolean(&pk)));
+            }
             available_keys.insert(format!("{}{}", table.row_prefix(), raw_stored_pk));
             untouched_rows.push(row);
         }
@@ -3231,6 +3332,12 @@ impl SqlExecutor {
                     v => {
                         let col = table.columns.iter().find(|c| c.name == *resolved);
                         Some(match col {
+                            Some(c)
+                                if c.col_type == ColumnType::Boolean
+                                    && c.name != table.primary_key =>
+                            {
+                                canonical_boolean(&v.as_string())
+                            }
                             Some(c) => c.col_type.canonicalize(&v.as_string()),
                             None => v.as_string(),
                         })
@@ -3254,7 +3361,12 @@ impl SqlExecutor {
                 *slot = Some(canonical_pk.clone());
             }
             let key = format!("{}{}", table.row_prefix(), canonical_pk);
-            if !available_keys.insert(key.clone()) {
+            let identity = if boolean_pk {
+                format!("{}{}", table.row_prefix(), canonical_boolean(&canonical_pk))
+            } else {
+                key.clone()
+            };
+            if !available_keys.insert(identity) {
                 return Err(format!(
                     "duplicate key value violates primary key of table '{}'",
                     table.name
@@ -3823,6 +3935,7 @@ enum SetOpColType {
     Int8,
     Int128,
     Numeric,
+    Float4,
     Float,
     Boolean,
     Text,
@@ -3840,6 +3953,7 @@ impl SetOpColType {
             Self::Int4 => "integer",
             Self::Int8 => "bigint",
             Self::Int128 | Self::Numeric => "numeric",
+            Self::Float4 => "real",
             Self::Float => "double precision",
             Self::Boolean => "boolean",
             Self::Text => "text",
@@ -3874,6 +3988,8 @@ fn combine_setop_col_type(
     match (left, right) {
         (SetOpColType::Unknown, other) | (other, SetOpColType::Unknown) => Ok(other),
         (a, b) if a == b => Ok(a),
+        (SetOpColType::Float4, r) => combine_setop_col_type(SetOpColType::Float, r, op_name),
+        (l, SetOpColType::Float4) => combine_setop_col_type(l, SetOpColType::Float, op_name),
         (SetOpColType::Int2, SetOpColType::Int4) | (SetOpColType::Int4, SetOpColType::Int2) => {
             Ok(SetOpColType::Int4)
         }
@@ -3940,6 +4056,11 @@ where
     ))
 }
 
+// Keep the persisted spelling of legacy primary keys stable.
+fn canonical_boolean(s: &str) -> String {
+    crate::sql::parse_pg_bool_literal(s).map_or_else(|| s.to_owned(), |v| v.to_string())
+}
+
 fn canonical_numeric_setop_key(s: &str) -> Option<String> {
     let normalized = crate::sql::normalize_exact_numeric_literal(s.trim())?;
     let canonical = if normalized.contains('.') {
@@ -3968,16 +4089,16 @@ fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
         SetOpColType::Uuid => {
             crate::sql::parse_pg_uuid_literal(s).or_else(|| Some(format!("raw:{s}")))
         }
-        SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8 | SetOpColType::Int128 => {
+        SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8 => {
             s.trim().parse::<i128>().map_or_else(
                 |_| canonical_numeric_setop_key(s).or_else(|| Some(format!("raw:{s}"))),
                 |n| Some(n.to_string()),
             )
         }
-        SetOpColType::Numeric => {
+        SetOpColType::Int128 | SetOpColType::Numeric => {
             canonical_numeric_setop_key(s).or_else(|| Some(format!("raw:{s}")))
         }
-        SetOpColType::Float => s
+        SetOpColType::Float4 | SetOpColType::Float => s
             .trim()
             .parse::<f64>()
             .ok()
@@ -4010,6 +4131,7 @@ fn canonical_setop_row_key(row: &[Cell], col_types: &[SetOpColType]) -> Vec<Opti
 }
 
 fn coerce_setop_row(
+    executor: &SqlExecutor,
     row: Vec<Cell>,
     branch_types: &[SetOpColType],
     resolved_types: &[SetOpColType],
@@ -4025,7 +4147,8 @@ fn coerce_setop_row(
             let Some(s) = cell else {
                 return Ok(None);
             };
-            match resolved {
+            let original = s.len();
+            let output = match resolved {
                 SetOpColType::Text | SetOpColType::Unknown | SetOpColType::OtherOid(_) => {
                     Ok(Some(s))
                 }
@@ -4040,10 +4163,18 @@ fn coerce_setop_row(
                 SetOpColType::Int2 => parse_bounded_setop_int::<i16>(&s, "smallint").map(Some),
                 SetOpColType::Int4 => parse_bounded_setop_int::<i32>(&s, "integer").map(Some),
                 SetOpColType::Int8 => parse_bounded_setop_int::<i64>(&s, "bigint").map(Some),
-                SetOpColType::Int128 => parse_bounded_setop_int::<i128>(&s, "numeric").map(Some),
-                SetOpColType::Numeric => crate::sql::normalize_exact_numeric_literal(s.trim())
-                    .map(Some)
-                    .ok_or_else(|| format!("invalid input syntax for type numeric: \"{s}\"")),
+                SetOpColType::Int128 | SetOpColType::Numeric => {
+                    crate::sql::normalize_exact_numeric_literal(s.trim())
+                        .map(Some)
+                        .ok_or_else(|| format!("invalid input syntax for type numeric: \"{s}\""))
+                }
+                SetOpColType::Float4 => s
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| Some(f64::from(v).to_string()))
+                    .ok_or_else(|| "invalid input syntax for type real".to_string()),
                 SetOpColType::Float => s
                     .trim()
                     .parse::<f64>()
@@ -4056,7 +4187,15 @@ fn coerce_setop_row(
                 SetOpColType::Boolean => crate::sql::parse_pg_bool_literal(&s)
                     .map(|b| Some(b.to_string()))
                     .ok_or_else(|| format!("invalid input syntax for type boolean: \"{s}\"")),
-            }
+            }?;
+            executor.charge(
+                0,
+                output
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_sub(original),
+            )?;
+            Ok(output)
         })
         .collect()
 }
@@ -4205,6 +4344,58 @@ mod tests {
             Ok(ExecResult::Rows { rows, .. }) => rows,
             _ => panic!("expected rows for {sql:?}"),
         }
+    }
+
+    #[test]
+    fn query_tree_shares_limits_and_writes_check_timeout_before_commit() {
+        let dir = tempfile::tempdir().expect("database");
+        let db = OmniKV::open(
+            dir.path().join("manifest.json").to_str().expect("path"),
+            dir.path().join("wal").to_str().expect("path"),
+        )
+        .expect("open");
+        let mut exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+        for sql in [
+            "CREATE TABLE budget_t (id INTEGER PRIMARY KEY)",
+            "INSERT INTO budget_t VALUES (1),(2)",
+        ] {
+            exec.execute(&parse_sql(sql).expect("parse"))
+                .expect("setup");
+        }
+        for (sql, cap, bytes) in [
+            (
+                "SELECT id FROM budget_t UNION ALL SELECT 3 LIMIT 1",
+                2,
+                4096,
+            ),
+            (
+                "SELECT id FROM budget_t WHERE id IN (SELECT id FROM budget_t)",
+                3,
+                4096,
+            ),
+            ("SELECT 'abc' UNION SELECT 'def'", 10, 120),
+        ] {
+            exec.set_result_budget(cap, bytes);
+            let result = exec.execute(&parse_sql(sql).expect("parse"));
+            assert!(
+                matches!(result,Err(e) if e.contains("result budget")),
+                "{sql}"
+            );
+        }
+        exec.set_result_budget(10, 4096);
+        exec.execute(&parse_sql("CREATE TABLE bool_t (id BOOLEAN PRIMARY KEY)").expect("parse"))
+            .expect("setup");
+        assert!(
+            matches!(exec.execute(&parse_sql("INSERT INTO bool_t VALUES ('t'),(TRUE)").expect("parse")),Err(e) if e.contains("duplicate key"))
+        );
+
+        exec.set_query_timeout(Some(std::time::Duration::from_nanos(1)));
+        assert!(
+            exec.execute(&parse_sql("INSERT INTO budget_t VALUES (3)").expect("parse"))
+                .is_err()
+        );
+        exec.set_query_timeout(None);
+        assert_eq!(rows(&exec, "SELECT id FROM budget_t").len(), 2);
     }
 
     /// The catalog and row scan in one migration must use the same MVCC

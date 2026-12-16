@@ -149,10 +149,11 @@ fn parse_delete(tokens: &[&str]) -> Result<Query, String> {
     i += 1;
 
     while i < tokens.len() {
-        let upper = tokens[i].to_uppercase();
-        if upper == "AND" {
+        if !conditions.is_empty() {
+            if !tokens[i].eq_ignore_ascii_case("AND") || i + 1 >= tokens.len() {
+                return Err("Expected AND followed by a key condition".into());
+            }
             i += 1;
-            continue;
         }
         if tokens[i].to_lowercase() != "key" {
             return Err("Can only filter on 'key'".into());

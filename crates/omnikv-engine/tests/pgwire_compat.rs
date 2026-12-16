@@ -467,7 +467,7 @@ fn pgwire_extended_protocol_execute_is_rate_limited_and_resume_is_free() {
     exec[n - 4..n].copy_from_slice(&2u32.to_be_bytes());
     send_extended(&mut stream, b'B', &bind_body_text_params("", "", &[])).expect("Bind");
     send_extended(&mut stream, b'E', &exec).expect("Execute capped");
-    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    send_extended(&mut stream, b'H', &[]).expect("Flush");
     read_until_type(&mut stream, b'1'); // ParseComplete
     read_until_type(&mut stream, b'2'); // BindComplete
     let _ = read_until_type(&mut stream, b'D'); // row 1
@@ -477,14 +477,13 @@ fn pgwire_extended_protocol_execute_is_rate_limited_and_resume_is_free() {
         b's',
         "capped Execute must end with PortalSuspended"
     );
-    assert_eq!(read_ready_status(&mut stream), b'I');
 
     // Resume with the budget at zero: still streams the retained row and
     // closes with CommandComplete — resumes consume no permit.
     send_extended(&mut stream, b'E', &execute_body("")).expect("Execute resume");
     send_extended(&mut stream, b'S', &[]).expect("Sync");
     let _ = read_until_type(&mut stream, b'D'); // row 3
-    assert_eq!(read_command_complete(&mut stream), "SELECT 3");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     assert_eq!(read_ready_status(&mut stream), b'I');
 
     // A FRESH execution at zero budget is throttled: 53300, skip until
@@ -504,12 +503,7 @@ fn pgwire_extended_protocol_execute_is_rate_limited_and_resume_is_free() {
 }
 
 #[test]
-fn pgwire_extended_protocol_close_statement_cascades_only_its_portals() {
-    // PostgreSQL: "closing a prepared statement implicitly closes any
-    // open portals that were constructed from that statement." Two
-    // statements with IDENTICAL SQL text prove the cascade follows the
-    // source statement identity, not the SQL text: closing one leaves
-    // the other statement's portal executable.
+fn pgwire_close_statement_keeps_bound_portals_until_sync() {
     let addr = spawn_pgwire_server().expect("spawn server");
     let mut stream = TcpStream::connect(&addr).expect("connect");
     complete_handshake(&mut stream).expect("handshake");
@@ -534,32 +528,15 @@ fn pgwire_extended_protocol_close_statement_cascades_only_its_portals() {
     // One portal from each statement.
     send_extended(&mut stream, b'B', &bind_body_text_params("p1", "s1", &[])).expect("Bind p1");
     send_extended(&mut stream, b'B', &bind_body_text_params("p2", "s2", &[])).expect("Bind p2");
-    // Close ONLY s1.
-    send_extended(&mut stream, b'C', &kind_body(b'S', "s1")).expect("Close s1");
+    send_extended(&mut stream, b'C', &kind_body(b'S', "s1")).expect("Close");
+    for name in ["p1", "p2"] {
+        send_extended(&mut stream, b'E', &execute_body(name)).expect("execute");
+    }
     send_extended(&mut stream, b'S', &[]).expect("Sync");
-
-    read_until_type(&mut stream, b'1'); // ParseComplete s1
-    read_until_type(&mut stream, b'1'); // ParseComplete s2
-    read_until_type(&mut stream, b'2'); // BindComplete p1
-    read_until_type(&mut stream, b'2'); // BindComplete p2
-    read_until_type(&mut stream, b'3'); // CloseComplete s1
-    assert_eq!(read_ready_status(&mut stream), b'I');
-
-    // p1 came from s1: implicitly closed — Execute answers 34000.
-    send_extended(&mut stream, b'E', &execute_body("p1")).expect("Execute p1");
-    send_extended(&mut stream, b'S', &[]).expect("Sync");
-    let (msg_type, body) = read_message(&mut stream).expect("error frame");
-    assert_eq!(msg_type, b'E');
-    let text = String::from_utf8_lossy(&body);
-    assert!(
-        text.contains("34000"),
-        "portal from closed statement must be gone, got {text:?}"
-    );
-    assert_eq!(read_ready_status(&mut stream), b'I');
-
-    // p2 came from s2 (identical SQL text!): still executable.
-    send_extended(&mut stream, b'E', &execute_body("p2")).expect("Execute p2");
-    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    for expected in b"11223" {
+        assert_eq!(read_message(&mut stream).expect("frame").0, *expected);
+    }
+    assert_eq!(read_command_complete(&mut stream), "SELECT 0");
     // Execute streams DataRows directly (zero rows here), then the tag.
     assert_eq!(read_command_complete(&mut stream), "SELECT 0");
     assert_eq!(read_ready_status(&mut stream), b'I');
@@ -590,10 +567,9 @@ fn pgwire_extended_protocol_execute_max_rows_suspends_and_resumes() {
     // Bind a full-range SELECT into a portal.
     send_extended(&mut stream, b'P', &parse_body("", "SELECT id FROM t", &[])).expect("Parse");
     send_extended(&mut stream, b'B', &bind_body_text_params("p", "", &[])).expect("Bind");
-    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    send_extended(&mut stream, b'H', &[]).expect("Flush");
     read_until_type(&mut stream, b'1');
     read_until_type(&mut stream, b'2');
-    let _ = read_ready_status(&mut stream);
 
     // Execute with max_rows = 2: exactly two DataRows, then PortalSuspended.
     let mut exec = execute_body("p");
@@ -601,7 +577,7 @@ fn pgwire_extended_protocol_execute_max_rows_suspends_and_resumes() {
     let n = exec.len();
     exec[n - 4..n].copy_from_slice(&2u32.to_be_bytes());
     send_extended(&mut stream, b'E', &exec).expect("Execute capped");
-    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    send_extended(&mut stream, b'H', &[]).expect("Flush");
     // Execute never sends RowDescription: the capped round streams
     // DataRows directly, then PortalSuspended.
     let _ = read_until_type(&mut stream, b'D'); // row 1
@@ -612,13 +588,8 @@ fn pgwire_extended_protocol_execute_max_rows_suspends_and_resumes() {
         "capped Execute must end with PortalSuspended, got {:#x}",
         suspended.0
     );
-    assert_eq!(read_ready_status(&mut stream), b'I');
 
-    // Resume: the remaining one row, then CommandComplete "SELECT 3" —
-    // the tag counts the whole statement's rows, like PostgreSQL. The
-    // resumed round continues the ROW stream: DataRows arrive directly,
-    // with NO second RowDescription (the columns were already described
-    // by the first round; re-sending them desyncs drivers).
+    // The completion count covers only the resumed fetch.
     send_extended(&mut stream, b'E', &execute_body("p")).expect("Execute resume");
     send_extended(&mut stream, b'S', &[]).expect("Sync");
     let (msg_type, _) = read_message(&mut stream).expect("first resume frame");
@@ -626,11 +597,7 @@ fn pgwire_extended_protocol_execute_max_rows_suspends_and_resumes() {
         msg_type, b'D',
         "resumed Execute must start with a DataRow, not RowDescription"
     );
-    assert_eq!(
-        read_command_complete(&mut stream),
-        "SELECT 3",
-        "resumed round must close the statement with the full row count"
-    );
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     let _ = read_ready_status(&mut stream);
 
     // The JDBC pattern: a new round re-Binds the statement (destroying the
@@ -793,8 +760,8 @@ fn pgwire_extended_protocol_binary_result_format_is_rejected_at_bind() {
 
     // Bind with result format code = 1 (binary) for the single column.
     let mut body = Vec::new();
-    body.extend_from_slice(b" "); // portal: unnamed
-    body.extend_from_slice(b" "); // statement: unnamed
+    body.extend_from_slice(b"\0"); // portal: unnamed
+    body.extend_from_slice(b"\0"); // statement: unnamed
     body.extend_from_slice(&0i16.to_be_bytes()); // param format codes: all text
     body.extend_from_slice(&0i16.to_be_bytes()); // zero param values
     body.extend_from_slice(&1i16.to_be_bytes()); // one result format code
@@ -1110,7 +1077,7 @@ fn pgwire_transaction_ddl_rolls_back_with_transaction() {
     read_command_complete(&mut stream);
     let _ = read_ready_status(&mut stream);
     send_query(&mut stream, "CREATE TABLE rolled (id INT PRIMARY KEY)").expect("staged create");
-    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE rolled");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
     let _ = read_ready_status(&mut stream);
     // The creating transaction sees its own table.
     send_query(&mut stream, "SELECT id FROM rolled").expect("read own DDL");
@@ -1148,7 +1115,7 @@ fn pgwire_transaction_ddl_rolls_back_with_transaction() {
     read_command_complete(&mut stream);
     let _ = read_ready_status(&mut stream);
     send_query(&mut stream, "CREATE TABLE kept (id INT PRIMARY KEY)").expect("staged create");
-    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE kept");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
     let _ = read_ready_status(&mut stream);
     send_query(&mut stream, "COMMIT").expect("commit");
     read_command_complete(&mut stream);
@@ -1165,7 +1132,7 @@ fn pgwire_transaction_ddl_rolls_back_with_transaction() {
     read_command_complete(&mut stream);
     let _ = read_ready_status(&mut stream);
     send_query(&mut stream, "DROP TABLE kept").expect("staged drop");
-    assert_eq!(read_command_complete(&mut stream), "DROP TABLE kept");
+    assert_eq!(read_command_complete(&mut stream), "DROP TABLE");
     let _ = read_ready_status(&mut stream);
     send_query(&mut stream, "ROLLBACK").expect("rollback");
     read_command_complete(&mut stream);
@@ -1619,7 +1586,7 @@ fn pgwire_sql_null_is_a_negative_length_and_literal_null_is_text() {
         "CREATE TABLE t (id INT PRIMARY KEY, null_value TEXT, text_value TEXT)",
     )
     .expect("create table");
-    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE t");
+    assert_eq!(read_command_complete(&mut stream), "CREATE TABLE");
     assert_eq!(read_ready_status(&mut stream), b'I');
 
     send_query(&mut stream, "INSERT INTO t VALUES (1, NULL, 'NULL')")
@@ -3156,7 +3123,7 @@ fn pgwire_deallocate_all_and_named_statements_match_postgresql() {
     }
     assert_eq!(read_ready_status(&mut stream), b'I');
 
-    // Quoted DEALLOCATE preserves case ("MyStmt") and cascades its portal ("p1").
+    // Quoted DEALLOCATE preserves case ("MyStmt") and idle Sync closed the earlier portal.
     send_query(&mut stream, "DEALLOCATE PREPARE \"MyStmt\"").expect("deallocate quoted");
     assert_eq!(read_command_complete(&mut stream), "DEALLOCATE");
     assert_eq!(read_ready_status(&mut stream), b'I');
@@ -3167,7 +3134,7 @@ fn pgwire_deallocate_all_and_named_statements_match_postgresql() {
     let err = read_until_type(&mut stream, b'E');
     assert!(
         String::from_utf8_lossy(&err).contains("34000"),
-        "expected 34000 for cascaded portal p1, got {:?}",
+        "expected 34000 for expired portal p1, got {:?}",
         String::from_utf8_lossy(&err)
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
@@ -3857,7 +3824,7 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
     )
     .expect("Bind p_drift");
     send_extended(&mut stream, b'D', &kind_body(b'P', "p_drift")).expect("Describe p_drift");
-    send_extended(&mut stream, b'S', &[]).expect("Sync after Describe p_drift");
+    send_extended(&mut stream, b'H', &[]).expect("Flush");
     read_until_type(&mut stream, b'1');
     read_until_type(&mut stream, b'2');
     let desc_drift = read_until_type(&mut stream, b'T');
@@ -3865,7 +3832,6 @@ fn pgwire_red_team_dos_numeric_setop_and_alias_regressions() {
         decode_row_description(&desc_drift),
         vec![("flag".into(), 16)]
     );
-    assert_eq!(read_ready_status(&mut stream), b'I');
 
     let mut stream2 = connect_pgwire_with_timeout(&addr);
     for stmt in [
@@ -4068,9 +4034,16 @@ fn pgwire_duplicate_named_parse_42p05_and_suspended_portal_describe_retains_meta
     );
     assert_eq!(read_ready_status(&mut stream), b'I');
 
-    // Original portal `dup_p` bound from `dup_s` must still exist and return 1.
+    // Idle Sync closed the original portal. Rebind the original statement.
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("dup_p", "dup_s", &[]),
+    )
+    .expect("rebind");
     send_extended(&mut stream, b'E', &execute_body("dup_p")).expect("Execute dup_p");
     send_extended(&mut stream, b'S', &[]).expect("Sync Execute dup_p");
+    read_until_type(&mut stream, b'2');
     let dup_row = decode_data_row(&read_until_type(&mut stream, b'D'));
     assert_eq!(dup_row, vec![Some("1".into())]);
     assert_eq!(read_command_complete(&mut stream), "SELECT 1");
@@ -4136,7 +4109,7 @@ fn pgwire_duplicate_named_parse_42p05_and_suspended_portal_describe_retains_meta
     );
     let second_row = decode_data_row(&read_until_type(&mut stream, b'D'));
     assert_eq!(second_row, vec![Some("f".into())]);
-    assert_eq!(read_command_complete(&mut stream), "SELECT 2");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
     assert_eq!(read_ready_status(&mut stream), b'T');
 
     send_query(&mut stream, "ROLLBACK").expect("rollback");
@@ -4986,9 +4959,9 @@ fn pgwire_enforces_connection_retained_byte_budget_and_result_byte_cap() {
             &bind_body_text_params(&pname, "big_p", &[big_param.as_str()]),
         )
         .expect("Bind big portal");
-        send_extended(&mut stream, b'S', &[]).expect("Sync big portal");
+        send_extended(&mut stream, b'H', &[]).expect("Flush");
         let (mtype, body) = read_message(&mut stream).expect("read bind resp");
-        assert_eq!(read_ready_status(&mut stream), b'I');
+
         if mtype == b'E' {
             assert!(String::from_utf8_lossy(&body).contains("54000"));
             rejected_at = Some(idx);
@@ -5001,7 +4974,9 @@ fn pgwire_enforces_connection_retained_byte_budget_and_result_byte_cap() {
         "expected 64 MiB retained byte budget to reject excess portals with 54000"
     );
 
-    // Closing one portal frees 3 MiB so another Bind succeeds immediately.
+    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    // Idle Sync releases the portals. Close is idempotent and a new Bind fits.
     send_extended(&mut stream, b'C', &kind_body(b'P', "p_0")).expect("Close p_0");
     send_extended(
         &mut stream,
@@ -5063,4 +5038,99 @@ fn pgwire_enforces_connection_retained_byte_budget_and_result_byte_cap() {
 
     let (_cols, limited_rows, _) = query_rows(&mut stream, "SELECT id FROM big_res LIMIT 5");
     assert_eq!(limited_rows.len(), 5);
+}
+
+#[test]
+fn pgwire_portal_completion_names_and_sync() {
+    let addr = spawn_pgwire_server().expect("server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+    send_extended(&mut stream, b'P', &parse_body("s", "SELECT 1", &[])).expect("parse");
+    for name in ["", "p"] {
+        send_extended(&mut stream, b'B', &bind_body_text_params(name, "s", &[])).expect("bind");
+    }
+    for name in ["", "", "p"] {
+        send_extended(&mut stream, b'E', &execute_body(name)).expect("execute");
+    }
+    send_extended(&mut stream, b'B', &bind_body_text_params("p", "s", &[])).expect("duplicate");
+    send_extended(&mut stream, b'S', &[]).expect("sync");
+    for expected in b"122D" {
+        assert_eq!(read_message(&mut stream).expect("frame").0, *expected);
+    }
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_command_complete(&mut stream), "SELECT 0");
+    assert_eq!(read_message(&mut stream).expect("row").0, b'D');
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    for code in ["42P03", "34000", "55000"] {
+        if code == "34000" {
+            send_extended(&mut stream, b'E', &execute_body("p")).expect("expired");
+            send_extended(&mut stream, b'S', &[]).expect("sync");
+        } else if code == "55000" {
+            send_query(&mut stream, "CREATE TABLE once_t (id INTEGER PRIMARY KEY)")
+                .expect("create");
+            read_command_complete(&mut stream);
+            assert_eq!(read_ready_status(&mut stream), b'I');
+            send_extended(
+                &mut stream,
+                b'P',
+                &parse_body("ins", "INSERT INTO once_t VALUES (1)", &[]),
+            )
+            .expect("parse");
+            send_extended(&mut stream, b'B', &bind_body_text_params("i", "ins", &[]))
+                .expect("bind");
+            for _ in 0..2 {
+                send_extended(&mut stream, b'E', &execute_body("i")).expect("execute");
+            }
+            send_extended(&mut stream, b'S', &[]).expect("sync");
+            for expected in b"12C" {
+                assert_eq!(read_message(&mut stream).expect("frame").0, *expected);
+            }
+        }
+        let (kind, body) = read_message(&mut stream).expect("error");
+        assert_eq!(kind, b'E');
+        assert!(String::from_utf8_lossy(&body).contains(code));
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+    assert!(
+        query_rows(&mut stream, "SELECT id FROM once_t")
+            .1
+            .is_empty(),
+        "failed implicit transaction retained an INSERT"
+    );
+}
+
+#[test]
+fn pgwire_compound_order_and_exact_kv_delete() {
+    let addr = spawn_pgwire_server().expect("server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+    for (sql, expected) in [
+        ("SELECT 10 AS x UNION ALL SELECT 2 ORDER BY x LIMIT 1", "2"),
+        ("(SELECT 2 LIMIT 0) UNION ALL SELECT 3 ORDER BY 1", "3"),
+        ("SELECT 10 UNION ALL SELECT 2 ORDER BY 1 DESC OFFSET 1", "2"),
+    ] {
+        assert_eq!(
+            query_rows(&mut stream, sql).1,
+            vec![vec![Some(expected.to_owned())]]
+        );
+    }
+    for (sql, code) in [
+        ("SELECT 1 AS x UNION SELECT 2 AS y ORDER BY y", "42703"),
+        ("SELECT 1 UNION SELECT 2 ORDER BY t.id", "42P01"),
+        ("DELETE WHERE key = a AND", "42601"),
+    ] {
+        send_query(&mut stream, sql).expect("query");
+        let (kind, body) = read_message(&mut stream).expect("error");
+        assert_eq!(kind, b'E');
+        assert!(String::from_utf8_lossy(&body).contains(code));
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+    for (sql, tag) in [
+        ("INSERT a 1", "INSERT 0 1"),
+        ("INSERT ab 2", "INSERT 0 1"),
+        ("DELETE WHERE key = a", "DELETE 1"),
+        ("DELETE WHERE key >= b AND key >= a", "DELETE 0"),
+    ] {
+        send_query(&mut stream, sql).expect("query");
+        assert_eq!(read_command_complete(&mut stream), tag);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
 }

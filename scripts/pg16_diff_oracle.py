@@ -1002,6 +1002,35 @@ def run_suite_8_window_functions(oracle: DiffOracle) -> None:
         int_widened_cols={0},
     )
     oracle.check_query(
+        "SELECT * FROM diff_win GROUP BY id ORDER BY id ASC",
+        int_widened_cols={0, 1},
+    )
+    for op in ("UNION", "UNION ALL", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"):
+        oracle.check_query(
+            f"SELECT score AS x FROM diff_win {op} SELECT id FROM diff_win ORDER BY x DESC LIMIT 2 OFFSET 1",
+            int_widened_cols={0},
+        )
+        oracle.check_query(
+            f"(SELECT 10 AS x LIMIT 1) {op} (SELECT 2 LIMIT 0) ORDER BY 1"
+        )
+        oracle.check_query(
+            f"SELECT %s AS x {op} SELECT %s ORDER BY x LIMIT %s OFFSET %s",
+            params=(10, 2, 1, 0),
+        )
+        oracle.check_query(
+            f"SELECT id FROM diff_win WHERE id IN (SELECT score FROM diff_win {op} "
+            "SELECT id FROM diff_win ORDER BY 1 LIMIT 1) ORDER BY id",
+            int_widened_cols={0},
+        )
+        oracle.check_query(
+            f"SELECT COUNT(*) AS x FROM diff_win GROUP BY score HAVING COUNT(*) > 1 {op} "
+            "SELECT ROW_NUMBER() OVER (ORDER BY id) FROM diff_win ORDER BY x DESC LIMIT 2"
+        )
+    for order in ("other_name", "diff_win.id", "2"):
+        oracle.check_both_error_and_recover(
+            f"SELECT id AS x FROM diff_win UNION SELECT score AS other_name FROM diff_win ORDER BY {order}"
+        )
+    oracle.check_query(
         "SELECT * FROM diff_win GROUP BY id, score ORDER BY id ASC",
         check_col_names=True,
         int_widened_cols={0, 1},

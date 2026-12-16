@@ -2069,8 +2069,12 @@ fn sqlancer_coderabbit_regressions_setops_windows_groupby_star_and_subqueries() 
             vec![Some("2".into()), Some("y".into())],
         ]
     );
+    assert_eq!(
+        query_rows(&exec, "SELECT * FROM g_pair GROUP BY id ORDER BY id"),
+        star_grouped
+    );
     let err_partial = exec
-        .execute(&parse_sql("SELECT * FROM g_pair GROUP BY id").expect("parse"))
+        .execute(&parse_sql("SELECT * FROM g_pair GROUP BY v").expect("parse"))
         .err()
         .expect("ungrouped column in SELECT * must fail GROUP BY validation");
     assert!(

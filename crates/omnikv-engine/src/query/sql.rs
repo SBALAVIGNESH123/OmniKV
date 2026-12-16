@@ -6,10 +6,6 @@
 use crate::catalog::ColumnType;
 
 #[derive(Debug, Clone, PartialEq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "SQL statement variants intentionally keep owned AST payloads for parser simplicity; boxing the largest variant needs a separate API-impact review."
-)]
 pub enum SqlStatement {
     CreateTable {
         name: String,
@@ -40,6 +36,7 @@ pub enum SqlStatement {
     SelectValues {
         items: Vec<(SqlValue, Option<String>)>,
         type_oids: Vec<i32>,
+        tail: QueryTail,
     },
     Update {
         table: String,
@@ -59,7 +56,78 @@ pub enum SqlStatement {
         left: Box<SqlStatement>,
         right: Box<SqlStatement>,
         all: bool,
+        tail: QueryTail,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryTail {
+    pub order_by: Vec<OrderByItem>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    limit_param: Option<usize>,
+    offset_param: Option<usize>,
+}
+
+impl QueryTail {
+    fn bind(
+        mut self,
+        resolve: &dyn Fn(usize, BindPosition) -> Result<SqlValue, String>,
+    ) -> Result<Self, String> {
+        for (param, value) in [
+            (&mut self.limit_param, &mut self.limit),
+            (&mut self.offset_param, &mut self.offset),
+        ] {
+            if let Some(n) = param.take() {
+                *value = match resolve(n, BindPosition::WrittenOrSetOp)? {
+                    SqlValue::Null => None,
+                    v => Some(
+                        v.as_string()
+                            .parse()
+                            .map_err(|_| "Invalid LIMIT or OFFSET parameter")?,
+                    ),
+                };
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn sort_keys(&self, names: &[String]) -> Result<Vec<(usize, bool)>, String> {
+        self.order_by
+            .iter()
+            .map(|item| {
+                let key = &item.column;
+                if split_unquoted_dot(key).is_some() {
+                    return Err(format!("table reference {key} is not in the FROM clause"));
+                }
+                if key.bytes().all(|b| b.is_ascii_digit()) {
+                    let pos = key.parse::<usize>().unwrap_or(0);
+                    if pos == 0 || pos > names.len() {
+                        return Err(format!("ORDER BY position {key} is not in select list"));
+                    }
+                    return Ok((pos - 1, item.desc));
+                }
+                let mut matches = names.iter().enumerate().filter(|(_, name)| {
+                    let label = name
+                        .split_once('(')
+                        .filter(|_| name.ends_with(')'))
+                        .map_or(name.as_str(), |(func, _)| func);
+                    if key.starts_with('"') || label.starts_with('"') {
+                        label == key
+                    } else {
+                        label.eq_ignore_ascii_case(key)
+                    }
+                });
+                let (idx, _) = matches
+                    .next()
+                    .ok_or_else(|| format!("column \"{key}\" does not exist"))?;
+                if matches.next().is_some() {
+                    return Err(format!("ORDER BY \"{key}\" is ambiguous"));
+                }
+                Ok((idx, item.desc))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -274,8 +342,17 @@ pub fn bind_statement_params_with_oids(
     params: &[Option<String>],
     param_oids: &[u32],
 ) -> Result<SqlStatement, String> {
+    let expanded = std::cell::Cell::new(0usize);
     let resolve = |n: usize, pos: BindPosition| -> Result<SqlValue, String> {
-        let idx = n.checked_sub(1).expect("n >= 1");
+        let idx = n.checked_sub(1).ok_or("invalid parameter number")?;
+        let size = params
+            .get(idx)
+            .and_then(|v| v.as_ref())
+            .map_or(0, String::len);
+        expanded.set(expanded.get().saturating_add(size));
+        if expanded.get() > MAX_EXPANDED_SQL_BYTES {
+            return Err("expanded parameters exceed query byte budget".into());
+        }
         let is_float4 = param_oids.get(idx).copied() == Some(700);
         match params.get(idx) {
             Some(Some(v)) if is_float4 => match pos {
@@ -396,13 +473,18 @@ fn bind_walk(
             limit,
             offset,
         },
-        SqlStatement::SelectValues { items, type_oids } => {
+        SqlStatement::SelectValues {
+            items,
+            type_oids,
+            tail,
+        } => {
             let mut bound_items = Vec::with_capacity(items.len());
             for (v, alias) in items {
                 bound_items.push((bind_select_val(v)?, alias));
             }
             SqlStatement::SelectValues {
                 items: bound_items,
+                tail: tail.bind(resolve)?,
                 type_oids,
             }
         }
@@ -433,7 +515,9 @@ fn bind_walk(
             left,
             right,
             all,
+            tail,
         } => SqlStatement::SetOp {
+            tail: tail.bind(resolve)?,
             op,
             left: Box::new(bind_walk(*left, resolve, false)?),
             right: Box::new(bind_walk(*right, resolve, false)?),
@@ -511,7 +595,9 @@ pub fn apply_declared_param_oids(stmt: &mut SqlStatement, param_oids: &[u32]) {
         return;
     }
     match stmt {
-        SqlStatement::SelectValues { items, type_oids } => {
+        SqlStatement::SelectValues {
+            items, type_oids, ..
+        } => {
             for (idx, (val, _)) in items.iter().enumerate() {
                 if let SqlValue::Placeholder(n) = val
                     && let Some(&decl) = param_oids.get(n.saturating_sub(1))
@@ -693,10 +779,45 @@ pub(crate) fn bare_column_name(s: &str) -> &str {
     split_unquoted_dot(s).map_or(s, |(_, bare)| bare)
 }
 
+const MAX_EXPANDED_SQL_BYTES: usize = 32 * 1024 * 1024;
+
+// Parentheses hide both branch-local clauses and window ORDER BY keys.
+fn query_tail_start(tokens: &[String]) -> usize {
+    let mut nesting = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.as_str() {
+            "(" => nesting += 1,
+            ")" => nesting = nesting.saturating_sub(1),
+            _ if nesting == 0
+                && ["ORDER", "LIMIT", "OFFSET"]
+                    .iter()
+                    .any(|k| t.eq_ignore_ascii_case(k)) =>
+            {
+                return i;
+            }
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
 /// Parse a SQL string into a structured statement.
 pub fn parse_sql(input: &str) -> Result<SqlStatement, String> {
     let trimmed = input.trim().trim_end_matches(';');
     let tokens = tokenize_checked(trimmed)?;
+    // Bound exponent expansion before the AST can contain thousands of
+    // copies of a long normalized decimal.
+    let mut expanded = input.len();
+    for token in &tokens {
+        if token.contains(['e', 'E'])
+            && let Some(number) = normalize_exact_numeric_literal(token)
+        {
+            expanded = expanded.saturating_add(number.len().saturating_sub(token.len()));
+            if expanded > MAX_EXPANDED_SQL_BYTES {
+                return Err("expanded literals exceed query byte budget".into());
+            }
+        }
+    }
     parse_sql_tokens(&tokens, 0)
 }
 
@@ -712,12 +833,18 @@ fn parse_sql_tokens(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
         "CREATE" => parse_create_table(tokens),
         "DROP" => parse_drop_table(tokens),
         "INSERT" => parse_insert_sql(tokens),
-        "SELECT" => {
+        "SELECT" | "(" => {
             // Check for UNION / INTERSECT / EXCEPT at top level.
             // Scan left-to-right recording the *last* occurrence so chained
             // set operations associate left-to-right per SQL/PostgreSQL, with
             // INTERSECT binding tighter than UNION / EXCEPT.
             if let Some(pos) = find_top_level_setop(tokens) {
+                let tail_start = query_tail_start(tokens);
+                if tail_start < pos {
+                    return Err("Syntax error: parenthesize branch ORDER BY/LIMIT/OFFSET".into());
+                }
+                let tail = parse_query_tail(&tokens[tail_start..], true)?;
+                let tokens = &tokens[..tail_start];
                 let op_token = tokens[pos].to_uppercase();
                 let mut right_start = pos + 1;
                 let all = if right_start < tokens.len()
@@ -755,7 +882,39 @@ fn parse_sql_tokens(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
                     left: Box::new(left),
                     right: Box::new(right),
                     all,
+                    tail,
                 })
+            } else if tokens[0] == "(" {
+                let pos = query_tail_start(tokens);
+                let (tokens, outer) = tokens.split_at(pos);
+                if tokens.last().is_none_or(|t| t != ")") {
+                    return Err("Syntax error: expected ')'".into());
+                }
+                let mut inner = parse_sql_tokens(&tokens[1..tokens.len() - 1], depth + 1)?;
+                if !outer.is_empty() {
+                    match &mut inner {
+                        SqlStatement::SetOp { tail, .. }
+                        | SqlStatement::SelectValues { tail, .. }
+                            if tail.order_by.is_empty()
+                                && tail.limit.is_none()
+                                && tail.offset.is_none()
+                                && tail.limit_param.is_none()
+                                && tail.offset_param.is_none() =>
+                        {
+                            *tail = parse_query_tail(outer, true)?;
+                        }
+                        _ => return Err("Unsupported nested query clauses".into()),
+                    }
+                }
+                if !matches!(
+                    inner,
+                    SqlStatement::Select { .. }
+                        | SqlStatement::SelectValues { .. }
+                        | SqlStatement::SetOp { .. }
+                ) {
+                    return Err("Syntax error: expected SELECT".into());
+                }
+                Ok(inner)
             } else {
                 parse_select_sql(tokens, depth)
             }
@@ -1503,6 +1662,9 @@ fn parse_insert_sql(tokens: &[String]) -> Result<SqlStatement, String> {
 }
 
 fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
+    let tail_start = query_tail_start(tokens);
+    let tail = parse_query_tail(&tokens[tail_start..], true)?;
+    let tokens = &tokens[..tail_start];
     if tokens.len() <= 1 {
         return Err("Syntax error: empty SELECT list".into());
     }
@@ -1551,7 +1713,11 @@ fn parse_select_values(tokens: &[String]) -> Result<SqlStatement, String> {
         }
     }
 
-    Ok(SqlStatement::SelectValues { items, type_oids })
+    Ok(SqlStatement::SelectValues {
+        items,
+        type_oids,
+        tail,
+    })
 }
 
 fn parse_select_columns(tokens: &[String], from_idx: usize) -> Result<Vec<SelectColumn>, String> {
@@ -1753,6 +1919,21 @@ fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
             }
             i += 1;
 
+            let lhs = split_unquoted_dot(&on_left_full).map(|v| v.0);
+            let rhs = split_unquoted_dot(&on_right_full).map(|v| v.0);
+            for q in [lhs, rhs].into_iter().flatten() {
+                if q != left_table && q != right {
+                    return Err(format!("table {q} is not in the FROM clause"));
+                }
+            }
+            if lhs.is_some() && lhs == rhs && left_table != right {
+                return Err("JOIN condition must reference both tables".into());
+            }
+            let (on_left_full, on_right_full) = if lhs == Some(&right) || rhs == Some(&left_table) {
+                (on_right_full, on_left_full)
+            } else {
+                (on_left_full, on_right_full)
+            };
             let on_left = bare_column_name(&on_left_full).to_string();
             let on_right = bare_column_name(&on_right_full).to_string();
 
@@ -1829,7 +2010,26 @@ fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
         None
     };
 
-    // ORDER BY
+    let QueryTail {
+        order_by,
+        limit,
+        offset,
+        ..
+    } = parse_query_tail(&tokens[i..], false)?;
+    Ok(SqlStatement::Select {
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        order_by,
+        limit,
+        offset,
+    })
+}
+
+fn parse_query_tail(tokens: &[String], output_only: bool) -> Result<QueryTail, String> {
+    let mut i = 0;
     let mut order_by = Vec::new();
     if i < tokens.len() && tokens[i].to_uppercase() == "ORDER" {
         i += 1;
@@ -1855,14 +2055,17 @@ fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
                 }
             }
             let item_upper = tokens[i].to_uppercase();
-            let col = if matches!(item_upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
+            let col = if !output_only
+                && matches!(item_upper.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX")
                 && tokens.get(i + 1).map(String::as_str) == Some("(")
             {
                 let (func, arg, next_i) = parse_aggregate_expr(tokens, i)?;
                 i = next_i;
                 format!("{}({arg})", format!("{func:?}").to_lowercase())
             } else {
-                if !is_valid_column_ref(&tokens[i]) {
+                if !(is_valid_column_ref(&tokens[i])
+                    || output_only && tokens[i].bytes().all(|b| b.is_ascii_digit()))
+                {
                     return Err(format!(
                         "Syntax error: invalid ORDER BY column '{}'",
                         tokens[i]
@@ -1888,48 +2091,32 @@ fn parse_select_sql(tokens: &[String], depth: usize) -> Result<SqlStatement, Str
         }
     }
 
-    // LIMIT
-    let limit = if i < tokens.len() && tokens[i].to_uppercase() == "LIMIT" {
-        i += 1;
-        let val = tokens
-            .get(i)
-            .ok_or("Missing LIMIT value")?
-            .parse::<usize>()
-            .map_err(|_| "Invalid LIMIT")?;
-        i += 1;
-        Some(val)
-    } else {
-        None
-    };
-
-    // OFFSET
-    let offset = if i < tokens.len() && tokens[i].to_uppercase() == "OFFSET" {
-        i += 1;
-        let val = tokens
-            .get(i)
-            .ok_or("Missing OFFSET value")?
-            .parse::<usize>()
-            .map_err(|_| "Invalid OFFSET")?;
-        i += 1;
-        Some(val)
-    } else {
-        None
-    };
-
-    if i < tokens.len() {
-        return Err(format!("Syntax error: unexpected token '{}'", tokens[i]));
-    }
-
-    Ok(SqlStatement::Select {
-        columns,
-        from,
-        where_clause,
-        group_by,
-        having,
+    let mut tail = QueryTail {
         order_by,
-        limit,
-        offset,
-    })
+        limit: None,
+        offset: None,
+        limit_param: None,
+        offset_param: None,
+    };
+    while i < tokens.len() {
+        let (value, param) = match tokens[i].to_ascii_uppercase().as_str() {
+            "LIMIT" => (&mut tail.limit, &mut tail.limit_param),
+            "OFFSET" => (&mut tail.offset, &mut tail.offset_param),
+            _ => return Err(format!("Syntax error: unexpected token '{}'", tokens[i])),
+        };
+        if value.is_some() || param.is_some() {
+            return Err("Duplicate LIMIT or OFFSET".into());
+        }
+        let raw = tokens.get(i + 1).ok_or("Missing LIMIT or OFFSET value")?;
+        if output_only && let Some((SqlValue::Placeholder(n), _)) = parse_literal_select_value(raw)
+        {
+            *param = Some(n);
+        } else {
+            *value = Some(raw.parse().map_err(|_| "Invalid LIMIT or OFFSET")?);
+        }
+        i += 2;
+    }
+    Ok(tail)
 }
 
 fn fold_balanced_where(terms: &mut [Option<WhereExpr>], is_or: bool) -> WhereExpr {
@@ -2088,7 +2275,7 @@ fn parse_where_atom(
         }
         i += 1;
         // Check if this is a subquery: IN (SELECT ...)
-        if i < tokens.len() && tokens[i].to_uppercase() == "SELECT" {
+        if i < tokens.len() && (tokens[i].eq_ignore_ascii_case("SELECT") || tokens[i] == "(") {
             // Collect all tokens until matching )
             let mut paren_depth = 1usize;
             let sub_start = i;
