@@ -9,8 +9,8 @@ use crate::optimizer::{AccessMethod, PlanNode};
 use crate::sql::{AggFunc, JoinType, SelectColumn, WhereExpr};
 use crate::sql_exec::Row;
 use crate::volcano::{
-    ColumnTypeMap, RowIterator, eval_where_typed, pk_lookup_needs_scan, qualify_row, row_lookup,
-    type_lookup,
+    ColumnTypeMap, RowIterator, check_query_deadline, pk_lookup_needs_scan, qualify_row,
+    row_lookup, try_eval_where_typed, type_lookup,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -105,14 +105,13 @@ impl PlanExecutor {
             PlanNode::Filter {
                 child, predicate, ..
             } => {
-                let mut rows = self.execute_plan(child)?;
+                let rows = self.execute_plan(child)?;
                 let types = if self.types.is_empty() {
                     child.output_types(&self.catalog)
                 } else {
                     self.types.clone()
                 };
-                rows.retain(|row| eval_where_typed(row, predicate, &types));
-                Ok(rows)
+                filter_rows_checked(rows, predicate, &types)
             }
             PlanNode::Project { child, columns } => {
                 let rows = self.execute_plan(child)?;
@@ -290,9 +289,8 @@ impl PlanExecutor {
                 // `smart_cmp`; scan and filter identically to SeqScan.
                 let key_value = crate::volcano::canonicalize_pk_key(&table, key_value);
                 let predicate = crate::volcano::pk_equality(&table, &key_value);
-                let mut scanned = self.load_table_rows(&table)?;
-                scanned.retain(|row| eval_where_typed(row, &predicate, &table_types));
-                scanned
+                let scanned = self.load_table_rows(&table)?;
+                filter_rows_checked(scanned, &predicate, &table_types)?
             }
             AccessMethod::PkLookup { key_value } => {
                 let key_value = crate::volcano::canonicalize_pk_key(&table, key_value);
@@ -342,7 +340,7 @@ impl PlanExecutor {
         };
 
         if let Some(expr) = filter {
-            rows.retain(|row| eval_where_typed(row, expr, &table_types));
+            rows = filter_rows_checked(rows, expr, &table_types)?;
         }
 
         Ok(rows)
@@ -383,13 +381,18 @@ impl PlanExecutor {
             .db
             .scan_prefix(&prefix, seq)
             .map_err(|error| format!("storage scan failed for table '{}': {error}", table.name))?;
-        stored
-            .into_iter()
-            .map(|(_, value)| {
-                Self::deserialize_row_checked(&value, table.row_format)
-                    .map_err(|error| format!("table '{}' row decode failed: {error}", table.name))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(stored.len());
+        for (idx, (_, value)) in stored.into_iter().enumerate() {
+            if idx.trailing_zeros() >= 8 {
+                check_query_deadline()?;
+            }
+            out.push(
+                Self::deserialize_row_checked(&value, table.row_format).map_err(|error| {
+                    format!("table '{}' row decode failed: {error}", table.name)
+                })?,
+            );
+        }
+        Ok(out)
     }
 
     /// Load only specific columns (column pruning).
@@ -711,6 +714,21 @@ fn collect_plan_types(plan: &PlanNode, catalog: &Catalog, types: &mut ColumnType
 
 fn eval_where(row: &Row, expr: &WhereExpr) -> bool {
     crate::volcano::eval_where(row, expr)
+}
+
+fn filter_rows_checked(
+    rows: Vec<Row>,
+    expr: &WhereExpr,
+    types: &ColumnTypeMap,
+) -> Result<Vec<Row>, String> {
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        check_query_deadline()?;
+        if try_eval_where_typed(&row, expr, types)? {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
 }
 
 fn compute_aggregate(

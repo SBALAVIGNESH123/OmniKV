@@ -4795,3 +4795,272 @@ fn pgwire_sum_and_avg_reject_invalid_values_with_22p02_on_simple_and_extended() 
     assert_eq!(cols[0].1, 1700);
     assert_eq!(rows, vec![vec![Some("10".into())]]);
 }
+
+#[test]
+fn pgwire_float4_promotes_exact_f64_in_predicates_while_echoing_float4out() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    for setup in [
+        "CREATE TABLE f4_cmp (id INTEGER PRIMARY KEY, f8 DOUBLE PRECISION)",
+        "INSERT INTO f4_cmp (id, f8) VALUES (1, 0.1), (2, 0.10000000149011612)",
+    ] {
+        send_query(&mut stream, setup).expect("setup f4_cmp");
+        read_until_type(&mut stream, b'C');
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    let make_f4_bind = |stmt: &str, fmt: i16, raw: &[u8]| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(0);
+        b.extend_from_slice(stmt.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&fmt.to_be_bytes());
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&i32::try_from(raw.len()).expect("len").to_be_bytes());
+        b.extend_from_slice(raw);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b
+    };
+
+    // Predicates comparing FLOAT8 column against FLOAT4 0.1 must match only row 2 (exact widened f32->f64).
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("f4_pred", "SELECT id FROM f4_cmp WHERE f8 = $1", &[700]),
+    )
+    .expect("Parse f4_pred");
+    send_extended(&mut stream, b'S', &[]).expect("Sync");
+    read_until_type(&mut stream, b'1');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    let bin_f32 = 0.1f32.to_be_bytes();
+    for (fmt, payload) in [(0i16, b"0.1".as_slice()), (1i16, bin_f32.as_slice())] {
+        send_extended(&mut stream, b'B', &make_f4_bind("f4_pred", fmt, payload)).expect("Bind");
+        send_extended(&mut stream, b'E', &execute_body("")).expect("Execute");
+        send_extended(&mut stream, b'S', &[]).expect("Sync");
+        read_until_type(&mut stream, b'2');
+        let data = read_until_type(&mut stream, b'D');
+        assert_eq!(decode_data_row(&data), vec![Some("2".to_string())]);
+        assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Standalone SELECT $1 with OID 700 keeps float4out text ("0.1") and OID 700.
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("f4_echo", "SELECT $1", &[700]),
+    )
+    .expect("Parse echo");
+    send_extended(&mut stream, b'B', &make_f4_bind("f4_echo", 1, &bin_f32)).expect("Bind echo");
+    send_extended(&mut stream, b'D', &kind_body(b'P', "")).expect("Describe echo");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Execute echo");
+    send_extended(&mut stream, b'S', &[]).expect("Sync echo");
+    read_until_type(&mut stream, b'1');
+    read_until_type(&mut stream, b'2');
+    let desc = decode_row_description(&read_until_type(&mut stream, b'T'));
+    assert_eq!(desc[0].1, 700);
+    let data = read_until_type(&mut stream, b'D');
+    assert_eq!(decode_data_row(&data), vec![Some("0.1".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_bind_rejects_embedded_nul_and_invalid_json_jsonb_and_42883_aggregates() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    let make_bind = |stmt: &str, fmt: i16, raw: &[u8]| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(0);
+        b.extend_from_slice(stmt.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&fmt.to_be_bytes());
+        b.extend_from_slice(&1i16.to_be_bytes());
+        b.extend_from_slice(&i32::try_from(raw.len()).expect("len").to_be_bytes());
+        b.extend_from_slice(raw);
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b
+    };
+
+    for (name, oid, fmt, payload, want_code) in [
+        ("nul_u", 0u32, 0i16, b"a\0b".as_slice(), "22021"),
+        ("nul_t", 25u32, 0i16, b"a\0b".as_slice(), "22021"),
+        ("nul_bt", 25u32, 1i16, b"a\0b".as_slice(), "22021"),
+        (
+            "nul_jb",
+            3802u32,
+            1i16,
+            b"\x01{\"a\":\"\0\"}".as_slice(),
+            "22021",
+        ),
+        ("bad_jt", 114u32, 0i16, b"{bad".as_slice(), "22P02"),
+        ("bad_jbt", 3802u32, 0i16, b"[1,".as_slice(), "22P02"),
+        ("bad_jb", 114u32, 1i16, b"{bad".as_slice(), "22P02"),
+        ("bad_jbb", 3802u32, 1i16, b"\x01{bad".as_slice(), "22P02"),
+        ("bad_uuid", 2950u32, 0i16, b"not-a-uuid".as_slice(), "22P02"),
+    ] {
+        send_extended(&mut stream, b'P', &parse_body(name, "SELECT $1", &[oid])).expect("Parse");
+        send_extended(&mut stream, b'B', &make_bind(name, fmt, payload)).expect("Bind");
+        send_extended(&mut stream, b'S', &[]).expect("Sync");
+        read_until_type(&mut stream, b'1');
+        let (etype, ebody) = read_message(&mut stream).expect("read bind err");
+        assert_eq!(etype, b'E', "expected error for {name}");
+        assert!(
+            String::from_utf8_lossy(&ebody).contains(want_code),
+            "expected {want_code} for {name}, got {:?}",
+            String::from_utf8_lossy(&ebody)
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+
+    // Valid binary JSONB succeeds.
+    send_extended(
+        &mut stream,
+        b'B',
+        &make_bind("bad_jbb", 1, b"\x01{\"k\":1}"),
+    )
+    .expect("Bind valid jsonb");
+    send_extended(&mut stream, b'E', &execute_body("")).expect("Exec valid jsonb");
+    send_extended(&mut stream, b'S', &[]).expect("Sync valid jsonb");
+    read_until_type(&mut stream, b'2');
+    let data = read_until_type(&mut stream, b'D');
+    assert_eq!(decode_data_row(&data), vec![Some("{\"k\":1}".to_string())]);
+    assert_eq!(read_command_complete(&mut stream), "SELECT 1");
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Non-numeric SUM/AVG on TEXT rejects with 42883 in both Simple Query and Extended Describe.
+    for setup in [
+        "CREATE TABLE txt_agg (id INTEGER PRIMARY KEY, tx TEXT)",
+        "INSERT INTO txt_agg (id, tx) VALUES (1, '1'), (2, '2')",
+    ] {
+        send_query(&mut stream, setup).expect("setup txt_agg");
+        read_until_type(&mut stream, b'C');
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+    for sql in ["SELECT SUM(tx) FROM txt_agg", "SELECT AVG(tx) FROM txt_agg"] {
+        send_query(&mut stream, sql).expect("send 42883 simple");
+        let (etype, ebody) = read_message(&mut stream).expect("read 42883");
+        assert_eq!(etype, b'E');
+        assert!(String::from_utf8_lossy(&ebody).contains("42883"));
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body("txt_sum", "SELECT SUM(tx) FROM txt_agg", &[]),
+    )
+    .expect("Parse txt_sum");
+    send_extended(&mut stream, b'D', &kind_body(b'S', "txt_sum")).expect("Describe txt_sum");
+    send_extended(&mut stream, b'S', &[]).expect("Sync txt_sum");
+    read_until_type(&mut stream, b'1');
+    let (etype, ebody) = read_message(&mut stream).expect("read Describe 42883");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("42883"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+}
+
+#[test]
+fn pgwire_enforces_connection_retained_byte_budget_and_result_byte_cap() {
+    let addr = spawn_pgwire_server().expect("spawn server");
+    let mut stream = connect_pgwire_with_timeout(&addr);
+
+    // 1. Per-connection retained byte cap (64 MiB): 3 MiB parameter x 25 named portals exceeds cap with 54000.
+    send_extended(&mut stream, b'P', &parse_body("big_p", "SELECT $1", &[25]))
+        .expect("Parse big_p");
+    send_extended(&mut stream, b'S', &[]).expect("Sync big_p");
+    read_until_type(&mut stream, b'1');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    let big_param = "x".repeat(3 * 1024 * 1024);
+    let mut rejected_at = None;
+    for idx in 0..25 {
+        let pname = format!("p_{idx}");
+        send_extended(
+            &mut stream,
+            b'B',
+            &bind_body_text_params(&pname, "big_p", &[big_param.as_str()]),
+        )
+        .expect("Bind big portal");
+        send_extended(&mut stream, b'S', &[]).expect("Sync big portal");
+        let (mtype, body) = read_message(&mut stream).expect("read bind resp");
+        assert_eq!(read_ready_status(&mut stream), b'I');
+        if mtype == b'E' {
+            assert!(String::from_utf8_lossy(&body).contains("54000"));
+            rejected_at = Some(idx);
+            break;
+        }
+        assert_eq!(mtype, b'2');
+    }
+    assert!(
+        rejected_at.is_some(),
+        "expected 64 MiB retained byte budget to reject excess portals with 54000"
+    );
+
+    // Closing one portal frees 3 MiB so another Bind succeeds immediately.
+    send_extended(&mut stream, b'C', &kind_body(b'P', "p_0")).expect("Close p_0");
+    send_extended(
+        &mut stream,
+        b'B',
+        &bind_body_text_params("p_reclaimed", "big_p", &[big_param.as_str()]),
+    )
+    .expect("Bind after close");
+    send_extended(&mut stream, b'S', &[]).expect("Sync after close");
+    read_until_type(&mut stream, b'3');
+    read_until_type(&mut stream, b'2');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // Close big_p to release retained bytes before testing per-result byte cap (32 MiB).
+    send_extended(&mut stream, b'C', &kind_body(b'S', "big_p")).expect("Close big_p");
+    send_extended(&mut stream, b'S', &[]).expect("Sync close");
+    read_until_type(&mut stream, b'3');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    // 2. Per-result byte cap (32 MiB): 12 rows x 3 MiB = 36 MiB rejected with 54000 before DataRow.
+    send_query(
+        &mut stream,
+        "CREATE TABLE big_res (id INTEGER PRIMARY KEY, v TEXT)",
+    )
+    .expect("create big_res");
+    read_until_type(&mut stream, b'C');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    send_extended(
+        &mut stream,
+        b'P',
+        &parse_body(
+            "ins_big",
+            "INSERT INTO big_res (id, v) VALUES ($1, $2)",
+            &[23, 25],
+        ),
+    )
+    .expect("Parse ins_big");
+    send_extended(&mut stream, b'S', &[]).expect("Sync ins_big");
+    read_until_type(&mut stream, b'1');
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    for id in 1..=12 {
+        let id_s = id.to_string();
+        send_extended(
+            &mut stream,
+            b'B',
+            &bind_body_text_params("", "ins_big", &[id_s.as_str(), big_param.as_str()]),
+        )
+        .expect("Bind ins_big");
+        send_extended(&mut stream, b'E', &execute_body("")).expect("Exec ins_big");
+        send_extended(&mut stream, b'S', &[]).expect("Sync ins_big");
+        read_until_type(&mut stream, b'2');
+        read_until_type(&mut stream, b'C');
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+    send_query(&mut stream, "SELECT v FROM big_res").expect("send oversized select");
+    let (etype, ebody) = read_message(&mut stream).expect("read 54000 result cap");
+    assert_eq!(etype, b'E');
+    assert!(String::from_utf8_lossy(&ebody).contains("54000"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+
+    let (_cols, limited_rows, _) = query_rows(&mut stream, "SELECT id FROM big_res LIMIT 5");
+    assert_eq!(limited_rows.len(), 5);
+}

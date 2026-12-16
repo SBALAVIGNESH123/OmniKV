@@ -34,6 +34,51 @@ use crate::sql_exec::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// PostgreSQL-compatible cancellation error message raised when an active
+/// `SqlExecutor` query timeout expires during execution.
+pub const QUERY_TIMEOUT_ERROR: &str = "canceling statement due to statement timeout";
+
+thread_local! {
+    static ACTIVE_QUERY_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct QueryDeadlineGuard {
+    prev: Option<std::time::Instant>,
+}
+
+impl Drop for QueryDeadlineGuard {
+    fn drop(&mut self) {
+        ACTIVE_QUERY_DEADLINE.with(|cell| cell.set(self.prev));
+    }
+}
+
+pub(crate) fn install_query_deadline(deadline: Option<std::time::Instant>) -> QueryDeadlineGuard {
+    let prev = ACTIVE_QUERY_DEADLINE.with(|cell| {
+        let old = cell.get();
+        let effective = match (old, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        cell.set(effective);
+        old
+    });
+    QueryDeadlineGuard { prev }
+}
+
+#[inline]
+pub(crate) fn check_query_deadline() -> Result<(), String> {
+    ACTIVE_QUERY_DEADLINE.with(|cell| {
+        if let Some(deadline) = cell.get()
+            && std::time::Instant::now() > deadline
+        {
+            return Err(QUERY_TIMEOUT_ERROR.to_string());
+        }
+        Ok(())
+    })
+}
+
 // ─── Iterator Trait ─────────────────────────────────────────────────────────
 
 /// The core volcano iterator trait. Every operator implements this.
@@ -97,6 +142,9 @@ pub trait RowIterator {
     fn try_collect_all(&mut self) -> Result<Vec<Row>, String> {
         let mut rows = Vec::new();
         while let Some(row) = self.try_next_row()? {
+            if rows.len().trailing_zeros() >= 6 {
+                check_query_deadline()?;
+            }
             rows.push(row);
         }
         Ok(rows)
@@ -187,7 +235,16 @@ impl SeqScanIter {
             }
         };
         let mut rows = Vec::with_capacity(stored.len());
-        for (key, value) in stored {
+        for (idx, (key, value)) in stored.into_iter().enumerate() {
+            if idx.trailing_zeros() >= 8
+                && let Err(error) = check_query_deadline()
+            {
+                return Self {
+                    rows: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
             if let Some(ov) = overlay {
                 // The overlay owns this key — written or deleted by
                 // this transaction. Skip the stored copy; the overlay
@@ -441,7 +498,16 @@ impl IndexScanIter {
 
         let mut rows = Vec::with_capacity(primary_keys.len());
         let mut seen = std::collections::HashSet::new();
-        for primary_key in primary_keys {
+        for (idx, primary_key) in primary_keys.into_iter().enumerate() {
+            if idx.trailing_zeros() >= 8
+                && let Err(error) = check_query_deadline()
+            {
+                return Self {
+                    rows: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
             if !seen.insert(primary_key.clone()) {
                 continue;
             }
@@ -844,10 +910,11 @@ impl RowIterator for FilterIter {
 
     fn try_next_row(&mut self) -> Result<Option<Row>, String> {
         loop {
+            check_query_deadline()?;
             let Some(row) = self.child.try_next_row()? else {
                 return Ok(None);
             };
-            if eval_where_typed(&row, &self.predicate, &self.col_types) {
+            if try_eval_where_typed(&row, &self.predicate, &self.col_types)? {
                 return Ok(Some(row));
             }
         }
@@ -1199,7 +1266,12 @@ impl HashJoinIter {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
+        let mut steps = 0usize;
         loop {
+            steps += 1;
+            if steps.trailing_zeros() >= 7 {
+                check_query_deadline()?;
+            }
             // First, drain any buffered matches
             if self.match_pos < self.current_matches.len() {
                 let row = self.current_matches[self.match_pos].clone();
@@ -1361,7 +1433,16 @@ impl AggregateIter {
         }
 
         let mut groups: HashMap<String, Vec<&Row>> = HashMap::new();
-        for row in &all_rows {
+        for (idx, row) in all_rows.iter().enumerate() {
+            if idx.trailing_zeros() >= 8
+                && let Err(error) = check_query_deadline()
+            {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
             let key: String = group_by
                 .iter()
                 .map(|g| encode_key_part(row_lookup(row, g)))
@@ -1977,41 +2058,65 @@ pub(crate) fn sort_rows(rows: &mut [Row], order_by: &[OrderByItem], types: &Colu
 }
 
 /// Evaluate a predicate, preserving SQL three-valued logic: `None` is
-/// UNKNOWN, which never selects a row and survives `NOT` unchanged.
-fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> {
+/// Evaluate a predicate, preserving SQL three-valued logic (`None` is
+/// UNKNOWN, which never selects a row and survives `NOT` unchanged) while
+/// propagating active query-timeout cancellations.
+fn try_eval_tri(
+    row: &Row,
+    expr: &WhereExpr,
+    types: &ColumnTypeMap,
+) -> Result<Option<bool>, String> {
     match expr {
         WhereExpr::Comparison { column, op, value } => {
             if matches!(value, SqlValue::Null) {
-                return None;
+                return Ok(None);
             }
-            let row_val = row_lookup(row, column)?;
+            let Some(row_val) = row_lookup(row, column) else {
+                return Ok(None);
+            };
             let cmp_val = value.as_string();
+            if matches!(op, CmpOp::Like) {
+                return Ok(Some(try_sql_like_match(row_val, &cmp_val)?));
+            }
             let col_type = type_lookup(types, column);
             let ord = cmp_by_affinity(row_val, value, &cmp_val, col_type);
-            Some(match op {
+            Ok(Some(match op {
                 CmpOp::Eq => ord == std::cmp::Ordering::Equal,
                 CmpOp::Ne => ord != std::cmp::Ordering::Equal,
                 CmpOp::Gt => ord == std::cmp::Ordering::Greater,
                 CmpOp::Lt => ord == std::cmp::Ordering::Less,
                 CmpOp::Gte => ord != std::cmp::Ordering::Less,
                 CmpOp::Lte => ord != std::cmp::Ordering::Greater,
-                CmpOp::Like => sql_like_match(row_val, &cmp_val),
-            })
+                CmpOp::Like => unreachable!("handled above"),
+            }))
         }
-        WhereExpr::And(a, b) => and_tri(eval_tri(row, a, types), eval_tri(row, b, types)),
-        WhereExpr::Or(a, b) => or_tri(eval_tri(row, a, types), eval_tri(row, b, types)),
-        WhereExpr::Not(inner) => eval_tri(row, inner, types).map(std::ops::Not::not),
-        WhereExpr::IsNull(col) => Some(row_lookup(row, col).is_none()),
-        WhereExpr::IsNotNull(col) => Some(row_lookup(row, col).is_some()),
+        WhereExpr::And(a, b) => {
+            let lhs = try_eval_tri(row, a, types)?;
+            if lhs == Some(false) {
+                return Ok(Some(false));
+            }
+            Ok(and_tri(lhs, try_eval_tri(row, b, types)?))
+        }
+        WhereExpr::Or(a, b) => {
+            let lhs = try_eval_tri(row, a, types)?;
+            if lhs == Some(true) {
+                return Ok(Some(true));
+            }
+            Ok(or_tri(lhs, try_eval_tri(row, b, types)?))
+        }
+        WhereExpr::Not(inner) => Ok(try_eval_tri(row, inner, types)?.map(std::ops::Not::not)),
+        WhereExpr::IsNull(col) => Ok(Some(row_lookup(row, col).is_none())),
+        WhereExpr::IsNotNull(col) => Ok(Some(row_lookup(row, col).is_some())),
         WhereExpr::In(col, vals) => {
             // In SQL three-valued logic, `x IN ()` (e.g. from an empty subquery)
             // is ALWAYS FALSE — even when `x` is NULL — so `NOT (NULL IN ())` is TRUE.
             if vals.is_empty() {
-                return Some(false);
+                return Ok(Some(false));
             }
-            // A NULL element that didn't match makes the result UNKNOWN, not
-            // FALSE.
-            let row_val = row_lookup(row, col)?;
+            // A NULL element that didn't match makes the result UNKNOWN, not FALSE.
+            let Some(row_val) = row_lookup(row, col) else {
+                return Ok(None);
+            };
             let col_type = type_lookup(types, col);
             let mut matched = false;
             let mut saw_null = false;
@@ -2027,80 +2132,234 @@ fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> 
                     break;
                 }
             }
-            match (matched, saw_null) {
+            Ok(match (matched, saw_null) {
                 (true, _) => Some(true),
                 (false, true) => None,
                 (false, false) => Some(false),
-            }
+            })
         }
-        WhereExpr::InSubquery(_, _) => Some(false),
+        WhereExpr::InSubquery(_, _) => Ok(Some(false)),
     }
 }
 
-enum LikeToken {
-    AnySeq,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegToken {
     AnyOne,
     Literal(char),
 }
 
-/// PostgreSQL-compatible `LIKE` matcher (`%` matches 0+ chars including `\n`,
-/// `_` matches 1 char including `\n`, `\` escapes the next character) in
-/// O(|text| * |pattern|) time without regex compilation or ReDoS risk.
-fn sql_like_match(text: &str, pattern: &str) -> bool {
-    let mut tokens = Vec::with_capacity(pattern.len());
+fn parse_like_segments(pattern: &str) -> (Vec<Vec<SegToken>>, bool) {
+    let mut segments: Vec<Vec<SegToken>> = vec![Vec::new()];
+    let mut has_percent = false;
     let mut pchars = pattern.chars();
     while let Some(ch) = pchars.next() {
         match ch {
             '\\' => {
-                if let Some(escaped) = pchars.next() {
-                    tokens.push(LikeToken::Literal(escaped));
-                } else {
-                    tokens.push(LikeToken::Literal('\\'));
+                let lit = pchars.next().unwrap_or('\\');
+                if let Some(last) = segments.last_mut() {
+                    last.push(SegToken::Literal(lit));
                 }
             }
             '%' => {
-                if !matches!(tokens.last(), Some(LikeToken::AnySeq)) {
-                    tokens.push(LikeToken::AnySeq);
+                has_percent = true;
+                if !segments.last().is_some_and(Vec::is_empty) || segments.len() == 1 {
+                    segments.push(Vec::new());
                 }
             }
-            '_' => tokens.push(LikeToken::AnyOne),
-            other => tokens.push(LikeToken::Literal(other)),
+            '_' => {
+                if let Some(last) = segments.last_mut() {
+                    last.push(SegToken::AnyOne);
+                }
+            }
+            other => {
+                if let Some(last) = segments.last_mut() {
+                    last.push(SegToken::Literal(other));
+                }
+            }
         }
     }
+    (segments, has_percent)
+}
+
+#[inline]
+fn seg_matches_at(text: &[char], offset: usize, seg: &[SegToken]) -> bool {
+    text[offset..offset + seg.len()]
+        .iter()
+        .zip(seg.iter())
+        .all(|(&tc, &tok)| match tok {
+            SegToken::AnyOne => true,
+            SegToken::Literal(c) => tc == c,
+        })
+}
+
+fn kmp_build_lps(pat: &[char]) -> Vec<usize> {
+    let mut lps = vec![0usize; pat.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < pat.len() {
+        if pat[i] == pat[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+fn kmp_find(hay: &[char], pat: &[char], lps: &[usize]) -> Result<Option<usize>, String> {
+    let mut j = 0usize;
+    for (i, &ch) in hay.iter().enumerate() {
+        if i.trailing_zeros() >= 16 {
+            check_query_deadline()?;
+        }
+        while j > 0 && pat[j] != ch {
+            j = lps[j - 1];
+        }
+        if pat[j] == ch {
+            j += 1;
+            if j == pat.len() {
+                return Ok(Some(i + 1 - pat.len()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn longest_literal_run(core: &[SegToken]) -> (usize, Vec<char>) {
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let (mut cur_start, mut cur_len) = (0usize, 0usize);
+    for (idx, tok) in core.iter().enumerate() {
+        if matches!(tok, SegToken::Literal(_)) {
+            if cur_len == 0 {
+                cur_start = idx;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    let anchor: Vec<char> = core[best_start..best_start + best_len]
+        .iter()
+        .filter_map(|t| match t {
+            SegToken::Literal(c) => Some(*c),
+            SegToken::AnyOne => None,
+        })
+        .collect();
+    (best_start, anchor)
+}
+
+fn match_interior_segment(rem: &[char], seg: &[SegToken]) -> Result<Option<usize>, String> {
+    let lead_any = seg
+        .iter()
+        .take_while(|t| matches!(t, SegToken::AnyOne))
+        .count();
+    if lead_any == seg.len() {
+        return Ok((rem.len() >= lead_any).then_some(lead_any));
+    }
+    let trail_any = seg
+        .iter()
+        .rev()
+        .take_while(|t| matches!(t, SegToken::AnyOne))
+        .count();
+    let core = &seg[lead_any..seg.len() - trail_any];
+    if rem.len() < lead_any + core.len() + trail_any {
+        return Ok(None);
+    }
+    let window = &rem[lead_any..rem.len() - trail_any];
+    let (best_start, anchor) = longest_literal_run(core);
+    let lps = kmp_build_lps(&anchor);
+    if anchor.len() == core.len() {
+        return Ok(
+            kmp_find(window, &anchor, &lps)?.map(|pos| lead_any + pos + core.len() + trail_any)
+        );
+    }
+    let post_start = best_start + anchor.len();
+    let mut j = 0usize;
+    let mut verify_steps = 0usize;
+    for (i, &ch) in window.iter().enumerate() {
+        if i.trailing_zeros() >= 16 {
+            check_query_deadline()?;
+        }
+        while j > 0 && anchor[j] != ch {
+            j = lps[j - 1];
+        }
+        if anchor[j] == ch {
+            j += 1;
+            if j == anchor.len() {
+                let anchor_pos = i + 1 - anchor.len();
+                if anchor_pos >= best_start {
+                    let cand = anchor_pos - best_start;
+                    if cand + core.len() <= window.len() {
+                        verify_steps += core.len();
+                        if verify_steps >= 2048 {
+                            verify_steps = 0;
+                            check_query_deadline()?;
+                        }
+                        if seg_matches_at(window, cand, &core[..best_start])
+                            && seg_matches_at(window, cand + post_start, &core[post_start..])
+                        {
+                            return Ok(Some(lead_any + cand + core.len() + trail_any));
+                        }
+                    }
+                }
+                j = lps[j - 1];
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// PostgreSQL-compatible `LIKE` matcher (`%` matches 0+ chars including `\n`,
+/// `_` matches 1 char including `\n`, `\` escapes the next character).
+/// Uses anchored prefix/suffix checks plus greedy KMP segment search (`O(|text| + |pattern|)`
+/// on `%` + literal patterns) and honors the active query deadline on `_`-heavy patterns.
+fn try_sql_like_match(text: &str, pattern: &str) -> Result<bool, String> {
+    check_query_deadline()?;
+    let (segments, has_percent) = parse_like_segments(pattern);
     let tchars: Vec<char> = text.chars().collect();
-    let (mut text_idx, mut pat_idx) = (0usize, 0usize);
-    let mut wildcard_pat_idx: Option<usize> = None;
-    let mut wildcard_text_idx: usize = 0;
-    while text_idx < tchars.len() {
-        match tokens.get(pat_idx) {
-            Some(LikeToken::AnySeq) => {
-                wildcard_pat_idx = Some(pat_idx);
-                wildcard_text_idx = text_idx;
-                pat_idx += 1;
-            }
-            Some(LikeToken::AnyOne) => {
-                text_idx += 1;
-                pat_idx += 1;
-            }
-            Some(LikeToken::Literal(c)) if *c == tchars[text_idx] => {
-                text_idx += 1;
-                pat_idx += 1;
-            }
-            _ => {
-                if let Some(saved_pat) = wildcard_pat_idx {
-                    wildcard_text_idx += 1;
-                    text_idx = wildcard_text_idx;
-                    pat_idx = saved_pat + 1;
-                } else {
-                    return false;
-                }
-            }
+    if !has_percent {
+        let seg = &segments[0];
+        return Ok(tchars.len() == seg.len() && seg_matches_at(&tchars, 0, seg));
+    }
+    let mut rem: &[char] = &tchars;
+    let first = &segments[0];
+    if !first.is_empty() {
+        if rem.len() < first.len() || !seg_matches_at(rem, 0, first) {
+            return Ok(false);
         }
+        rem = &rem[first.len()..];
     }
-    while matches!(tokens.get(pat_idx), Some(LikeToken::AnySeq)) {
-        pat_idx += 1;
+    let last_idx = segments.len() - 1;
+    let last = &segments[last_idx];
+    if !last.is_empty() {
+        if rem.len() < last.len() || !seg_matches_at(rem, rem.len() - last.len(), last) {
+            return Ok(false);
+        }
+        rem = &rem[..rem.len() - last.len()];
     }
-    pat_idx == tokens.len()
+    for seg in &segments[1..last_idx] {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(consumed) = match_interior_segment(rem, seg)? else {
+            return Ok(false);
+        };
+        rem = &rem[consumed..];
+    }
+    Ok(true)
+}
+
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    try_sql_like_match(text, pattern).unwrap_or(false)
 }
 
 fn and_tri(a: Option<bool>, b: Option<bool>) -> Option<bool> {
@@ -2128,7 +2387,19 @@ pub fn eval_where(row: &Row, expr: &WhereExpr) -> bool {
 /// Predicate evaluation with the table's declared column types, so ordering
 /// follows the column's affinity.
 pub fn eval_where_typed(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> bool {
-    eval_tri(row, expr, types).unwrap_or(false)
+    try_eval_tri(row, expr, types)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Fallible predicate evaluation that propagates active query-timeout cancellations.
+pub fn try_eval_where_typed(
+    row: &Row,
+    expr: &WhereExpr,
+    types: &ColumnTypeMap,
+) -> Result<bool, String> {
+    Ok(try_eval_tri(row, expr, types)?.unwrap_or(false))
 }
 
 /// Integers compare as `i128`, not `f64`: two distinct ids above 2^53 are
@@ -2510,6 +2781,24 @@ pub fn compute_aggregate(
     rows: &[&Row],
     col_type: Option<&ColumnType>,
 ) -> Result<(String, Option<String>), String> {
+    if matches!(func, AggFunc::Sum | AggFunc::Avg)
+        && let Some(ct) = col_type
+        && !matches!(ct, ColumnType::Integer | ColumnType::Float)
+    {
+        let fn_name = if matches!(func, AggFunc::Sum) {
+            "sum"
+        } else {
+            "avg"
+        };
+        let ty_name = match ct {
+            ColumnType::Text => "text",
+            ColumnType::Boolean => "boolean",
+            ColumnType::Timestamp => "timestamp without time zone",
+            ColumnType::Json => "json",
+            ColumnType::Integer | ColumnType::Float => unreachable!(),
+        };
+        return Err(format!("function {fn_name}({ty_name}) does not exist"));
+    }
     let name = format!("{}({})", format!("{:?}", func).to_lowercase(), target);
     // COUNT(*) tallies rows; COUNT(col) skips nulls, per the SQL standard.
     let values: Vec<&str> = if target == "*" {
@@ -2532,11 +2821,18 @@ pub fn compute_aggregate(
         }
         AggFunc::Sum => match sum_numeric_values(&values, col_type)? {
             NumericSum::Exact(sum) => (name, Some(sum)),
-            NumericSum::Float(sum) => (name, Some(sum.to_string())),
+            NumericSum::Float(sum) => {
+                let s = if sum == 0.0 { 0.0 } else { sum };
+                (name, Some(s.to_string()))
+            }
         },
         AggFunc::Avg => match sum_numeric_values(&values, col_type)? {
             NumericSum::Exact(sum) => (name, Some(avg_decimal(&sum, values.len()))),
-            NumericSum::Float(sum) => (name, Some((sum / values.len() as f64).to_string())),
+            NumericSum::Float(sum) => {
+                let a = sum / values.len() as f64;
+                let a = if a == 0.0 { 0.0 } else { a };
+                (name, Some(a.to_string()))
+            }
         },
         AggFunc::Min => {
             // Aggregates skip nulls, so MIN never reports "NULL" as a value.

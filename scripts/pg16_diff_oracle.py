@@ -746,6 +746,8 @@ def run_suite_3_issue_112_error_recovery(oracle: DiffOracle) -> None:
         "INSERT INTO diff_users (id, name) VALUES (1, 'dup_pk')",
         "SELECT id FROM diff_users WHERE (",
         "SELECT id FROM diff_users ORDER BY nonexistent_col",
+        "SELECT SUM(name) FROM diff_users",
+        "SELECT AVG(dept) FROM diff_users",
     ]:
         oracle.check_both_error_and_recover(bad_sql)
 
@@ -885,6 +887,18 @@ def run_suite_4_3vl_nulls_like_in(oracle: DiffOracle) -> None:
         "SELECT id FROM diff_3vl WHERE (bval = true OR ival > 2) AND NOT (tval IS NULL) ORDER BY id ASC",
     ]
     for q in queries:
+        oracle.check_query(q, int_widened_cols={0})
+    oracle.check_both_error_and_recover("SELECT SUM(bval) FROM diff_3vl")
+    oracle.exec_both("DROP TABLE IF EXISTS diff_like_long")
+    oracle.exec_both("CREATE TABLE diff_like_long (id INTEGER PRIMARY KEY, body TEXT)")
+    long_a = "a" * 2000
+    pat_a = "a" * 1000
+    oracle.exec_both(f"INSERT INTO diff_like_long (id, body) VALUES (1, '{long_a}')")
+    for q in [
+        f"SELECT id FROM diff_like_long WHERE body LIKE '%{pat_a}b'",
+        f"SELECT id FROM diff_like_long WHERE body LIKE '%{pat_a}b%'",
+        f"SELECT id FROM diff_like_long WHERE body LIKE '%{pat_a}%'",
+    ]:
         oracle.check_query(q, int_widened_cols={0})
 
 
@@ -1083,6 +1097,7 @@ def run_suite_9_transactions_and_params(oracle: DiffOracle) -> None:
     # Empty-table aggregates, GROUP BY, windows, and set ops.
     oracle.exec_both("DROP TABLE IF EXISTS diff_empty")
     oracle.exec_both("CREATE TABLE diff_empty (id INTEGER PRIMARY KEY, grp TEXT, v INTEGER)")
+    oracle.check_both_error_and_recover("SELECT SUM(grp) FROM diff_empty")
     oracle.check_query(
         "SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM diff_empty",
         allow_agg_label_arg=True,
@@ -1275,6 +1290,113 @@ def run_suite_10_sqlancer_live_diff_fuzzer(
             )
 
 
+def run_suite_11_type_operator_wire_matrix(oracle: DiffOracle) -> None:
+    oracle.begin_suite("11_type_operator_wire_matrix")
+    for tbl in ("diff_matrix", "diff_matrix_nulls", "diff_matrix_empty"):
+        oracle.exec_both(f"DROP TABLE IF EXISTS {tbl}")
+        oracle.exec_both(
+            f"CREATE TABLE {tbl} ("
+            "id INTEGER PRIMARY KEY, c_i4 INTEGER, c_i8 BIGINT, "
+            "c_f8 DOUBLE PRECISION, c_bl BOOLEAN, c_tx TEXT"
+            ")"
+        )
+    oracle.exec_both(
+        "INSERT INTO diff_matrix (id, c_i4, c_i8, c_f8, c_bl, c_tx) VALUES "
+        "(1, -42, 9007199254740993, -0.0, true, '1'), "
+        "(2, 0, 9007199254740994, 2.5, false, '01'), "
+        "(3, 100, -5, 1.5, true, 'alpha'), "
+        "(4, NULL, NULL, NULL, NULL, NULL)"
+    )
+    oracle.exec_both(
+        "INSERT INTO diff_matrix_nulls (id, c_i4, c_i8, c_f8, c_bl, c_tx) VALUES "
+        "(1, NULL, NULL, NULL, NULL, NULL), (2, NULL, NULL, NULL, NULL, NULL)"
+    )
+
+    # Matrix A: Aggregates x Column Types across populated, NULL-only, and empty tables.
+    for tbl in ("diff_matrix", "diff_matrix_nulls", "diff_matrix_empty"):
+        oracle.check_query(
+            f"SELECT COUNT(*), COUNT(c_i4), SUM(c_i4), AVG(c_i4), MIN(c_i4), MAX(c_i4) FROM {tbl}",
+            allow_agg_label_arg=True,
+            int_widened_cols={2, 4, 5},
+        )
+        oracle.check_query(
+            f"SELECT COUNT(c_i8), SUM(c_i8), AVG(c_i8), MIN(c_i8), MAX(c_i8) FROM {tbl}",
+            allow_agg_label_arg=True,
+            int_widened_cols={3, 4},
+        )
+        oracle.check_query(
+            f"SELECT COUNT(c_f8), SUM(c_f8), AVG(c_f8), MIN(c_f8), MAX(c_f8) FROM {tbl}",
+            allow_agg_label_arg=True,
+        )
+        oracle.check_query(
+            f"SELECT COUNT(c_tx), MIN(c_tx), MAX(c_tx) FROM {tbl}",
+            allow_agg_label_arg=True,
+        )
+        oracle.check_query(
+            f"SELECT COUNT(c_bl) FROM {tbl}",
+            allow_agg_label_arg=True,
+        )
+        for bad_agg in (
+            f"SELECT SUM(c_tx) FROM {tbl}",
+            f"SELECT AVG(c_tx) FROM {tbl}",
+            f"SELECT SUM(c_bl) FROM {tbl}",
+            f"SELECT AVG(c_bl) FROM {tbl}",
+        ):
+            oracle.check_both_error_and_recover(bad_agg)
+
+    # Matrix B: Cross-type SetOp positive coercions and negative 42804 / 22P02 / 22003 parity.
+    oracle.check_query(
+        "SELECT c_i4 FROM diff_matrix UNION SELECT c_i8 FROM diff_matrix",
+        ordered=False,
+        int_widened_cols={0},
+    )
+    oracle.check_query(
+        "SELECT c_i4 FROM diff_matrix UNION SELECT c_f8 FROM diff_matrix",
+        ordered=False,
+    )
+    oracle.check_query(
+        "SELECT c_i8 FROM diff_matrix INTERSECT SELECT c_f8 FROM diff_matrix",
+        ordered=False,
+    )
+    oracle.check_query(
+        "SELECT c_i8 FROM diff_matrix EXCEPT SELECT c_i4 FROM diff_matrix",
+        ordered=False,
+        int_widened_cols={0},
+    )
+    for bad_setop in (
+        "SELECT c_i4 FROM diff_matrix UNION SELECT c_tx FROM diff_matrix",
+        "SELECT c_i4 FROM diff_matrix UNION SELECT c_bl FROM diff_matrix",
+        "SELECT c_f8 FROM diff_matrix UNION SELECT c_tx FROM diff_matrix",
+        "SELECT c_f8 FROM diff_matrix UNION SELECT c_bl FROM diff_matrix",
+        "SELECT c_bl FROM diff_matrix UNION SELECT c_tx FROM diff_matrix",
+        "SELECT c_i8 FROM diff_matrix INTERSECT SELECT c_tx FROM diff_matrix",
+        "SELECT c_tx FROM diff_matrix EXCEPT SELECT c_i4 FROM diff_matrix",
+        "SELECT 1 UNION SELECT '999999999999999999999'",
+        "SELECT 1.5e0 UNION SELECT 'not_float'",
+        "SELECT c_i8 FROM diff_matrix UNION SELECT 'not_num'",
+        "SELECT c_bl FROM diff_matrix UNION SELECT 'not_bool'",
+    ):
+        oracle.check_both_error_and_recover(bad_setop)
+
+    # Matrix C: GROUP BY, ORDER BY, and Window functions across all 5 declared types.
+    for col, widened in (
+        ("c_i4", {0}),
+        ("c_i8", {0}),
+        ("c_f8", None),
+        ("c_bl", None),
+        ("c_tx", None),
+    ):
+        oracle.check_query(
+            f"SELECT {col}, COUNT(*) AS cnt FROM diff_matrix GROUP BY {col} ORDER BY {col} ASC",
+            int_widened_cols=widened,
+        )
+        oracle.check_query(
+            f"SELECT {col}, RANK() OVER (ORDER BY {col} ASC), DENSE_RANK() OVER (ORDER BY {col} ASC) "
+            f"FROM diff_matrix ORDER BY {col} ASC, id ASC",
+            int_widened_cols=widened,
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="PostgreSQL 16 vs OmniKV Differential Oracle")
     parser.add_argument("--pg-dsn", required=True, help="PostgreSQL 16 DSN")
@@ -1317,6 +1439,7 @@ def main() -> int:
         run_suite_8_window_functions(oracle)
         run_suite_9_transactions_and_params(oracle)
         run_suite_10_sqlancer_live_diff_fuzzer(oracle, args.seed, args.fuzz_queries)
+        run_suite_11_type_operator_wire_matrix(oracle)
     except Exception as exc:
         fatal_error = repr(exc)
         if not isinstance(exc, RecordedOracleFailure):

@@ -9,7 +9,7 @@ use crate::sql::{
     AggFunc, FromClause, JoinType, OrderByItem, SelectColumn, SetOpType, SqlColumnDef,
     SqlStatement, SqlValue, WhereExpr, WindowFuncType,
 };
-use crate::volcano::{ColumnTypeMap, eval_where_typed};
+use crate::volcano::ColumnTypeMap;
 use crate::{OmniKV, WriteBatch};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -523,10 +523,23 @@ impl SqlExecutor {
             });
         }
 
-        let result = if let Some(timeout) = self.query_timeout
-            && timeout.is_zero()
-        {
-            Err("Query timeout is zero".into())
+        let result = if let Some(timeout) = self.query_timeout {
+            if timeout.is_zero() {
+                Err(format!(
+                    "{}: Query timeout is zero",
+                    crate::volcano::QUERY_TIMEOUT_ERROR
+                ))
+            } else {
+                let _deadline_guard =
+                    crate::volcano::install_query_deadline(start.checked_add(timeout));
+                match self.execute_inner(stmt) {
+                    Ok(val) => {
+                        crate::volcano::check_query_deadline()?;
+                        Ok(val)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         } else {
             self.execute_inner(stmt)
         };
@@ -767,6 +780,7 @@ impl SqlExecutor {
                     .map(|r| coerce_setop_row(r, &right_types, &col_types))
                     .collect::<Result<_, _>>()?;
 
+                crate::volcano::check_query_deadline()?;
                 let combined_rows = match op {
                     SetOpType::Union => {
                         let mut result = left_rows;
@@ -875,7 +889,11 @@ impl SqlExecutor {
                     Some(1700) => SetOpColType::Numeric,
                     Some(700 | 701) => SetOpColType::Float,
                     Some(16) => SetOpColType::Boolean,
-                    Some(_) => SetOpColType::Text,
+                    Some(114) => SetOpColType::Json,
+                    Some(3802) => SetOpColType::Jsonb,
+                    Some(2950) => SetOpColType::Uuid,
+                    Some(25 | 1043 | 1042 | 19) => SetOpColType::Text,
+                    Some(other) => SetOpColType::OtherOid(other),
                     None => match v {
                         SqlValue::Integer(n) => {
                             if i32::try_from(*n).is_ok() {
@@ -2074,6 +2092,9 @@ impl SqlExecutor {
                 iter.check_error()?;
                 let mut rows: Vec<Row> = Vec::new();
                 while let Some(row) = iter.try_next_row()? {
+                    if rows.len().trailing_zeros() >= 6 {
+                        crate::volcano::check_query_deadline()?;
+                    }
                     rows.push(row);
                 }
 
@@ -2097,9 +2118,14 @@ impl SqlExecutor {
                 // expressions are retained in `plan_columns` above for this
                 // purpose, including expressions absent from SELECT.
                 if let Some(having_expr) = having {
-                    rows.retain(|row| {
-                        crate::volcano::eval_where_typed(row, having_expr, &plan_types)
-                    });
+                    let mut kept = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        crate::volcano::check_query_deadline()?;
+                        if crate::volcano::try_eval_where_typed(&row, having_expr, &plan_types)? {
+                            kept.push(row);
+                        }
+                    }
+                    rows = kept;
                 }
 
                 if has_window {
@@ -2726,7 +2752,14 @@ impl SqlExecutor {
             }
         }
         if let Some(expr) = where_clause {
-            rows.retain(|row| eval_where_typed(row, expr, &col_types));
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                crate::volcano::check_query_deadline()?;
+                if crate::volcano::try_eval_where_typed(&row, expr, &col_types)? {
+                    kept.push(row);
+                }
+            }
+            rows = kept;
         }
 
         if !group_by.is_empty() {
@@ -3109,7 +3142,8 @@ impl SqlExecutor {
             let col_types = column_types_of_table(&table);
             let mut matched = Vec::new();
             for item in rows {
-                if eval_where_typed(&item.1, expr, &col_types) {
+                crate::volcano::check_query_deadline()?;
+                if crate::volcano::try_eval_where_typed(&item.1, expr, &col_types)? {
                     matched.push(item);
                 } else {
                     untouched_rows_with_keys.push(item);
@@ -3442,7 +3476,14 @@ impl SqlExecutor {
 
         if let Some(expr) = where_clause {
             let col_types = column_types_of_table(&table);
-            rows.retain(|(_, row)| eval_where_typed(row, expr, &col_types));
+            let mut kept = Vec::with_capacity(rows.len());
+            for item in rows {
+                crate::volcano::check_query_deadline()?;
+                if crate::volcano::try_eval_where_typed(&item.1, expr, &col_types)? {
+                    kept.push(item);
+                }
+            }
+            rows = kept;
         }
 
         let index_manager = self.catalog.index_manager();
@@ -3785,6 +3826,10 @@ enum SetOpColType {
     Float,
     Boolean,
     Text,
+    Json,
+    Jsonb,
+    Uuid,
+    OtherOid(i32),
 }
 
 impl SetOpColType {
@@ -3798,6 +3843,10 @@ impl SetOpColType {
             Self::Float => "double precision",
             Self::Boolean => "boolean",
             Self::Text => "text",
+            Self::Json => "json",
+            Self::Jsonb => "jsonb",
+            Self::Uuid => "uuid",
+            Self::OtherOid(_) => "other",
         }
     }
 }
@@ -3911,7 +3960,14 @@ fn canonical_numeric_setop_key(s: &str) -> Option<String> {
 fn canonical_setop_cell(cell: &Cell, ty: SetOpColType) -> Option<String> {
     let s = cell.as_deref()?;
     match ty {
-        SetOpColType::Text | SetOpColType::Unknown => Some(s.to_string()),
+        SetOpColType::Text
+        | SetOpColType::Unknown
+        | SetOpColType::Json
+        | SetOpColType::Jsonb
+        | SetOpColType::OtherOid(_) => Some(s.to_string()),
+        SetOpColType::Uuid => {
+            crate::sql::parse_pg_uuid_literal(s).or_else(|| Some(format!("raw:{s}")))
+        }
         SetOpColType::Int2 | SetOpColType::Int4 | SetOpColType::Int8 | SetOpColType::Int128 => {
             s.trim().parse::<i128>().map_or_else(
                 |_| canonical_numeric_setop_key(s).or_else(|| Some(format!("raw:{s}"))),
@@ -3970,7 +4026,17 @@ fn coerce_setop_row(
                 return Ok(None);
             };
             match resolved {
-                SetOpColType::Text | SetOpColType::Unknown => Ok(Some(s)),
+                SetOpColType::Text | SetOpColType::Unknown | SetOpColType::OtherOid(_) => {
+                    Ok(Some(s))
+                }
+                SetOpColType::Json | SetOpColType::Jsonb => {
+                    serde_json::from_str::<serde_json::Value>(&s)
+                        .map_err(|e| format!("invalid input syntax for type json: {e}"))?;
+                    Ok(Some(s))
+                }
+                SetOpColType::Uuid => crate::sql::parse_pg_uuid_literal(&s)
+                    .map(Some)
+                    .ok_or_else(|| format!("invalid input syntax for type uuid: \"{s}\"")),
                 SetOpColType::Int2 => parse_bounded_setop_int::<i16>(&s, "smallint").map(Some),
                 SetOpColType::Int4 => parse_bounded_setop_int::<i32>(&s, "integer").map(Some),
                 SetOpColType::Int8 => parse_bounded_setop_int::<i64>(&s, "bigint").map(Some),

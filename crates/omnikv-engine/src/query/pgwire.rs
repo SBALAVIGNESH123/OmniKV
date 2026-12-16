@@ -52,9 +52,18 @@ const DEFAULT_PGWIRE_RATE_LIMIT_MAX_USERS: usize = 10_000;
 const MAX_PGWIRE_PREPARED_STATEMENTS: usize = 1_000;
 
 /// Maximum number of named portals a single connection may retain. A
-/// suspended portal additionally retains its full result set, so this
-/// bounds retained rows too; exceeding it is a `54000` protocol error.
+/// suspended portal additionally retains its unstreamed rows, so this
+/// works alongside `MAX_PGWIRE_CONNECTION_RETAINED_BYTES`; exceeding
+/// either cap is a `54000` protocol error.
 const MAX_PGWIRE_PORTALS: usize = 1_000;
+
+/// Cumulative per-connection memory cap (64 MiB) across all prepared
+/// statements, bound portals, and suspended portal result tails.
+const MAX_PGWIRE_CONNECTION_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum materialized result-set payload size (32 MiB) per PgWire query
+/// so a wide 10,000-row result cannot exhaust server memory.
+const MAX_PGWIRE_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
 /// PostgreSQL wire protocol message types (server -> client)
 const AUTH_OK: u8 = b'R';
@@ -99,6 +108,27 @@ impl DescribedShape {
     fn from_columns(cols: Option<Vec<(String, i32)>>) -> Self {
         cols.map_or(Self::NoData, Self::Rows)
     }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::NoData => 0,
+            Self::Rows(cols) => cols.iter().map(|(name, _)| 24 + name.len()).sum(),
+        }
+    }
+}
+
+fn approx_row_bytes(row: &[Option<String>]) -> usize {
+    24usize.saturating_add(
+        row.iter()
+            .map(|cell| 24usize.saturating_add(cell.as_ref().map_or(0, String::len)))
+            .sum(),
+    )
+}
+
+fn approx_result_rows_bytes(columns: &[(String, i32)], rows: &[Vec<Option<String>>]) -> usize {
+    let col_bytes: usize = columns.iter().map(|(c, _)| 24 + c.len()).sum();
+    let row_bytes: usize = rows.iter().map(|r| approx_row_bytes(r)).sum();
+    col_bytes.saturating_add(row_bytes)
 }
 
 struct PreparedStatement {
@@ -108,6 +138,19 @@ struct PreparedStatement {
     /// Result shape advertised by the most recent `Describe('S')` on this
     /// prepared statement (`None` if not yet described).
     described_columns: Option<DescribedShape>,
+}
+
+impl PreparedStatement {
+    fn approx_bytes(&self) -> usize {
+        64usize
+            .saturating_add(self.sql.len())
+            .saturating_add(self.param_oids.len().saturating_mul(4))
+            .saturating_add(
+                self.described_columns
+                    .as_ref()
+                    .map_or(0, DescribedShape::approx_bytes),
+            )
+    }
 }
 
 /// Per-connection transaction state for PgWire sessions.
@@ -165,12 +208,33 @@ struct Portal {
     suspended_rows: Option<SuspendedRows>,
 }
 
-/// The retained result of a partially-consumed portal.
+/// The retained unstreamed tail of a partially-consumed portal.
 struct SuspendedRows {
     columns: Vec<(String, i32)>,
-    rows: Vec<Vec<Option<String>>>,
+    remaining_rows: Vec<Vec<Option<String>>>,
     tag: String,
-    streamed: usize,
+    byte_size: usize,
+}
+
+impl Portal {
+    fn approx_bytes(&self) -> usize {
+        let params_bytes: usize = self
+            .params
+            .iter()
+            .map(|p| 24usize.saturating_add(p.as_ref().map_or(0, String::len)))
+            .sum();
+        96usize
+            .saturating_add(self.sql.len())
+            .saturating_add(self.source_statement.len())
+            .saturating_add(self.param_oids.len().saturating_mul(4))
+            .saturating_add(params_bytes)
+            .saturating_add(
+                self.described_columns
+                    .as_ref()
+                    .map_or(0, DescribedShape::approx_bytes),
+            )
+            .saturating_add(self.suspended_rows.as_ref().map_or(0, |s| s.byte_size))
+    }
 }
 
 impl ConnectionState {
@@ -183,6 +247,20 @@ impl ConnectionState {
             extended_error_pending: false,
             next_statement_id: 1,
         }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let stmts: usize = self
+            .named_statements
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.approx_bytes()))
+            .sum();
+        let portals: usize = self
+            .portals
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.approx_bytes()))
+            .sum();
+        stmts.saturating_add(portals)
     }
 
     /// Returns the ReadyForQuery status byte:
@@ -1375,16 +1453,29 @@ fn handle_parse(
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
     let stmt_id = conn.next_statement_id;
+    let new_stmt = PreparedStatement {
+        id: stmt_id,
+        sql: sql.to_string(),
+        param_oids,
+        described_columns: None,
+    };
+    let freed = conn
+        .named_statements
+        .get(name)
+        .map_or(0, |old| name.len().saturating_add(old.approx_bytes()));
+    let added = name.len().saturating_add(new_stmt.approx_bytes());
+    let projected = conn
+        .retained_bytes()
+        .saturating_sub(freed)
+        .saturating_add(added);
+    if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+        let msg = format!(
+            "PgWire connection retained memory ({projected} bytes) exceeds maximum of {MAX_PGWIRE_CONNECTION_RETAINED_BYTES} bytes; close statements or portals first"
+        );
+        return extended_protocol_error(stream, conn, "54000", &msg);
+    }
     conn.next_statement_id = conn.next_statement_id.wrapping_add(1);
-    conn.named_statements.insert(
-        name.to_string(),
-        PreparedStatement {
-            id: stmt_id,
-            sql: sql.to_string(),
-            param_oids,
-            described_columns: None,
-        },
-    );
+    conn.named_statements.insert(name.to_string(), new_stmt);
 
     // Reply ParseComplete: '1' + int32(4).
     let msg = [PARSE_COMPLETE, 0, 0, 0, 4];
@@ -1536,18 +1627,30 @@ fn handle_bind(
         let msg = format!("too many portals (max {MAX_PGWIRE_PORTALS}); close some first");
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
-    conn.portals.insert(
-        portal_name.to_string(),
-        Portal {
-            sql,
-            source_statement: stmt_name.to_string(),
-            source_statement_id: stmt_id,
-            param_oids: stmt_param_oids,
-            params,
-            described_columns: stmt_described_columns,
-            suspended_rows: None,
-        },
-    );
+    let new_portal = Portal {
+        sql,
+        source_statement: stmt_name.to_string(),
+        source_statement_id: stmt_id,
+        param_oids: stmt_param_oids,
+        params,
+        described_columns: stmt_described_columns,
+        suspended_rows: None,
+    };
+    let freed = conn.portals.get(portal_name).map_or(0, |old| {
+        portal_name.len().saturating_add(old.approx_bytes())
+    });
+    let added = portal_name.len().saturating_add(new_portal.approx_bytes());
+    let projected = conn
+        .retained_bytes()
+        .saturating_sub(freed)
+        .saturating_add(added);
+    if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+        let msg = format!(
+            "PgWire connection retained memory ({projected} bytes) exceeds maximum of {MAX_PGWIRE_CONNECTION_RETAINED_BYTES} bytes; close portals or prepared statements first"
+        );
+        return extended_protocol_error(stream, conn, "54000", &msg);
+    }
+    conn.portals.insert(portal_name.to_string(), new_portal);
 
     // Reply BindComplete: '2' + int32(4).
     let msg = [BIND_COMPLETE, 0, 0, 0, 4];
@@ -1613,13 +1716,30 @@ fn read_bind_list<'a>(
 /// Validates and canonicalizes a text-format (format code 0) Bind parameter
 /// against any parameter type OID explicitly declared in Parse. Unspecified
 /// parameters (`oid == 0`) pass through verbatim after UTF-8 validation.
-fn decode_text_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str, String)> {
+fn validate_pg_json_param(s: &str) -> Result<String, (&'static str, String)> {
+    serde_json::from_str::<serde_json::Value>(s)
+        .map_err(|e| ("22P02", format!("invalid input syntax for type json: {e}")))?;
+    Ok(s.to_string())
+}
+
+fn decode_pg_utf8_no_nul(bytes: &[u8]) -> Result<&str, (&'static str, String)> {
     let s = std::str::from_utf8(bytes).map_err(|e| {
         (
             "22021",
             format!("invalid byte sequence for encoding \"UTF8\": {e}"),
         )
     })?;
+    if s.contains('\0') {
+        return Err((
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\": 0x00".to_string(),
+        ));
+    }
+    Ok(s)
+}
+
+fn decode_text_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str, String)> {
+    let s = decode_pg_utf8_no_nul(bytes)?;
     if oid == 0 {
         return Ok(s.to_string());
     }
@@ -1662,6 +1782,13 @@ fn decode_text_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str,
             (
                 "22P02",
                 format!("invalid input syntax for type numeric: \"{s}\""),
+            )
+        }),
+        114 | 3802 => validate_pg_json_param(s),
+        2950 => crate::sql::parse_pg_uuid_literal(s).ok_or_else(|| {
+            (
+                "22P02",
+                format!("invalid input syntax for type uuid: \"{s}\""),
             )
         }),
         _ => Ok(s.to_string()),
@@ -1744,7 +1871,8 @@ fn decode_binary_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static st
                     "non-finite float4 binary parameter is not supported".to_string(),
                 ));
             }
-            Ok(val.to_string())
+            let normalized = if val == 0.0 { 0.0 } else { val };
+            Ok(normalized.to_string())
         }
         // FLOAT8
         701 => {
@@ -1765,28 +1893,16 @@ fn decode_binary_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static st
         }
         // NUMERIC (base-10000 PostgreSQL wire encoding)
         1700 => decode_binary_pg_numeric(bytes),
-        // TEXT, VARCHAR, BPCHAR, NAME, JSON
-        25 | 1043 | 1042 | 19 | 114 => {
-            std::str::from_utf8(bytes).map(str::to_string).map_err(|e| {
-                (
-                    "22021",
-                    format!("invalid byte sequence for encoding \"UTF8\": {e}"),
-                )
-            })
-        }
+        // TEXT, VARCHAR, BPCHAR, NAME
+        25 | 1043 | 1042 | 19 => decode_pg_utf8_no_nul(bytes).map(str::to_string),
+        // JSON
+        114 => validate_pg_json_param(decode_pg_utf8_no_nul(bytes)?),
         // JSONB (leading version byte 1 + UTF-8 JSON)
         3802 => {
             if bytes.first() != Some(&1) {
                 return Err(("22P03", "unsupported binary jsonb version".to_string()));
             }
-            std::str::from_utf8(&bytes[1..])
-                .map(str::to_string)
-                .map_err(|e| {
-                    (
-                        "22021",
-                        format!("invalid byte sequence for encoding \"UTF8\": {e}"),
-                    )
-                })
+            validate_pg_json_param(decode_pg_utf8_no_nul(&bytes[1..])?)
         }
         // UUID (16 raw bytes)
         2950 => {
@@ -2170,6 +2286,15 @@ fn validate_unknown_literals_for_oid(
                     format!("invalid input syntax for type boolean: \"{lit}\""),
                 ));
             }
+            114 | 3802 => {
+                validate_pg_json_param(lit)?;
+            }
+            2950 if crate::sql::parse_pg_uuid_literal(lit).is_none() => {
+                return Err((
+                    "22P02",
+                    format!("invalid input syntax for type uuid: \"{lit}\""),
+                ));
+            }
             _ => {}
         }
     }
@@ -2285,6 +2410,34 @@ fn describe_sql_statement_columns_inner(
                         });
                     }
                 } else {
+                    if let crate::sql::SelectColumn::Aggregate(
+                        func @ (crate::sql::AggFunc::Sum | crate::sql::AggFunc::Avg),
+                        target,
+                    ) = col.unwrap_alias()
+                        && let Some((_, ty)) = lookup_column_info_in_from(from, catalog, target)
+                        && !matches!(
+                            ty,
+                            crate::catalog::ColumnType::Integer | crate::catalog::ColumnType::Float
+                        )
+                    {
+                        let fn_name = if matches!(func, crate::sql::AggFunc::Sum) {
+                            "sum"
+                        } else {
+                            "avg"
+                        };
+                        let ty_name = match ty {
+                            crate::catalog::ColumnType::Text => "text",
+                            crate::catalog::ColumnType::Boolean => "boolean",
+                            crate::catalog::ColumnType::Timestamp => "timestamp without time zone",
+                            crate::catalog::ColumnType::Json => "json",
+                            crate::catalog::ColumnType::Integer
+                            | crate::catalog::ColumnType::Float => unreachable!(),
+                        };
+                        return Err((
+                            "42883",
+                            format!("function {fn_name}({ty_name}) does not exist"),
+                        ));
+                    }
                     described.push(DescribedCol {
                         name: select_column_label(col),
                         oid: select_column_pg_oid(col, from, catalog),
@@ -2839,15 +2992,14 @@ fn handle_execute(
         portal.suspended_rows.take()
     };
 
-    // Either the retained rows of a suspended portal, or a fresh run.
-    // (columns, rows, tag, resume_offset)
-    let (columns, rows, tag, resume_at) = match suspended {
+    // Either the retained unstreamed tail of a suspended portal, or a fresh run.
+    let (columns, mut rows, tag) = match suspended {
         Some(SuspendedRows {
             columns,
-            rows,
+            remaining_rows,
             tag,
-            streamed,
-        }) => (columns, rows, tag, streamed),
+            ..
+        }) => (columns, remaining_rows, tag),
         None => {
             // A fresh execution consumes a rate-limit permit, exactly like
             // a simple-protocol Query — otherwise a client could re-Execute
@@ -2913,7 +3065,7 @@ fn handle_execute(
                             }
                         }
                     }
-                    (columns, rows, tag, 0)
+                    (columns, rows, tag)
                 }
                 StepOutcome::Complete(tag) => {
                     if matches!(expected_desc, Some(DescribedShape::Rows(_))) {
@@ -2945,31 +3097,46 @@ fn handle_execute(
         }
     };
 
-    // Apply the max-rows bound on top of the statement's rows, starting
-    // at the offset a suspended round reached.
-    let start = resume_at.min(rows.len());
-    let end = if max_rows == 0 {
+    // Apply the max-rows bound on top of the remaining rows.
+    let emit_count = if max_rows == 0 {
         rows.len()
     } else {
-        (start + max_rows).min(rows.len())
+        max_rows.min(rows.len())
     };
-    let suspended_now = end < rows.len();
+    let suspended_now = emit_count < rows.len();
+    let tail_bytes = if suspended_now {
+        64usize
+            .saturating_add(tag.len())
+            .saturating_add(approx_result_rows_bytes(&columns, &rows[emit_count..]))
+    } else {
+        0
+    };
+    if suspended_now {
+        let projected = conn.retained_bytes().saturating_add(tail_bytes);
+        if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+            let msg = format!(
+                "PgWire connection retained memory ({projected} bytes) exceeds maximum of {MAX_PGWIRE_CONNECTION_RETAINED_BYTES} bytes; close portals or prepared statements first"
+            );
+            return extended_protocol_error(stream, conn, "54000", &msg);
+        }
+    }
 
     // Execute NEVER sends RowDescription — PostgreSQL: "Execute doesn't
     // cause ReadyForQuery or RowDescription to be issued". The row shape
     // came from Describe(portal) or Describe(statement)+Bind; Execute
     // streams DataRows only, on every round.
-    for row in &rows[start..end] {
+    for row in &rows[..emit_count] {
         send_data_row(stream, row)?;
     }
     if suspended_now {
-        let portal = conn.portals.get_mut(portal_name);
-        if let Some(p) = portal {
+        let remaining_rows = rows.split_off(emit_count);
+        drop(rows);
+        if let Some(p) = conn.portals.get_mut(portal_name) {
             p.suspended_rows = Some(SuspendedRows {
                 columns,
-                rows,
+                remaining_rows,
                 tag,
-                streamed: end,
+                byte_size: tail_bytes,
             });
         }
         // PortalSuspended: 's' + int32(4). No CommandComplete this round —
@@ -3333,6 +3500,12 @@ fn sqlstate_for_exec_error(e: &str) -> &'static str {
         "22P02"
     } else if e.contains("is out of range for type") || e.contains("value out of range") {
         "22003"
+    } else if e.contains("canceling statement due to statement timeout")
+        || e.contains("Query timeout")
+    {
+        "57014"
+    } else if e.contains("function ") && e.contains(" does not exist") {
+        "42883"
     } else if e.contains("must have the same number of columns")
         || e.contains("subquery must return only one column")
     {
@@ -3415,7 +3588,8 @@ fn execute_non_transactional_statement(
         Ok(mut parsed) => {
             crate::sql::apply_declared_param_oids(&mut parsed, param_oids);
             let describe_stmt = parsed.clone();
-            let stmt = match crate::sql::bind_statement_params(parsed, params) {
+            let stmt = match crate::sql::bind_statement_params_with_oids(parsed, params, param_oids)
+            {
                 Ok(bound) => bound,
                 Err(msg) => {
                     if conn.txn.is_some() {
@@ -3480,6 +3654,18 @@ fn execute_non_transactional_statement(
                         columns,
                         rows,
                     );
+                    let result_bytes = approx_result_rows_bytes(&columns, &rows);
+                    if result_bytes > MAX_PGWIRE_RESULT_BYTES {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        return StepOutcome::error(
+                            "54000",
+                            format!(
+                                "query result size ({result_bytes} bytes) exceeds PgWire maximum of {MAX_PGWIRE_RESULT_BYTES} bytes"
+                            ),
+                        );
+                    }
                     StepOutcome::Rows {
                         schema_columns,
                         columns,
@@ -3589,6 +3775,18 @@ fn execute_parsed_kv_query(
 
             let count = rows.len();
             let cols = vec![("key".into(), 25), ("value".into(), 25)];
+            let result_bytes = approx_result_rows_bytes(&cols, &rows);
+            if result_bytes > MAX_PGWIRE_RESULT_BYTES {
+                if conn.txn.is_some() {
+                    conn.txn_failed = true;
+                }
+                return StepOutcome::error(
+                    "54000",
+                    format!(
+                        "query result size ({result_bytes} bytes) exceeds PgWire maximum of {MAX_PGWIRE_RESULT_BYTES} bytes"
+                    ),
+                );
+            }
             StepOutcome::Rows {
                 schema_columns: cols.clone(),
                 columns: cols,

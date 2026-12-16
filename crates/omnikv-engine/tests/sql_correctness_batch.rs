@@ -1287,3 +1287,107 @@ fn sum_and_avg_fail_closed_on_invalid_values_across_executors() {
         );
     }
 }
+
+/// Adversarial LIKE patterns (`%aaa...ab`, `%aaa...ab%`, `%aaa_aaab%`) must
+/// complete quickly without quadratic backtracking, and an expired
+/// `query_timeout` must cancel execution instead of silently running to completion.
+#[test]
+fn adversarial_like_patterns_are_linear_and_query_timeout_cancels() {
+    let mut e = create_env("like_linear_and_timeout");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    let big = "a".repeat(60_000);
+    exec(&e, &format!("INSERT INTO t (id, v) VALUES (1, '{big}')"));
+    let seg = "a".repeat(20_000);
+    let mid = "a".repeat(10_000);
+
+    let t0 = std::time::Instant::now();
+    no_rows(&e, &format!("SELECT id FROM t WHERE v LIKE '%{seg}b'"));
+    no_rows(&e, &format!("SELECT id FROM t WHERE v LIKE '%{seg}b%'"));
+    no_rows(
+        &e,
+        &format!("SELECT id FROM t WHERE v LIKE '%{mid}_{mid}b%'"),
+    );
+    assert_eq!(
+        rows(&e, &format!("SELECT id FROM t WHERE v LIKE '%{seg}%'")),
+        vec![["1"]]
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "LIKE matching took too long: {:?}",
+        t0.elapsed()
+    );
+
+    for id in 2..=600 {
+        exec(
+            &e,
+            &format!("INSERT INTO t (id, v) VALUES ({id}, 'row_{id}')"),
+        );
+    }
+    e.set_query_timeout(Some(std::time::Duration::from_nanos(1)));
+    let timed_out = err(&e, "SELECT id FROM t WHERE v LIKE '%row%'");
+    assert!(
+        timed_out.contains("canceling statement due to statement timeout"),
+        "expected statement timeout cancellation, got: {timed_out}"
+    );
+}
+
+/// SUM and AVG must reject explicitly non-numeric declared column types
+/// (`TEXT`, `BOOLEAN`, `JSON`, `TIMESTAMP`) even when the table is empty or
+/// holds numeric-looking strings, while COUNT/MIN/MAX continue to work.
+#[test]
+fn sum_and_avg_reject_declared_non_numeric_columns_even_when_empty() {
+    let e = create_env("sum_avg_non_numeric");
+    exec(
+        &e,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, txt TEXT, flag BOOLEAN, js JSON, ts TIMESTAMP)",
+    );
+
+    for bad_sql in [
+        "SELECT SUM(txt) FROM t",
+        "SELECT AVG(txt) FROM t",
+        "SELECT SUM(flag) FROM t",
+        "SELECT AVG(js) FROM t",
+        "SELECT SUM(ts) FROM t",
+    ] {
+        let msg = err(&e, bad_sql);
+        assert!(
+            msg.contains("function ") && msg.contains(" does not exist"),
+            "expected empty-table non-numeric error for `{bad_sql}`, got: {msg}"
+        );
+    }
+
+    exec(
+        &e,
+        "INSERT INTO t (id, txt, flag, js, ts) VALUES \
+         (1, '1', true, '1', '2026-01-01'), (2, '2', false, '2', '2026-01-02')",
+    );
+    assert_eq!(
+        rows(&e, "SELECT COUNT(txt), MIN(txt), MAX(txt) FROM t"),
+        vec![["2", "1", "2"]]
+    );
+    for (bad_sql, expected) in [
+        (
+            "SELECT SUM(txt) FROM t",
+            "function sum(text) does not exist",
+        ),
+        (
+            "SELECT AVG(txt) FROM t",
+            "function avg(text) does not exist",
+        ),
+        (
+            "SELECT SUM(flag) FROM t",
+            "function sum(boolean) does not exist",
+        ),
+        ("SELECT AVG(js) FROM t", "function avg(json) does not exist"),
+        (
+            "SELECT SUM(ts) FROM t",
+            "function sum(timestamp without time zone) does not exist",
+        ),
+    ] {
+        let msg = err(&e, bad_sql);
+        assert!(
+            msg.contains(expected),
+            "expected `{expected}` for `{bad_sql}`, got: {msg}"
+        );
+    }
+}

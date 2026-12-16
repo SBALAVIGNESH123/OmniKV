@@ -236,6 +236,21 @@ fn coerce_param(v: &str) -> SqlValue {
     SqlValue::Text(v.to_string())
 }
 
+#[derive(Clone, Copy)]
+enum BindPosition {
+    Predicate,
+    WrittenOrSetOp,
+    TopLevelSelectValue,
+}
+
+fn promote_float4_text(v: &str) -> Option<f64> {
+    v.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .map(|f| f64::from(if f == 0.0 { 0.0 } else { f }))
+}
+
 /// Substitutes extended-protocol Bind values into a parsed statement's
 /// `Placeholder(n)` nodes, by position. Values are injected as AST data -
 /// they are never re-parsed as SQL, so a bound value containing operators
@@ -247,15 +262,40 @@ pub fn bind_statement_params(
     stmt: SqlStatement,
     params: &[Option<String>],
 ) -> Result<SqlStatement, String> {
-    let resolve = |n: usize, predicate: bool| -> Result<SqlValue, String> {
-        match params.get(n.checked_sub(1).expect("n >= 1")) {
-            Some(Some(v)) if predicate => Ok(coerce_param(v)),
+    bind_statement_params_with_oids(stmt, params, &[])
+}
+
+/// Substitutes extended-protocol Bind values using declared PostgreSQL
+/// parameter OIDs when available, widening `FLOAT4` (`OID 700`) parameters
+/// via exact IEEE-754 `f64::from(f32)` promotion in predicates, DML, and
+/// `SetOp` contexts while preserving `float4out` text in top-level `SELECT $n`.
+pub fn bind_statement_params_with_oids(
+    stmt: SqlStatement,
+    params: &[Option<String>],
+    param_oids: &[u32],
+) -> Result<SqlStatement, String> {
+    let resolve = |n: usize, pos: BindPosition| -> Result<SqlValue, String> {
+        let idx = n.checked_sub(1).expect("n >= 1");
+        let is_float4 = param_oids.get(idx).copied() == Some(700);
+        match params.get(idx) {
+            Some(Some(v)) if is_float4 => match pos {
+                BindPosition::TopLevelSelectValue => Ok(SqlValue::Text(v.clone())),
+                BindPosition::Predicate => Ok(promote_float4_text(v)
+                    .map(SqlValue::Float)
+                    .unwrap_or_else(|| coerce_param(v))),
+                BindPosition::WrittenOrSetOp => Ok(SqlValue::Text(
+                    promote_float4_text(v)
+                        .map(|f| f.to_string())
+                        .unwrap_or_else(|| v.clone()),
+                )),
+            },
+            Some(Some(v)) if matches!(pos, BindPosition::Predicate) => Ok(coerce_param(v)),
             Some(Some(v)) => Ok(SqlValue::Text(v.clone())),
             Some(None) => Ok(SqlValue::Null),
             None => Err(format!("no value specified for parameter ${n}")),
         }
     };
-    bind_walk(stmt, &resolve)
+    bind_walk(stmt, &resolve, true)
 }
 
 /// The highest `$n` position a statement references — its Bind
@@ -272,13 +312,13 @@ pub fn count_statement_params(sql: &str) -> usize {
         return 0;
     };
     let max_seen = std::cell::Cell::new(0usize);
-    let resolve = |n: usize, _predicate: bool| {
+    let resolve = |n: usize, _pos: BindPosition| {
         max_seen.set(max_seen.get().max(n));
         Ok(SqlValue::Null)
     };
     // The resolver never errors, so the walk always succeeds; only the
     // recorded maximum matters.
-    let _ = bind_walk(stmt, &resolve);
+    let _ = bind_walk(stmt, &resolve, true);
     max_seen.get()
 }
 
@@ -288,13 +328,25 @@ pub fn count_statement_params(sql: &str) -> usize {
 /// resolved to bound data.
 fn bind_walk(
     stmt: SqlStatement,
-    resolve: &dyn Fn(usize, bool) -> Result<SqlValue, String>,
+    resolve: &dyn Fn(usize, BindPosition) -> Result<SqlValue, String>,
+    is_top_level: bool,
 ) -> Result<SqlStatement, String> {
     // Written values resolve as text so the binder never guesses a type; the
     // column's declared type canonicalizes them at write time ("007" -> "7").
-    let bind_val = |v: SqlValue| -> Result<SqlValue, String> {
+    let bind_written = |v: SqlValue| -> Result<SqlValue, String> {
         match v {
-            SqlValue::Placeholder(n) => resolve(n, false),
+            SqlValue::Placeholder(n) => resolve(n, BindPosition::WrittenOrSetOp),
+            other => Ok(other),
+        }
+    };
+    let bind_select_val = |v: SqlValue| -> Result<SqlValue, String> {
+        let pos = if is_top_level {
+            BindPosition::TopLevelSelectValue
+        } else {
+            BindPosition::WrittenOrSetOp
+        };
+        match v {
+            SqlValue::Placeholder(n) => resolve(n, pos),
             other => Ok(other),
         }
     };
@@ -315,7 +367,7 @@ fn bind_walk(
             for row in values {
                 let mut bound_row = Vec::with_capacity(row.len());
                 for v in row {
-                    bound_row.push(bind_val(v)?);
+                    bound_row.push(bind_written(v)?);
                 }
                 bound_rows.push(bound_row);
             }
@@ -347,7 +399,7 @@ fn bind_walk(
         SqlStatement::SelectValues { items, type_oids } => {
             let mut bound_items = Vec::with_capacity(items.len());
             for (v, alias) in items {
-                bound_items.push((bind_val(v)?, alias));
+                bound_items.push((bind_select_val(v)?, alias));
             }
             SqlStatement::SelectValues {
                 items: bound_items,
@@ -361,7 +413,7 @@ fn bind_walk(
         } => {
             let mut bound_assignments = Vec::with_capacity(assignments.len());
             for (col, v) in assignments {
-                bound_assignments.push((col, bind_val(v)?));
+                bound_assignments.push((col, bind_written(v)?));
             }
             SqlStatement::Update {
                 table,
@@ -383,16 +435,16 @@ fn bind_walk(
             all,
         } => SqlStatement::SetOp {
             op,
-            left: Box::new(bind_walk(*left, resolve)?),
-            right: Box::new(bind_walk(*right, resolve)?),
+            left: Box::new(bind_walk(*left, resolve, false)?),
+            right: Box::new(bind_walk(*right, resolve, false)?),
             all,
         },
         // EXPLAIN wraps an inner statement that CAN carry value positions.
         SqlStatement::Explain(inner) => {
-            SqlStatement::Explain(Box::new(bind_walk(*inner, resolve)?))
+            SqlStatement::Explain(Box::new(bind_walk(*inner, resolve, is_top_level)?))
         }
         SqlStatement::ExplainAnalyze(inner) => {
-            SqlStatement::ExplainAnalyze(Box::new(bind_walk(*inner, resolve)?))
+            SqlStatement::ExplainAnalyze(Box::new(bind_walk(*inner, resolve, is_top_level)?))
         }
         // SHOW TABLES, CREATE, and DROP never carry value positions.
         other => other,
@@ -401,13 +453,13 @@ fn bind_walk(
 
 fn bind_where(
     expr: WhereExpr,
-    resolve: &dyn Fn(usize, bool) -> Result<SqlValue, String>,
+    resolve: &dyn Fn(usize, BindPosition) -> Result<SqlValue, String>,
 ) -> Result<WhereExpr, String> {
     // Predicate values may be coerced to a number so ranges order numerically.
     Ok(match expr {
         WhereExpr::Comparison { column, op, value } => {
             let value = match value {
-                SqlValue::Placeholder(n) => resolve(n, true)?,
+                SqlValue::Placeholder(n) => resolve(n, BindPosition::Predicate)?,
                 other => other,
             };
             WhereExpr::Comparison { column, op, value }
@@ -425,14 +477,14 @@ fn bind_where(
             let mut bound = Vec::with_capacity(values.len());
             for v in values {
                 bound.push(match v {
-                    SqlValue::Placeholder(n) => resolve(n, true)?,
+                    SqlValue::Placeholder(n) => resolve(n, BindPosition::Predicate)?,
                     other => other,
                 });
             }
             WhereExpr::In(column, bound)
         }
         WhereExpr::InSubquery(column, inner) => {
-            WhereExpr::InSubquery(column, Box::new(bind_walk(*inner, resolve)?))
+            WhereExpr::InSubquery(column, Box::new(bind_walk(*inner, resolve, false)?))
         }
         other => other,
     })
@@ -539,6 +591,51 @@ pub(crate) fn parse_pg_bool_literal(s: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Validates and canonicalizes a PostgreSQL UUID text literal (`uuid_in`),
+/// accepting optional balanced `{...}` braces and hyphenated or unhyphenated
+/// 32-hex-digit representations and returning canonical lowercase `8-4-4-4-12`.
+pub(crate) fn parse_pg_uuid_literal(raw: &str) -> Option<String> {
+    let inner = if let Some(rest) = raw.strip_prefix('{') {
+        rest.strip_suffix('}')?
+    } else if raw.ends_with('}') {
+        return None;
+    } else {
+        raw
+    };
+    let mut hex = [0u8; 32];
+    let mut count = 0usize;
+    let mut prev_hyphen = false;
+    for b in inner.bytes() {
+        if b == b'-' {
+            if prev_hyphen || count == 0 || count >= 32 || count.trailing_zeros() < 2 {
+                return None;
+            }
+            prev_hyphen = true;
+        } else if b.is_ascii_hexdigit() {
+            if count >= 32 {
+                return None;
+            }
+            hex[count] = b.to_ascii_lowercase();
+            count += 1;
+            prev_hyphen = false;
+        } else {
+            return None;
+        }
+    }
+    if count != 32 || prev_hyphen {
+        return None;
+    }
+    let s = std::str::from_utf8(&hex).ok()?;
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    ))
 }
 
 fn find_top_level_setop(tokens: &[String]) -> Option<usize> {
