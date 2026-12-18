@@ -1391,3 +1391,89 @@ fn sum_and_avg_reject_declared_non_numeric_columns_even_when_empty() {
         );
     }
 }
+
+#[test]
+fn explain_reports_literal_and_set_results_without_debug_output() {
+    let e = create_env("plans");
+    for (sql, node, expected) in [
+        ("SELECT 1", "Result", 1),
+        ("SELECT 1 LIMIT 0", "Result", 0),
+        ("SELECT NULL OFFSET 1", "Result", 0),
+        ("SELECT 1 UNION ALL SELECT 1", "UNION ALL", 2),
+        ("SELECT 1 UNION SELECT 1", "UNION", 1),
+        ("SELECT 1 INTERSECT SELECT 2", "INTERSECT", 0),
+        ("SELECT 1 EXCEPT SELECT 2", "EXCEPT", 1),
+        (
+            "SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 1 OFFSET 1",
+            "UNION ALL",
+            1,
+        ),
+    ] {
+        let plan = rows(&e, &format!("EXPLAIN {sql}")).concat().join("\n");
+        assert!(
+            plan.contains(node) && !plan.contains("actual rows="),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("SelectValues") && !plan.contains("SetOp"),
+            "{plan}"
+        );
+        let analyzed = rows(&e, &format!("EXPLAIN ANALYZE {sql}"));
+        let summary = &analyzed.last().unwrap()[0];
+        assert!(
+            summary.contains(node)
+                && summary.contains(&format!("actual rows={expected},"))
+                && summary.contains("time="),
+            "{summary}"
+        );
+    }
+    assert!(err(&e, "EXPLAIN SELECT 1 ORDER BY 2").contains("ORDER BY"));
+    assert!(err(&e, "EXPLAIN ANALYZE SELECT 1 UNION SELECT 1, 2").contains("number of columns"));
+}
+
+#[test]
+fn explain_analyze_counts_final_query_rows_and_rejects_mutations() {
+    let e = create_env("analyzed");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t VALUES (1, 2), (2, 2), (3, 4)");
+    for sql in [
+        "SELECT id FROM t ORDER BY id OFFSET 2",
+        "SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 1",
+        "SELECT v, COUNT(*) FROM t GROUP BY v HAVING COUNT(*) > 1",
+        "SELECT v, COUNT(*) FROM t GROUP BY v HAVING COUNT(*) > 1 OFFSET 1",
+        "SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE v = 2)",
+        "SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t LIMIT 1 OFFSET 1",
+        "SELECT id FROM t UNION ALL SELECT 4 LIMIT 2",
+    ] {
+        let expected = rows(&e, sql).len();
+        let plan = rows(&e, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            plan.last().unwrap()[0].contains(&format!("actual rows={expected},")),
+            "{sql} {plan:?}"
+        );
+    }
+    assert!(err(&e, "EXPLAIN ANALYZE DELETE FROM t").contains("unsupported"));
+    assert_eq!(rows(&e, "SELECT id FROM t").len(), 3);
+}
+
+#[test]
+fn explain_analyze_stops_at_limit_and_records_transaction_reads() {
+    let e = create_env("plan_reads");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    exec(&e, "INSERT INTO t VALUES (1),(2),(3)");
+    let seq = e.db.snapshot();
+    let mut txn = SqlExecutor::with_transaction(
+        e.db.clone(),
+        e.catalog.clone(),
+        seq,
+        &std::collections::HashMap::new(),
+    );
+    let plan = rows(&txn, "EXPLAIN ANALYZE SELECT id FROM t LIMIT 1");
+    let scan = plan.iter().find(|r| r[0].contains("Seq Scan")).unwrap();
+    assert!(scan[0].contains("actual rows=1,"), "{plan:?}");
+    let prefix = e.catalog.get_table("t").unwrap().row_prefix();
+    let reads = txn.drain_reads().unwrap();
+    assert!(reads.ranges.iter().any(|(start, _)| start == &prefix));
+    e.db.unregister_snapshot(seq);
+    assert!(err(&e, "EXPLAIN SELECT 1 UNION SELECT 2 ORDER BY 2").contains("ORDER BY"));
+}

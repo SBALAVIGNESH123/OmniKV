@@ -3648,7 +3648,9 @@ fn merge_staged_writes_into_txn(
 /// 42P01 undefined table, 42P07 duplicate table, and the catch-all
 /// internal-error code.
 fn sqlstate_for_exec_error(e: &str) -> &'static str {
-    if e.contains("PgWire result budget")
+    if e.starts_with("unsupported statement for EXPLAIN") {
+        "0A000"
+    } else if e.contains("PgWire result budget")
         || e.contains("PgWire working memory budget")
         || e.contains("query byte budget")
     {
@@ -4255,7 +4257,8 @@ fn enforce_pgwire_statement_limits(
                 where_clause: Some(expr),
                 ..
             } => predicate(expr)?,
-            S::Explain(q) | S::ExplainAnalyze(q) => visit(q, false)?,
+            S::Explain(q) => visit(q, false)?,
+            S::ExplainAnalyze(q) => visit(q, root)?,
             _ => {}
         }
         Ok(())

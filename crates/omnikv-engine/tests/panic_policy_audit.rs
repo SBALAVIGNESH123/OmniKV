@@ -690,6 +690,7 @@ fn volcano_plan_compilation_has_no_expect_or_unwrap() {
     let fn_prefixes = [
         "pub fn try_compile_plan(",
         "pub fn try_compile_plan_with_scan(",
+        "pub(crate) fn compile_node(",
         "pub fn compile_plan(",
         "pub fn compile_plan_with_scan(",
     ];
@@ -741,7 +742,7 @@ fn volcano_plan_compilation_has_no_expect_or_unwrap() {
     assert_eq!(
         checked_fns,
         fn_prefixes.len(),
-        "expected to audit all four volcano plan compilation entry points"
+        "expected to audit all volcano plan compilation functions"
     );
     assert!(
         violations.is_empty(),

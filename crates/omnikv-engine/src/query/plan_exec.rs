@@ -14,7 +14,6 @@ use crate::volcano::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 type ExplainAnalyzeOutput = (Vec<Row>, Vec<(String, NodeStats)>);
 
@@ -164,118 +163,22 @@ impl PlanExecutor {
 
     /// Execute EXPLAIN ANALYZE — run the plan and collect actual stats.
     pub fn explain_analyze(&self, plan: &PlanNode) -> Result<ExplainAnalyzeOutput, String> {
-        let mut stats = Vec::new();
-        let rows = self.execute_with_stats(plan, &mut stats)?;
-        Ok((rows, stats))
-    }
-
-    fn execute_with_stats(
-        &self,
-        plan: &PlanNode,
-        stats: &mut Vec<(String, NodeStats)>,
-    ) -> Result<Vec<Row>, String> {
-        let start = Instant::now();
-        let estimated = plan.estimated_rows();
-
-        let (label, rows) = match plan {
-            PlanNode::Scan { table, access, .. } => {
-                let label = match access {
-                    AccessMethod::SeqScan => format!("Seq Scan on {}", table),
-                    AccessMethod::IndexScan {
-                        index_name,
-                        index_id,
-                    } => {
-                        let seq = self.read_seq();
-                        let ready = self
-                            .catalog
-                            .get_table(table)
-                            .and_then(|t| {
-                                self.catalog
-                                    .index_manager()
-                                    .catalog_snapshot_at(seq)
-                                    .ok()
-                                    .map(|ic| ic.is_ready_for_plan(*index_id, index_name, &t.name))
-                            })
-                            .unwrap_or(false);
-                        if ready {
-                            format!("Index Scan ({}) on {}", index_name, table)
-                        } else {
-                            format!("Seq Scan on {} (index '{}' fallback)", table, index_name)
-                        }
-                    }
-                    AccessMethod::PkLookup { key_value } => {
-                        let needs_scan = self.catalog.get_table(table).is_some_and(|t| {
-                            let canonical = crate::volcano::canonicalize_pk_key(&t, key_value);
-                            pk_lookup_needs_scan(&t, &canonical)
-                        });
-                        if needs_scan {
-                            format!(
-                                "Seq Scan on {} (PK compatibility fallback, key={})",
-                                table, key_value
-                            )
-                        } else {
-                            format!("PK Lookup on {} (key={})", table, key_value)
-                        }
-                    }
-                };
-                (label, self.execute_plan(plan)?)
-            }
-            PlanNode::HashJoin {
-                on_left_col,
-                on_right_col,
-                left,
-                right,
-                ..
-            } => {
-                let _ = self.execute_with_stats(left, stats)?;
-                let _ = self.execute_with_stats(right, stats)?;
-                let label = format!("Hash Join on {} = {}", on_left_col, on_right_col);
-                (label, self.execute_plan(plan)?)
-            }
-            PlanNode::Filter { child, .. } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                ("Filter".to_string(), self.execute_plan(plan)?)
-            }
-            PlanNode::Sort {
-                child, order_by, ..
-            } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                let keys: Vec<String> = order_by.iter().map(|o| o.column.clone()).collect();
-                (
-                    format!("Sort [{}]", keys.join(", ")),
-                    self.execute_plan(plan)?,
-                )
-            }
-            PlanNode::Aggregate {
-                child, group_by, ..
-            } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                (
-                    format!("Aggregate [GROUP BY {}]", group_by.join(", ")),
-                    self.execute_plan(plan)?,
-                )
-            }
-            PlanNode::Limit { child, count } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                (format!("Limit {}", count), self.execute_plan(plan)?)
-            }
-            PlanNode::Project { child, .. } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                ("Project".to_string(), self.execute_plan(plan)?)
-            }
+        let mut profile = crate::volcano::QueryProfile::default();
+        let scan = crate::volcano::ScanContext {
+            scan_seq: self.read_seq(),
+            overlay: HashMap::new(),
+            reads: None,
         };
-
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        stats.push((
-            label,
-            NodeStats {
-                actual_rows: rows.len() as u64,
-                actual_time_ms: elapsed,
-                estimated_rows: estimated,
-            },
-        ));
-
-        Ok(rows)
+        let mut iter = crate::volcano::compile_node(
+            plan,
+            &self.db,
+            &self.catalog,
+            Some(&scan),
+            &mut Some(&mut profile),
+        )?;
+        iter.check_error()?;
+        let rows = iter.try_collect_all()?;
+        Ok((rows, profile.finish()))
     }
 
     // ─── Access Methods ─────────────────────────────────────────────────

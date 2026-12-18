@@ -1735,7 +1735,60 @@ pub fn try_compile_plan_with_scan(
     catalog: &Arc<Catalog>,
     scan: Option<&ScanContext>,
 ) -> Result<Box<dyn RowIterator>, String> {
-    match plan {
+    compile_node(plan, db, catalog, scan, &mut None)
+}
+
+#[derive(Default)]
+pub(crate) struct QueryProfile {
+    nodes: Vec<(String, SharedStats)>,
+}
+
+impl QueryProfile {
+    pub(crate) fn finish(self) -> Vec<(String, crate::plan_exec::NodeStats)> {
+        self.nodes
+            .into_iter()
+            .map(|(label, stats)| (label, stats.borrow().clone()))
+            .collect()
+    }
+}
+
+type SharedStats = std::rc::Rc<std::cell::RefCell<crate::plan_exec::NodeStats>>;
+
+struct MeasuredIter {
+    child: Box<dyn RowIterator>,
+    stats: SharedStats,
+}
+
+impl RowIterator for MeasuredIter {
+    fn next_row(&mut self) -> Option<Row> {
+        self.try_next_row().ok().flatten()
+    }
+
+    fn check_error(&self) -> Result<(), String> {
+        self.child.check_error()
+    }
+
+    fn try_next_row(&mut self) -> Result<Option<Row>, String> {
+        let start = std::time::Instant::now();
+        let row = self.child.try_next_row()?;
+        let mut stats = self.stats.borrow_mut();
+        stats.actual_time_ms += start.elapsed().as_secs_f64() * 1000.0;
+        stats.actual_rows += u64::from(row.is_some());
+        Ok(row)
+    }
+}
+
+pub(crate) fn compile_node(
+    plan: &PlanNode,
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+    scan: Option<&ScanContext>,
+    profile: &mut Option<&mut QueryProfile>,
+) -> Result<Box<dyn RowIterator>, String> {
+    // Blocking operators consume children during construction.
+    let start = profile.as_ref().map(|_| std::time::Instant::now());
+    let mut actual_access = None;
+    let iter: Result<Box<dyn RowIterator>, String> = match plan {
         PlanNode::Scan {
             table,
             access,
@@ -1778,6 +1831,7 @@ pub fn try_compile_plan_with_scan(
                             col_types.clone(),
                         ))
                     } else {
+                        actual_access = Some(access);
                         match scan {
                             Some(ctx) => Box::new(PkLookupIter::with_scan(
                                 db,
@@ -1821,6 +1875,7 @@ pub fn try_compile_plan_with_scan(
                                 &table_def.name,
                             ) =>
                         {
+                            actual_access = Some(access);
                             Box::new(IndexScanIter::with_scan_id(
                                 db,
                                 catalog,
@@ -1853,6 +1908,7 @@ pub fn try_compile_plan_with_scan(
                                     &table_def.name,
                                 ) =>
                             {
+                                actual_access = Some(access);
                                 Box::new(IndexScanIter::with_scan_id(
                                     db,
                                     catalog,
@@ -1889,8 +1945,8 @@ pub fn try_compile_plan_with_scan(
             right_table,
             ..
         } => {
-            let left_iter = try_compile_plan_with_scan(left, db, catalog, scan)?;
-            let right_iter = try_compile_plan_with_scan(right, db, catalog, scan)?;
+            let left_iter = compile_node(left, db, catalog, scan, profile)?;
+            let right_iter = compile_node(right, db, catalog, scan, profile)?;
             Ok(Box::new(HashJoinIter::new(
                 left_iter,
                 right_iter,
@@ -1906,7 +1962,7 @@ pub fn try_compile_plan_with_scan(
         PlanNode::Filter {
             child, predicate, ..
         } => {
-            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             let col_types = child.output_types(catalog);
             Ok(Box::new(FilterIter::with_types(
                 child_iter,
@@ -1915,13 +1971,13 @@ pub fn try_compile_plan_with_scan(
             )))
         }
         PlanNode::Project { child, columns } => {
-            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             Ok(Box::new(ProjectIter::new(child_iter, columns.clone())))
         }
         PlanNode::Sort {
             child, order_by, ..
         } => {
-            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             let col_types = child.output_types(catalog);
             Ok(Box::new(SortIter::new(
                 child_iter,
@@ -1930,7 +1986,7 @@ pub fn try_compile_plan_with_scan(
             )))
         }
         PlanNode::Limit { child, count } => {
-            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             Ok(Box::new(LimitIter::new(child_iter, *count)))
         }
         PlanNode::Aggregate {
@@ -1939,7 +1995,7 @@ pub fn try_compile_plan_with_scan(
             aggregates,
             ..
         } => {
-            let child_iter = try_compile_plan_with_scan(child, db, catalog, scan)?;
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             let types = child.output_types(catalog);
             Ok(Box::new(AggregateIter::new(
                 child_iter,
@@ -1948,7 +2004,53 @@ pub fn try_compile_plan_with_scan(
                 types,
             )))
         }
-    }
+    };
+    let child = iter?;
+    let (Some(profile), Some(start)) = (profile, start) else {
+        return Ok(child);
+    };
+    let elapsed = start.elapsed();
+    let label = match plan {
+        PlanNode::Scan { table, access, .. } => match actual_access {
+            Some(AccessMethod::IndexScan { index_name, .. }) => {
+                format!("Index Scan ({index_name}) on {table}")
+            }
+            Some(AccessMethod::PkLookup { .. }) => format!("PK Lookup on {table}"),
+            None if matches!(access, AccessMethod::PkLookup { .. }) => {
+                format!("Seq Scan on {table} (PK compatibility fallback)")
+            }
+            None if matches!(access, AccessMethod::IndexScan { .. }) => {
+                format!("Seq Scan on {table} (index fallback)")
+            }
+            _ => format!("Seq Scan on {table}"),
+        },
+        PlanNode::HashJoin {
+            on_left_col,
+            on_right_col,
+            ..
+        } => format!("Hash Join on {on_left_col} = {on_right_col}"),
+        PlanNode::Filter { .. } => "Filter".into(),
+        PlanNode::Sort { order_by, .. } => format!(
+            "Sort [{}]",
+            order_by
+                .iter()
+                .map(|o| o.column.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        PlanNode::Aggregate { group_by, .. } => {
+            format!("Aggregate [GROUP BY {}]", group_by.join(", "))
+        }
+        PlanNode::Limit { count, .. } => format!("Limit {count}"),
+        PlanNode::Project { .. } => "Project".into(),
+    };
+    let stats = std::rc::Rc::new(std::cell::RefCell::new(crate::plan_exec::NodeStats {
+        actual_rows: 0,
+        actual_time_ms: elapsed.as_secs_f64() * 1000.0,
+        estimated_rows: plan.estimated_rows(),
+    }));
+    profile.nodes.push((label, stats.clone()));
+    Ok(Box::new(MeasuredIter { child, stats }))
 }
 
 /// Compiles a `PlanNode` tree into a volcano iterator pipeline.

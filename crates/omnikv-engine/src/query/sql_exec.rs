@@ -70,6 +70,19 @@ fn pause_after_migration_catalog_scan(table: &str) {
 /// renders it, so subqueries and set operations never confuse the two.
 pub type Cell = Option<String>;
 
+fn set_operation_label(op: &SetOpType, all: bool) -> String {
+    let name = match op {
+        SetOpType::Union => "UNION",
+        SetOpType::Intersect => "INTERSECT",
+        SetOpType::Except => "EXCEPT",
+    };
+    if all {
+        format!("{name} ALL")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Execution result
 pub enum ExecResult {
     Rows {
@@ -580,7 +593,7 @@ impl SqlExecutor {
                 let _deadline_guard =
                     crate::volcano::install_query_deadline(start.checked_add(timeout));
                 crate::volcano::check_query_deadline()?;
-                match self.execute_inner(stmt) {
+                match self.execute_inner(stmt, None) {
                     Ok(val) => {
                         // After a successful write cancellation would falsely
                         // report a durable mutation as failed.
@@ -593,7 +606,7 @@ impl SqlExecutor {
                 }
             }
         } else {
-            self.execute_inner(stmt)
+            self.execute_inner(stmt, None)
         };
 
         // Slow query logging
@@ -617,7 +630,11 @@ impl SqlExecutor {
         result
     }
 
-    fn execute_inner(&self, stmt: &SqlStatement) -> Result<ExecResult, String> {
+    fn execute_inner(
+        &self,
+        stmt: &SqlStatement,
+        profile: Option<&mut crate::volcano::QueryProfile>,
+    ) -> Result<ExecResult, String> {
         match stmt {
             SqlStatement::CreateTable {
                 name,
@@ -648,6 +665,7 @@ impl SqlExecutor {
                 order_by,
                 *limit,
                 *offset,
+                profile,
             ),
             SqlStatement::SelectValues { items, tail, .. } => {
                 self.charge(1, 24)?;
@@ -703,105 +721,8 @@ impl SqlExecutor {
                     rows,
                 })
             }
-            SqlStatement::Explain(inner) => {
-                let tables =
-                    self.refresh_statement_catalog_for(inner, self.statement_read_seq())?;
-                let mut index_catalog = self
-                    .catalog
-                    .index_manager()
-                    .catalog_snapshot_at(self.statement_read_seq())
-                    .map_err(|error| format!("index catalog read failed: {error}"))?;
-                let has_staged_rows = self.with_pending_overlay(|ov| {
-                    if let Some(overlay) = ov {
-                        index_catalog.apply_overlay(overlay);
-                        overlay.keys().any(|k| k.starts_with("\x00T\x00"))
-                    } else {
-                        false
-                    }
-                });
-                let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
-                let stats = crate::optimizer::gather_table_stats_at(
-                    tables,
-                    plan_indexes,
-                    &self.db,
-                    self.statement_read_seq(),
-                    128,
-                )?;
-                let optimizer = crate::optimizer::Optimizer::new(stats);
-                match optimizer.optimize(inner) {
-                    Ok(plan) => {
-                        let plan_text = format!("{}", plan);
-                        let rows: Vec<Vec<Cell>> = plan_text
-                            .lines()
-                            .map(|line| vec![Some(line.to_string())])
-                            .collect();
-                        Ok(ExecResult::Rows {
-                            columns: vec!["QUERY PLAN".into()],
-                            rows,
-                        })
-                    }
-                    Err(_) => Ok(ExecResult::Rows {
-                        columns: vec!["QUERY PLAN".into()],
-                        rows: vec![vec![Some(format!("{:?}", inner))]],
-                    }),
-                }
-            }
-            SqlStatement::ExplainAnalyze(inner) => {
-                let tables =
-                    self.refresh_statement_catalog_for(inner, self.statement_read_seq())?;
-                let mut index_catalog = self
-                    .catalog
-                    .index_manager()
-                    .catalog_snapshot_at(self.statement_read_seq())
-                    .map_err(|error| format!("index catalog read failed: {error}"))?;
-                let has_staged_rows = self.with_pending_overlay(|ov| {
-                    if let Some(overlay) = ov {
-                        index_catalog.apply_overlay(overlay);
-                        overlay.keys().any(|k| k.starts_with("\x00T\x00"))
-                    } else {
-                        false
-                    }
-                });
-                let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
-                let stats = crate::optimizer::gather_table_stats_at(
-                    tables,
-                    plan_indexes,
-                    &self.db,
-                    self.statement_read_seq(),
-                    128,
-                )?;
-                let optimizer = crate::optimizer::Optimizer::new(stats);
-                match optimizer.optimize(inner) {
-                    Ok(plan) => {
-                        let plan_exec = crate::plan_exec::PlanExecutor::for_plan_at(
-                            self.db.clone(),
-                            self.catalog.clone(),
-                            &plan,
-                            self.statement_read_seq(),
-                        );
-                        match plan_exec.explain_analyze(&plan) {
-                            Ok((_rows, node_stats)) => {
-                                let mut output = Vec::new();
-                                for (label, ns) in &node_stats {
-                                    output.push(vec![Some(format!(
-                                        "{} (est. rows={}, actual rows={}, time={:.3}ms)",
-                                        label, ns.estimated_rows, ns.actual_rows, ns.actual_time_ms
-                                    ))]);
-                                }
-                                Ok(ExecResult::Rows {
-                                    columns: vec!["QUERY PLAN (ANALYZE)".into()],
-                                    rows: output,
-                                })
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Err(_) => Ok(ExecResult::Rows {
-                        columns: vec!["QUERY PLAN (ANALYZE)".into()],
-                        rows: vec![vec![Some(format!("{:?}", inner))]],
-                    }),
-                }
-            }
+            SqlStatement::Explain(inner) => self.explain(inner),
+            SqlStatement::ExplainAnalyze(inner) => self.explain_analyze(inner),
             SqlStatement::SetOp {
                 op,
                 left,
@@ -980,6 +901,133 @@ impl SqlExecutor {
                 })
             }
         }
+    }
+
+    fn explain(&self, inner: &SqlStatement) -> Result<ExecResult, String> {
+        let mut lines = Vec::new();
+        self.plan_lines(inner, &mut lines)?;
+        Ok(ExecResult::Rows {
+            columns: vec!["QUERY PLAN".into()],
+            rows: lines.into_iter().map(|line| vec![Some(line)]).collect(),
+        })
+    }
+
+    fn plan_lines(
+        &self,
+        inner: &SqlStatement,
+        lines: &mut Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        match inner {
+            SqlStatement::SelectValues { items, tail, .. } => {
+                let names = items
+                    .iter()
+                    .map(|(_, alias)| alias.clone().unwrap_or_else(|| "?column?".into()))
+                    .collect::<Vec<_>>();
+                tail.sort_keys(&names)?;
+                let rows = usize::from(tail.limit != Some(0) && tail.offset.unwrap_or(0) == 0);
+                lines.push(format!("Result (rows={rows})"));
+                Ok(names)
+            }
+            SqlStatement::SetOp {
+                op,
+                all,
+                left,
+                right,
+                tail,
+            } => {
+                lines.push(set_operation_label(op, *all));
+                let names = self.plan_lines(left, lines)?;
+                let right_names = self.plan_lines(right, lines)?;
+                if names.len() != right_names.len() {
+                    return Err("SET queries must have the same number of columns".into());
+                }
+                self.infer_setop_col_types(inner)?;
+                tail.sort_keys(&names)?;
+                if !tail.order_by.is_empty() {
+                    lines.push("Sort".into());
+                }
+                if let Some(offset) = tail.offset {
+                    lines.push(format!("Offset {offset}"));
+                }
+                if let Some(limit) = tail.limit {
+                    lines.push(format!("Limit {limit}"));
+                }
+                Ok(names)
+            }
+            SqlStatement::Select {
+                columns,
+                from,
+                having,
+                offset,
+                ..
+            } => {
+                let tables = self.refresh_from_tables(from, self.statement_read_seq())?;
+                let mut index_catalog = self
+                    .catalog
+                    .index_manager()
+                    .catalog_snapshot_at(self.statement_read_seq())
+                    .map_err(|error| format!("index catalog read failed: {error}"))?;
+                let has_staged_rows = self.with_pending_overlay(|ov| {
+                    if let Some(overlay) = ov {
+                        index_catalog.apply_overlay(overlay);
+                        overlay.keys().any(|k| k.starts_with("\x00T\x00"))
+                    } else {
+                        false
+                    }
+                });
+                let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
+                let stats = crate::optimizer::gather_table_stats_at(
+                    tables,
+                    plan_indexes,
+                    &self.db,
+                    self.statement_read_seq(),
+                    128,
+                )?;
+                let optimizer = crate::optimizer::Optimizer::new(stats);
+                let plan = optimizer.optimize(inner)?;
+                lines.extend(plan.to_string().lines().map(str::to_owned));
+                if having.is_some() {
+                    lines.push("Having".into());
+                }
+                if let Some(offset) = offset {
+                    lines.push(format!("Offset {offset}"));
+                }
+                let (names, _) = self.project(&[], columns, from)?;
+                Ok(names)
+            }
+            _ => Err("unsupported statement for EXPLAIN".into()),
+        }
+    }
+
+    fn explain_analyze(&self, inner: &SqlStatement) -> Result<ExecResult, String> {
+        let label = match inner {
+            SqlStatement::SelectValues { .. } => "Result".to_string(),
+            SqlStatement::Select { .. } => "Output".to_string(),
+            SqlStatement::SetOp { op, all, .. } => set_operation_label(op, *all),
+            _ => return Err("unsupported statement for EXPLAIN ANALYZE".into()),
+        };
+        let start = std::time::Instant::now();
+        let mut profile = crate::volcano::QueryProfile::default();
+        let ExecResult::Rows { rows, .. } = self.execute_inner(inner, Some(&mut profile))? else {
+            return Err("EXPLAIN ANALYZE expected a query".into());
+        };
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        let count = rows.len();
+        drop(rows);
+        let mut output = Vec::new();
+        for (name, stats) in profile.finish() {
+            output.push(vec![Some(format!(
+                "{} (est. rows={}, actual rows={}, time={:.3}ms)",
+                name, stats.estimated_rows, stats.actual_rows, stats.actual_time_ms
+            ))]);
+        }
+        output.push(vec![Some(format!(
+            "{label} (actual rows={count}, time={elapsed:.3}ms)"
+        ))]);
+        Ok(ExecResult::Rows {
+            columns: vec!["QUERY PLAN (ANALYZE)".into()],
+            rows: output,
+        })
     }
 
     fn infer_setop_col_types(&self, stmt: &SqlStatement) -> Result<Vec<SetOpColType>, String> {
@@ -1953,6 +2001,7 @@ impl SqlExecutor {
         order_by: &[OrderByItem],
         limit: Option<usize>,
         offset: Option<usize>,
+        mut profile: Option<&mut crate::volcano::QueryProfile>,
     ) -> Result<ExecResult, String> {
         let tables = self.refresh_from_tables(from, self.statement_read_seq())?;
 
@@ -2223,7 +2272,7 @@ impl SqlExecutor {
 
         match optimizer.optimize(&stmt) {
             Ok(plan) => {
-                use crate::volcano::{RowIterator, try_compile_plan_with_scan};
+                use crate::volcano::RowIterator;
                 // Every scan in one SQL statement uses the same read point.
                 // Explicit transactions use their fixed snapshot; autocommit
                 // statements use the sequence captured by `execute`. The
@@ -2239,8 +2288,13 @@ impl SqlExecutor {
                     }),
                 };
                 let iter_reads = scan_ctx.reads.clone();
-                let mut iter =
-                    try_compile_plan_with_scan(&plan, &self.db, &self.catalog, Some(&scan_ctx))?;
+                let mut iter = crate::volcano::compile_node(
+                    &plan,
+                    &self.db,
+                    &self.catalog,
+                    Some(&scan_ctx),
+                    &mut profile,
+                )?;
 
                 iter.check_error()?;
                 let mut rows: Vec<Row> = Vec::new();
@@ -2513,28 +2567,6 @@ impl SqlExecutor {
             definitions.push(table);
         }
         Ok(definitions)
-    }
-
-    /// Refreshes all table definitions needed by a plan-shaped statement,
-    /// including nested set-operation branches used by EXPLAIN. This keeps
-    /// planning and EXPLAIN ANALYZE on the same catalog snapshot as execution.
-    fn refresh_statement_catalog_for(
-        &self,
-        stmt: &SqlStatement,
-        seq: u64,
-    ) -> Result<Vec<TableDef>, String> {
-        match stmt {
-            SqlStatement::Select { from, .. } => self.refresh_from_tables(from, seq),
-            SqlStatement::SetOp { left, right, .. } => {
-                let mut tables = self.refresh_statement_catalog_for(left, seq)?;
-                tables.extend(self.refresh_statement_catalog_for(right, seq)?);
-                Ok(tables)
-            }
-            SqlStatement::Explain(inner) | SqlStatement::ExplainAnalyze(inner) => {
-                self.refresh_statement_catalog_for(inner, seq)
-            }
-            _ => Ok(Vec::new()),
-        }
     }
 
     /// Fallback execution path for queries the optimizer cannot handle.

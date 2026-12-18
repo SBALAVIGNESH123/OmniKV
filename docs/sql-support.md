@@ -21,8 +21,17 @@ testing. It is not yet a complete PostgreSQL, MySQL, or SQLite replacement.
 | Joins | `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN` | Join planning uses hash-join plan nodes. Complex multi-join optimization is still future work. |
 | Set operations | `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` | Parsed into the SQL AST and covered by SQL feature tests. |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK` with `OVER (ORDER BY ...)` | Basic parsing and execution paths are covered by SQL feature tests. |
-| Explain | `EXPLAIN`, `EXPLAIN ANALYZE` | Used to inspect plan structure and estimated costs. |
+| Explain | `EXPLAIN`, `EXPLAIN ANALYZE` | Supports table queries, literal projections and set operations. Only queries may be analyzed. |
 | Mutations | `UPDATE ... SET ... WHERE ...`, `DELETE FROM ... WHERE ...` | Common single-table mutation paths are covered by integration tests. |
+
+### Reading an analyzed plan
+
+`EXPLAIN SELECT 1` produces a `Result` plan without evaluating the query.
+`EXPLAIN ANALYZE` executes the query once using the transaction snapshot and pending writes.
+Operator counts show rows requested by the parent, so a limit can stop a scan early.
+Timing includes work in child operators. The final line reports the result count
+after HAVING, window evaluation, OFFSET and LIMIT. Set operations report a single
+summary for the combined result. Unsupported statement types return `0A000` over PgWire.
 
 ## Keyword case
 

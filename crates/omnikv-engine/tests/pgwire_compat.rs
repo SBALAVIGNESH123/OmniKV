@@ -719,6 +719,96 @@ fn pgwire_extended_protocol_execute_max_rows_suspends_and_resumes() {
 }
 
 #[test]
+fn explain_prepared_literals_have_a_text_plan_and_real_counts() {
+    let addr = spawn_pgwire_server().expect("server");
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    complete_handshake(&mut stream).expect("startup");
+    for (prefix, column, analyze) in [
+        ("EXPLAIN", "QUERY PLAN", false),
+        ("EXPLAIN ANALYZE", "QUERY PLAN (ANALYZE)", true),
+    ] {
+        let (cols, rows, _) = query_rows(&mut stream, &format!("{prefix} SELECT 1"));
+        assert_eq!(cols, vec![(column.to_owned(), 25)]);
+        let plan = rows[0][0].as_deref().expect("plan");
+        assert!(
+            plan.contains("Result") && !plan.contains("SelectValues"),
+            "{plan}"
+        );
+        assert_eq!(plan.contains("actual rows=1"), analyze);
+        let sql = format!("{prefix} SELECT $1 AS n");
+        send_extended(&mut stream, b'P', &parse_body("", &sql, &[23])).expect("parse");
+        send_extended(
+            &mut stream,
+            b'B',
+            &bind_body_text_params("", "", &["12345"]),
+        )
+        .expect("bind");
+        send_extended(&mut stream, b'D', &kind_body(b'P', "")).expect("describe");
+        send_extended(&mut stream, b'E', &execute_body("")).expect("execute");
+        send_extended(&mut stream, b'S', &[]).expect("sync");
+        assert_eq!(read_message(&mut stream).unwrap().0, b'1');
+        assert_eq!(read_message(&mut stream).unwrap().0, b'2');
+        let (tag, data) = read_message(&mut stream).unwrap();
+        assert_eq!(tag, b'T');
+        assert_eq!(decode_row_description(&data), cols);
+        let (tag, data) = read_message(&mut stream).unwrap();
+        assert_eq!(tag, b'D');
+        let result = decode_data_row(&data);
+        let plan = result[0].as_deref().unwrap();
+        assert!(plan.contains("Result") && !plan.contains("12345"), "{plan}");
+        assert_eq!(plan.contains("actual rows=1"), analyze);
+        read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+}
+
+#[test]
+fn explain_analyze_tracks_transactional_inserts_updates_and_deletes() {
+    let addr = spawn_pgwire_server().expect("server");
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    complete_handshake(&mut stream).expect("startup");
+    for (sql, expected) in [
+        ("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", None),
+        ("BEGIN", None),
+        ("INSERT INTO t VALUES (9001, 1)", Some(1)),
+        ("UPDATE t SET v = 2 WHERE id = 9001", Some(0)),
+        ("UPDATE t SET v = 1 WHERE id = 9001", Some(1)),
+        ("DELETE FROM t WHERE id = 9001", Some(0)),
+    ] {
+        send_query(&mut stream, sql).expect("query");
+        read_command_complete(&mut stream);
+        let status = read_ready_status(&mut stream);
+        let Some(expected) = expected else { continue };
+        assert_eq!(status, b'T');
+        send_query(&mut stream, "EXPLAIN ANALYZE SELECT id FROM t WHERE v = 1").unwrap();
+        assert_eq!(read_message(&mut stream).unwrap().0, b'T');
+        let mut summary = String::new();
+        loop {
+            let (tag, data) = read_message(&mut stream).unwrap();
+            match tag {
+                b'D' => summary = decode_data_row(&data)[0].clone().unwrap(),
+                b'C' => break,
+                _ => panic!("{sql} got {tag} {data:?}"),
+            }
+        }
+        assert!(
+            summary.contains(&format!("actual rows={expected},")),
+            "{sql}: {summary}"
+        );
+        assert_eq!(read_ready_status(&mut stream), b'T');
+    }
+    send_query(&mut stream, "ROLLBACK").unwrap();
+    read_command_complete(&mut stream);
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    send_query(&mut stream, "EXPLAIN ANALYZE INSERT INTO t VALUES (9,9)").unwrap();
+    let (tag, body) = read_message(&mut stream).unwrap();
+    assert_eq!(tag, b'E');
+    assert!(body.split(|b| *b == 0).any(|field| field == b"C0A000"));
+    assert_eq!(read_ready_status(&mut stream), b'I');
+    assert_eq!(query_rows(&mut stream, "SELECT id FROM t").1.len(), 0);
+}
+
+#[test]
 fn pgwire_extended_protocol_explain_binds_inner_statement_parameters() {
     // EXPLAIN/EXPLAIN ANALYZE wrap an inner statement that carries value
     // positions; the binder must recurse into the wrapped AST. Proof at
