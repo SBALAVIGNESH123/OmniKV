@@ -543,6 +543,103 @@ fn pgwire_close_statement_keeps_bound_portals_until_sync() {
 }
 
 #[test]
+fn pgwire_unnamed_slots_do_not_consume_named_capacity() {
+    let limiter = Arc::new(RateLimiter::new(100_000.0, 100_000, 10));
+    let addr = spawn_pgwire_server_with_limiter(limiter).expect("server");
+    for kind in *b"PB" {
+        for unnamed_first in [true, false] {
+            let mut stream = TcpStream::connect(&addr).expect("connect");
+            complete_handshake(&mut stream).expect("startup");
+            let mut batch = Vec::new();
+            if kind == b'B' {
+                send_extended(&mut batch, b'P', &parse_body("s", "SELECT 1", &[])).expect("parse");
+            }
+            let mut add = |name: &str| {
+                let body = if kind == b'P' {
+                    parse_body(name, "SELECT 1", &[])
+                } else {
+                    bind_body_text_params(name, "s", &[])
+                };
+                send_extended(&mut batch, kind, &body).expect("frame");
+            };
+            if unnamed_first {
+                add("");
+            }
+            for i in 0..1000 {
+                add(&format!("n{i}"));
+            }
+            add("");
+            add("");
+            add("overflow");
+            send_extended(&mut batch, b'S', &[]).expect("sync");
+            stream.write_all(&batch).expect("pipeline");
+            if kind == b'B' {
+                assert_eq!(read_message(&mut stream).expect("parse").0, b'1');
+            }
+            let expected = if kind == b'P' { b'1' } else { b'2' };
+            for i in 0..1002 + usize::from(unnamed_first) {
+                assert_eq!(
+                    read_message(&mut stream).expect("reply").0,
+                    expected,
+                    "slot {i}"
+                );
+            }
+            let (tag, body) = read_message(&mut stream).expect("overflow");
+            assert_eq!(tag, b'E');
+            assert!(body.split(|b| *b == 0).any(|field| field == b"C54000"));
+            assert_eq!(read_ready_status(&mut stream), b'I');
+        }
+    }
+}
+
+#[test]
+fn pgwire_fetch_boundaries_match_postgres_16() {
+    let addr = spawn_pgwire_server().expect("server");
+    let mut stream = TcpStream::connect(&addr).expect("connect");
+    complete_handshake(&mut stream).expect("startup");
+    for sql in [
+        "CREATE TABLE fetch_rows (id INT PRIMARY KEY)",
+        "INSERT INTO fetch_rows VALUES (1),(2),(3),(4),(5)",
+    ] {
+        send_query(&mut stream, sql).expect("setup");
+        read_command_complete(&mut stream);
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+    for (count, limit, frames, remaining) in [
+        (0, 2u32, "", 0),
+        (1, 2, "D", 1),
+        (2, 2, "DDs", 0),
+        (3, 2, "DDsD", 1),
+        (4, 2, "DDsDDs", 0),
+        (5, 2, "DDsDDsD", 1),
+        (2, 0, "DD", 2),
+    ] {
+        let sql = format!("SELECT id FROM fetch_rows WHERE id <= {count} ORDER BY id");
+        send_extended(&mut stream, b'P', &parse_body("", &sql, &[])).expect("parse");
+        send_extended(&mut stream, b'B', &bind_body_text_params("", "", &[])).expect("bind");
+        let mut exec = execute_body("");
+        let at = exec.len() - 4;
+        exec[at..].copy_from_slice(&limit.to_be_bytes());
+        for _ in 0..=frames.matches('s').count() {
+            send_extended(&mut stream, b'E', &exec).expect("execute");
+        }
+        send_extended(&mut stream, b'S', &[]).expect("sync");
+        for tag in b"12".iter().copied().chain(frames.bytes()) {
+            assert_eq!(
+                read_message(&mut stream).expect("frame").0,
+                tag,
+                "{count}/{limit}"
+            );
+        }
+        assert_eq!(
+            read_command_complete(&mut stream),
+            format!("SELECT {remaining}")
+        );
+        assert_eq!(read_ready_status(&mut stream), b'I');
+    }
+}
+
+#[test]
 fn pgwire_extended_protocol_execute_max_rows_suspends_and_resumes() {
     // A nonzero Execute max-rows bound must stream at most that many rows
     // and end the round with PortalSuspended ('s'), NOT CommandComplete.

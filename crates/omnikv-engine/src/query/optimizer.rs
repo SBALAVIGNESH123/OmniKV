@@ -9,7 +9,7 @@
 //!
 //! The optimizer produces a `QueryPlan` tree that the executor walks.
 
-use crate::catalog::{Catalog, ColumnType, RowFormat};
+use crate::catalog::{Catalog, ColumnType, RowFormat, TableDef};
 use crate::secondary_index::{IndexCatalog, IndexDefinition};
 use crate::sql::{
     AggFunc, CmpOp, FromClause, JoinType, OrderByItem, SelectColumn, SqlStatement, SqlValue,
@@ -94,17 +94,57 @@ pub fn gather_stats_at_checked(
     db: &crate::OmniKV,
     seq: u64,
 ) -> Result<std::collections::HashMap<String, TableStats>, String> {
+    let tables = catalog
+        .list_tables()
+        .into_iter()
+        .filter_map(|name| catalog.get_table(&name));
+    gather_table_stats_at(tables, index_catalog, db, seq, 128)
+}
+
+const DEFAULT_ROW_ESTIMATE: u64 = 1000;
+
+pub(crate) fn gather_table_stats_at(
+    tables: impl IntoIterator<Item = TableDef>,
+    index_catalog: Option<&IndexCatalog>,
+    db: &crate::OmniKV,
+    seq: u64,
+    sample_limit: usize,
+) -> Result<std::collections::HashMap<String, TableStats>, String> {
     let mut stats = std::collections::HashMap::new();
-    for table_name in catalog.list_tables() {
-        if let Some(table) = catalog.get_table(&table_name) {
+    for table in tables {
+        let table_name = table.name.to_lowercase();
+        if let std::collections::hash_map::Entry::Vacant(entry) = stats.entry(table_name.clone()) {
             let prefix = table.row_prefix();
-            let sample = db.scan_prefix(&prefix, seq).map_err(|error| {
+            let scan_error = |error| {
                 format!(
                     "storage statistics scan failed for table '{}': {error}",
                     table.name
                 )
-            })?;
-            let row_count = sample.len() as u64;
+            };
+            let mut cursor = db.prefix_cursor(&prefix, seq).map_err(scan_error)?;
+            let mut sample = Vec::new();
+            let mut row_count = 0u64;
+            let mut bytes = 0usize;
+            loop {
+                crate::volcano::check_query_deadline()?;
+                let Some((key, value)) = cursor.try_next(db).map_err(scan_error)? else {
+                    break;
+                };
+                row_count += 1;
+                if sample.len() < 1000 && bytes < 256 * 1024 {
+                    let size = key.len().saturating_add(value.len());
+                    crate::volcano::charge_work(size.saturating_mul(2).saturating_add(64))?;
+                    bytes = bytes.saturating_add(size);
+                    sample.push((key, value));
+                }
+                if crate::volcano::work_limited()
+                    && (sample.len() >= sample_limit || bytes >= 256 * 1024)
+                {
+                    // A truncated prefix is not a table count. Use the planner fallback.
+                    row_count = DEFAULT_ROW_ESTIMATE;
+                    break;
+                }
+            }
 
             let avg_row_bytes = if row_count > 0 {
                 let total: u64 = sample.iter().take(100).map(|(_, v)| v.len() as u64).sum();
@@ -205,19 +245,16 @@ pub fn gather_stats_at_checked(
                 .iter()
                 .find(|col| col.name.eq_ignore_ascii_case(&table.primary_key))
                 .map(|col| col.col_type.clone());
-            stats.insert(
-                table_name.clone(),
-                TableStats {
-                    table_name,
-                    row_count,
-                    avg_row_bytes,
-                    indexes,
-                    histograms,
-                    primary_key: table.primary_key.clone(),
-                    pk_type,
-                    row_format: table.row_format,
-                },
-            );
+            entry.insert(TableStats {
+                table_name,
+                row_count,
+                avg_row_bytes,
+                indexes,
+                histograms,
+                primary_key: table.primary_key.clone(),
+                pk_type,
+                row_format: table.row_format,
+            });
         }
     }
     Ok(stats)
@@ -787,7 +824,7 @@ impl Optimizer {
         where_clause: Option<&WhereExpr>,
     ) -> Result<PlanNode, String> {
         let stats = self.table_stats(table_name);
-        let row_count = stats.map(|s| s.row_count).unwrap_or(1000); // default estimate
+        let row_count = stats.map(|s| s.row_count).unwrap_or(DEFAULT_ROW_ESTIMATE);
 
         // Check for primary key equality lookup
         if let Some(expr) = where_clause {

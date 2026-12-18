@@ -1949,6 +1949,68 @@ fn next_unicode_scalar(ch: char) -> Option<char> {
     char::from_u32(next)
 }
 
+/// A page holds keys and offsets. Fetch values individually from the pinned heap.
+pub(crate) struct RangeCursor {
+    roots: Arc<StorageRoots>,
+    seq: u64,
+    now: u64,
+    first: Vec<u8>,
+    end: Option<Vec<u8>>,
+    start: Option<Vec<u8>>,
+    page: std::vec::IntoIter<ScanCandidate>,
+    buffer: PooledScanBuffer,
+}
+
+impl RangeCursor {
+    const PAGE_ROWS: usize = 128;
+    const PAGE_KEY_BYTES: usize = 64 * 1024;
+
+    pub(crate) fn reset(&mut self) {
+        self.start = Some(self.first.clone());
+        self.page = Vec::new().into_iter();
+    }
+
+    pub(crate) fn try_next(&mut self, db: &OmniKV) -> Result<Option<(String, String)>, OmniError> {
+        if self.page.len() == 0 {
+            let Some(start) = self.start.take() else {
+                return Ok(None);
+            };
+            let end = self
+                .end
+                .as_deref()
+                .map_or(ScanEnd::Unbounded, ScanEnd::Exclusive);
+            let mut page = Vec::new();
+            let mut key_bytes = 0usize;
+            db.visit_visible(&self.roots, start, end, self.seq, self.now, |candidate| {
+                key_bytes = key_bytes.saturating_add(candidate.key.len());
+                page.push(candidate);
+                Ok(page.len() < Self::PAGE_ROWS && key_bytes < Self::PAGE_KEY_BYTES)
+            })?;
+            if (page.len() == Self::PAGE_ROWS || key_bytes >= Self::PAGE_KEY_BYTES)
+                && let Some(last) = page.last()
+            {
+                // The smallest byte string strictly after this key includes a trailing NUL.
+                let mut next = last.key.clone();
+                next.push(0);
+                self.start = Some(next);
+            }
+            self.page = page.into_iter();
+        }
+        let Some(candidate) = self.page.next() else {
+            return Ok(None);
+        };
+        let value = db.read_from_heap_with_reader_into(
+            &self.roots.heap_reader,
+            self.roots.heap_generation,
+            candidate.offset,
+            candidate.length,
+            candidate.crc,
+            self.buffer.as_mut_vec(),
+        )?;
+        Ok(Some((key_to_string(&candidate.key), value)))
+    }
+}
+
 pub struct ScanIterator<'a> {
     db: &'a OmniKV,
     heap_reader: Arc<File>,
@@ -4316,6 +4378,38 @@ impl OmniKV {
         )
     }
 
+    pub(crate) fn prefix_cursor(&self, prefix: &str, seq: u64) -> Result<RangeCursor, OmniError> {
+        self.range_cursor(prefix, Self::prefix_successor_str(prefix).as_deref(), seq)
+    }
+
+    pub(crate) fn range_cursor(
+        &self,
+        start: &str,
+        end: Option<&str>,
+        seq: u64,
+    ) -> Result<RangeCursor, OmniError> {
+        let roots = self.roots.load_full();
+        if seq < roots.read_seq_floor {
+            return Err(OmniError::StaleSnapshot {
+                read_seq: seq,
+                floor: roots.read_seq_floor,
+            });
+        }
+        Ok(RangeCursor {
+            roots,
+            seq,
+            now: std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs(),
+            first: string_to_key(start),
+            end: end.map(string_to_key),
+            start: Some(string_to_key(start)),
+            page: Vec::new().into_iter(),
+            buffer: self.scan_buffer_pool.acquire(),
+        })
+    }
+
     fn scan_bounds_limit(
         &self,
         start_key: Vec<u8>,
@@ -4338,6 +4432,33 @@ impl OmniKV {
             .unwrap_or_default()
             .as_secs();
 
+        let mut results = Vec::with_capacity(limit.min(1024));
+        let mut read_buffer = self.scan_buffer_pool.acquire();
+        self.visit_visible(&roots, start_key, end_bound, read_seq, now, |candidate| {
+            let key = key_to_string(&candidate.key);
+            let value = self.read_from_heap_with_reader_into(
+                &roots.heap_reader,
+                roots.heap_generation,
+                candidate.offset,
+                candidate.length,
+                candidate.crc,
+                read_buffer.as_mut_vec(),
+            )?;
+            results.push((key, value));
+            Ok(results.len() < limit)
+        })?;
+        Ok(results)
+    }
+
+    fn visit_visible(
+        &self,
+        roots: &StorageRoots,
+        start_key: Vec<u8>,
+        end_bound: ScanEnd<'_>,
+        read_seq: u64,
+        now: u64,
+        mut visit: impl FnMut(ScanCandidate) -> Result<bool, OmniError>,
+    ) -> Result<(), OmniError> {
         let active_mem = roots.memtable.clone();
         let frozen = roots.frozen_memtables.clone();
         let mem_start = Reverse(read_seq.saturating_add(1));
@@ -4400,18 +4521,12 @@ impl OmniKV {
             }
         }
 
-        let mut results = Vec::with_capacity(limit.min(1024));
         let mut last_decided_key: Option<Vec<u8>> = None;
-        let mut read_buffer = self.scan_buffer_pool.acquire();
-
-        while results.len() < limit {
-            let Some(MergeHeapEntry {
-                candidate,
-                source_id,
-            }) = heap.pop()
-            else {
-                break;
-            };
+        while let Some(MergeHeapEntry {
+            candidate,
+            source_id,
+        }) = heap.pop()
+        {
             if let Some(next_candidate) =
                 sources[source_id].next_visible(&start_key, end_bound, read_seq)?
             {
@@ -4427,19 +4542,11 @@ impl OmniKV {
             if candidate.length == 0 || (candidate.expiry > 0 && candidate.expiry <= now) {
                 continue;
             }
-            let key = key_to_string(&candidate.key);
-            let value = self.read_from_heap_with_reader_into(
-                &roots.heap_reader,
-                roots.heap_generation,
-                candidate.offset,
-                candidate.length,
-                candidate.crc,
-                read_buffer.as_mut_vec(),
-            )?;
-            results.push((key, value));
+            if !visit(candidate)? {
+                break;
+            }
         }
-
-        Ok(results)
+        Ok(())
     }
 
     pub fn set_global_seq(&self, seq: u64) {
@@ -7152,6 +7259,42 @@ mod tests {
     use super::*;
     use std::io;
     use tempfile::TempDir;
+
+    #[test]
+    fn prefix_cursor_keeps_its_heap_and_exact_resume_key() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let mut batch = WriteBatch::new();
+        for i in 0..300 {
+            let key = format!("p{i:03}");
+            batch.set(&key, key.clone()).unwrap();
+        }
+        batch.set("p127\0", "nul".into()).unwrap();
+        batch.set("p127\u{10ffff}", "last".into()).unwrap();
+        batch.set("q", "excluded".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        db.compact_sstables().unwrap();
+        let seq = db.snapshot();
+        let expected = db.scan_prefix("p", seq).unwrap();
+        let mut cursor = db.prefix_cursor("p", seq).unwrap();
+        db.unregister_snapshot(seq);
+        let mut batch = WriteBatch::new();
+        batch.delete("p250").unwrap();
+        db.commit_batch(&batch).unwrap();
+        db.run_garbage_collection().unwrap();
+        for _ in 0..2 {
+            let mut actual = Vec::new();
+            while let Some(entry) = cursor.try_next(&db).unwrap() {
+                actual.push(entry);
+            }
+            assert_eq!(actual, expected);
+            cursor.reset();
+        }
+    }
 
     #[test]
     fn scan_reports_heap_errors_and_returns_its_pooled_buffer() {

@@ -541,6 +541,10 @@ impl SqlExecutor {
 
     pub fn execute(&self, stmt: &SqlStatement) -> Result<ExecResult, String> {
         let start = std::time::Instant::now();
+        let _work = self
+            .result_budget
+            .get()
+            .and_then(|_| crate::volcano::begin_work(64 * 1024 * 1024));
         let _statement_scope = if self.statement_seq.borrow().is_none() {
             Some(self.begin_statement_scope())
         } else {
@@ -700,7 +704,8 @@ impl SqlExecutor {
                 })
             }
             SqlStatement::Explain(inner) => {
-                self.refresh_statement_catalog_for(inner, self.statement_read_seq())?;
+                let tables =
+                    self.refresh_statement_catalog_for(inner, self.statement_read_seq())?;
                 let mut index_catalog = self
                     .catalog
                     .index_manager()
@@ -715,11 +720,12 @@ impl SqlExecutor {
                     }
                 });
                 let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
-                let stats = crate::optimizer::gather_stats_at_checked(
-                    &self.catalog,
+                let stats = crate::optimizer::gather_table_stats_at(
+                    tables,
                     plan_indexes,
                     &self.db,
                     self.statement_read_seq(),
+                    128,
                 )?;
                 let optimizer = crate::optimizer::Optimizer::new(stats);
                 match optimizer.optimize(inner) {
@@ -741,7 +747,8 @@ impl SqlExecutor {
                 }
             }
             SqlStatement::ExplainAnalyze(inner) => {
-                self.refresh_statement_catalog_for(inner, self.statement_read_seq())?;
+                let tables =
+                    self.refresh_statement_catalog_for(inner, self.statement_read_seq())?;
                 let mut index_catalog = self
                     .catalog
                     .index_manager()
@@ -756,11 +763,12 @@ impl SqlExecutor {
                     }
                 });
                 let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
-                let stats = crate::optimizer::gather_stats_at_checked(
-                    &self.catalog,
+                let stats = crate::optimizer::gather_table_stats_at(
+                    tables,
                     plan_indexes,
                     &self.db,
                     self.statement_read_seq(),
+                    128,
                 )?;
                 let optimizer = crate::optimizer::Optimizer::new(stats);
                 match optimizer.optimize(inner) {
@@ -1247,11 +1255,7 @@ impl SqlExecutor {
             for stage_key in self.active_rename_stages(&table.name, read_seq)? {
                 let row_marker_prefix =
                     crate::schema::SchemaManager::rename_row_stage_prefix(&stage_key);
-                for (marker_key, _) in self
-                    .db
-                    .scan_prefix(&row_marker_prefix, read_seq)
-                    .map_err(|e| format!("{e:?}"))?
-                {
+                for (marker_key, _) in self.collect_prefix(&row_marker_prefix, read_seq)? {
                     Self::stage_batch_delete(&mut batch, &marker_key)?;
                 }
                 if let Some(ov) = &overlay {
@@ -1352,10 +1356,7 @@ impl SqlExecutor {
         if let (_, Some(end)) = OmniKV::prefix_range_exclusive(&prefix) {
             self.record_range_read(&prefix, &end);
         }
-        let mut stored = self
-            .db
-            .scan_prefix(&prefix, seq)
-            .map_err(|e| format!("{:?}", e))?;
+        let mut stored = self.collect_prefix(&prefix, seq)?;
 
         let overlay = self.pending_overlay();
         if let Some(ov) = &overlay {
@@ -1861,6 +1862,20 @@ impl SqlExecutor {
         })
     }
 
+    fn collect_prefix(&self, prefix: &str, seq: u64) -> Result<Vec<(String, String)>, String> {
+        let mut cursor = self
+            .db
+            .prefix_cursor(prefix, seq)
+            .map_err(|e| e.to_string())?;
+        let mut rows = Vec::new();
+        while let Some((key, value)) = cursor.try_next(&self.db).map_err(|e| e.to_string())? {
+            crate::volcano::check_query_deadline()?;
+            crate::volcano::charge_work(64 + key.len() + value.len())?;
+            rows.push((key, value));
+        }
+        Ok(rows)
+    }
+
     fn load_table_rows(&self, table: &TableDef) -> Result<Vec<Row>, String> {
         self.load_table_rows_at(table, self.statement_read_seq())
     }
@@ -1885,8 +1900,7 @@ impl SqlExecutor {
             self.record_range_read(&prefix, &end);
         }
         let mut results = self
-            .db
-            .scan_prefix(&prefix, seq)
+            .collect_prefix(&prefix, seq)
             .map_err(|error| format!("storage scan failed for table '{}': {error}", table.name))?;
 
         // Read-your-own-writes: staged rows replace their stored copies,
@@ -1919,6 +1933,7 @@ impl SqlExecutor {
                         table.name
                     )
                 })?;
+                crate::volcano::retain_row(&row)?;
                 Ok((suffix, row))
             })
             .collect()
@@ -1939,7 +1954,7 @@ impl SqlExecutor {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<ExecResult, String> {
-        self.refresh_from_tables(from, self.statement_read_seq())?;
+        let tables = self.refresh_from_tables(from, self.statement_read_seq())?;
 
         // ═══ Pre-process: resolve subqueries in WHERE clause ═══
         let resolved_where = if let Some(expr) = where_clause {
@@ -2197,11 +2212,12 @@ impl SqlExecutor {
                 index_catalog.apply_overlay(overlay);
             }
         });
-        let stats = crate::optimizer::gather_stats_at_checked(
-            &self.catalog,
+        let stats = crate::optimizer::gather_table_stats_at(
+            tables,
             Some(&index_catalog),
             &self.db,
             self.statement_read_seq(),
+            effective_limit.unwrap_or(128).clamp(1, 128),
         )?;
         let optimizer = crate::optimizer::Optimizer::new(stats);
 
@@ -2244,6 +2260,7 @@ impl SqlExecutor {
                     if rows.len().trailing_zeros() >= 6 {
                         crate::volcano::check_query_deadline()?;
                     }
+                    crate::volcano::retain_row(&row)?;
                     rows.push(row);
                 }
 
@@ -2481,35 +2498,42 @@ impl SqlExecutor {
     /// Refreshes every table definition used by this statement from the same
     /// MVCC point as its row scans. A long-lived executor's cached catalog is
     /// intentionally not authoritative for autocommit SQL.
-    fn refresh_from_tables(&self, from: &FromClause, seq: u64) -> Result<(), String> {
+    fn refresh_from_tables(&self, from: &FromClause, seq: u64) -> Result<Vec<TableDef>, String> {
         let tables: Vec<&str> = match from {
             FromClause::Table(table) => vec![table],
             FromClause::Join { left, right, .. } => vec![left, right],
         };
+        let mut definitions = Vec::with_capacity(tables.len());
         for table_name in tables {
             self.record_catalog_read(table_name);
             let table = self
                 .effective_table(table_name, seq)?
                 .ok_or_else(|| format!("Table '{}' does not exist", table_name))?;
-            self.catalog.insert_staged(table);
+            self.catalog.insert_staged(table.clone());
+            definitions.push(table);
         }
-        Ok(())
+        Ok(definitions)
     }
 
     /// Refreshes all table definitions needed by a plan-shaped statement,
     /// including nested set-operation branches used by EXPLAIN. This keeps
     /// planning and EXPLAIN ANALYZE on the same catalog snapshot as execution.
-    fn refresh_statement_catalog_for(&self, stmt: &SqlStatement, seq: u64) -> Result<(), String> {
+    fn refresh_statement_catalog_for(
+        &self,
+        stmt: &SqlStatement,
+        seq: u64,
+    ) -> Result<Vec<TableDef>, String> {
         match stmt {
             SqlStatement::Select { from, .. } => self.refresh_from_tables(from, seq),
             SqlStatement::SetOp { left, right, .. } => {
-                self.refresh_statement_catalog_for(left, seq)?;
-                self.refresh_statement_catalog_for(right, seq)
+                let mut tables = self.refresh_statement_catalog_for(left, seq)?;
+                tables.extend(self.refresh_statement_catalog_for(right, seq)?);
+                Ok(tables)
             }
             SqlStatement::Explain(inner) | SqlStatement::ExplainAnalyze(inner) => {
                 self.refresh_statement_catalog_for(inner, seq)
             }
-            _ => Ok(()),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -4344,6 +4368,102 @@ mod tests {
             Ok(ExecResult::Rows { rows, .. }) => rows,
             _ => panic!("expected rows for {sql:?}"),
         }
+    }
+
+    #[test]
+    fn pgwire_limit_stops_before_unrequested_heap_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let catalog = Arc::new(Catalog::new(db.clone()));
+        let exec = SqlExecutor::new(db.clone(), catalog.clone());
+        for sql in [
+            "CREATE TABLE lazy_t (id INTEGER PRIMARY KEY)",
+            "INSERT INTO lazy_t VALUES (1)",
+        ] {
+            exec.execute(&parse_sql(sql).unwrap()).unwrap();
+        }
+        let prefix = catalog.get_table("lazy_t").unwrap().row_prefix();
+        let seq = db.snapshot();
+        db.unregister_snapshot(seq);
+        db.insert_replica_record(format!("{prefix}9").into_bytes(), seq, u64::MAX, 1, 0, 0);
+        exec.set_result_budget(10000, 32 * 1024 * 1024);
+        assert_eq!(
+            rows(&exec, "SELECT id FROM lazy_t LIMIT 1"),
+            vec![vec![Some("1".into())]]
+        );
+        let full = exec.execute(&parse_sql("SELECT id FROM lazy_t").unwrap());
+        assert!(matches!(full, Err(e) if e.contains("storage")));
+    }
+
+    #[test]
+    fn pgwire_filters_stream_but_blocking_operators_share_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+        exec.execute(&parse_sql("CREATE TABLE many (id INTEGER PRIMARY KEY, v INTEGER)").unwrap())
+            .unwrap();
+        exec.execute(&parse_sql("CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER)").unwrap())
+            .unwrap();
+        for start in (0..2048).step_by(128) {
+            let values = (start..start + 128)
+                .map(|i| format!("({i},{i})"))
+                .collect::<Vec<_>>()
+                .join(",");
+            for table in ["many", "other"] {
+                exec.execute(&parse_sql(&format!("INSERT INTO {table} VALUES {values}")).unwrap())
+                    .unwrap();
+            }
+        }
+        db.compact_sstables().unwrap();
+        for sql in [
+            "SELECT id FROM many LIMIT 1",
+            "SELECT id FROM many WHERE v = 999 LIMIT 1",
+        ] {
+            let _scope = crate::volcano::begin_work(64 * 1024);
+            exec.set_result_budget(10000, 32 * 1024 * 1024);
+            let result = rows(&exec, sql);
+            assert_eq!(result.len(), 1);
+            if sql.contains("WHERE") {
+                assert_eq!(result[0][0].as_deref(), Some("999"));
+            }
+        }
+        {
+            let _scope = crate::volcano::begin_work(64 * 1024);
+            exec.set_result_budget(10000, 32 * 1024 * 1024);
+            assert_eq!(
+                rows(&exec, "SELECT COUNT(*), COUNT(v) FROM many")[0],
+                vec![Some("2048".into()), Some("2048".into())]
+            );
+        }
+        for sql in [
+            "SELECT id FROM many ORDER BY v LIMIT 1",
+            "SELECT SUM(v) FROM many",
+            "SELECT v, COUNT(*) FROM many GROUP BY v",
+            "EXPLAIN ANALYZE SELECT id FROM many ORDER BY v",
+            "SELECT many.id FROM many JOIN other ON many.v = other.v LIMIT 1",
+        ] {
+            let _scope = crate::volcano::begin_work(64 * 1024);
+            exec.set_result_budget(10000, 32 * 1024 * 1024);
+            let result = exec.execute(&parse_sql(sql).unwrap());
+            assert!(
+                matches!(result, Err(e) if e.contains("working memory budget")),
+                "{sql}"
+            );
+        }
+        assert!(!crate::volcano::work_limited());
+        exec.set_result_budget(10000, 32 * 1024 * 1024);
+        assert_eq!(
+            rows(&exec, "SELECT COUNT(*) FROM many")[0][0].as_deref(),
+            Some("2048")
+        );
     }
 
     #[test]

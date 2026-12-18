@@ -73,6 +73,21 @@ impl PlanExecutor {
 
     /// Execute a plan node, returning rows.
     pub fn execute_plan(&self, plan: &PlanNode) -> Result<Vec<Row>, String> {
+        if crate::volcano::work_limited() {
+            let scan = crate::volcano::ScanContext {
+                scan_seq: self.read_seq(),
+                overlay: HashMap::new(),
+                reads: None,
+            };
+            let mut iter = crate::volcano::try_compile_plan_with_scan(
+                plan,
+                &self.db,
+                &self.catalog,
+                Some(&scan),
+            )?;
+            iter.check_error()?;
+            return iter.try_collect_all();
+        }
         match plan {
             PlanNode::Scan {
                 table,

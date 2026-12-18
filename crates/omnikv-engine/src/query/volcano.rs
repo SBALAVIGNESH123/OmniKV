@@ -43,6 +43,60 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static WORK_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct WorkScope(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for WorkScope {
+    fn drop(&mut self) {
+        WORK_BYTES.set(None);
+    }
+}
+
+pub(crate) fn begin_work(bytes: usize) -> Option<WorkScope> {
+    if WORK_BYTES.get().is_some() {
+        return None;
+    }
+    WORK_BYTES.set(Some(bytes));
+    Some(WorkScope(std::marker::PhantomData))
+}
+
+pub(crate) fn work_limited() -> bool {
+    WORK_BYTES.get().is_some()
+}
+
+pub(crate) fn check_work(bytes: usize) -> Result<(), String> {
+    if WORK_BYTES.get().is_some_and(|left| bytes > left) {
+        return Err("query exceeds PgWire working memory budget".into());
+    }
+    Ok(())
+}
+
+// Count materializations cumulatively so nested plans cannot each spend the full budget.
+pub(crate) fn charge_work(bytes: usize) -> Result<(), String> {
+    check_work(bytes)?;
+    WORK_BYTES.set(WORK_BYTES.get().map(|left| left - bytes));
+    Ok(())
+}
+
+fn row_bytes(row: &Row) -> usize {
+    let base = std::mem::size_of::<Row>().saturating_add(row.capacity().saturating_mul(64));
+    row.iter().fold(base, |bytes, (key, value)| {
+        bytes
+            .saturating_add(key.capacity())
+            .saturating_add(value.as_ref().map_or(0, String::capacity))
+    })
+}
+
+pub(crate) fn retain_row(row: &Row) -> Result<(), String> {
+    if work_limited() {
+        charge_work(row_bytes(row))?;
+    }
+    Ok(())
+}
+
 pub(crate) struct QueryDeadlineGuard {
     prev: Option<std::time::Instant>,
 }
@@ -145,6 +199,7 @@ pub trait RowIterator {
             if rows.len().trailing_zeros() >= 6 {
                 check_query_deadline()?;
             }
+            retain_row(&row)?;
             rows.push(row);
         }
         Ok(rows)
@@ -167,8 +222,14 @@ pub const DEFAULT_ROW_CHUNK_SIZE: usize = 1024;
 /// later statements will see them — PostgreSQL's read-your-own-writes.
 /// A delete in the overlay removes the row; a write replaces it.
 pub struct SeqScanIter {
-    rows: Vec<Row>,
-    pos: usize,
+    db: Arc<OmniKV>,
+    cursor: Option<crate::RangeCursor>,
+    table: String,
+    format: RowFormat,
+    overlay: TxnOverlay,
+    staged: Vec<String>,
+    staged_pos: usize,
+    needed: Vec<String>,
     error: Option<String>,
 }
 
@@ -184,20 +245,9 @@ impl SeqScanIter {
         Self::with_scan(db, table, db.get_seq(), None, None)
     }
 
-    /// Create with column pruning — only deserialize needed columns.
     pub fn new_pruned(db: &Arc<OmniKV>, table: &TableDef, needed: &[String]) -> Self {
         let mut iter = Self::new(db, table);
-        if !needed.is_empty() {
-            let pruned_rows = std::mem::take(&mut iter.rows)
-                .into_iter()
-                .map(|full| {
-                    full.into_iter()
-                        .filter(|(k, _)| needed.iter().any(|c| c.eq_ignore_ascii_case(k)))
-                        .collect::<Row>()
-                })
-                .collect::<Vec<_>>();
-            iter.rows = pruned_rows;
-        }
+        iter.needed = needed.to_vec();
         iter
     }
 
@@ -221,97 +271,101 @@ impl SeqScanIter {
         {
             collector.record_range(&prefix, &end);
         }
-        let stored = match db.scan_prefix(&prefix, scan_seq) {
-            Ok(stored) => stored,
-            Err(error) => {
-                return Self {
-                    rows: Vec::new(),
-                    pos: 0,
-                    error: Some(format!(
-                        "storage scan failed for table '{}': {error}",
-                        table.name
-                    )),
-                };
-            }
+        let (cursor, mut error) = match db.prefix_cursor(&prefix, scan_seq) {
+            Ok(cursor) => (Some(cursor), None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "storage scan failed for table '{}': {e}",
+                    table.name
+                )),
+            ),
         };
-        let mut rows = Vec::with_capacity(stored.len());
-        for (idx, (key, value)) in stored.into_iter().enumerate() {
-            if idx.trailing_zeros() >= 8
-                && let Err(error) = check_query_deadline()
-            {
-                return Self {
-                    rows: Vec::new(),
-                    pos: 0,
-                    error: Some(error),
-                };
-            }
-            if let Some(ov) = overlay {
-                // The overlay owns this key — written or deleted by
-                // this transaction. Skip the stored copy; the overlay
-                // copy is applied below.
-                if ov.contains_key(key.as_str()) {
-                    continue;
-                }
-            }
-            match crate::plan_exec::PlanExecutor::deserialize_row_checked(&value, table.row_format)
-            {
-                Ok(row) => rows.push(row),
-                Err(error) => {
-                    return Self {
-                        rows,
-                        pos: 0,
-                        error: Some(format!("table '{}' row decode failed: {error}", table.name)),
-                    };
-                }
-            }
-        }
-        if let Some(ov) = overlay {
-            for (key, value) in ov {
-                let in_table = key.starts_with(prefix.as_str()) && key.len() > prefix.len();
-                if let (true, Some(serialized)) = (in_table, value) {
-                    match crate::plan_exec::PlanExecutor::deserialize_row_checked(
-                        serialized,
-                        RowFormat::Typed,
-                    ) {
-                        Ok(row) => rows.push(row),
-                        Err(error) => {
-                            return Self {
-                                rows,
-                                pos: 0,
-                                error: Some(format!(
-                                    "table '{}' staged row decode failed: {error}",
-                                    table.name
-                                )),
-                            };
-                        }
+        let mut staged = Vec::new();
+        let mut pending = TxnOverlay::new();
+        if let Some(overlay) = overlay {
+            for (key, value) in overlay {
+                if key.starts_with(&prefix) {
+                    let bytes = 96 + 2 * key.len() + value.as_ref().map_or(0, String::len);
+                    if let Err(e) = charge_work(bytes) {
+                        error = Some(e);
+                        break;
                     }
+                    if value.is_some() && key.len() > prefix.len() {
+                        staged.push(key.clone());
+                    }
+                    pending.insert(key.clone(), value.clone());
                 }
             }
         }
         Self {
-            rows,
-            pos: 0,
-            error: None,
+            db: db.clone(),
+            cursor,
+            table: table.name.clone(),
+            format: table.row_format,
+            overlay: pending,
+            staged,
+            staged_pos: 0,
+            needed: Vec::new(),
+            error,
+        }
+    }
+
+    fn read_next(&mut self) -> Result<Option<Row>, String> {
+        loop {
+            check_query_deadline()?;
+            let Some(cursor) = &mut self.cursor else {
+                return Ok(None);
+            };
+            let stored = cursor.try_next(&self.db).map_err(|error| {
+                format!("storage scan failed for table '{}': {error}", self.table)
+            })?;
+            let mut row = match stored {
+                Some((key, value)) => {
+                    if self.overlay.contains_key(&key) {
+                        continue;
+                    }
+                    crate::plan_exec::PlanExecutor::deserialize_row_checked(&value, self.format)
+                        .map_err(|error| {
+                            format!("table '{}' row decode failed: {error}", self.table)
+                        })?
+                }
+                None => {
+                    let Some(key) = self.staged.get(self.staged_pos) else {
+                        return Ok(None);
+                    };
+                    self.staged_pos += 1;
+                    let value = self
+                        .overlay
+                        .get(key)
+                        .and_then(Option::as_ref)
+                        .ok_or("missing staged row")?;
+                    crate::plan_exec::PlanExecutor::deserialize_row_checked(value, RowFormat::Typed)
+                        .map_err(|error| {
+                            format!("table '{}' staged row decode failed: {error}", self.table)
+                        })?
+                }
+            };
+            if work_limited() {
+                check_work(row_bytes(&row))?;
+            }
+            if !self.needed.is_empty() {
+                row.retain(|key, _| self.needed.iter().any(|c| c.eq_ignore_ascii_case(key)));
+            }
+            return Ok(Some(row));
         }
     }
 }
 
 impl RowIterator for SeqScanIter {
     fn next_row(&mut self) -> Option<Row> {
-        if self.pos < self.rows.len() {
-            let row = self.rows[self.pos].clone();
-            self.pos += 1;
-            Some(row)
-        } else {
-            None
-        }
+        self.try_next_row().ok().flatten()
     }
 
     fn try_next_row(&mut self) -> Result<Option<Row>, String> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
-        Ok(self.next_row())
+        self.check_error()?;
+        self.read_next()
+            .inspect_err(|e| self.error = Some(e.clone()))
     }
 
     fn check_error(&self) -> Result<(), String> {
@@ -319,22 +373,13 @@ impl RowIterator for SeqScanIter {
     }
 
     fn reset(&mut self) {
-        self.pos = 0;
-    }
-
-    fn next_chunk(&mut self, max_rows: usize, out: &mut Vec<Row>) -> usize {
-        let remaining = self.rows.len().saturating_sub(self.pos);
-        let take = remaining.min(max_rows);
-        if take == 0 {
-            return 0;
+        if let Some(cursor) = &mut self.cursor {
+            cursor.reset();
         }
-        out.extend(self.rows[self.pos..self.pos + take].iter().cloned());
-        self.pos += take;
-        take
+        self.staged_pos = 0;
     }
 }
 
-/// Index-backed point/range scan resolving index keys to table rows.
 pub struct IndexScanIter {
     rows: Vec<Row>,
     pos: usize,
@@ -527,7 +572,12 @@ impl IndexScanIter {
                     &value,
                     table.row_format,
                 ) {
-                    Ok(row) => rows.push(row),
+                    Ok(row) => {
+                        if let Err(error) = retain_row(&row) {
+                            return Self::from_error(error);
+                        }
+                        rows.push(row);
+                    }
                     Err(error) => {
                         return Self {
                             rows,
@@ -974,10 +1024,14 @@ impl RowIterator for ProjectIter {
     }
 
     fn try_next_row(&mut self) -> Result<Option<Row>, String> {
-        Ok(self
-            .child
-            .try_next_row()?
-            .map(|row| project_row(row, &self.columns)))
+        let Some(row) = self.child.try_next_row()? else {
+            return Ok(None);
+        };
+        let projected = project_row(row, &self.columns);
+        if work_limited() {
+            check_work(row_bytes(&projected))?;
+        }
+        Ok(Some(projected))
     }
 
     fn check_error(&self) -> Result<(), String> {
@@ -1177,8 +1231,7 @@ pub struct HashJoinIter {
     // The build side's own qualifier, so it is stored `table.column` too
     // and a qualified predicate binds to the right table on either side.
     build_prefix: String,
-    // Buffer for multiple matches on the join
-    current_matches: Vec<Row>,
+    current_match: Option<(String, Row)>,
     match_pos: usize,
     // For RIGHT JOIN: track which build keys were matched
     matched_build_keys: std::collections::HashSet<String>,
@@ -1210,19 +1263,28 @@ impl HashJoinIter {
         let mut hash_table: HashMap<String, Vec<Row>> = HashMap::new();
         let mut null_key_build_rows: Vec<Row> = Vec::new();
         let mut error = None;
-        let build_rows = match build.try_collect_all() {
-            Ok(rows) => rows,
-            Err(build_error) => {
-                error = Some(build_error);
-                Vec::new()
+        loop {
+            let row = match build.try_next_row() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = check_query_deadline().and_then(|()| retain_row(&row)) {
+                error = Some(e);
+                break;
             }
-        };
-        for row in build_rows {
             let Some(key) = row.get(&build_col).cloned().flatten() else {
                 null_key_build_rows.push(row);
                 continue;
             };
             let key = canonicalize_join_key(&key, build_key_type.as_ref());
+            if let Err(e) = charge_work(128 + 2 * key.len()) {
+                error = Some(e);
+                break;
+            }
             hash_table.entry(key).or_default().push(row);
         }
         Self {
@@ -1234,7 +1296,7 @@ impl HashJoinIter {
             join_type,
             probe_prefix: format!("{probe_table}."),
             build_prefix: format!("{build_table}."),
-            current_matches: Vec::new(),
+            current_match: None,
             match_pos: 0,
             matched_build_keys: std::collections::HashSet::new(),
             right_unmatched: Vec::new(),
@@ -1272,12 +1334,24 @@ impl HashJoinIter {
             if steps.trailing_zeros() >= 7 {
                 check_query_deadline()?;
             }
-            // First, drain any buffered matches
-            if self.match_pos < self.current_matches.len() {
-                let row = self.current_matches[self.match_pos].clone();
+            if let Some((key, probe)) = &self.current_match
+                && let Some(build) = self
+                    .hash_table
+                    .get(key)
+                    .and_then(|rows| rows.get(self.match_pos))
+            {
                 self.match_pos += 1;
-                return Ok(Some(row));
+                let mut combined = qualify_row(build.clone(), &self.build_prefix);
+                for (k, v) in probe {
+                    combined.insert(format!("{}{k}", self.probe_prefix), v.clone());
+                    combined.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                if work_limited() {
+                    check_work(row_bytes(&combined))?;
+                }
+                return Ok(Some(combined));
             }
+            self.current_match = None;
 
             // For RIGHT JOIN: after probe exhausted, emit unmatched build rows
             if self.probe_exhausted {
@@ -1296,19 +1370,18 @@ impl HashJoinIter {
                     // Probe exhausted — for RIGHT JOIN, collect unmatched build rows
                     self.probe_exhausted = true;
                     if matches!(self.join_type, JoinType::Right) {
-                        for (key, rows) in &self.hash_table {
-                            if !self.matched_build_keys.contains(key) {
-                                self.right_unmatched.extend(
-                                    rows.iter()
-                                        .map(|r| qualify_row(r.clone(), &self.build_prefix)),
-                                );
-                            }
+                        let unmatched = self
+                            .hash_table
+                            .iter()
+                            .filter(|(key, _)| !self.matched_build_keys.contains(*key))
+                            .flat_map(|(_, rows)| rows)
+                            .chain(&self.null_key_build_rows);
+                        for row in unmatched {
+                            check_query_deadline()?;
+                            let qualified = qualify_row(row.clone(), &self.build_prefix);
+                            retain_row(&qualified)?;
+                            self.right_unmatched.push(qualified);
                         }
-                        self.right_unmatched.extend(
-                            self.null_key_build_rows
-                                .iter()
-                                .map(|r| qualify_row(r.clone(), &self.build_prefix)),
-                        );
                     }
                     continue;
                 }
@@ -1319,37 +1392,14 @@ impl HashJoinIter {
                 .flatten()
                 .map(|k| canonicalize_join_key(&k, self.probe_key_type.as_ref()));
 
-            // A NULL probe key matches nothing: `NULL = x` is UNKNOWN, so it
-            // must not fall through to a "" lookup and hit a build row whose
-            // key is a real empty string.
-            let matched = key
-                .as_deref()
-                .and_then(|k| self.hash_table.get(k))
-                .map(|build_rows| {
-                    if matches!(self.join_type, JoinType::Right) {
-                        self.matched_build_keys
-                            .insert(key.clone().unwrap_or_default());
-                    }
-                    self.current_matches.clear();
-                    self.match_pos = 0;
-                    for build_row in build_rows {
-                        let mut combined = Row::new();
-                        for (k, v) in build_row {
-                            combined.insert(k.clone(), v.clone());
-                            combined.insert(format!("{}{k}", self.build_prefix), v.clone());
-                        }
-                        for (k, v) in &probe_row {
-                            // Also store it qualified so a shared name isn't dropped.
-                            combined.insert(format!("{}{k}", self.probe_prefix), v.clone());
-                            combined.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                        self.current_matches.push(combined);
-                    }
-                });
-
-            if matched.is_none() && matches!(self.join_type, JoinType::Left) {
-                self.current_matches = vec![qualify_row(probe_row, &self.probe_prefix)];
+            if let Some(key) = key.filter(|k| self.hash_table.contains_key(k)) {
+                if matches!(self.join_type, JoinType::Right) {
+                    self.matched_build_keys.insert(key.clone());
+                }
+                self.current_match = Some((key, probe_row));
                 self.match_pos = 0;
+            } else if matches!(self.join_type, JoinType::Left) {
+                return Ok(Some(qualify_row(probe_row, &self.probe_prefix)));
             }
         }
     }
@@ -1381,6 +1431,29 @@ pub struct AggregateIter {
     error: Option<String>,
 }
 
+fn count_rows(child: &mut dyn RowIterator, columns: &[SelectColumn]) -> Result<Row, String> {
+    let mut counts = columns
+        .iter()
+        .filter_map(|column| match column.unwrap_alias() {
+            SelectColumn::Aggregate(AggFunc::Count, target) => Some((target.as_str(), 0u64)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    child.check_error()?;
+    while let Some(row) = child.try_next_row()? {
+        check_query_deadline()?;
+        for (target, count) in &mut counts {
+            if *target == "*" || row_lookup(&row, target).is_some() {
+                *count = count.checked_add(1).ok_or("COUNT overflow")?;
+            }
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(target, n)| (format!("count({target})"), Some(n.to_string())))
+        .collect())
+}
+
 impl AggregateIter {
     pub fn new(
         mut child: Box<dyn RowIterator>,
@@ -1398,6 +1471,25 @@ impl AggregateIter {
                     error: Some(error),
                 };
             }
+        }
+        if group_by.is_empty()
+            && !agg_columns.is_empty()
+            && agg_columns
+                .iter()
+                .all(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(AggFunc::Count, _)))
+        {
+            return match count_rows(child.as_mut(), &agg_columns) {
+                Ok(row) => Self {
+                    result: vec![row],
+                    pos: 0,
+                    error: None,
+                },
+                Err(error) => Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                },
+            };
         }
         let (all_rows, error) = match child.try_collect_all() {
             Ok(rows) => (rows, None),
@@ -1459,6 +1551,13 @@ impl AggregateIter {
                 .map(|g| encode_key_part(row_lookup(row, g)))
                 .collect::<Vec<_>>()
                 .join("\u{0}");
+            if let Err(error) = charge_work(96 + key.len()) {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
             groups.entry(key).or_default().push(row);
         }
 
@@ -1503,6 +1602,13 @@ impl AggregateIter {
                     }
                     _ => {}
                 }
+            }
+            if let Err(error) = retain_row(&row) {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
             }
             result.push(row);
         }

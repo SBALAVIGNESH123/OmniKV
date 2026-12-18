@@ -1401,6 +1401,10 @@ fn check_failed_transaction(conn: &ConnectionState, sql: &str) -> bool {
         )
 }
 
+fn named_count<T>(entries: &HashMap<String, T>) -> usize {
+    entries.len() - usize::from(entries.contains_key(""))
+}
+
 /// Parse replaces only the unnamed statement. Bound portals keep their own SQL.
 fn handle_parse(
     conn: &mut ConnectionState,
@@ -1505,7 +1509,7 @@ fn handle_parse(
         let msg = format!("prepared statement \"{name}\" already exists");
         return extended_protocol_error(stream, conn, "42P05", &msg);
     }
-    if conn.named_statements.len() >= MAX_PGWIRE_PREPARED_STATEMENTS {
+    if !name.is_empty() && named_count(&conn.named_statements) >= MAX_PGWIRE_PREPARED_STATEMENTS {
         let msg = format!(
             "too many prepared statements (max {MAX_PGWIRE_PREPARED_STATEMENTS}); close some first"
         );
@@ -1689,7 +1693,7 @@ fn handle_bind(
             Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
         }
     }
-    if !conn.portals.contains_key(portal_name) && conn.portals.len() >= MAX_PGWIRE_PORTALS {
+    if !portal_name.is_empty() && named_count(&conn.portals) >= MAX_PGWIRE_PORTALS {
         let msg = format!("too many portals (max {MAX_PGWIRE_PORTALS}); close some first");
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
@@ -3644,7 +3648,10 @@ fn merge_staged_writes_into_txn(
 /// 42P01 undefined table, 42P07 duplicate table, and the catch-all
 /// internal-error code.
 fn sqlstate_for_exec_error(e: &str) -> &'static str {
-    if e.contains("PgWire result budget") || e.contains("query byte budget") {
+    if e.contains("PgWire result budget")
+        || e.contains("PgWire working memory budget")
+        || e.contains("query byte budget")
+    {
         "54000"
     } else if e.contains("ORDER BY position") {
         "42P10"

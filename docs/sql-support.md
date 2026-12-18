@@ -75,6 +75,8 @@ substituted into the parsed statement AS DATA — never re-parsed as SQL — so
 parameter bytes cannot alter statement structure. An explicitly NULL Bind
 value binds as `NULL`; a placeholder with no bound value is a `08P01` error
 — missing is not NULL (full NULL comparison support is not implemented yet).
+Float parameters accept finite values only. PostgreSQL special values
+(`NaN`, `Infinity` and `-Infinity`) are unsupported in text and binary Bind.
 See [protocol-limits.md](protocol-limits.md) for the full extended-protocol
 contract, including named statements, portals, `ParameterDescription`,
 `PortalSuspended` row capping, and the skip-until-Sync error rule.
