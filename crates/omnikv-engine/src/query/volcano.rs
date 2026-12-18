@@ -34,6 +34,105 @@ use crate::sql_exec::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// PostgreSQL-compatible cancellation error message raised when an active
+/// `SqlExecutor` query timeout expires during execution.
+pub const QUERY_TIMEOUT_ERROR: &str = "canceling statement due to statement timeout";
+
+thread_local! {
+    static ACTIVE_QUERY_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static WORK_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) struct WorkScope(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl Drop for WorkScope {
+    fn drop(&mut self) {
+        WORK_BYTES.set(None);
+    }
+}
+
+pub(crate) fn begin_work(bytes: usize) -> Option<WorkScope> {
+    if WORK_BYTES.get().is_some() {
+        return None;
+    }
+    WORK_BYTES.set(Some(bytes));
+    Some(WorkScope(std::marker::PhantomData))
+}
+
+pub(crate) fn work_limited() -> bool {
+    WORK_BYTES.get().is_some()
+}
+
+pub(crate) fn check_work(bytes: usize) -> Result<(), String> {
+    if WORK_BYTES.get().is_some_and(|left| bytes > left) {
+        return Err("query exceeds PgWire working memory budget".into());
+    }
+    Ok(())
+}
+
+// Count materializations cumulatively so nested plans cannot each spend the full budget.
+pub(crate) fn charge_work(bytes: usize) -> Result<(), String> {
+    check_work(bytes)?;
+    WORK_BYTES.set(WORK_BYTES.get().map(|left| left - bytes));
+    Ok(())
+}
+
+fn row_bytes(row: &Row) -> usize {
+    let base = std::mem::size_of::<Row>().saturating_add(row.capacity().saturating_mul(64));
+    row.iter().fold(base, |bytes, (key, value)| {
+        bytes
+            .saturating_add(key.capacity())
+            .saturating_add(value.as_ref().map_or(0, String::capacity))
+    })
+}
+
+pub(crate) fn retain_row(row: &Row) -> Result<(), String> {
+    if work_limited() {
+        charge_work(row_bytes(row))?;
+    }
+    Ok(())
+}
+
+pub(crate) struct QueryDeadlineGuard {
+    prev: Option<std::time::Instant>,
+}
+
+impl Drop for QueryDeadlineGuard {
+    fn drop(&mut self) {
+        ACTIVE_QUERY_DEADLINE.with(|cell| cell.set(self.prev));
+    }
+}
+
+pub(crate) fn install_query_deadline(deadline: Option<std::time::Instant>) -> QueryDeadlineGuard {
+    let prev = ACTIVE_QUERY_DEADLINE.with(|cell| {
+        let old = cell.get();
+        let effective = match (old, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        cell.set(effective);
+        old
+    });
+    QueryDeadlineGuard { prev }
+}
+
+#[inline]
+pub(crate) fn check_query_deadline() -> Result<(), String> {
+    ACTIVE_QUERY_DEADLINE.with(|cell| {
+        if let Some(deadline) = cell.get()
+            && std::time::Instant::now() > deadline
+        {
+            return Err(QUERY_TIMEOUT_ERROR.to_string());
+        }
+        Ok(())
+    })
+}
+
 // ─── Iterator Trait ─────────────────────────────────────────────────────────
 
 /// The core volcano iterator trait. Every operator implements this.
@@ -97,6 +196,10 @@ pub trait RowIterator {
     fn try_collect_all(&mut self) -> Result<Vec<Row>, String> {
         let mut rows = Vec::new();
         while let Some(row) = self.try_next_row()? {
+            if rows.len().trailing_zeros() >= 6 {
+                check_query_deadline()?;
+            }
+            retain_row(&row)?;
             rows.push(row);
         }
         Ok(rows)
@@ -119,8 +222,14 @@ pub const DEFAULT_ROW_CHUNK_SIZE: usize = 1024;
 /// later statements will see them — PostgreSQL's read-your-own-writes.
 /// A delete in the overlay removes the row; a write replaces it.
 pub struct SeqScanIter {
-    rows: Vec<Row>,
-    pos: usize,
+    db: Arc<OmniKV>,
+    cursor: Option<crate::RangeCursor>,
+    table: String,
+    format: RowFormat,
+    overlay: TxnOverlay,
+    staged: Vec<String>,
+    staged_pos: usize,
+    needed: Vec<String>,
     error: Option<String>,
 }
 
@@ -136,20 +245,9 @@ impl SeqScanIter {
         Self::with_scan(db, table, db.get_seq(), None, None)
     }
 
-    /// Create with column pruning — only deserialize needed columns.
     pub fn new_pruned(db: &Arc<OmniKV>, table: &TableDef, needed: &[String]) -> Self {
         let mut iter = Self::new(db, table);
-        if !needed.is_empty() {
-            let pruned_rows = std::mem::take(&mut iter.rows)
-                .into_iter()
-                .map(|full| {
-                    full.into_iter()
-                        .filter(|(k, _)| needed.iter().any(|c| c.eq_ignore_ascii_case(k)))
-                        .collect::<Row>()
-                })
-                .collect::<Vec<_>>();
-            iter.rows = pruned_rows;
-        }
+        iter.needed = needed.to_vec();
         iter
     }
 
@@ -173,88 +271,101 @@ impl SeqScanIter {
         {
             collector.record_range(&prefix, &end);
         }
-        let stored = match db.scan_prefix(&prefix, scan_seq) {
-            Ok(stored) => stored,
-            Err(error) => {
-                return Self {
-                    rows: Vec::new(),
-                    pos: 0,
-                    error: Some(format!(
-                        "storage scan failed for table '{}': {error}",
-                        table.name
-                    )),
-                };
-            }
+        let (cursor, mut error) = match db.prefix_cursor(&prefix, scan_seq) {
+            Ok(cursor) => (Some(cursor), None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "storage scan failed for table '{}': {e}",
+                    table.name
+                )),
+            ),
         };
-        let mut rows = Vec::with_capacity(stored.len());
-        for (key, value) in stored {
-            if let Some(ov) = overlay {
-                // The overlay owns this key — written or deleted by
-                // this transaction. Skip the stored copy; the overlay
-                // copy is applied below.
-                if ov.contains_key(key.as_str()) {
-                    continue;
-                }
-            }
-            match crate::plan_exec::PlanExecutor::deserialize_row_checked(&value, table.row_format)
-            {
-                Ok(row) => rows.push(row),
-                Err(error) => {
-                    return Self {
-                        rows,
-                        pos: 0,
-                        error: Some(format!("table '{}' row decode failed: {error}", table.name)),
-                    };
-                }
-            }
-        }
-        if let Some(ov) = overlay {
-            for (key, value) in ov {
-                let in_table = key.starts_with(prefix.as_str()) && key.len() > prefix.len();
-                if let (true, Some(serialized)) = (in_table, value) {
-                    match crate::plan_exec::PlanExecutor::deserialize_row_checked(
-                        serialized,
-                        RowFormat::Typed,
-                    ) {
-                        Ok(row) => rows.push(row),
-                        Err(error) => {
-                            return Self {
-                                rows,
-                                pos: 0,
-                                error: Some(format!(
-                                    "table '{}' staged row decode failed: {error}",
-                                    table.name
-                                )),
-                            };
-                        }
+        let mut staged = Vec::new();
+        let mut pending = TxnOverlay::new();
+        if let Some(overlay) = overlay {
+            for (key, value) in overlay {
+                if key.starts_with(&prefix) {
+                    let bytes = 96 + 2 * key.len() + value.as_ref().map_or(0, String::len);
+                    if let Err(e) = charge_work(bytes) {
+                        error = Some(e);
+                        break;
                     }
+                    if value.is_some() && key.len() > prefix.len() {
+                        staged.push(key.clone());
+                    }
+                    pending.insert(key.clone(), value.clone());
                 }
             }
         }
         Self {
-            rows,
-            pos: 0,
-            error: None,
+            db: db.clone(),
+            cursor,
+            table: table.name.clone(),
+            format: table.row_format,
+            overlay: pending,
+            staged,
+            staged_pos: 0,
+            needed: Vec::new(),
+            error,
+        }
+    }
+
+    fn read_next(&mut self) -> Result<Option<Row>, String> {
+        loop {
+            check_query_deadline()?;
+            let Some(cursor) = &mut self.cursor else {
+                return Ok(None);
+            };
+            let stored = cursor.try_next(&self.db).map_err(|error| {
+                format!("storage scan failed for table '{}': {error}", self.table)
+            })?;
+            let mut row = match stored {
+                Some((key, value)) => {
+                    if self.overlay.contains_key(&key) {
+                        continue;
+                    }
+                    crate::plan_exec::PlanExecutor::deserialize_row_checked(&value, self.format)
+                        .map_err(|error| {
+                            format!("table '{}' row decode failed: {error}", self.table)
+                        })?
+                }
+                None => {
+                    let Some(key) = self.staged.get(self.staged_pos) else {
+                        return Ok(None);
+                    };
+                    self.staged_pos += 1;
+                    let value = self
+                        .overlay
+                        .get(key)
+                        .and_then(Option::as_ref)
+                        .ok_or("missing staged row")?;
+                    crate::plan_exec::PlanExecutor::deserialize_row_checked(value, RowFormat::Typed)
+                        .map_err(|error| {
+                            format!("table '{}' staged row decode failed: {error}", self.table)
+                        })?
+                }
+            };
+            if work_limited() {
+                check_work(row_bytes(&row))?;
+            }
+            if !self.needed.is_empty() {
+                row.retain(|key, _| self.needed.iter().any(|c| c.eq_ignore_ascii_case(key)));
+            }
+            return Ok(Some(row));
         }
     }
 }
 
 impl RowIterator for SeqScanIter {
     fn next_row(&mut self) -> Option<Row> {
-        if self.pos < self.rows.len() {
-            let row = self.rows[self.pos].clone();
-            self.pos += 1;
-            Some(row)
-        } else {
-            None
-        }
+        self.try_next_row().ok().flatten()
     }
 
     fn try_next_row(&mut self) -> Result<Option<Row>, String> {
-        if let Some(error) = &self.error {
-            return Err(error.clone());
-        }
-        Ok(self.next_row())
+        self.check_error()?;
+        self.read_next()
+            .inspect_err(|e| self.error = Some(e.clone()))
     }
 
     fn check_error(&self) -> Result<(), String> {
@@ -262,22 +373,13 @@ impl RowIterator for SeqScanIter {
     }
 
     fn reset(&mut self) {
-        self.pos = 0;
-    }
-
-    fn next_chunk(&mut self, max_rows: usize, out: &mut Vec<Row>) -> usize {
-        let remaining = self.rows.len().saturating_sub(self.pos);
-        let take = remaining.min(max_rows);
-        if take == 0 {
-            return 0;
+        if let Some(cursor) = &mut self.cursor {
+            cursor.reset();
         }
-        out.extend(self.rows[self.pos..self.pos + take].iter().cloned());
-        self.pos += take;
-        take
+        self.staged_pos = 0;
     }
 }
 
-/// Index-backed point/range scan resolving index keys to table rows.
 pub struct IndexScanIter {
     rows: Vec<Row>,
     pos: usize,
@@ -441,7 +543,16 @@ impl IndexScanIter {
 
         let mut rows = Vec::with_capacity(primary_keys.len());
         let mut seen = std::collections::HashSet::new();
-        for primary_key in primary_keys {
+        for (idx, primary_key) in primary_keys.into_iter().enumerate() {
+            if idx.trailing_zeros() >= 8
+                && let Err(error) = check_query_deadline()
+            {
+                return Self {
+                    rows: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
             if !seen.insert(primary_key.clone()) {
                 continue;
             }
@@ -461,7 +572,12 @@ impl IndexScanIter {
                     &value,
                     table.row_format,
                 ) {
-                    Ok(row) => rows.push(row),
+                    Ok(row) => {
+                        if let Err(error) = retain_row(&row) {
+                            return Self::from_error(error);
+                        }
+                        rows.push(row);
+                    }
                     Err(error) => {
                         return Self {
                             rows,
@@ -593,7 +709,7 @@ fn index_bounds(
                 );
             }
             WhereExpr::Comparison { column, op, value } => {
-                let (qualifies, bare_col) = match column.split_once('.') {
+                let (qualifies, bare_col) = match crate::sql::split_unquoted_dot(column) {
                     Some((qual, name)) => (qual.eq_ignore_ascii_case(table_name), name),
                     None => (true, column.as_str()),
                 };
@@ -622,7 +738,12 @@ fn index_bounds(
                     && *field_type == crate::secondary_index::IndexFieldType::Float
                     && value
                         .as_f64()
-                        .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+                        .filter(|f| f.is_finite())
+                        .or_else(|| {
+                            value
+                                .as_str()
+                                .and_then(|s| s.parse::<f64>().ok().filter(|f| f.is_finite()))
+                        })
                         .is_some_and(|f| f == 0.0);
                 let (low_val, low_enc, high_val, high_enc) = if is_v0_zero_float {
                     let neg_val = serde_json::Value::String("-0.0".into());
@@ -839,10 +960,11 @@ impl RowIterator for FilterIter {
 
     fn try_next_row(&mut self) -> Result<Option<Row>, String> {
         loop {
+            check_query_deadline()?;
             let Some(row) = self.child.try_next_row()? else {
                 return Ok(None);
             };
-            if eval_where_typed(&row, &self.predicate, &self.col_types) {
+            if try_eval_where_typed(&row, &self.predicate, &self.col_types)? {
                 return Ok(Some(row));
             }
         }
@@ -902,10 +1024,14 @@ impl RowIterator for ProjectIter {
     }
 
     fn try_next_row(&mut self) -> Result<Option<Row>, String> {
-        Ok(self
-            .child
-            .try_next_row()?
-            .map(|row| project_row(row, &self.columns)))
+        let Some(row) = self.child.try_next_row()? else {
+            return Ok(None);
+        };
+        let projected = project_row(row, &self.columns);
+        if work_limited() {
+            check_work(row_bytes(&projected))?;
+        }
+        Ok(Some(projected))
     }
 
     fn check_error(&self) -> Result<(), String> {
@@ -928,12 +1054,15 @@ impl RowIterator for ProjectIter {
 }
 
 fn project_row(row: Row, columns: &[SelectColumn]) -> Row {
-    if columns.iter().any(|c| matches!(c, SelectColumn::Star)) {
+    if columns
+        .iter()
+        .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
+    {
         return row;
     }
     let mut projected = Row::new();
     for col in columns {
-        match col {
+        match col.unwrap_alias() {
             SelectColumn::Named(n) => {
                 if let Some(v) = row_lookup(&row, n) {
                     projected.insert(n.clone(), Some(v.to_string()));
@@ -1102,8 +1231,7 @@ pub struct HashJoinIter {
     // The build side's own qualifier, so it is stored `table.column` too
     // and a qualified predicate binds to the right table on either side.
     build_prefix: String,
-    // Buffer for multiple matches on the join
-    current_matches: Vec<Row>,
+    current_match: Option<(String, Row)>,
     match_pos: usize,
     // For RIGHT JOIN: track which build keys were matched
     matched_build_keys: std::collections::HashSet<String>,
@@ -1135,19 +1263,28 @@ impl HashJoinIter {
         let mut hash_table: HashMap<String, Vec<Row>> = HashMap::new();
         let mut null_key_build_rows: Vec<Row> = Vec::new();
         let mut error = None;
-        let build_rows = match build.try_collect_all() {
-            Ok(rows) => rows,
-            Err(build_error) => {
-                error = Some(build_error);
-                Vec::new()
+        loop {
+            let row = match build.try_next_row() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = check_query_deadline().and_then(|()| retain_row(&row)) {
+                error = Some(e);
+                break;
             }
-        };
-        for row in build_rows {
             let Some(key) = row.get(&build_col).cloned().flatten() else {
                 null_key_build_rows.push(row);
                 continue;
             };
             let key = canonicalize_join_key(&key, build_key_type.as_ref());
+            if let Err(e) = charge_work(128 + 2 * key.len()) {
+                error = Some(e);
+                break;
+            }
             hash_table.entry(key).or_default().push(row);
         }
         Self {
@@ -1159,7 +1296,7 @@ impl HashJoinIter {
             join_type,
             probe_prefix: format!("{probe_table}."),
             build_prefix: format!("{build_table}."),
-            current_matches: Vec::new(),
+            current_match: None,
             match_pos: 0,
             matched_build_keys: std::collections::HashSet::new(),
             right_unmatched: Vec::new(),
@@ -1191,13 +1328,30 @@ impl HashJoinIter {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
+        let mut steps = 0usize;
         loop {
-            // First, drain any buffered matches
-            if self.match_pos < self.current_matches.len() {
-                let row = self.current_matches[self.match_pos].clone();
-                self.match_pos += 1;
-                return Ok(Some(row));
+            steps += 1;
+            if steps.trailing_zeros() >= 7 {
+                check_query_deadline()?;
             }
+            if let Some((key, probe)) = &self.current_match
+                && let Some(build) = self
+                    .hash_table
+                    .get(key)
+                    .and_then(|rows| rows.get(self.match_pos))
+            {
+                self.match_pos += 1;
+                let mut combined = qualify_row(build.clone(), &self.build_prefix);
+                for (k, v) in probe {
+                    combined.insert(format!("{}{k}", self.probe_prefix), v.clone());
+                    combined.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                if work_limited() {
+                    check_work(row_bytes(&combined))?;
+                }
+                return Ok(Some(combined));
+            }
+            self.current_match = None;
 
             // For RIGHT JOIN: after probe exhausted, emit unmatched build rows
             if self.probe_exhausted {
@@ -1216,19 +1370,18 @@ impl HashJoinIter {
                     // Probe exhausted — for RIGHT JOIN, collect unmatched build rows
                     self.probe_exhausted = true;
                     if matches!(self.join_type, JoinType::Right) {
-                        for (key, rows) in &self.hash_table {
-                            if !self.matched_build_keys.contains(key) {
-                                self.right_unmatched.extend(
-                                    rows.iter()
-                                        .map(|r| qualify_row(r.clone(), &self.build_prefix)),
-                                );
-                            }
+                        let unmatched = self
+                            .hash_table
+                            .iter()
+                            .filter(|(key, _)| !self.matched_build_keys.contains(*key))
+                            .flat_map(|(_, rows)| rows)
+                            .chain(&self.null_key_build_rows);
+                        for row in unmatched {
+                            check_query_deadline()?;
+                            let qualified = qualify_row(row.clone(), &self.build_prefix);
+                            retain_row(&qualified)?;
+                            self.right_unmatched.push(qualified);
                         }
-                        self.right_unmatched.extend(
-                            self.null_key_build_rows
-                                .iter()
-                                .map(|r| qualify_row(r.clone(), &self.build_prefix)),
-                        );
                     }
                     continue;
                 }
@@ -1239,37 +1392,14 @@ impl HashJoinIter {
                 .flatten()
                 .map(|k| canonicalize_join_key(&k, self.probe_key_type.as_ref()));
 
-            // A NULL probe key matches nothing: `NULL = x` is UNKNOWN, so it
-            // must not fall through to a "" lookup and hit a build row whose
-            // key is a real empty string.
-            let matched = key
-                .as_deref()
-                .and_then(|k| self.hash_table.get(k))
-                .map(|build_rows| {
-                    if matches!(self.join_type, JoinType::Right) {
-                        self.matched_build_keys
-                            .insert(key.clone().unwrap_or_default());
-                    }
-                    self.current_matches.clear();
-                    self.match_pos = 0;
-                    for build_row in build_rows {
-                        let mut combined = Row::new();
-                        for (k, v) in build_row {
-                            combined.insert(k.clone(), v.clone());
-                            combined.insert(format!("{}{k}", self.build_prefix), v.clone());
-                        }
-                        for (k, v) in &probe_row {
-                            // Also store it qualified so a shared name isn't dropped.
-                            combined.insert(format!("{}{k}", self.probe_prefix), v.clone());
-                            combined.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                        self.current_matches.push(combined);
-                    }
-                });
-
-            if matched.is_none() && matches!(self.join_type, JoinType::Left) {
-                self.current_matches = vec![qualify_row(probe_row, &self.probe_prefix)];
+            if let Some(key) = key.filter(|k| self.hash_table.contains_key(k)) {
+                if matches!(self.join_type, JoinType::Right) {
+                    self.matched_build_keys.insert(key.clone());
+                }
+                self.current_match = Some((key, probe_row));
                 self.match_pos = 0;
+            } else if matches!(self.join_type, JoinType::Left) {
+                return Ok(Some(qualify_row(probe_row, &self.probe_prefix)));
             }
         }
     }
@@ -1301,6 +1431,29 @@ pub struct AggregateIter {
     error: Option<String>,
 }
 
+fn count_rows(child: &mut dyn RowIterator, columns: &[SelectColumn]) -> Result<Row, String> {
+    let mut counts = columns
+        .iter()
+        .filter_map(|column| match column.unwrap_alias() {
+            SelectColumn::Aggregate(AggFunc::Count, target) => Some((target.as_str(), 0u64)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    child.check_error()?;
+    while let Some(row) = child.try_next_row()? {
+        check_query_deadline()?;
+        for (target, count) in &mut counts {
+            if *target == "*" || row_lookup(&row, target).is_some() {
+                *count = count.checked_add(1).ok_or("COUNT overflow")?;
+            }
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(target, n)| (format!("count({target})"), Some(n.to_string())))
+        .collect())
+}
+
 impl AggregateIter {
     pub fn new(
         mut child: Box<dyn RowIterator>,
@@ -1308,6 +1461,36 @@ impl AggregateIter {
         agg_columns: Vec<SelectColumn>,
         types: ColumnTypeMap,
     ) -> Self {
+        for col in &agg_columns {
+            if let SelectColumn::Aggregate(func, target) = col.unwrap_alias()
+                && let Err(error) = validate_aggregate_type(func, type_lookup(&types, target))
+            {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
+        }
+        if group_by.is_empty()
+            && !agg_columns.is_empty()
+            && agg_columns
+                .iter()
+                .all(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(AggFunc::Count, _)))
+        {
+            return match count_rows(child.as_mut(), &agg_columns) {
+                Ok(row) => Self {
+                    result: vec![row],
+                    pos: 0,
+                    error: None,
+                },
+                Err(error) => Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                },
+            };
+        }
         let (all_rows, error) = match child.try_collect_all() {
             Ok(rows) => (rows, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -1324,16 +1507,25 @@ impl AggregateIter {
         if group_by.is_empty()
             && agg_columns
                 .iter()
-                .any(|c| matches!(c, SelectColumn::Aggregate(..)))
+                .any(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(..)))
         {
             // Aggregate without GROUP BY — single result row
             let refs: Vec<&Row> = all_rows.iter().collect();
             let mut row = Row::new();
             for col in &agg_columns {
-                if let SelectColumn::Aggregate(func, target) = col {
-                    let (name, val) =
-                        compute_aggregate(func, target, &refs, type_lookup(&types, target));
-                    row.insert(name, val);
+                if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
+                    match compute_aggregate(func, target, &refs, type_lookup(&types, target)) {
+                        Ok((name, val)) => {
+                            row.insert(name, val);
+                        }
+                        Err(error) => {
+                            return Self {
+                                result: Vec::new(),
+                                pos: 0,
+                                error: Some(error),
+                            };
+                        }
+                    }
                 }
             }
             return Self {
@@ -1343,38 +1535,80 @@ impl AggregateIter {
             };
         }
 
-        let mut groups: HashMap<String, Vec<Row>> = HashMap::new();
-        for row in &all_rows {
+        let mut groups: HashMap<String, Vec<&Row>> = HashMap::new();
+        for (idx, row) in all_rows.iter().enumerate() {
+            if idx.trailing_zeros() >= 8
+                && let Err(error) = check_query_deadline()
+            {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
             let key: String = group_by
                 .iter()
                 .map(|g| encode_key_part(row_lookup(row, g)))
                 .collect::<Vec<_>>()
                 .join("\u{0}");
-            groups.entry(key).or_default().push(row.clone());
+            if let Err(error) = charge_work(96 + key.len()) {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
+            }
+            groups.entry(key).or_default().push(row);
         }
 
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(groups.len());
         for group_rows in groups.values() {
-            let refs: Vec<&Row> = group_rows.iter().collect();
             let mut row = Row::new();
             for col in &agg_columns {
-                match col {
+                match col.unwrap_alias() {
                     SelectColumn::Named(name) => {
-                        row.insert(name.clone(), row_lookup(refs[0], name).map(str::to_string));
+                        row.insert(
+                            name.clone(),
+                            row_lookup(group_rows[0], name).map(str::to_string),
+                        );
                     }
                     SelectColumn::Qualified(t, n) => {
                         let key = format!("{}.{}", t, n);
-                        row.insert(key.clone(), row_lookup(refs[0], &key).map(str::to_string));
+                        row.insert(
+                            key.clone(),
+                            row_lookup(group_rows[0], &key).map(str::to_string),
+                        );
                         row.entry(n.clone())
-                            .or_insert_with(|| row_lookup(refs[0], &key).map(str::to_string));
+                            .or_insert_with(|| row_lookup(group_rows[0], &key).map(str::to_string));
                     }
                     SelectColumn::Aggregate(func, target) => {
-                        let (name, val) =
-                            compute_aggregate(func, target, &refs, type_lookup(&types, target));
-                        row.insert(name, val);
+                        match compute_aggregate(
+                            func,
+                            target,
+                            group_rows,
+                            type_lookup(&types, target),
+                        ) {
+                            Ok((name, val)) => {
+                                row.insert(name, val);
+                            }
+                            Err(error) => {
+                                return Self {
+                                    result: Vec::new(),
+                                    pos: 0,
+                                    error: Some(error),
+                                };
+                            }
+                        }
                     }
                     _ => {}
                 }
+            }
+            if let Err(error) = retain_row(&row) {
+                return Self {
+                    result: Vec::new(),
+                    pos: 0,
+                    error: Some(error),
+                };
             }
             result.push(row);
         }
@@ -1455,34 +1689,115 @@ pub struct ScanContext {
     pub reads: Option<std::sync::Arc<std::sync::Mutex<ReadCollector>>>,
 }
 
-/// Compiles a PlanNode tree into a volcano iterator pipeline.
-pub fn compile_plan(
+/// Sentinel iterator returned by infallible compatibility entry points
+/// (`compile_plan` / `compile_plan_with_scan`) when plan compilation encounters
+/// an unresolved table or invalid plan instead of panicking.
+struct ErrorIter {
+    error: String,
+}
+
+impl ErrorIter {
+    fn new(error: String) -> Self {
+        Self { error }
+    }
+}
+
+impl RowIterator for ErrorIter {
+    fn next_row(&mut self) -> Option<Row> {
+        None
+    }
+
+    fn try_next_row(&mut self) -> Result<Option<Row>, String> {
+        Err(self.error.clone())
+    }
+
+    fn check_error(&self) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+}
+
+/// Compiles a `PlanNode` tree into a volcano iterator pipeline, returning an
+/// error instead of panicking if any referenced table is missing from `catalog`.
+pub fn try_compile_plan(
     plan: &PlanNode,
     db: &Arc<OmniKV>,
     catalog: &Arc<Catalog>,
-) -> Box<dyn RowIterator> {
-    compile_plan_with_scan(plan, db, catalog, None)
+) -> Result<Box<dyn RowIterator>, String> {
+    try_compile_plan_with_scan(plan, db, catalog, None)
 }
 
-/// `compile_plan` with a transaction's [`ScanContext`]: every scan in the
-/// plan reads at the transaction's snapshot and sees its own buffered
-/// writes. Unchanged behavior for plans compiled without one.
-pub fn compile_plan_with_scan(
+/// Fallible counterpart to [`compile_plan_with_scan`]: every scan in the plan
+/// reads at the transaction's snapshot and sees its own buffered writes, and
+/// missing tables return `Err` instead of panicking.
+pub fn try_compile_plan_with_scan(
     plan: &PlanNode,
     db: &Arc<OmniKV>,
     catalog: &Arc<Catalog>,
     scan: Option<&ScanContext>,
-) -> Box<dyn RowIterator> {
-    match plan {
+) -> Result<Box<dyn RowIterator>, String> {
+    compile_node(plan, db, catalog, scan, &mut None)
+}
+
+#[derive(Default)]
+pub(crate) struct QueryProfile {
+    nodes: Vec<(String, SharedStats)>,
+}
+
+impl QueryProfile {
+    pub(crate) fn finish(self) -> Vec<(String, crate::plan_exec::NodeStats)> {
+        self.nodes
+            .into_iter()
+            .map(|(label, stats)| (label, stats.borrow().clone()))
+            .collect()
+    }
+}
+
+type SharedStats = std::rc::Rc<std::cell::RefCell<crate::plan_exec::NodeStats>>;
+
+struct MeasuredIter {
+    child: Box<dyn RowIterator>,
+    stats: SharedStats,
+}
+
+impl RowIterator for MeasuredIter {
+    fn next_row(&mut self) -> Option<Row> {
+        self.try_next_row().ok().flatten()
+    }
+
+    fn check_error(&self) -> Result<(), String> {
+        self.child.check_error()
+    }
+
+    fn try_next_row(&mut self) -> Result<Option<Row>, String> {
+        let start = std::time::Instant::now();
+        let row = self.child.try_next_row()?;
+        let mut stats = self.stats.borrow_mut();
+        stats.actual_time_ms += start.elapsed().as_secs_f64() * 1000.0;
+        stats.actual_rows += u64::from(row.is_some());
+        Ok(row)
+    }
+}
+
+pub(crate) fn compile_node(
+    plan: &PlanNode,
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+    scan: Option<&ScanContext>,
+    profile: &mut Option<&mut QueryProfile>,
+) -> Result<Box<dyn RowIterator>, String> {
+    // Blocking operators consume children during construction.
+    let start = profile.as_ref().map(|_| std::time::Instant::now());
+    let mut actual_access = None;
+    let iter: Result<Box<dyn RowIterator>, String> = match plan {
         PlanNode::Scan {
             table,
             access,
             filter,
             ..
         } => {
-            let table_def = catalog
-                .get_table(table)
-                .expect("Table not found in catalog");
+            let Some(table_def) = catalog.get_table(table) else {
+                return Err(format!("Table '{table}' does not exist"));
+            };
             let col_types = table_def
                 .columns
                 .iter()
@@ -1516,6 +1831,7 @@ pub fn compile_plan_with_scan(
                             col_types.clone(),
                         ))
                     } else {
+                        actual_access = Some(access);
                         match scan {
                             Some(ctx) => Box::new(PkLookupIter::with_scan(
                                 db,
@@ -1559,6 +1875,7 @@ pub fn compile_plan_with_scan(
                                 &table_def.name,
                             ) =>
                         {
+                            actual_access = Some(access);
                             Box::new(IndexScanIter::with_scan_id(
                                 db,
                                 catalog,
@@ -1591,6 +1908,7 @@ pub fn compile_plan_with_scan(
                                     &table_def.name,
                                 ) =>
                             {
+                                actual_access = Some(access);
                                 Box::new(IndexScanIter::with_scan_id(
                                     db,
                                     catalog,
@@ -1612,10 +1930,10 @@ pub fn compile_plan_with_scan(
                     }
                 },
             };
-            match filter {
+            Ok(match filter {
                 Some(pred) => Box::new(FilterIter::with_types(base, pred.clone(), col_types)),
                 None => base,
-            }
+            })
         }
         PlanNode::HashJoin {
             left,
@@ -1627,9 +1945,9 @@ pub fn compile_plan_with_scan(
             right_table,
             ..
         } => {
-            let left_iter = compile_plan_with_scan(left, db, catalog, scan);
-            let right_iter = compile_plan_with_scan(right, db, catalog, scan);
-            Box::new(HashJoinIter::new(
+            let left_iter = compile_node(left, db, catalog, scan, profile)?;
+            let right_iter = compile_node(right, db, catalog, scan, profile)?;
+            Ok(Box::new(HashJoinIter::new(
                 left_iter,
                 right_iter,
                 on_left_col.clone(),
@@ -1639,33 +1957,37 @@ pub fn compile_plan_with_scan(
                 right_table,
                 join_key_type(catalog, left_table, on_left_col),
                 join_key_type(catalog, right_table, on_right_col),
-            ))
+            )))
         }
         PlanNode::Filter {
             child, predicate, ..
         } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             let col_types = child.output_types(catalog);
-            Box::new(FilterIter::with_types(
+            Ok(Box::new(FilterIter::with_types(
                 child_iter,
                 predicate.clone(),
                 col_types,
-            ))
+            )))
         }
         PlanNode::Project { child, columns } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
-            Box::new(ProjectIter::new(child_iter, columns.clone()))
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
+            Ok(Box::new(ProjectIter::new(child_iter, columns.clone())))
         }
         PlanNode::Sort {
             child, order_by, ..
         } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             let col_types = child.output_types(catalog);
-            Box::new(SortIter::new(child_iter, order_by.clone(), col_types))
+            Ok(Box::new(SortIter::new(
+                child_iter,
+                order_by.clone(),
+                col_types,
+            )))
         }
         PlanNode::Limit { child, count } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
-            Box::new(LimitIter::new(child_iter, *count))
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
+            Ok(Box::new(LimitIter::new(child_iter, *count)))
         }
         PlanNode::Aggregate {
             child,
@@ -1673,15 +1995,97 @@ pub fn compile_plan_with_scan(
             aggregates,
             ..
         } => {
-            let child_iter = compile_plan_with_scan(child, db, catalog, scan);
+            let child_iter = compile_node(child, db, catalog, scan, profile)?;
             let types = child.output_types(catalog);
-            Box::new(AggregateIter::new(
+            Ok(Box::new(AggregateIter::new(
                 child_iter,
                 group_by.clone(),
                 aggregates.clone(),
                 types,
-            ))
+            )))
         }
+    };
+    let child = iter?;
+    let (Some(profile), Some(start)) = (profile, start) else {
+        return Ok(child);
+    };
+    let elapsed = start.elapsed();
+    let label = match plan {
+        PlanNode::Scan { table, access, .. } => match actual_access {
+            Some(AccessMethod::IndexScan { index_name, .. }) => {
+                format!("Index Scan ({index_name}) on {table}")
+            }
+            Some(AccessMethod::PkLookup { .. }) => format!("PK Lookup on {table}"),
+            None if matches!(access, AccessMethod::PkLookup { .. }) => {
+                format!("Seq Scan on {table} (PK compatibility fallback)")
+            }
+            None if matches!(access, AccessMethod::IndexScan { .. }) => {
+                format!("Seq Scan on {table} (index fallback)")
+            }
+            _ => format!("Seq Scan on {table}"),
+        },
+        PlanNode::HashJoin {
+            on_left_col,
+            on_right_col,
+            ..
+        } => format!("Hash Join on {on_left_col} = {on_right_col}"),
+        PlanNode::Filter { .. } => "Filter".into(),
+        PlanNode::Sort { order_by, .. } => format!(
+            "Sort [{}]",
+            order_by
+                .iter()
+                .map(|o| o.column.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        PlanNode::Aggregate { group_by, .. } => {
+            format!("Aggregate [GROUP BY {}]", group_by.join(", "))
+        }
+        PlanNode::Limit { count, .. } => format!("Limit {count}"),
+        PlanNode::Project { .. } => "Project".into(),
+    };
+    let stats = std::rc::Rc::new(std::cell::RefCell::new(crate::plan_exec::NodeStats {
+        actual_rows: 0,
+        actual_time_ms: elapsed.as_secs_f64() * 1000.0,
+        estimated_rows: plan.estimated_rows(),
+    }));
+    profile.nodes.push((label, stats.clone()));
+    Ok(Box::new(MeasuredIter { child, stats }))
+}
+
+/// Compiles a `PlanNode` tree into a volcano iterator pipeline.
+///
+/// Missing tables return an error-bearing [`ErrorIter`] rather than panicking.
+/// Note that [`RowIterator::next_row`] and [`RowIterator::collect_all`] return
+/// `None` / empty results on an [`ErrorIter`], making compile errors look like
+/// EOF; callers that need to distinguish compilation errors from empty tables
+/// MUST use [`try_compile_plan`], [`RowIterator::check_error`], or
+/// [`RowIterator::try_next_row`].
+pub fn compile_plan(
+    plan: &PlanNode,
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+) -> Box<dyn RowIterator> {
+    compile_plan_with_scan(plan, db, catalog, None)
+}
+
+/// `compile_plan` with a transaction's [`ScanContext`]: every scan in the
+/// plan reads at the transaction's snapshot and sees its own buffered
+/// writes.
+///
+/// Missing tables return an [`ErrorIter`] whose [`RowIterator::next_row`]
+/// yields `None` (so [`RowIterator::collect_all`] appears empty unless
+/// [`RowIterator::check_error`] or [`RowIterator::try_next_row`] is called);
+/// prefer [`try_compile_plan_with_scan`] to surface compilation errors eagerly.
+pub fn compile_plan_with_scan(
+    plan: &PlanNode,
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+    scan: Option<&ScanContext>,
+) -> Box<dyn RowIterator> {
+    match try_compile_plan_with_scan(plan, db, catalog, scan) {
+        Ok(iter) => iter,
+        Err(error) => Box::new(ErrorIter::new(error)),
     }
 }
 
@@ -1700,6 +2104,15 @@ fn cmp_by_affinity(
     col_type: Option<&ColumnType>,
 ) -> std::cmp::Ordering {
     match col_type {
+        Some(ColumnType::Float) => row_val
+            .parse::<f64>()
+            .ok()
+            .zip(cmp_val.parse::<f64>().ok())
+            .and_then(|(a, b)| a.partial_cmp(&b))
+            .unwrap_or_else(|| smart_cmp(row_val, cmp_val)),
+        Some(ColumnType::Boolean) => crate::sql::parse_pg_bool_literal(row_val)
+            .zip(crate::sql::parse_pg_bool_literal(cmp_val))
+            .map_or_else(|| row_val.cmp(cmp_val), |(a, b)| a.cmp(&b)),
         Some(t) if t.is_numeric() => smart_cmp(row_val, cmp_val),
         Some(_) => row_val.cmp(cmp_val),
         None => cmp_by_literal(row_val, value, cmp_val),
@@ -1710,7 +2123,7 @@ fn cmp_by_affinity(
 /// `table.column` reference against the named table.
 pub(crate) fn join_key_type(catalog: &Catalog, table: &str, col: &str) -> Option<ColumnType> {
     let table_def = catalog.get_table(table)?;
-    let bare = col.rsplit('.').next().unwrap_or(col);
+    let bare = crate::sql::bare_column_name(col);
     table_def
         .columns
         .iter()
@@ -1747,7 +2160,7 @@ pub(crate) fn pk_lookup_needs_scan_parts(
         return true;
     }
     match pk_type {
-        None | Some(ColumnType::Integer) => true,
+        None | Some(ColumnType::Integer | ColumnType::Boolean) => true,
         Some(ColumnType::Float) => !key_value
             .parse::<f64>()
             .is_ok_and(|f| f.is_finite() && f != 0.0),
@@ -1814,13 +2227,16 @@ pub(crate) fn row_lookup<'a>(row: &'a Row, column: &str) -> Option<&'a str> {
     if let Some(Some(v)) = row.get(column) {
         return Some(v.as_str());
     }
-    let (qual, bare) = column.split_once('.')?;
-    if !row.keys().any(|k| k.contains('.')) {
+    let (qual, bare) = crate::sql::split_unquoted_dot(column)?;
+    if !row
+        .keys()
+        .any(|k| crate::sql::split_unquoted_dot(k).is_some())
+    {
         return row.get(bare).and_then(|v| v.as_deref());
     }
     row.iter()
         .find(|(k, _)| {
-            k.split_once('.')
+            crate::sql::split_unquoted_dot(k)
                 .is_some_and(|(q, b)| q.eq_ignore_ascii_case(qual) && b == bare)
         })
         .and_then(|(_, v)| v.as_deref())
@@ -1832,14 +2248,17 @@ pub(crate) fn type_lookup<'a>(types: &'a ColumnTypeMap, column: &str) -> Option<
     if let Some(t) = types.get(column) {
         return Some(t);
     }
-    let (qual, bare) = column.split_once('.')?;
-    if !types.keys().any(|k| k.contains('.')) {
+    let (qual, bare) = crate::sql::split_unquoted_dot(column)?;
+    if !types
+        .keys()
+        .any(|k| crate::sql::split_unquoted_dot(k).is_some())
+    {
         return types.get(bare);
     }
     types
         .iter()
         .find(|(k, _)| {
-            k.split_once('.')
+            crate::sql::split_unquoted_dot(k)
                 .is_some_and(|(q, b)| q.eq_ignore_ascii_case(qual) && b == bare)
         })
         .map(|(_, v)| v)
@@ -1867,44 +2286,65 @@ pub(crate) fn sort_rows(rows: &mut [Row], order_by: &[OrderByItem], types: &Colu
 }
 
 /// Evaluate a predicate, preserving SQL three-valued logic: `None` is
-/// UNKNOWN, which never selects a row and survives `NOT` unchanged.
-fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> {
+/// Evaluate a predicate, preserving SQL three-valued logic (`None` is
+/// UNKNOWN, which never selects a row and survives `NOT` unchanged) while
+/// propagating active query-timeout cancellations.
+fn try_eval_tri(
+    row: &Row,
+    expr: &WhereExpr,
+    types: &ColumnTypeMap,
+) -> Result<Option<bool>, String> {
     match expr {
         WhereExpr::Comparison { column, op, value } => {
             if matches!(value, SqlValue::Null) {
-                return None;
+                return Ok(None);
             }
-            let row_val = row_lookup(row, column)?;
+            let Some(row_val) = row_lookup(row, column) else {
+                return Ok(None);
+            };
             let cmp_val = value.as_string();
+            if matches!(op, CmpOp::Like) {
+                return Ok(Some(try_sql_like_match(row_val, &cmp_val)?));
+            }
             let col_type = type_lookup(types, column);
             let ord = cmp_by_affinity(row_val, value, &cmp_val, col_type);
-            Some(match op {
+            Ok(Some(match op {
                 CmpOp::Eq => ord == std::cmp::Ordering::Equal,
                 CmpOp::Ne => ord != std::cmp::Ordering::Equal,
                 CmpOp::Gt => ord == std::cmp::Ordering::Greater,
                 CmpOp::Lt => ord == std::cmp::Ordering::Less,
                 CmpOp::Gte => ord != std::cmp::Ordering::Less,
                 CmpOp::Lte => ord != std::cmp::Ordering::Greater,
-                CmpOp::Like => {
-                    let escaped = regex::escape(&cmp_val);
-                    let pattern = escaped.replace("%", ".*").replace("_", ".");
-                    regex::RegexBuilder::new(&format!("^{}$", pattern))
-                        .size_limit(1 << 20)
-                        .build()
-                        .map(|r| r.is_match(row_val))
-                        .unwrap_or(false)
-                }
-            })
+                CmpOp::Like => unreachable!("handled above"),
+            }))
         }
-        WhereExpr::And(a, b) => and_tri(eval_tri(row, a, types), eval_tri(row, b, types)),
-        WhereExpr::Or(a, b) => or_tri(eval_tri(row, a, types), eval_tri(row, b, types)),
-        WhereExpr::Not(inner) => eval_tri(row, inner, types).map(std::ops::Not::not),
-        WhereExpr::IsNull(col) => Some(row_lookup(row, col).is_none()),
-        WhereExpr::IsNotNull(col) => Some(row_lookup(row, col).is_some()),
+        WhereExpr::And(a, b) => {
+            let lhs = try_eval_tri(row, a, types)?;
+            if lhs == Some(false) {
+                return Ok(Some(false));
+            }
+            Ok(and_tri(lhs, try_eval_tri(row, b, types)?))
+        }
+        WhereExpr::Or(a, b) => {
+            let lhs = try_eval_tri(row, a, types)?;
+            if lhs == Some(true) {
+                return Ok(Some(true));
+            }
+            Ok(or_tri(lhs, try_eval_tri(row, b, types)?))
+        }
+        WhereExpr::Not(inner) => Ok(try_eval_tri(row, inner, types)?.map(std::ops::Not::not)),
+        WhereExpr::IsNull(col) => Ok(Some(row_lookup(row, col).is_none())),
+        WhereExpr::IsNotNull(col) => Ok(Some(row_lookup(row, col).is_some())),
         WhereExpr::In(col, vals) => {
-            // A NULL element that didn't match makes the result UNKNOWN, not
-            // FALSE.
-            let row_val = row_lookup(row, col)?;
+            // In SQL three-valued logic, `x IN ()` (e.g. from an empty subquery)
+            // is ALWAYS FALSE — even when `x` is NULL — so `NOT (NULL IN ())` is TRUE.
+            if vals.is_empty() {
+                return Ok(Some(false));
+            }
+            // A NULL element that didn't match makes the result UNKNOWN, not FALSE.
+            let Some(row_val) = row_lookup(row, col) else {
+                return Ok(None);
+            };
             let col_type = type_lookup(types, col);
             let mut matched = false;
             let mut saw_null = false;
@@ -1920,14 +2360,234 @@ fn eval_tri(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> Option<bool> 
                     break;
                 }
             }
-            match (matched, saw_null) {
+            Ok(match (matched, saw_null) {
                 (true, _) => Some(true),
                 (false, true) => None,
                 (false, false) => Some(false),
+            })
+        }
+        WhereExpr::InSubquery(_, _) => Ok(Some(false)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegToken {
+    AnyOne,
+    Literal(char),
+}
+
+fn parse_like_segments(pattern: &str) -> (Vec<Vec<SegToken>>, bool) {
+    let mut segments: Vec<Vec<SegToken>> = vec![Vec::new()];
+    let mut has_percent = false;
+    let mut pchars = pattern.chars();
+    while let Some(ch) = pchars.next() {
+        match ch {
+            '\\' => {
+                let lit = pchars.next().unwrap_or('\\');
+                if let Some(last) = segments.last_mut() {
+                    last.push(SegToken::Literal(lit));
+                }
+            }
+            '%' => {
+                has_percent = true;
+                if !segments.last().is_some_and(Vec::is_empty) || segments.len() == 1 {
+                    segments.push(Vec::new());
+                }
+            }
+            '_' => {
+                if let Some(last) = segments.last_mut() {
+                    last.push(SegToken::AnyOne);
+                }
+            }
+            other => {
+                if let Some(last) = segments.last_mut() {
+                    last.push(SegToken::Literal(other));
+                }
             }
         }
-        WhereExpr::InSubquery(_, _) => Some(false),
     }
+    (segments, has_percent)
+}
+
+#[inline]
+fn seg_matches_at(text: &[char], offset: usize, seg: &[SegToken]) -> bool {
+    text[offset..offset + seg.len()]
+        .iter()
+        .zip(seg.iter())
+        .all(|(&tc, &tok)| match tok {
+            SegToken::AnyOne => true,
+            SegToken::Literal(c) => tc == c,
+        })
+}
+
+fn kmp_build_lps(pat: &[char]) -> Vec<usize> {
+    let mut lps = vec![0usize; pat.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < pat.len() {
+        if pat[i] == pat[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+fn kmp_find(hay: &[char], pat: &[char], lps: &[usize]) -> Result<Option<usize>, String> {
+    let mut j = 0usize;
+    for (i, &ch) in hay.iter().enumerate() {
+        if i.trailing_zeros() >= 16 {
+            check_query_deadline()?;
+        }
+        while j > 0 && pat[j] != ch {
+            j = lps[j - 1];
+        }
+        if pat[j] == ch {
+            j += 1;
+            if j == pat.len() {
+                return Ok(Some(i + 1 - pat.len()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn longest_literal_run(core: &[SegToken]) -> (usize, Vec<char>) {
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let (mut cur_start, mut cur_len) = (0usize, 0usize);
+    for (idx, tok) in core.iter().enumerate() {
+        if matches!(tok, SegToken::Literal(_)) {
+            if cur_len == 0 {
+                cur_start = idx;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    let anchor: Vec<char> = core[best_start..best_start + best_len]
+        .iter()
+        .filter_map(|t| match t {
+            SegToken::Literal(c) => Some(*c),
+            SegToken::AnyOne => None,
+        })
+        .collect();
+    (best_start, anchor)
+}
+
+fn match_interior_segment(rem: &[char], seg: &[SegToken]) -> Result<Option<usize>, String> {
+    let lead_any = seg
+        .iter()
+        .take_while(|t| matches!(t, SegToken::AnyOne))
+        .count();
+    if lead_any == seg.len() {
+        return Ok((rem.len() >= lead_any).then_some(lead_any));
+    }
+    let trail_any = seg
+        .iter()
+        .rev()
+        .take_while(|t| matches!(t, SegToken::AnyOne))
+        .count();
+    let core = &seg[lead_any..seg.len() - trail_any];
+    if rem.len() < lead_any + core.len() + trail_any {
+        return Ok(None);
+    }
+    let window = &rem[lead_any..rem.len() - trail_any];
+    let (best_start, anchor) = longest_literal_run(core);
+    let lps = kmp_build_lps(&anchor);
+    if anchor.len() == core.len() {
+        return Ok(
+            kmp_find(window, &anchor, &lps)?.map(|pos| lead_any + pos + core.len() + trail_any)
+        );
+    }
+    let post_start = best_start + anchor.len();
+    let mut j = 0usize;
+    let mut verify_steps = 0usize;
+    for (i, &ch) in window.iter().enumerate() {
+        if i.trailing_zeros() >= 16 {
+            check_query_deadline()?;
+        }
+        while j > 0 && anchor[j] != ch {
+            j = lps[j - 1];
+        }
+        if anchor[j] == ch {
+            j += 1;
+            if j == anchor.len() {
+                let anchor_pos = i + 1 - anchor.len();
+                if anchor_pos >= best_start {
+                    let cand = anchor_pos - best_start;
+                    if cand + core.len() <= window.len() {
+                        verify_steps += core.len();
+                        if verify_steps >= 2048 {
+                            verify_steps = 0;
+                            check_query_deadline()?;
+                        }
+                        if seg_matches_at(window, cand, &core[..best_start])
+                            && seg_matches_at(window, cand + post_start, &core[post_start..])
+                        {
+                            return Ok(Some(lead_any + cand + core.len() + trail_any));
+                        }
+                    }
+                }
+                j = lps[j - 1];
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// PostgreSQL-compatible `LIKE` matcher (`%` matches 0+ chars including `\n`,
+/// `_` matches 1 char including `\n`, `\` escapes the next character).
+/// Uses anchored prefix/suffix checks plus greedy KMP segment search (`O(|text| + |pattern|)`
+/// on `%` + literal patterns) and honors the active query deadline on `_`-heavy patterns.
+fn try_sql_like_match(text: &str, pattern: &str) -> Result<bool, String> {
+    check_query_deadline()?;
+    let (segments, has_percent) = parse_like_segments(pattern);
+    let tchars: Vec<char> = text.chars().collect();
+    if !has_percent {
+        let seg = &segments[0];
+        return Ok(tchars.len() == seg.len() && seg_matches_at(&tchars, 0, seg));
+    }
+    let mut rem: &[char] = &tchars;
+    let first = &segments[0];
+    if !first.is_empty() {
+        if rem.len() < first.len() || !seg_matches_at(rem, 0, first) {
+            return Ok(false);
+        }
+        rem = &rem[first.len()..];
+    }
+    let last_idx = segments.len() - 1;
+    let last = &segments[last_idx];
+    if !last.is_empty() {
+        if rem.len() < last.len() || !seg_matches_at(rem, rem.len() - last.len(), last) {
+            return Ok(false);
+        }
+        rem = &rem[..rem.len() - last.len()];
+    }
+    for seg in &segments[1..last_idx] {
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(consumed) = match_interior_segment(rem, seg)? else {
+            return Ok(false);
+        };
+        rem = &rem[consumed..];
+    }
+    Ok(true)
+}
+
+fn sql_like_match(text: &str, pattern: &str) -> bool {
+    try_sql_like_match(text, pattern).unwrap_or(false)
 }
 
 fn and_tri(a: Option<bool>, b: Option<bool>) -> Option<bool> {
@@ -1955,7 +2615,19 @@ pub fn eval_where(row: &Row, expr: &WhereExpr) -> bool {
 /// Predicate evaluation with the table's declared column types, so ordering
 /// follows the column's affinity.
 pub fn eval_where_typed(row: &Row, expr: &WhereExpr, types: &ColumnTypeMap) -> bool {
-    eval_tri(row, expr, types).unwrap_or(false)
+    try_eval_tri(row, expr, types)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Fallible predicate evaluation that propagates active query-timeout cancellations.
+pub fn try_eval_where_typed(
+    row: &Row,
+    expr: &WhereExpr,
+    types: &ColumnTypeMap,
+) -> Result<bool, String> {
+    Ok(try_eval_tri(row, expr, types)?.unwrap_or(false))
 }
 
 /// Integers compare as `i128`, not `f64`: two distinct ids above 2^53 are
@@ -1974,15 +2646,51 @@ pub(crate) fn encode_key_part(v: Option<&str>) -> String {
     }
 }
 
+fn cmp_exact_signed_decimal(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let norm_a = crate::sql::normalize_exact_numeric_literal(a.trim())?;
+    let norm_b = crate::sql::normalize_exact_numeric_literal(b.trim())?;
+
+    fn split_parts(s: &str) -> (bool, &str, &str) {
+        let (neg, abs) = s.strip_prefix('-').map_or((false, s), |rest| (true, rest));
+        let (int_raw, frac_raw) = abs.split_once('.').unwrap_or((abs, ""));
+        let int_d = int_raw.trim_start_matches('0');
+        let frac_d = frac_raw.trim_end_matches('0');
+        let is_zero = int_d.is_empty() && frac_d.is_empty();
+        (neg && !is_zero, int_d, frac_d)
+    }
+
+    let (neg_a, int_a, frac_a) = split_parts(&norm_a);
+    let (neg_b, int_b, frac_b) = split_parts(&norm_b);
+
+    match (neg_a, neg_b) {
+        (true, false) => Some(std::cmp::Ordering::Less),
+        (false, true) => Some(std::cmp::Ordering::Greater),
+        (same_neg, _) => {
+            let mag = int_a
+                .len()
+                .cmp(&int_b.len())
+                .then_with(|| int_a.cmp(int_b))
+                .then_with(|| frac_a.cmp(frac_b));
+            Some(if same_neg { mag.reverse() } else { mag })
+        }
+    }
+}
+
 pub(crate) fn smart_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<i128>(), b.parse::<i128>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => match (a.parse::<f64>(), b.parse::<f64>()) {
-            (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
-                x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
-            }
-            _ => a.cmp(b),
-        },
+    if let (Ok(x), Ok(y)) = (a.parse::<i128>(), b.parse::<i128>()) {
+        return x.cmp(&y);
+    }
+    // Exact arbitrary-precision signed decimal comparison runs before f64 so
+    // > 2^53 integer-vs-decimal checks (e.g. 9007199254740992 vs .1) and
+    // > i128 integers never collide under IEEE-754 rounding.
+    if let Some(ord) = cmp_exact_signed_decimal(a, b) {
+        return ord;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => {
+            x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+        }
+        _ => a.cmp(b),
     }
 }
 
@@ -2110,13 +2818,51 @@ fn add_signed_decimal(left: &str, right: &str) -> String {
     }
 }
 
-/// `sum / n` as a decimal string. A terminating fraction renders in full; a
-/// repeating one is rounded half-up at `FRAC_DIGITS` places. The sum is kept
-/// as a decimal string so AVG remains safe when SUM exceeds i128.
+/// Base-10000 (`NBASE`) weight and leading digit matching PostgreSQL's
+/// `NumericVar` representation in `src/backend/utils/adt/numeric.c`.
+fn pg_base10000_weight_and_lead(abs_digits: &str) -> (i32, u32) {
+    if abs_digits == "0" || abs_digits.is_empty() {
+        return (0, 0);
+    }
+    let len = abs_digits.len();
+    let weight = i32::try_from((len - 1) / 4).unwrap_or(i32::MAX / 4);
+    let lead_len = ((len - 1) % 4) + 1;
+    let first_digit = abs_digits[..lead_len]
+        .parse::<u32>()
+        .expect("1..=4 ASCII digits fit u32");
+    (weight, first_digit)
+}
+
+/// PostgreSQL's `select_div_scale` rule for integer `AVG` (`NUMERIC` division):
+/// targets at least `NUMERIC_MIN_SIG_DIGITS = 16` significant digits in base-10000
+/// (`DEC_DIGITS = 4`), clamped to `[0, 1000]`.
+fn pg_select_div_scale(abs_sum: &str, n: usize) -> usize {
+    const NUMERIC_MIN_SIG_DIGITS: i32 = 16;
+    const DEC_DIGITS: i32 = 4;
+    const NUMERIC_MAX_DISPLAY_SCALE: i32 = 1000;
+    let n_str = n.to_string();
+    let (weight1, first_digit1) = pg_base10000_weight_and_lead(abs_sum);
+    let (weight2, first_digit2) = pg_base10000_weight_and_lead(&n_str);
+    let mut qweight = weight1.saturating_sub(weight2);
+    if first_digit1 <= first_digit2 {
+        qweight = qweight.saturating_sub(1);
+    }
+    let rscale = NUMERIC_MIN_SIG_DIGITS
+        .saturating_sub(qweight.saturating_mul(DEC_DIGITS))
+        .clamp(0, NUMERIC_MAX_DISPLAY_SCALE);
+    usize::try_from(rscale).unwrap_or(0)
+}
+
+/// `sum / n` as a decimal string with exactly PostgreSQL's `select_div_scale`
+/// fractional digits, rounded half away from zero. Like `numeric_div`, the
+/// display scale equals the computed scale, so trailing zeros are kept
+/// (`AVG(2, 2, 2)` is `2.0000000000000000`, `AVG(-1, 1)` is
+/// `0.00000000000000000000`). The sum is kept as a decimal string so AVG
+/// remains safe when SUM exceeds i128.
 fn avg_decimal(sum: &str, n: usize) -> String {
-    const FRAC_DIGITS: usize = 15;
     debug_assert!(n > 0);
     let (negative, absolute_sum) = normalized_decimal(sum);
+    let frac_digits = pg_select_div_scale(absolute_sum, n);
     let divisor = n as u128;
     let mut quotient = String::new();
     let mut remainder = 0u128;
@@ -2131,16 +2877,9 @@ fn avg_decimal(sum: &str, n: usize) -> String {
     if quotient.is_empty() {
         quotient.push('0');
     }
-    if remainder == 0 {
-        return if negative && quotient != "0" {
-            format!("-{quotient}")
-        } else {
-            quotient
-        };
-    }
 
-    let mut digits = Vec::with_capacity(FRAC_DIGITS);
-    while remainder != 0 && digits.len() < FRAC_DIGITS {
+    let mut digits = Vec::with_capacity(frac_digits);
+    while digits.len() < frac_digits {
         remainder *= 10;
         digits.push((remainder / divisor) as u8);
         remainder %= divisor;
@@ -2160,12 +2899,8 @@ fn avg_decimal(sum: &str, n: usize) -> String {
             }
             if carried {
                 quotient = add_abs_decimal(&quotient, "1");
-                digits.clear();
             }
         }
-    }
-    while digits.last() == Some(&0) {
-        digits.pop();
     }
     let fraction: String = digits
         .iter()
@@ -2176,11 +2911,121 @@ fn avg_decimal(sum: &str, n: usize) -> String {
     } else {
         format!("{quotient}.{fraction}")
     };
-    if negative && result != "0" {
+    let is_zero = result.bytes().all(|b| b == b'0' || b == b'.');
+    if negative && !is_zero {
         format!("-{result}")
     } else {
         result
     }
+}
+
+/// Running total of a SUM/AVG input: exact decimal digits when every value is
+/// an integer, otherwise an IEEE-754 double.
+enum NumericSum {
+    Exact(String),
+    Float(f64),
+}
+
+/// Exact integer accumulator using a checked `i128` register fast path and
+/// falling back to arbitrary-precision decimal strings only on `i128` overflow.
+fn sum_exact_integers(values: &[&str]) -> NumericSum {
+    let mut acc: i128 = 0;
+    for v in values {
+        let trimmed = v.trim();
+        match trimmed
+            .parse::<i128>()
+            .ok()
+            .and_then(|n| acc.checked_add(n))
+        {
+            Some(next) => acc = next,
+            None => {
+                let sum = values.iter().fold("0".to_string(), |s, value| {
+                    add_signed_decimal(&s, value.trim())
+                });
+                return NumericSum::Exact(sum);
+            }
+        }
+    }
+    NumericSum::Exact(acc.to_string())
+}
+
+/// Validates and sums SUM/AVG inputs in one pass according to the declared
+/// column type. Fails closed (`22P02` / `22003`): any non-NULL value that does
+/// not match the numeric domain returns an error instead of being silently
+/// skipped.
+fn sum_numeric_values(
+    values: &[&str],
+    col_type: Option<&ColumnType>,
+) -> Result<NumericSum, String> {
+    match col_type {
+        Some(ColumnType::Integer) => {
+            for v in values {
+                if !crate::sql::is_unquoted_signed_digits(v.trim()) {
+                    return Err(format!("invalid input syntax for type integer: \"{v}\""));
+                }
+            }
+            Ok(sum_exact_integers(values))
+        }
+        Some(ColumnType::Float) => {
+            let mut float_sum = 0.0f64;
+            for v in values {
+                let Some(f) = v.trim().parse::<f64>().ok().filter(|f| f.is_finite()) else {
+                    return Err(format!(
+                        "invalid input syntax for type double precision: \"{v}\""
+                    ));
+                };
+                float_sum += f;
+            }
+            if !float_sum.is_finite() {
+                return Err("value out of range: overflow".to_string());
+            }
+            Ok(NumericSum::Float(float_sum))
+        }
+        _ => {
+            if values
+                .iter()
+                .all(|v| crate::sql::is_unquoted_signed_digits(v.trim()))
+            {
+                return Ok(sum_exact_integers(values));
+            }
+            let mut float_sum = 0.0f64;
+            for v in values {
+                let Some(f) = v.trim().parse::<f64>().ok().filter(|f| f.is_finite()) else {
+                    return Err(format!("invalid input syntax for type numeric: \"{v}\""));
+                };
+                float_sum += f;
+            }
+            if !float_sum.is_finite() {
+                return Err("value out of range: overflow".to_string());
+            }
+            Ok(NumericSum::Float(float_sum))
+        }
+    }
+}
+
+pub(crate) fn validate_aggregate_type(
+    func: &AggFunc,
+    col_type: Option<&ColumnType>,
+) -> Result<(), String> {
+    if matches!(func, AggFunc::Sum | AggFunc::Avg)
+        && let Some(ct) = col_type
+        && !matches!(ct, ColumnType::Integer | ColumnType::Float)
+    {
+        let fn_name = if matches!(func, AggFunc::Sum) {
+            "sum"
+        } else {
+            "avg"
+        };
+        let ty_name = match ct {
+            ColumnType::Text => "text",
+            ColumnType::Boolean => "boolean",
+            ColumnType::Timestamp => "timestamp without time zone",
+            ColumnType::Json => "json",
+            ColumnType::Integer | ColumnType::Float => unreachable!(),
+        };
+        return Err(format!("function {fn_name}({ty_name}) does not exist"));
+    }
+    Ok(())
 }
 
 pub fn compute_aggregate(
@@ -2188,7 +3033,8 @@ pub fn compute_aggregate(
     target: &str,
     rows: &[&Row],
     col_type: Option<&ColumnType>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
+    validate_aggregate_type(func, col_type)?;
     let name = format!("{}({})", format!("{:?}", func).to_lowercase(), target);
     // COUNT(*) tallies rows; COUNT(col) skips nulls, per the SQL standard.
     let values: Vec<&str> = if target == "*" {
@@ -2196,7 +3042,7 @@ pub fn compute_aggregate(
     } else {
         rows.iter().filter_map(|r| row_lookup(r, target)).collect()
     };
-    match func {
+    Ok(match func {
         AggFunc::Count => {
             let n = if target == "*" {
                 rows.len()
@@ -2209,35 +3055,21 @@ pub fn compute_aggregate(
         AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max if values.is_empty() => {
             (name, None)
         }
-        AggFunc::Sum => {
-            if values.iter().all(|v| v.parse::<i128>().is_ok()) {
-                // The integer domain is i128, but a valid aggregate can be
-                // wider than one row. Decimal accumulation stays exact and
-                // cannot panic or wrap when the sum exceeds i128.
-                let sum = values.iter().fold("0".to_string(), |sum, value| {
-                    add_signed_decimal(&sum, value)
-                });
-                (name, Some(sum))
-            } else {
-                let sum: f64 = values.iter().filter_map(|v| v.parse::<f64>().ok()).sum();
-                (name, Some(sum.to_string()))
+        AggFunc::Sum => match sum_numeric_values(&values, col_type)? {
+            NumericSum::Exact(sum) => (name, Some(sum)),
+            NumericSum::Float(sum) => {
+                let s = if sum == 0.0 { 0.0 } else { sum };
+                (name, Some(s.to_string()))
             }
-        }
-        AggFunc::Avg => {
-            if values.iter().all(|v| v.parse::<i128>().is_ok()) && !values.is_empty() {
-                let sum = values.iter().fold("0".to_string(), |sum, value| {
-                    add_signed_decimal(&sum, value)
-                });
-                (name, Some(avg_decimal(&sum, values.len())))
-            } else {
-                let avg = values
-                    .iter()
-                    .filter_map(|v| v.parse::<f64>().ok())
-                    .sum::<f64>()
-                    / values.len() as f64;
-                (name, Some(avg.to_string()))
+        },
+        AggFunc::Avg => match sum_numeric_values(&values, col_type)? {
+            NumericSum::Exact(sum) => (name, Some(avg_decimal(&sum, values.len()))),
+            NumericSum::Float(sum) => {
+                let a = sum / values.len() as f64;
+                let a = if a == 0.0 { 0.0 } else { a };
+                (name, Some(a.to_string()))
             }
-        }
+        },
         AggFunc::Min => {
             // Aggregates skip nulls, so MIN never reports "NULL" as a value.
             let min = values
@@ -2255,5 +3087,5 @@ pub fn compute_aggregate(
                 .map(str::to_string);
             (name, max)
         }
-    }
+    })
 }

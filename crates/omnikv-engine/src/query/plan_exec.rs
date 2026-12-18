@@ -9,12 +9,11 @@ use crate::optimizer::{AccessMethod, PlanNode};
 use crate::sql::{AggFunc, JoinType, SelectColumn, WhereExpr};
 use crate::sql_exec::Row;
 use crate::volcano::{
-    ColumnTypeMap, RowIterator, eval_where_typed, pk_lookup_needs_scan, qualify_row, row_lookup,
-    type_lookup,
+    ColumnTypeMap, RowIterator, check_query_deadline, pk_lookup_needs_scan, qualify_row,
+    row_lookup, try_eval_where_typed, type_lookup,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 type ExplainAnalyzeOutput = (Vec<Row>, Vec<(String, NodeStats)>);
 
@@ -73,6 +72,21 @@ impl PlanExecutor {
 
     /// Execute a plan node, returning rows.
     pub fn execute_plan(&self, plan: &PlanNode) -> Result<Vec<Row>, String> {
+        if crate::volcano::work_limited() {
+            let scan = crate::volcano::ScanContext {
+                scan_seq: self.read_seq(),
+                overlay: HashMap::new(),
+                reads: None,
+            };
+            let mut iter = crate::volcano::try_compile_plan_with_scan(
+                plan,
+                &self.db,
+                &self.catalog,
+                Some(&scan),
+            )?;
+            iter.check_error()?;
+            return iter.try_collect_all();
+        }
         match plan {
             PlanNode::Scan {
                 table,
@@ -105,14 +119,13 @@ impl PlanExecutor {
             PlanNode::Filter {
                 child, predicate, ..
             } => {
-                let mut rows = self.execute_plan(child)?;
+                let rows = self.execute_plan(child)?;
                 let types = if self.types.is_empty() {
                     child.output_types(&self.catalog)
                 } else {
                     self.types.clone()
                 };
-                rows.retain(|row| eval_where_typed(row, predicate, &types));
-                Ok(rows)
+                filter_rows_checked(rows, predicate, &types)
             }
             PlanNode::Project { child, columns } => {
                 let rows = self.execute_plan(child)?;
@@ -138,125 +151,34 @@ impl PlanExecutor {
                 ..
             } => {
                 let rows = self.execute_plan(child)?;
-                self.exec_aggregate(&rows, group_by, aggregates)
+                self.exec_aggregate(
+                    &rows,
+                    group_by,
+                    aggregates,
+                    &child.output_types(&self.catalog),
+                )
             }
         }
     }
 
     /// Execute EXPLAIN ANALYZE — run the plan and collect actual stats.
     pub fn explain_analyze(&self, plan: &PlanNode) -> Result<ExplainAnalyzeOutput, String> {
-        let mut stats = Vec::new();
-        let rows = self.execute_with_stats(plan, &mut stats)?;
-        Ok((rows, stats))
-    }
-
-    fn execute_with_stats(
-        &self,
-        plan: &PlanNode,
-        stats: &mut Vec<(String, NodeStats)>,
-    ) -> Result<Vec<Row>, String> {
-        let start = Instant::now();
-        let estimated = plan.estimated_rows();
-
-        let (label, rows) = match plan {
-            PlanNode::Scan { table, access, .. } => {
-                let label = match access {
-                    AccessMethod::SeqScan => format!("Seq Scan on {}", table),
-                    AccessMethod::IndexScan {
-                        index_name,
-                        index_id,
-                    } => {
-                        let seq = self.read_seq();
-                        let ready = self
-                            .catalog
-                            .get_table(table)
-                            .and_then(|t| {
-                                self.catalog
-                                    .index_manager()
-                                    .catalog_snapshot_at(seq)
-                                    .ok()
-                                    .map(|ic| ic.is_ready_for_plan(*index_id, index_name, &t.name))
-                            })
-                            .unwrap_or(false);
-                        if ready {
-                            format!("Index Scan ({}) on {}", index_name, table)
-                        } else {
-                            format!("Seq Scan on {} (index '{}' fallback)", table, index_name)
-                        }
-                    }
-                    AccessMethod::PkLookup { key_value } => {
-                        let needs_scan = self.catalog.get_table(table).is_some_and(|t| {
-                            let canonical = crate::volcano::canonicalize_pk_key(&t, key_value);
-                            pk_lookup_needs_scan(&t, &canonical)
-                        });
-                        if needs_scan {
-                            format!(
-                                "Seq Scan on {} (PK compatibility fallback, key={})",
-                                table, key_value
-                            )
-                        } else {
-                            format!("PK Lookup on {} (key={})", table, key_value)
-                        }
-                    }
-                };
-                (label, self.execute_plan(plan)?)
-            }
-            PlanNode::HashJoin {
-                on_left_col,
-                on_right_col,
-                left,
-                right,
-                ..
-            } => {
-                let _ = self.execute_with_stats(left, stats)?;
-                let _ = self.execute_with_stats(right, stats)?;
-                let label = format!("Hash Join on {} = {}", on_left_col, on_right_col);
-                (label, self.execute_plan(plan)?)
-            }
-            PlanNode::Filter { child, .. } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                ("Filter".to_string(), self.execute_plan(plan)?)
-            }
-            PlanNode::Sort {
-                child, order_by, ..
-            } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                let keys: Vec<String> = order_by.iter().map(|o| o.column.clone()).collect();
-                (
-                    format!("Sort [{}]", keys.join(", ")),
-                    self.execute_plan(plan)?,
-                )
-            }
-            PlanNode::Aggregate {
-                child, group_by, ..
-            } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                (
-                    format!("Aggregate [GROUP BY {}]", group_by.join(", ")),
-                    self.execute_plan(plan)?,
-                )
-            }
-            PlanNode::Limit { child, count } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                (format!("Limit {}", count), self.execute_plan(plan)?)
-            }
-            PlanNode::Project { child, .. } => {
-                let _ = self.execute_with_stats(child, stats)?;
-                ("Project".to_string(), self.execute_plan(plan)?)
-            }
+        let mut profile = crate::volcano::QueryProfile::default();
+        let scan = crate::volcano::ScanContext {
+            scan_seq: self.read_seq(),
+            overlay: HashMap::new(),
+            reads: None,
         };
-
-        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
-        stats.push((
-            label,
-            NodeStats {
-                actual_rows: rows.len() as u64,
-                actual_time_ms: elapsed,
-                estimated_rows: estimated,
-            },
-        ));
-
-        Ok(rows)
+        let mut iter = crate::volcano::compile_node(
+            plan,
+            &self.db,
+            &self.catalog,
+            Some(&scan),
+            &mut Some(&mut profile),
+        )?;
+        iter.check_error()?;
+        let rows = iter.try_collect_all()?;
+        Ok((rows, profile.finish()))
     }
 
     // ─── Access Methods ─────────────────────────────────────────────────
@@ -290,9 +212,8 @@ impl PlanExecutor {
                 // `smart_cmp`; scan and filter identically to SeqScan.
                 let key_value = crate::volcano::canonicalize_pk_key(&table, key_value);
                 let predicate = crate::volcano::pk_equality(&table, &key_value);
-                let mut scanned = self.load_table_rows(&table)?;
-                scanned.retain(|row| eval_where_typed(row, &predicate, &table_types));
-                scanned
+                let scanned = self.load_table_rows(&table)?;
+                filter_rows_checked(scanned, &predicate, &table_types)?
             }
             AccessMethod::PkLookup { key_value } => {
                 let key_value = crate::volcano::canonicalize_pk_key(&table, key_value);
@@ -342,7 +263,7 @@ impl PlanExecutor {
         };
 
         if let Some(expr) = filter {
-            rows.retain(|row| eval_where_typed(row, expr, &table_types));
+            rows = filter_rows_checked(rows, expr, &table_types)?;
         }
 
         Ok(rows)
@@ -383,13 +304,18 @@ impl PlanExecutor {
             .db
             .scan_prefix(&prefix, seq)
             .map_err(|error| format!("storage scan failed for table '{}': {error}", table.name))?;
-        stored
-            .into_iter()
-            .map(|(_, value)| {
-                Self::deserialize_row_checked(&value, table.row_format)
-                    .map_err(|error| format!("table '{}' row decode failed: {error}", table.name))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(stored.len());
+        for (idx, (_, value)) in stored.into_iter().enumerate() {
+            if idx.trailing_zeros() >= 8 {
+                check_query_deadline()?;
+            }
+            out.push(
+                Self::deserialize_row_checked(&value, table.row_format).map_err(|error| {
+                    format!("table '{}' row decode failed: {error}", table.name)
+                })?,
+            );
+        }
+        Ok(out)
     }
 
     /// Load only specific columns (column pruning).
@@ -478,8 +404,10 @@ impl PlanExecutor {
                 .map(|k| crate::volcano::canonicalize_join_key(&k, probe_key_type.as_ref()));
             match (key.as_deref().and_then(|k| hash_table.get(k)), join_type) {
                 (Some(matches), _) => {
-                    if matches!(join_type, JoinType::Right) {
-                        matched_keys.insert(key.unwrap());
+                    if matches!(join_type, JoinType::Right)
+                        && let Some(matched_key) = key
+                    {
+                        matched_keys.insert(matched_key);
                     }
                     for build_row in matches {
                         let mut combined = Row::new();
@@ -527,18 +455,24 @@ impl PlanExecutor {
         rows: &[Row],
         group_by: &[String],
         columns: &[SelectColumn],
+        types: &ColumnTypeMap,
     ) -> Result<Vec<Row>, String> {
+        for col in columns {
+            if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
+                crate::volcano::validate_aggregate_type(func, type_lookup(types, target))?;
+            }
+        }
         if group_by.is_empty()
             && columns
                 .iter()
-                .any(|c| matches!(c, SelectColumn::Aggregate(..)))
+                .any(|c| matches!(c.unwrap_alias(), SelectColumn::Aggregate(..)))
         {
             let mut result = Row::new();
             for col in columns {
-                if let SelectColumn::Aggregate(func, target) = col {
+                if let SelectColumn::Aggregate(func, target) = col.unwrap_alias() {
                     let refs: Vec<&Row> = rows.iter().collect();
                     let (name, val) =
-                        compute_aggregate(func, target, &refs, type_lookup(&self.types, target));
+                        compute_aggregate(func, target, &refs, type_lookup(types, target))?;
                     result.insert(name, val);
                 }
             }
@@ -559,7 +493,7 @@ impl PlanExecutor {
         for group_rows in groups.values() {
             let mut row = Row::new();
             for col in columns {
-                match col {
+                match col.unwrap_alias() {
                     SelectColumn::Named(name) => {
                         row.insert(
                             name.clone(),
@@ -580,8 +514,8 @@ impl PlanExecutor {
                             func,
                             target,
                             group_rows,
-                            type_lookup(&self.types, target),
-                        );
+                            type_lookup(types, target),
+                        )?;
                         row.insert(name, val);
                     }
                     _ => {}
@@ -595,7 +529,10 @@ impl PlanExecutor {
     // ─── Project ────────────────────────────────────────────────────────
 
     fn exec_project(&self, rows: &[Row], columns: &[SelectColumn]) -> Vec<Row> {
-        if columns.iter().any(|c| matches!(c, SelectColumn::Star)) {
+        if columns
+            .iter()
+            .any(|c| matches!(c.unwrap_alias(), SelectColumn::Star))
+        {
             return rows
                 .iter()
                 .map(|row| {
@@ -604,7 +541,7 @@ impl PlanExecutor {
                     // it still need validation and must not disappear from
                     // the plan-driven projection.
                     for col in columns {
-                        match col {
+                        match col.unwrap_alias() {
                             SelectColumn::Named(name) => {
                                 if let Some(value) = row_lookup(row, name) {
                                     projected.insert(name.clone(), Some(value.to_string()));
@@ -632,7 +569,7 @@ impl PlanExecutor {
                                     projected.insert(key.to_string(), value.clone());
                                 }
                             }
-                            SelectColumn::Star => {}
+                            SelectColumn::Star | SelectColumn::Aliased(..) => {}
                         }
                     }
                     projected
@@ -643,7 +580,7 @@ impl PlanExecutor {
             .map(|row| {
                 let mut projected = Row::new();
                 for col in columns {
-                    match col {
+                    match col.unwrap_alias() {
                         SelectColumn::Named(n) => {
                             if let Some(v) = crate::volcano::row_lookup(row, n) {
                                 projected.insert(n.clone(), Some(v.to_string()));
@@ -708,12 +645,27 @@ fn eval_where(row: &Row, expr: &WhereExpr) -> bool {
     crate::volcano::eval_where(row, expr)
 }
 
+fn filter_rows_checked(
+    rows: Vec<Row>,
+    expr: &WhereExpr,
+    types: &ColumnTypeMap,
+) -> Result<Vec<Row>, String> {
+    let mut kept = Vec::with_capacity(rows.len());
+    for row in rows {
+        check_query_deadline()?;
+        if try_eval_where_typed(&row, expr, types)? {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
 fn compute_aggregate(
     func: &AggFunc,
     target: &str,
     rows: &[&Row],
     col_type: Option<&ColumnType>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), String> {
     crate::volcano::compute_aggregate(func, target, rows, col_type)
 }
 
@@ -769,9 +721,11 @@ mod tests {
         // The two row formats share the exact same byte pattern for a stored
         // "NULL"; only the table's recorded format decides what it means.
         let stored = r#"{"id":"1","v":"NULL"}"#;
-        let legacy = PlanExecutor::deserialize_row(stored, RowFormat::Legacy).unwrap();
+        let legacy =
+            PlanExecutor::deserialize_row(stored, RowFormat::Legacy).expect("decode legacy row");
         assert!(legacy.get("v").is_some_and(|o| o.is_none()));
-        let typed = PlanExecutor::deserialize_row(stored, RowFormat::Typed).unwrap();
+        let typed =
+            PlanExecutor::deserialize_row(stored, RowFormat::Typed).expect("decode typed row");
         assert_eq!(typed.get("v").and_then(|o| o.as_deref()), Some("NULL"));
     }
 
@@ -779,7 +733,7 @@ mod tests {
     fn json_null_is_null_in_both_formats() {
         let stored = r#"{"id":"2","v":null}"#;
         for fmt in [RowFormat::Legacy, RowFormat::Typed] {
-            let row = PlanExecutor::deserialize_row(stored, fmt).unwrap();
+            let row = PlanExecutor::deserialize_row(stored, fmt).expect("decode JSON null row");
             assert!(
                 row.get("v").is_some_and(|o| o.is_none()),
                 "JSON null is NULL"

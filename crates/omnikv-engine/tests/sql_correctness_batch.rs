@@ -337,8 +337,10 @@ fn min_max_follow_declared_affinity() {
     assert_eq!(rows(&e, "SELECT MAX(v) FROM q WHERE id > 0"), vec![["2"]]);
 }
 
-/// A repeating integer average is rounded, not truncated at six places, and a
-/// terminating one renders exactly.
+/// An integer average follows PostgreSQL's base-10000 `select_div_scale`
+/// (16-20 fractional digits depending on magnitude, half-up rounded at the
+/// last kept digit) and preserves the exact `NUMERIC` display scale including
+/// trailing zeros (e.g. `2.0000000000000000` and `0.00000000000000000000`).
 #[test]
 fn integer_avg_rounds_instead_of_truncating() {
     let e = create_env("avgprec");
@@ -346,7 +348,7 @@ fn integer_avg_rounds_instead_of_truncating() {
     exec(&e, "INSERT INTO t (id, v) VALUES (1, 1), (2, 0), (3, 0)");
     assert_eq!(
         rows(&e, "SELECT AVG(v) FROM t"),
-        vec![["0.333333333333333"]]
+        vec![["0.33333333333333333333"]]
     );
 
     let e = create_env("avground");
@@ -355,10 +357,57 @@ fn integer_avg_rounds_instead_of_truncating() {
     for i in 2..=7 {
         exec(&e, &format!("INSERT INTO t (id, v) VALUES ({i}, 0)"));
     }
-    // 2/7 = 0.2857142857142857... rounds half-up at the last kept place.
+    // 2/7 = 0.2857142857142857142857... rounds half-up at the 20th place.
     assert_eq!(
         rows(&e, "SELECT AVG(v) FROM t"),
-        vec![["0.285714285714286"]]
+        vec![["0.28571428571428571429"]]
+    );
+
+    // Non-zero integer part lowers select_div_scale to 16 digits (5/3).
+    let e = create_env("avgscale16");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, 1), (2, 2), (3, 2)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["1.6666666666666667"]]
+    );
+
+    // Negative repeating average (-1/3) keeps exact sign and 20-digit scale.
+    let e = create_env("avgneg");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, -1), (2, 0), (3, 0)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["-0.33333333333333333333"]]
+    );
+
+    // Larger integer part (weight >= 1 in base 10000: 100000/3) scales to 12 digits.
+    let e = create_env("avgscale12");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(
+        &e,
+        "INSERT INTO t (id, v) VALUES (1, 100000), (2, 0), (3, 0)",
+    );
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["33333.333333333333"]]
+    );
+
+    // Exact terminating averages retain PostgreSQL's display scale (trailing zeros).
+    let e = create_env("avgexact");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, 2), (2, 2), (3, 2)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["2.0000000000000000"]]
+    );
+
+    let e = create_env("avgzero");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t (id, v) VALUES (1, -1), (2, 1)");
+    assert_eq!(
+        rows(&e, "SELECT AVG(v) FROM t"),
+        vec![["0.00000000000000000000"]]
     );
 }
 
@@ -1175,4 +1224,256 @@ fn stats_decode_typed_null_rows() {
         table.histograms
     );
     assert_eq!(v.distinct_count, 1, "the literal 'x' is the only value");
+}
+
+/// SUM and AVG must fail closed on non-NULL values incompatible with the
+/// column's numeric type instead of silently dropping them, while COUNT still
+/// counts every non-NULL row and valid subsets / whole-number FLOAT averages
+/// succeed cleanly.
+#[test]
+fn sum_and_avg_fail_closed_on_invalid_values_across_executors() {
+    let e = create_env("sum_avg_fail_closed");
+    exec(
+        &e,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, grp TEXT, vi INTEGER, vf DOUBLE PRECISION)",
+    );
+    exec(
+        &e,
+        "INSERT INTO t (id, grp, vi, vf) VALUES \
+         (1, 'ok', 10, 2.0), (2, 'ok', 20, 2.0), (3, 'ok', NULL, NULL), \
+         (4, 'bad_i', 'abc', 1.5), (5, 'bad_dec', '1.5', 1.5), (6, 'bad_f', 5, 'nope')",
+    );
+
+    assert_eq!(
+        rows(&e, "SELECT COUNT(vi), COUNT(vf) FROM t"),
+        vec![["5", "5"]]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT COUNT(vi), SUM(vi), AVG(vi), AVG(vf) FROM t WHERE grp = 'ok'"
+        ),
+        vec![["2", "30", "15.0000000000000000", "2"]]
+    );
+
+    for bad_sql in [
+        "SELECT SUM(vi) FROM t",
+        "SELECT AVG(vi) FROM t",
+        "SELECT SUM(vi) FROM t WHERE id > 0",
+        "SELECT grp, SUM(vi) FROM t GROUP BY grp",
+        "SELECT SUM(vi) FROM t WHERE grp = 'bad_dec'",
+        "SELECT AVG(vi) FROM t WHERE grp = 'bad_dec'",
+        "SELECT SUM(vf) FROM t",
+        "SELECT AVG(vf) FROM t WHERE grp = 'bad_f'",
+        "SELECT grp, AVG(vf) FROM t GROUP BY grp",
+    ] {
+        let msg = err(&e, bad_sql);
+        assert!(
+            msg.contains("invalid input syntax"),
+            "expected fail-closed numeric error for `{bad_sql}`, got: {msg}"
+        );
+    }
+
+    exec(
+        &e,
+        "CREATE TABLE ovf (id INTEGER PRIMARY KEY, f DOUBLE PRECISION)",
+    );
+    exec(&e, "INSERT INTO ovf (id, f) VALUES (1, 1e308), (2, 1e308)");
+    for ovf_sql in ["SELECT SUM(f) FROM ovf", "SELECT AVG(f) FROM ovf"] {
+        let msg = err(&e, ovf_sql);
+        assert!(
+            msg.contains("value out of range"),
+            "expected float overflow error for `{ovf_sql}`, got: {msg}"
+        );
+    }
+}
+
+/// Adversarial LIKE patterns (`%aaa...ab`, `%aaa...ab%`, `%aaa_aaab%`) must
+/// complete quickly without quadratic backtracking, and an expired
+/// `query_timeout` must cancel execution instead of silently running to completion.
+#[test]
+fn adversarial_like_patterns_are_linear_and_query_timeout_cancels() {
+    let mut e = create_env("like_linear_and_timeout");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    let big = "a".repeat(60_000);
+    exec(&e, &format!("INSERT INTO t (id, v) VALUES (1, '{big}')"));
+    let seg = "a".repeat(20_000);
+    let mid = "a".repeat(10_000);
+
+    let t0 = std::time::Instant::now();
+    no_rows(&e, &format!("SELECT id FROM t WHERE v LIKE '%{seg}b'"));
+    no_rows(&e, &format!("SELECT id FROM t WHERE v LIKE '%{seg}b%'"));
+    no_rows(
+        &e,
+        &format!("SELECT id FROM t WHERE v LIKE '%{mid}_{mid}b%'"),
+    );
+    assert_eq!(
+        rows(&e, &format!("SELECT id FROM t WHERE v LIKE '%{seg}%'")),
+        vec![["1"]]
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "LIKE matching took too long: {:?}",
+        t0.elapsed()
+    );
+
+    for id in 2..=600 {
+        exec(
+            &e,
+            &format!("INSERT INTO t (id, v) VALUES ({id}, 'row_{id}')"),
+        );
+    }
+    e.set_query_timeout(Some(std::time::Duration::from_nanos(1)));
+    let timed_out = err(&e, "SELECT id FROM t WHERE v LIKE '%row%'");
+    assert!(
+        timed_out.contains("canceling statement due to statement timeout"),
+        "expected statement timeout cancellation, got: {timed_out}"
+    );
+}
+
+/// SUM and AVG must reject explicitly non-numeric declared column types
+/// (`TEXT`, `BOOLEAN`, `JSON`, `TIMESTAMP`) even when the table is empty or
+/// holds numeric-looking strings, while COUNT/MIN/MAX continue to work.
+#[test]
+fn sum_and_avg_reject_declared_non_numeric_columns_even_when_empty() {
+    let e = create_env("sum_avg_non_numeric");
+    exec(
+        &e,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, txt TEXT, flag BOOLEAN, js JSON, ts TIMESTAMP)",
+    );
+
+    for bad_sql in [
+        "SELECT SUM(txt) FROM t",
+        "SELECT AVG(txt) FROM t",
+        "SELECT SUM(flag) FROM t",
+        "SELECT AVG(js) FROM t",
+        "SELECT SUM(ts) FROM t",
+    ] {
+        let msg = err(&e, bad_sql);
+        assert!(
+            msg.contains("function ") && msg.contains(" does not exist"),
+            "expected empty-table non-numeric error for `{bad_sql}`, got: {msg}"
+        );
+    }
+
+    exec(
+        &e,
+        "INSERT INTO t (id, txt, flag, js, ts) VALUES \
+         (1, '1', true, '1', '2026-01-01'), (2, '2', false, '2', '2026-01-02')",
+    );
+    assert_eq!(
+        rows(&e, "SELECT COUNT(txt), MIN(txt), MAX(txt) FROM t"),
+        vec![["2", "1", "2"]]
+    );
+    for (bad_sql, expected) in [
+        (
+            "SELECT SUM(txt) FROM t",
+            "function sum(text) does not exist",
+        ),
+        (
+            "SELECT AVG(txt) FROM t",
+            "function avg(text) does not exist",
+        ),
+        (
+            "SELECT SUM(flag) FROM t",
+            "function sum(boolean) does not exist",
+        ),
+        ("SELECT AVG(js) FROM t", "function avg(json) does not exist"),
+        (
+            "SELECT SUM(ts) FROM t",
+            "function sum(timestamp without time zone) does not exist",
+        ),
+    ] {
+        let msg = err(&e, bad_sql);
+        assert!(
+            msg.contains(expected),
+            "expected `{expected}` for `{bad_sql}`, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn explain_reports_literal_and_set_results_without_debug_output() {
+    let e = create_env("plans");
+    for (sql, node, expected) in [
+        ("SELECT 1", "Result", 1),
+        ("SELECT 1 LIMIT 0", "Result", 0),
+        ("SELECT NULL OFFSET 1", "Result", 0),
+        ("SELECT 1 UNION ALL SELECT 1", "UNION ALL", 2),
+        ("SELECT 1 UNION SELECT 1", "UNION", 1),
+        ("SELECT 1 INTERSECT SELECT 2", "INTERSECT", 0),
+        ("SELECT 1 EXCEPT SELECT 2", "EXCEPT", 1),
+        (
+            "SELECT 1 UNION ALL SELECT 2 ORDER BY 1 LIMIT 1 OFFSET 1",
+            "UNION ALL",
+            1,
+        ),
+    ] {
+        let plan = rows(&e, &format!("EXPLAIN {sql}")).concat().join("\n");
+        assert!(
+            plan.contains(node) && !plan.contains("actual rows="),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("SelectValues") && !plan.contains("SetOp"),
+            "{plan}"
+        );
+        let analyzed = rows(&e, &format!("EXPLAIN ANALYZE {sql}"));
+        let summary = &analyzed.last().unwrap()[0];
+        assert!(
+            summary.contains(node)
+                && summary.contains(&format!("actual rows={expected},"))
+                && summary.contains("time="),
+            "{summary}"
+        );
+    }
+    assert!(err(&e, "EXPLAIN SELECT 1 ORDER BY 2").contains("ORDER BY"));
+    assert!(err(&e, "EXPLAIN ANALYZE SELECT 1 UNION SELECT 1, 2").contains("number of columns"));
+}
+
+#[test]
+fn explain_analyze_counts_final_query_rows_and_rejects_mutations() {
+    let e = create_env("analyzed");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    exec(&e, "INSERT INTO t VALUES (1, 2), (2, 2), (3, 4)");
+    for sql in [
+        "SELECT id FROM t ORDER BY id OFFSET 2",
+        "SELECT id FROM t ORDER BY id LIMIT 1 OFFSET 1",
+        "SELECT v, COUNT(*) FROM t GROUP BY v HAVING COUNT(*) > 1",
+        "SELECT v, COUNT(*) FROM t GROUP BY v HAVING COUNT(*) > 1 OFFSET 1",
+        "SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE v = 2)",
+        "SELECT ROW_NUMBER() OVER (ORDER BY id) FROM t LIMIT 1 OFFSET 1",
+        "SELECT id FROM t UNION ALL SELECT 4 LIMIT 2",
+    ] {
+        let expected = rows(&e, sql).len();
+        let plan = rows(&e, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            plan.last().unwrap()[0].contains(&format!("actual rows={expected},")),
+            "{sql} {plan:?}"
+        );
+    }
+    assert!(err(&e, "EXPLAIN ANALYZE DELETE FROM t").contains("unsupported"));
+    assert_eq!(rows(&e, "SELECT id FROM t").len(), 3);
+}
+
+#[test]
+fn explain_analyze_stops_at_limit_and_records_transaction_reads() {
+    let e = create_env("plan_reads");
+    exec(&e, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    exec(&e, "INSERT INTO t VALUES (1),(2),(3)");
+    let seq = e.db.snapshot();
+    let mut txn = SqlExecutor::with_transaction(
+        e.db.clone(),
+        e.catalog.clone(),
+        seq,
+        &std::collections::HashMap::new(),
+    );
+    let plan = rows(&txn, "EXPLAIN ANALYZE SELECT id FROM t LIMIT 1");
+    let scan = plan.iter().find(|r| r[0].contains("Seq Scan")).unwrap();
+    assert!(scan[0].contains("actual rows=1,"), "{plan:?}");
+    let prefix = e.catalog.get_table("t").unwrap().row_prefix();
+    let reads = txn.drain_reads().unwrap();
+    assert!(reads.ranges.iter().any(|(start, _)| start == &prefix));
+    e.db.unregister_snapshot(seq);
+    assert!(err(&e, "EXPLAIN SELECT 1 UNION SELECT 2 ORDER BY 2").contains("ORDER BY"));
 }

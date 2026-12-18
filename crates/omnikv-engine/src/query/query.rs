@@ -91,6 +91,9 @@ fn parse_select(tokens: &[&str]) -> Result<Query, String> {
             conditions.push(Condition::Key(op, val));
             i += 3;
         }
+        if conditions.is_empty() {
+            return Err("WHERE requires at least one condition".into());
+        }
     }
 
     // Parse ORDER BY
@@ -119,6 +122,11 @@ fn parse_select(tokens: &[&str]) -> Result<Query, String> {
                 .parse::<usize>()
                 .map_err(|_| format!("Invalid LIMIT value: {}", tokens[i]))?,
         );
+        i += 1;
+    }
+
+    if i < tokens.len() {
+        return Err(format!("Unexpected token: {}", tokens[i]));
     }
 
     Ok(Query {
@@ -141,10 +149,11 @@ fn parse_delete(tokens: &[&str]) -> Result<Query, String> {
     i += 1;
 
     while i < tokens.len() {
-        let upper = tokens[i].to_uppercase();
-        if upper == "AND" {
+        if !conditions.is_empty() {
+            if !tokens[i].eq_ignore_ascii_case("AND") || i + 1 >= tokens.len() {
+                return Err("Expected AND followed by a key condition".into());
+            }
             i += 1;
-            continue;
         }
         if tokens[i].to_lowercase() != "key" {
             return Err("Can only filter on 'key'".into());
@@ -179,6 +188,11 @@ fn parse_insert(tokens: &[&str]) -> Result<Query, String> {
     // INSERT <key> <value...>
     if tokens.len() < 3 {
         return Err("INSERT requires <key> <value>".into());
+    }
+    // Never reinterpret a malformed SQL `INSERT INTO ...` statement as a legacy
+    // KV write with key "INTO".
+    if tokens[1].eq_ignore_ascii_case("INTO") {
+        return Err("Malformed SQL INSERT INTO statement".into());
     }
     let key = tokens[1].to_string();
     let value = tokens[2..].join(" ");
@@ -219,6 +233,9 @@ fn parse_update(tokens: &[&str]) -> Result<Query, String> {
 
     if i + 2 >= tokens.len() || tokens[i].to_uppercase() != "KEY" || tokens[i + 1] != "=" {
         return Err("UPDATE WHERE must be exactly: WHERE key = <key>".into());
+    }
+    if i + 3 < tokens.len() {
+        return Err(format!("Unexpected token: {}", tokens[i + 3]));
     }
 
     let key = tokens[i + 2].to_string();

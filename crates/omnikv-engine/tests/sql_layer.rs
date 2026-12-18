@@ -573,7 +573,7 @@ fn test_aggregate_null_and_integer_semantics() {
     assert_eq!(rows, vec![vec!["15".to_string()]]);
 
     let (_cols, rows) = exec_rows(&exec, "SELECT AVG(n) FROM agg");
-    assert_eq!(rows, vec![vec!["7.5".to_string()]]);
+    assert_eq!(rows, vec![vec!["7.5000000000000000".to_string()]]);
 
     // Aggregates skip nulls: MIN/MAX never report the NULL row as a value.
     let (_cols, rows) = exec_rows(&exec, "SELECT MIN(n) FROM agg");
@@ -609,9 +609,9 @@ fn test_aggregates_are_null_on_empty_input() {
     assert_eq!(rows, vec![vec!["0".to_string()]]);
 }
 
-/// The fraction is zero-padded before trimming, so interior zeros survive:
-/// 1/32 is 0.03125, not 0.3125. The sign also survives when the whole part
-/// is zero: -1/32 is -0.03125, not 0.03125.
+/// The fraction keeps PostgreSQL `select_div_scale` trailing zeros as well as
+/// interior zeros: 1/32 is `0.03125000000000000000`, not `0.3125`. The sign
+/// also survives when the whole part is zero: -1/32 is `-0.03125000000000000000`.
 #[test]
 fn test_avg_fraction_keeps_interior_zeros_and_sign() {
     let (_db, exec) = create_sql_env("avgfrac");
@@ -626,7 +626,7 @@ fn test_avg_fraction_keeps_interior_zeros_and_sign() {
     }
 
     let (_cols, rows) = exec_rows(&exec, "SELECT AVG(n) FROM pos");
-    assert_eq!(rows, vec![vec!["0.03125".to_string()]]);
+    assert_eq!(rows, vec![vec!["0.03125000000000000000".to_string()]]);
 
     exec_sql(
         &exec,
@@ -638,7 +638,7 @@ fn test_avg_fraction_keeps_interior_zeros_and_sign() {
     }
 
     let (_cols, rows) = exec_rows(&exec, "SELECT AVG(n) FROM neg");
-    assert_eq!(rows, vec![vec!["-0.03125".to_string()]]);
+    assert_eq!(rows, vec![vec!["-0.03125000000000000000".to_string()]]);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2112,4 +2112,115 @@ fn window_order_by_resolves_right_table_of_join() {
             vec!["2".to_string(), "3".to_string()],
         ]
     );
+}
+
+#[test]
+fn select_without_from_returns_literals_null_and_aliases() {
+    let (_db, exec) = create_sql_env("select_values_110");
+
+    let ExecResult::Rows {
+        columns: cols,
+        rows,
+    } = exec_sql(&exec, "SELECT 1")
+    else {
+        panic!("Expected rows");
+    };
+    assert_eq!(cols, vec!["?column?"]);
+    assert_eq!(rows, vec![vec![Some("1".to_string())]]);
+
+    let ExecResult::Rows {
+        columns: cols,
+        rows,
+    } = exec_sql(&exec, "SELECT 'hello'")
+    else {
+        panic!("Expected rows");
+    };
+    assert_eq!(cols, vec!["?column?"]);
+    assert_eq!(rows, vec![vec![Some("hello".to_string())]]);
+
+    let ExecResult::Rows {
+        columns: cols,
+        rows,
+    } = exec_sql(&exec, "SELECT NULL")
+    else {
+        panic!("Expected rows");
+    };
+    assert_eq!(cols, vec!["?column?"]);
+    assert_eq!(rows, vec![vec![None]]);
+
+    let ExecResult::Rows {
+        columns: cols,
+        rows,
+    } = exec_sql(
+        &exec,
+        "SELECT 1 AS health, 'ok' AS status, NULL AS empty, -42 AS neg, 3.5 AS ratio",
+    )
+    else {
+        panic!("Expected rows");
+    };
+    assert_eq!(cols, vec!["health", "status", "empty", "neg", "ratio"]);
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("1".to_string()),
+            Some("ok".to_string()),
+            None,
+            Some("-42".to_string()),
+            Some("3.5".to_string()),
+        ]]
+    );
+
+    let (cols, rows) = exec_rows(&exec, "SELECT 1 UNION SELECT 2");
+    assert_eq!(cols, vec!["?column?"]);
+    assert_eq!(rows, vec![vec!["1"], vec!["2"]]);
+}
+
+#[test]
+fn malformed_select_and_missing_table_plan_return_errors_without_panicking() {
+    for bad_sql in [
+        "SELECT FROM WHERE",
+        "SELECT * FROM WHERE",
+        "SELECT , id FROM users",
+        "SELECT id, FROM users",
+        "SELECT * FROM users GARBAGE",
+        "SELECT 'unterminated",
+        "SELECT 1 AS",
+        "SELECT 1,",
+        "SELECT 1 AS FROM",
+        "SELECT COUNT() FROM users",
+        "SELECT * FROM users WHERE (id = 1",
+        "SELECT * FROM users WHERE id IS BOGUS",
+    ] {
+        assert!(
+            parse_sql(bad_sql).is_err(),
+            "malformed SQL must return parse error: {bad_sql}"
+        );
+    }
+
+    let (db, exec) = create_sql_env("volcano_missing_table_112");
+    let plan = omni_engine::optimizer::PlanNode::Scan {
+        table: "ghost_table".to_string(),
+        access: omni_engine::optimizer::AccessMethod::SeqScan,
+        filter: None,
+        estimated_rows: 1,
+        estimated_cost: 1.0,
+    };
+
+    let Err(err) = omni_engine::volcano::try_compile_plan(&plan, &db, &exec.catalog) else {
+        panic!("try_compile_plan must reject missing table");
+    };
+    assert!(
+        err.contains("ghost_table") && err.contains("does not exist"),
+        "unexpected error: {err}"
+    );
+
+    let mut compat_iter = omni_engine::volcano::compile_plan(&plan, &db, &exec.catalog);
+    let check_err = compat_iter
+        .check_error()
+        .expect_err("compile_plan must surface missing table via check_error");
+    assert!(check_err.contains("ghost_table"));
+    let next_err = compat_iter
+        .try_next_row()
+        .expect_err("compile_plan must surface missing table via try_next_row");
+    assert!(next_err.contains("ghost_table"));
 }

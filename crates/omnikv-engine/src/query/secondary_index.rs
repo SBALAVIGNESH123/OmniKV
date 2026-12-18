@@ -3010,7 +3010,10 @@ impl IndexManager {
 
         let mut results = Vec::new();
         let mut seen = needs_v0_zero_dedup.then(HashSet::new);
-        for (key, pk) in self.db.scan_exclusive(&start_key, Some(&end_key), seq)? {
+        let mut cursor = self.db.range_cursor(&start_key, Some(&end_key), seq)?;
+        while let Some((key, pk)) = cursor.try_next(&self.db)? {
+            crate::volcano::check_query_deadline().map_err(OmniError::IoError)?;
+            crate::volcano::charge_work(128 + 3 * pk.len()).map_err(OmniError::IoError)?;
             let Some(value_hex) = key
                 .strip_prefix(&index_prefix)
                 .and_then(|suffix| suffix.split('\x00').next())

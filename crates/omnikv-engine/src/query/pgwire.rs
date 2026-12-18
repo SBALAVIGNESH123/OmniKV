@@ -47,13 +47,23 @@ const DEFAULT_PGWIRE_RATE_LIMIT_MAX_USERS: usize = 10_000;
 /// retain. Distinct names accumulate until disconnect and each pins its
 /// SQL text, so without a cap one authenticated client can grow session
 /// memory without bound; exceeding the cap is a `54000` protocol error.
-/// Replacing an existing name (and the unnamed statement slot) is free.
+/// Replacing the unnamed statement slot (`""`) is free; redefining an
+/// existing named statement without closing it first returns `42P05`.
 const MAX_PGWIRE_PREPARED_STATEMENTS: usize = 1_000;
 
 /// Maximum number of named portals a single connection may retain. A
-/// suspended portal additionally retains its full result set, so this
-/// bounds retained rows too; exceeding it is a `54000` protocol error.
+/// suspended portal additionally retains its unstreamed rows, so this
+/// works alongside `MAX_PGWIRE_CONNECTION_RETAINED_BYTES`; exceeding
+/// either cap is a `54000` protocol error.
 const MAX_PGWIRE_PORTALS: usize = 1_000;
+
+/// Cumulative per-connection memory cap (64 MiB) across all prepared
+/// statements, bound portals, and suspended portal result tails.
+const MAX_PGWIRE_CONNECTION_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum materialized result-set payload size (32 MiB) per PgWire query
+/// so a wide 10,000-row result cannot exhaust server memory.
+const MAX_PGWIRE_RESULT_BYTES: usize = 32 * 1024 * 1024;
 
 /// PostgreSQL wire protocol message types (server -> client)
 const AUTH_OK: u8 = b'R';
@@ -88,9 +98,59 @@ const PORTAL_SUSPENDED: u8 = b's';
 /// parameter type OIDs the client declared, which Describe(statement)
 /// echoes back in ParameterDescription (the true `$n` count is derived
 /// from the statement text itself at Describe time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DescribedShape {
+    NoData,
+    Rows(Vec<(String, i32)>),
+}
+
+impl DescribedShape {
+    fn from_columns(cols: Option<Vec<(String, i32)>>) -> Self {
+        cols.map_or(Self::NoData, Self::Rows)
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::NoData => 0,
+            Self::Rows(cols) => cols.iter().map(|(name, _)| 24 + name.len()).sum(),
+        }
+    }
+}
+
+fn approx_row_bytes(row: &[Option<String>]) -> usize {
+    24usize.saturating_add(
+        row.iter()
+            .map(|cell| 24usize.saturating_add(cell.as_ref().map_or(0, String::len)))
+            .sum(),
+    )
+}
+
+fn approx_result_rows_bytes(columns: &[(String, i32)], rows: &[Vec<Option<String>>]) -> usize {
+    let col_bytes: usize = columns.iter().map(|(c, _)| 24 + c.len()).sum();
+    let row_bytes: usize = rows.iter().map(|r| approx_row_bytes(r)).sum();
+    col_bytes.saturating_add(row_bytes)
+}
+
 struct PreparedStatement {
+    id: u64,
     sql: String,
     param_oids: Vec<u32>,
+    /// Result shape advertised by the most recent `Describe('S')` on this
+    /// prepared statement (`None` if not yet described).
+    described_columns: Option<DescribedShape>,
+}
+
+impl PreparedStatement {
+    fn approx_bytes(&self) -> usize {
+        64usize
+            .saturating_add(self.sql.len())
+            .saturating_add(self.param_oids.len().saturating_mul(4))
+            .saturating_add(
+                self.described_columns
+                    .as_ref()
+                    .map_or(0, DescribedShape::approx_bytes),
+            )
+    }
 }
 
 /// Per-connection transaction state for PgWire sessions.
@@ -102,21 +162,26 @@ struct ConnectionState {
     /// All subsequent commands (except ROLLBACK) return error until
     /// the client issues ROLLBACK.
     txn_failed: bool,
+    /// Extended protocol writes commit together at Sync.
+    implicit: bool,
     /// Named prepared statements from the extended protocol's Parse
     /// message. The unnamed statement is stored under the empty name and,
     /// per PostgreSQL semantics, is overwritten by every Parse with an
-    /// empty name and lasts only until the next Parse of any kind.
+    /// empty name or removed by Simple Query.
     /// Each entry retains the parameter type OIDs the Parse carried, so
     /// Describe(statement) can echo them in ParameterDescription.
     named_statements: HashMap<String, PreparedStatement>,
     /// Bound portals awaiting Execute. The unnamed portal is stored under
-    /// the empty name and is destroyed by any Bind (not only an unnamed
-    /// one), matching PostgreSQL.
+    /// the empty name and replaced by another unnamed Bind.
     portals: HashMap<String, Portal>,
     /// After an extended-protocol error, the pipeline is aborted: every
     /// message except Sync (and Terminate) is skipped without execution
     /// until the next Sync, exactly like PostgreSQL's error rule.
     extended_error_pending: bool,
+    /// Monotonic generation counter assigned to every Parse-created statement
+    /// so portals track exact parent statement lineage across overwrites of
+    /// `""` or replaced named statements.
+    next_statement_id: u64,
 }
 
 /// A bound portal: a parsed statement with its Bind-parameter values,
@@ -124,26 +189,60 @@ struct ConnectionState {
 /// or rejected at Bind time.
 struct Portal {
     sql: String,
-    /// Name of the prepared statement this portal was bound from, so
-    /// Close(statement) can implicitly destroy it — PostgreSQL: "closing
-    /// a prepared statement implicitly closes any open portals that were
-    /// constructed from that statement."
+    /// Name and monotonic generation ID of the prepared statement this portal
+    /// was bound from, so subsequent statement descriptions match
+    /// only portals belonging to that exact prepared-statement generation.
     source_statement: String,
+    source_statement_id: u64,
+    param_oids: Vec<u32>,
     params: Vec<Option<String>>,
+    /// Result shape advertised to the client via `Describe('S')` (inherited at
+    /// `Bind`) or `Describe('P')`. Checked on fresh `Execute` before streaming
+    /// any `DataRow` so concurrent DDL drift or untyped text cells can never
+    /// corrupt a client's typed column decoders.
+    described_columns: Option<DescribedShape>,
     /// Rows retained from a suspended execution, awaiting further Execute
     /// rounds. PostgreSQL's portal holds the executor's output the same
     /// way: a suspended portal resumes by streaming retained rows, never
     /// by re-running the statement (which could re-apply DML or read a
     /// different snapshot).
     suspended_rows: Option<SuspendedRows>,
+    /// None until completion. A completed SELECT may be fetched again.
+    completed: Option<PortalCompletion>,
 }
 
-/// The retained result of a partially-consumed portal.
+enum PortalCompletion {
+    Select,
+    Command,
+}
+
+/// The retained unstreamed tail of a partially-consumed portal.
 struct SuspendedRows {
     columns: Vec<(String, i32)>,
-    rows: Vec<Vec<Option<String>>>,
+    remaining_rows: Vec<Vec<Option<String>>>,
     tag: String,
-    streamed: usize,
+    byte_size: usize,
+}
+
+impl Portal {
+    fn approx_bytes(&self) -> usize {
+        let params_bytes: usize = self
+            .params
+            .iter()
+            .map(|p| 24usize.saturating_add(p.as_ref().map_or(0, String::len)))
+            .sum();
+        96usize
+            .saturating_add(self.sql.len())
+            .saturating_add(self.source_statement.len())
+            .saturating_add(self.param_oids.len().saturating_mul(4))
+            .saturating_add(params_bytes)
+            .saturating_add(
+                self.described_columns
+                    .as_ref()
+                    .map_or(0, DescribedShape::approx_bytes),
+            )
+            .saturating_add(self.suspended_rows.as_ref().map_or(0, |s| s.byte_size))
+    }
 }
 
 impl ConnectionState {
@@ -151,10 +250,45 @@ impl ConnectionState {
         Self {
             txn: None,
             txn_failed: false,
+            implicit: false,
             named_statements: HashMap::new(),
             portals: HashMap::new(),
             extended_error_pending: false,
+            next_statement_id: 1,
         }
+    }
+
+    fn finish_implicit(
+        &mut self,
+        tm: &TransactionManager,
+        stream: &mut PgStream,
+    ) -> std::io::Result<()> {
+        if !std::mem::take(&mut self.implicit) {
+            return Ok(());
+        }
+        self.portals.clear();
+        if let Some(mut txn) = self.txn.take() {
+            if std::mem::take(&mut self.txn_failed) {
+                tm.abort(&mut txn);
+            } else if let Err(e) = tm.commit(&mut txn) {
+                send_error(stream, "ERROR", "40001", &format!("COMMIT failed: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let stmts: usize = self
+            .named_statements
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.approx_bytes()))
+            .sum();
+        let portals: usize = self
+            .portals
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.approx_bytes()))
+            .sum();
+        stmts.saturating_add(portals)
     }
 
     /// Returns the ReadyForQuery status byte:
@@ -180,9 +314,12 @@ enum StepOutcome {
     /// Statement executed; the tag is the CommandComplete tag (e.g.
     /// "BEGIN", "COMMIT", "SELECT 3", "INSERT 0 1").
     Complete(String),
-    /// Statement produced a row set: (columns, rows) with the final
-    /// CommandComplete tag appended by the writer.
+    /// Statement produced a row set: `schema_columns` carries the catalog-level
+    /// `Describe` signature prior to cell-level widening, `columns` carries the
+    /// cell-validated wire description (used by Simple Query), and `rows`
+    /// holds the formatted text cells.
     Rows {
+        schema_columns: Vec<(String, i32)>,
         columns: Vec<(String, i32)>,
         rows: Vec<Vec<Option<String>>>,
         tag: String,
@@ -687,92 +824,141 @@ fn handle_connection(
         .map(|addr| format!("pgwire:ip:{}", addr.ip()))
         .unwrap_or_else(|_| "pgwire:unknown".to_string());
 
-    // Phase 2: Query loop
-    loop {
-        let mut msg_type = [0u8; 1];
-        if stream.read_exact(&mut msg_type).is_err() {
-            // Client disconnected — clean up any open transaction.
-            // tm.abort unregisters the snapshot AND removes the txn
-            // from the shared manager's active set — a bare unregister
-            // would pin history pruning at this txn's read_seq forever.
-            if let Some(mut txn) = conn.txn.take() {
-                tm.abort(&mut txn);
-            }
-            break;
-        }
-
-        match msg_type[0] {
-            QUERY_MSG => {
-                let sql = read_query_message(&mut stream)?;
-                if let Err(retry_after_ms) = acquire_pgwire_query_permit(&rate_limiter, &client_id)
-                {
-                    send_error(
-                        &mut stream,
-                        "ERROR",
-                        "53300",
-                        &format!("rate limit exceeded; retry after {retry_after_ms}ms"),
-                    )?;
-                    send_ready_for_query_status(&mut stream, conn.ready_status())?;
-                    continue;
-                }
-                conn.extended_error_pending = false;
-                handle_query(&db, &tm, &mut conn, &mut stream, &sql)?;
-            }
-            PARSE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_parse(&mut conn, &mut stream, &body, &rate_limiter, &client_id)?;
-            }
-            BIND_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_bind(&mut conn, &mut stream, &body)?;
-            }
-            DESCRIBE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_describe(&mut conn, &mut stream, &body)?;
-            }
-            EXECUTE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_execute(
-                    &db,
-                    &tm,
-                    &mut conn,
-                    &mut stream,
-                    &body,
-                    &rate_limiter,
-                    &client_id,
-                )?;
-            }
-            CLOSE_MSG => {
-                let body = read_message_body(&mut stream)?;
-                handle_close(&mut conn, &mut stream, &body)?;
-            }
-            FLUSH_MSG => {
-                let _ = read_message_body(&mut stream)?;
-                // Flush has no body beyond the length; just drain the socket.
-                let _ = stream.flush();
-            }
-            SYNC_MSG => {
-                let _ = read_message_body(&mut stream)?;
-                conn.extended_error_pending = false;
-                send_ready_for_query_status(&mut stream, conn.ready_status())?;
-            }
-            TERMINATE_MSG => {
-                let _ = read_message_body(&mut stream)?;
-                // Clean up any open transaction through the shared
-                // manager so active-txn tracking and metrics stay true.
+    let result = (|| {
+        loop {
+            let mut msg_type = [0u8; 1];
+            if stream.read_exact(&mut msg_type).is_err() {
+                // Client disconnected — clean up any open transaction.
+                // tm.abort unregisters the snapshot AND removes the txn
+                // from the shared manager's active set — a bare unregister
+                // would pin history pruning at this txn's read_seq forever.
                 if let Some(mut txn) = conn.txn.take() {
                     tm.abort(&mut txn);
                 }
                 break;
             }
-            _ => {
-                let _ = read_message_body(&mut stream)?;
-                send_error(&mut stream, "ERROR", "XX000", "Unsupported message type")?;
-                send_ready_for_query_status(&mut stream, conn.ready_status())?;
+
+            if conn.extended_error_pending && !matches!(msg_type[0], SYNC_MSG | TERMINATE_MSG) {
+                read_message_body(&mut stream)?;
+                continue;
+            }
+            match msg_type[0] {
+                QUERY_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    conn.finish_implicit(&tm, &mut stream)?;
+                    conn.named_statements.remove("");
+                    conn.portals.remove("");
+                    if let Err(retry_after_ms) =
+                        acquire_pgwire_query_permit(&rate_limiter, &client_id)
+                    {
+                        conn.txn_failed = conn.txn.is_some();
+                        send_error(
+                            &mut stream,
+                            "ERROR",
+                            "53300",
+                            &format!("rate limit exceeded; retry after {retry_after_ms}ms"),
+                        )?;
+                        send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                        continue;
+                    }
+                    conn.extended_error_pending = false;
+                    match decode_query_message_body(&body) {
+                        Ok(sql) => handle_query(&db, &tm, &mut conn, &mut stream, sql)?,
+                        Err((code, msg)) => {
+                            if conn.txn.is_some() {
+                                conn.txn_failed = true;
+                            }
+                            send_error(&mut stream, "ERROR", code, &msg)?;
+                            send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                        }
+                    }
+                }
+                PARSE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_parse(&mut conn, &mut stream, &body, &rate_limiter, &client_id)?;
+                }
+                BIND_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_bind(&db, &mut conn, &mut stream, &body)?;
+                }
+                DESCRIBE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_describe(&db, &mut conn, &mut stream, &body)?;
+                }
+                EXECUTE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_execute(
+                        &db,
+                        &tm,
+                        &mut conn,
+                        &mut stream,
+                        &body,
+                        &rate_limiter,
+                        &client_id,
+                    )?;
+                }
+                CLOSE_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    handle_close(&mut conn, &mut stream, &body)?;
+                }
+                FLUSH_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    if !body.is_empty() {
+                        if !conn.extended_error_pending {
+                            extended_protocol_error(
+                                &mut stream,
+                                &mut conn,
+                                "08P01",
+                                "Flush message has unexpected trailing bytes",
+                            )?;
+                        }
+                    } else {
+                        // Flush has no body beyond the length; just drain the socket.
+                        let _ = stream.flush();
+                    }
+                }
+                SYNC_MSG => {
+                    let body = read_message_body(&mut stream)?;
+                    conn.extended_error_pending = false;
+                    if conn.txn.is_none() {
+                        conn.portals.clear();
+                    }
+                    if !body.is_empty() {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        send_error(
+                            &mut stream,
+                            "ERROR",
+                            "08P01",
+                            "Sync message has unexpected trailing bytes",
+                        )?;
+                    }
+                    conn.finish_implicit(&tm, &mut stream)?;
+                    send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                }
+                TERMINATE_MSG => {
+                    let _ = read_message_body(&mut stream)?;
+                    // Clean up any open transaction through the shared
+                    // manager so active-txn tracking and metrics stay true.
+                    if let Some(mut txn) = conn.txn.take() {
+                        tm.abort(&mut txn);
+                    }
+                    break;
+                }
+                _ => {
+                    let _ = read_message_body(&mut stream)?;
+                    send_error(&mut stream, "ERROR", "XX000", "Unsupported message type")?;
+                    send_ready_for_query_status(&mut stream, conn.ready_status())?;
+                }
             }
         }
+        Ok(())
+    })();
+    if let Some(mut txn) = conn.txn.take() {
+        tm.abort(&mut txn);
     }
-    Ok(())
+    result
 }
 
 fn acquire_pgwire_query_permit(rate_limiter: &RateLimiter, client_id: &str) -> Result<(), u64> {
@@ -990,11 +1176,28 @@ fn send_error_response(stream: &mut PgStream, code: &str, message: &str) -> std:
     stream.write_all(&msg)
 }
 
-/// Read a Query ('Q') message body.
-fn read_query_message(stream: &mut PgStream) -> std::io::Result<String> {
-    let body = read_message_body(stream)?;
-    let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
-    Ok(String::from_utf8_lossy(&body[..end]).to_string())
+/// Decode a Simple Query ('Q') message body: must be a single NUL-terminated
+/// UTF-8 string with no trailing bytes, matching PostgreSQL's `pq_getmsgstring`
+/// (`08P01`) and `pg_client_to_server` (`22021`) checks.
+fn decode_query_message_body(body: &[u8]) -> Result<&str, (&'static str, String)> {
+    let Some(end) = body.iter().position(|&b| b == 0) else {
+        return Err((
+            "08P01",
+            "Query message is missing its null terminator".to_string(),
+        ));
+    };
+    if end + 1 != body.len() {
+        return Err((
+            "08P01",
+            "Query message has unexpected trailing bytes".to_string(),
+        ));
+    }
+    std::str::from_utf8(&body[..end]).map_err(|e| {
+        (
+            "22021",
+            format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+        )
+    })
 }
 
 /// Read a message body (length-prefixed).
@@ -1031,14 +1234,20 @@ fn validate_pgwire_body_len(len: usize, context: &str) -> std::io::Result<usize>
 // Extended Query Protocol (Parse / Bind / Describe / Execute / Sync)
 // =====================================================================
 
-/// Reads a null-terminated string from the front of `buf`, returning the
-/// string and the rest of the buffer. Errors are protocol violations.
-fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), String> {
+/// Reads a null-terminated UTF-8 string from the front of `buf`, returning the
+/// string and the rest of the buffer. Missing NUL reports `08P01`; invalid UTF-8
+/// reports `22021`, matching PostgreSQL.
+fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), (&'static str, String)> {
     let end = buf
         .iter()
         .position(|&b| b == 0)
-        .ok_or_else(|| format!("{what} is missing its null terminator"))?;
-    let s = std::str::from_utf8(&buf[..end]).map_err(|e| format!("{what} is not UTF-8: {e}"))?;
+        .ok_or_else(|| ("08P01", format!("{what} is missing its null terminator")))?;
+    let s = std::str::from_utf8(&buf[..end]).map_err(|e| {
+        (
+            "22021",
+            format!("invalid byte sequence for encoding \"UTF8\" in {what}: {e}"),
+        )
+    })?;
     Ok((s, &buf[end + 1..]))
 }
 
@@ -1050,6 +1259,82 @@ fn take_cstr<'a>(buf: &'a [u8], what: &str) -> Result<(&'a str, &'a [u8]), Strin
 /// finally the legacy KV grammar. Parse rejects anything this returns
 /// false for, at Parse time — the same text the core would reject with
 /// `42601` at first Execute, which is how PostgreSQL reports it.
+fn is_select_version_shortcut(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "SELECT VERSION()" | "SELECT VERSION ()" | "SELECT VERSION( )" | "SELECT VERSION ( )"
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeallocateTarget {
+    All,
+    Named(String),
+}
+
+/// Parses PostgreSQL DEALLOCATE [ PREPARE ] { name | ALL }.
+///
+/// Unquoted identifiers fold ASCII letters to lowercase (matching PostgreSQL);
+/// double-quoted identifiers preserve case and unescape "" to ".
+/// Standard drivers such as psycopg v3 emit DEALLOCATE ALL on rollback and
+/// DEALLOCATE "<name>" when evicting cached prepared statements.
+fn parse_deallocate_command(sql_trimmed: &str) -> Option<DeallocateTarget> {
+    let mut parts = sql_trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next()?;
+    if !head.eq_ignore_ascii_case("DEALLOCATE") {
+        return None;
+    }
+    let mut rest = parts.next()?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((first, after)) = rest.split_once(char::is_whitespace)
+        && first.eq_ignore_ascii_case("PREPARE")
+    {
+        rest = after.trim();
+        if rest.is_empty() {
+            return None;
+        }
+    }
+    if rest.eq_ignore_ascii_case("ALL") {
+        return Some(DeallocateTarget::All);
+    }
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let mut name = String::new();
+        let mut chars = quoted.chars().peekable();
+        let mut closed = false;
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    name.push('"');
+                } else {
+                    closed = true;
+                    break;
+                }
+            } else {
+                name.push(ch);
+            }
+        }
+        if !closed || chars.next().is_some() || name.is_empty() {
+            return None;
+        }
+        return Some(DeallocateTarget::Named(name));
+    }
+    if rest.contains(char::is_whitespace) || rest.eq_ignore_ascii_case("PREPARE") {
+        return None;
+    }
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        return None;
+    }
+    Some(DeallocateTarget::Named(rest.to_ascii_lowercase()))
+}
+
 fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     let normalized = sql_trimmed
         .to_uppercase()
@@ -1097,19 +1382,30 @@ fn statement_is_accepted_by_core(sql_trimmed: &str) -> bool {
     if normalized == "SET" || normalized.starts_with("SET ") {
         return true;
     }
-    if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
+    if is_select_version_shortcut(&normalized) || parse_deallocate_command(sql_trimmed).is_some() {
         return true;
     }
     crate::sql::parse_sql(sql_trimmed).is_ok() || query::parse_query(sql_trimmed).is_ok()
 }
 
-/// Handles a Parse ('P') message: parse-check the statement (syntax
-/// errors are reported HERE, at Parse time, like PostgreSQL), store it
-/// under its name (the unnamed statement lives under ""), and reply
-/// ParseComplete. Per PostgreSQL, the unnamed statement is destroyed by
-/// any Parse; named statements are replaced on name collision and capped
-/// per connection. Parameter type OIDs sent by the client are accepted
-/// but not enforced (parameters bind as text); Describe echoes them.
+fn check_failed_transaction(conn: &ConnectionState, sql: &str) -> bool {
+    conn.txn_failed
+        && !matches!(
+            sql.trim_end_matches(';')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase()
+                .as_str(),
+            "COMMIT" | "ROLLBACK" | "END" | "ABORT"
+        )
+}
+
+fn named_count<T>(entries: &HashMap<String, T>) -> usize {
+    entries.len() - usize::from(entries.contains_key(""))
+}
+
+/// Parse replaces only the unnamed statement. Bound portals keep their own SQL.
 fn handle_parse(
     conn: &mut ConnectionState,
     stream: &mut PgStream,
@@ -1122,6 +1418,7 @@ fn handle_parse(
     }
     if let Err(retry_after_ms) = acquire_pgwire_query_permit(rate_limiter, client_id) {
         conn.extended_error_pending = true;
+        conn.txn_failed = conn.txn.is_some();
         send_error(
             stream,
             "ERROR",
@@ -1133,11 +1430,11 @@ fn handle_parse(
 
     let (name, rest) = match take_cstr(body, "statement name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     let (sql, rest) = match take_cstr(rest, "query text") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     // rest is: int16 parameter-type count, then that many int32 OIDs.
     if rest.len() < 2 {
@@ -1148,13 +1445,30 @@ fn handle_parse(
             "Parse message is missing the parameter type count",
         );
     }
-    let param_count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-    if rest.len() < 2 + param_count * 4 {
+    let raw_param_count = i16::from_be_bytes([rest[0], rest[1]]);
+    let Ok(param_count) = usize::try_from(raw_param_count) else {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Parse message has negative parameter type count",
+        );
+    };
+    let expected_rest = 2 + param_count * 4;
+    if rest.len() < expected_rest {
         return extended_protocol_error(
             stream,
             conn,
             "08P01",
             "Parse message parameter type list is truncated",
+        );
+    }
+    if rest.len() > expected_rest {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Parse message has unexpected trailing bytes",
         );
     }
     let mut param_oids = Vec::with_capacity(param_count);
@@ -1168,6 +1482,12 @@ fn handle_parse(
         ]));
     }
 
+    if name.is_empty() {
+        conn.named_statements.remove("");
+    }
+    if check_failed_transaction(conn, sql) {
+        return extended_protocol_error(stream, conn, "25P02", "current transaction is aborted");
+    }
     // Parse-check NOW: PostgreSQL reports statement syntax errors at
     // Parse time, not at first Execute. Acceptance mirrors the shared
     // execution core exactly (see statement_is_accepted_by_core), so
@@ -1181,29 +1501,44 @@ fn handle_parse(
     }
 
     // The execution core parses again at Execute time, which keeps
-    // transaction semantics identical between protocols. The unnamed
-    // statement is destroyed by ANY Parse, including a named one. The
-    // cap counts DISTINCT names only — replacing an existing name or
-    // the unnamed slot never grows the session's retained state.
-    if name.is_empty() {
-        conn.named_statements.remove("");
+    // transaction semantics identical between protocols. PostgreSQL rejects
+    // redefining an existing named statement with 42P05 (clients must Close
+    // or DEALLOCATE first), while replacing the unnamed slot `""` is allowed
+    // and never destroys portals bound from prior unnamed statements.
+    if !name.is_empty() && conn.named_statements.contains_key(name) {
+        let msg = format!("prepared statement \"{name}\" already exists");
+        return extended_protocol_error(stream, conn, "42P05", &msg);
     }
-    if !name.is_empty()
-        && !conn.named_statements.contains_key(name)
-        && conn.named_statements.len() >= MAX_PGWIRE_PREPARED_STATEMENTS
-    {
+    if !name.is_empty() && named_count(&conn.named_statements) >= MAX_PGWIRE_PREPARED_STATEMENTS {
         let msg = format!(
             "too many prepared statements (max {MAX_PGWIRE_PREPARED_STATEMENTS}); close some first"
         );
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
-    conn.named_statements.insert(
-        name.to_string(),
-        PreparedStatement {
-            sql: sql.to_string(),
-            param_oids,
-        },
-    );
+    let stmt_id = conn.next_statement_id;
+    let new_stmt = PreparedStatement {
+        id: stmt_id,
+        sql: sql.to_string(),
+        param_oids,
+        described_columns: None,
+    };
+    let freed = conn
+        .named_statements
+        .get(name)
+        .map_or(0, |old| name.len().saturating_add(old.approx_bytes()));
+    let added = name.len().saturating_add(new_stmt.approx_bytes());
+    let projected = conn
+        .retained_bytes()
+        .saturating_sub(freed)
+        .saturating_add(added);
+    if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+        let msg = format!(
+            "PgWire connection retained memory ({projected} bytes) exceeds maximum of {MAX_PGWIRE_CONNECTION_RETAINED_BYTES} bytes; close statements or portals first"
+        );
+        return extended_protocol_error(stream, conn, "54000", &msg);
+    }
+    conn.next_statement_id = conn.next_statement_id.wrapping_add(1);
+    conn.named_statements.insert(name.to_string(), new_stmt);
 
     // Reply ParseComplete: '1' + int32(4).
     let msg = [PARSE_COMPLETE, 0, 0, 0, 4];
@@ -1212,10 +1547,10 @@ fn handle_parse(
 
 /// Handles a Bind ('B') message: resolve the statement (by name or the
 /// unnamed statement), bind the parameter values into a portal, and reply
-/// BindComplete. Per PostgreSQL, the unnamed portal is destroyed by ANY
-/// Bind, and a Bind of an unknown statement is a 26000 error that aborts
+/// BindComplete. A Bind of an unknown statement is a 26000 error that aborts
 /// the pipeline until Sync.
 fn handle_bind(
+    db: &Arc<OmniKV>,
     conn: &mut ConnectionState,
     stream: &mut PgStream,
     body: &[u8],
@@ -1226,21 +1561,33 @@ fn handle_bind(
 
     let (portal_name, rest) = match take_cstr(body, "portal name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     let (stmt_name, rest) = match take_cstr(rest, "statement name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
 
-    let sql = match conn.named_statements.get(stmt_name) {
-        Some(stmt) => stmt.sql.clone(),
-        None => {
-            let msg = format!("prepared statement \"{stmt_name}\" does not exist");
-            return extended_protocol_error(stream, conn, "26000", &msg);
-        }
-    };
+    let (stmt_id, sql, stmt_param_oids, stmt_described_columns) =
+        match conn.named_statements.get(stmt_name) {
+            Some(stmt) => (
+                stmt.id,
+                stmt.sql.clone(),
+                stmt.param_oids.clone(),
+                stmt.described_columns.clone(),
+            ),
+            None => {
+                let msg = format!("prepared statement \"{stmt_name}\" does not exist");
+                return extended_protocol_error(stream, conn, "26000", &msg);
+            }
+        };
 
+    if !portal_name.is_empty() && conn.portals.contains_key(portal_name) {
+        return extended_protocol_error(stream, conn, "42P03", "portal already exists");
+    }
+    if check_failed_transaction(conn, &sql) {
+        return extended_protocol_error(stream, conn, "25P02", "current transaction is aborted");
+    }
     // The three Bind lists are each: int16 count, then entries. Format
     // codes are int16 each (0 = text, 1 = binary); values are int32 length
     // + bytes with -1 meaning NULL. A format-code count of 0 means "all
@@ -1253,10 +1600,35 @@ fn handle_bind(
         Ok(v) => v,
         Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
     };
-    let (result_formats, _rest) = match read_bind_list(rest, "result format codes", true) {
+    let (result_formats, rest) = match read_bind_list(rest, "result format codes", true) {
         Ok(v) => v,
         Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
     };
+    if !rest.is_empty() {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Bind message has unexpected trailing bytes",
+        );
+    }
+    // PostgreSQL wire rule: result format code count must be 0 (all text),
+    // 1 (applies to every result column), or equal to the result column count.
+    if result_formats.len() > 1 {
+        let expected_result_cols = match describe_sql_text_columns(db, conn, &sql, &stmt_param_oids)
+        {
+            Ok(Some(cols)) => cols.len(),
+            Ok(None) => 0,
+            Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
+        };
+        if result_formats.len() != expected_result_cols {
+            let msg = format!(
+                "bind message has {} result formats but query has {expected_result_cols} columns",
+                result_formats.len()
+            );
+            return extended_protocol_error(stream, conn, "08P01", &msg);
+        }
+    }
     // Only text result format (0) is implemented. Accepting a binary
     // request and then emitting text frames would make clients decode
     // garbage; reject at Bind with a protocol error naming the gap,
@@ -1279,40 +1651,77 @@ fn handle_bind(
             "parameter format code count does not match parameter count",
         );
     }
-    if format_codes.iter().any(Option::is_some) {
-        return extended_protocol_error(
-            stream,
-            conn,
-            "08P01",
-            "binary parameter format is not supported; use text format (0)",
+    let expected_params = crate::sql::count_statement_params(&sql).max(stmt_param_oids.len());
+    if raw_values.len() != expected_params {
+        let msg = format!(
+            "bind message supplies {} parameters, but prepared statement \"{stmt_name}\" requires {expected_params}",
+            raw_values.len()
         );
+        return extended_protocol_error(stream, conn, "08P01", &msg);
     }
-
-    let params: Vec<Option<String>> = raw_values
-        .into_iter()
-        .map(|v| v.map(|bytes| String::from_utf8_lossy(bytes.as_slice()).into_owned()))
-        .collect();
-
-    // Any Bind destroys the unnamed portal (PostgreSQL semantics).
-    // The cap counts DISTINCT names only — re-Binding an existing portal
-    // (the unnamed round-trip pattern drivers use) never grows state.
-    conn.portals.remove("");
-    if !portal_name.is_empty()
-        && !conn.portals.contains_key(portal_name)
-        && conn.portals.len() >= MAX_PGWIRE_PORTALS
-    {
+    let mut params: Vec<Option<String>> = Vec::with_capacity(raw_values.len());
+    let mut decoded_bytes = 0usize;
+    for (idx, raw) in raw_values.into_iter().enumerate() {
+        let Some(bytes) = raw else {
+            params.push(None);
+            continue;
+        };
+        let is_binary = match format_codes.len() {
+            0 => false,
+            1 => format_codes[0].is_some(),
+            _ => format_codes[idx].is_some(),
+        };
+        let oid = stmt_param_oids.get(idx).copied().unwrap_or(0);
+        let decoded = if is_binary {
+            decode_binary_pg_param(oid, &bytes)
+        } else {
+            decode_text_pg_param(oid, &bytes)
+        };
+        match decoded {
+            Ok(value) => {
+                decoded_bytes = decoded_bytes.saturating_add(value.len());
+                if decoded_bytes > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+                    return extended_protocol_error(
+                        stream,
+                        conn,
+                        "54000",
+                        "decoded parameters exceed PgWire memory budget",
+                    );
+                }
+                params.push(Some(value));
+            }
+            Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
+        }
+    }
+    if !portal_name.is_empty() && named_count(&conn.portals) >= MAX_PGWIRE_PORTALS {
         let msg = format!("too many portals (max {MAX_PGWIRE_PORTALS}); close some first");
         return extended_protocol_error(stream, conn, "54000", &msg);
     }
-    conn.portals.insert(
-        portal_name.to_string(),
-        Portal {
-            sql,
-            source_statement: stmt_name.to_string(),
-            params,
-            suspended_rows: None,
-        },
-    );
+    let new_portal = Portal {
+        sql,
+        source_statement: stmt_name.to_string(),
+        source_statement_id: stmt_id,
+        param_oids: stmt_param_oids,
+        params,
+        described_columns: stmt_described_columns,
+        suspended_rows: None,
+        completed: None,
+    };
+    let freed = conn.portals.get(portal_name).map_or(0, |old| {
+        portal_name.len().saturating_add(old.approx_bytes())
+    });
+    let added = portal_name.len().saturating_add(new_portal.approx_bytes());
+    let projected = conn
+        .retained_bytes()
+        .saturating_sub(freed)
+        .saturating_add(added);
+    if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+        let msg = format!(
+            "PgWire connection retained memory ({projected} bytes) exceeds maximum of {MAX_PGWIRE_CONNECTION_RETAINED_BYTES} bytes; close portals or prepared statements first"
+        );
+        return extended_protocol_error(stream, conn, "54000", &msg);
+    }
+    conn.portals.insert(portal_name.to_string(), new_portal);
 
     // Reply BindComplete: '2' + int32(4).
     let msg = [BIND_COMPLETE, 0, 0, 0, 4];
@@ -1345,26 +1754,406 @@ fn read_bind_list<'a>(
             }
             let code = i16::from_be_bytes([rest[0], rest[1]]);
             rest = &rest[2..];
-            out.push(if code == 0 { None } else { Some(vec![1]) });
+            match code {
+                0 => out.push(None),
+                1 => out.push(Some(vec![1])),
+                other => return Err(format!("unsupported {what} code {other}")),
+            }
         } else {
             if rest.len() < 4 {
                 return Err(format!("{what} entry is truncated"));
             }
             let len = i32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
             rest = &rest[4..];
-            if len < 0 {
-                out.push(None);
-            } else {
-                let n = usize::try_from(len).map_err(|_| format!("{what} length is huge"))?;
-                if rest.len() < n {
-                    return Err(format!("{what} entry is truncated"));
+            match len {
+                -1 => out.push(None),
+                n if n < 0 => {
+                    return Err(format!("invalid negative {what} length {n}"));
                 }
-                out.push(Some(rest[..n].to_vec()));
-                rest = &rest[n..];
+                n => {
+                    let n = usize::try_from(n).map_err(|_| format!("{what} length is huge"))?;
+                    if rest.len() < n {
+                        return Err(format!("{what} entry is truncated"));
+                    }
+                    out.push(Some(rest[..n].to_vec()));
+                    rest = &rest[n..];
+                }
             }
         }
     }
     Ok((out, rest))
+}
+
+/// Validates and canonicalizes a text-format (format code 0) Bind parameter
+/// against any parameter type OID explicitly declared in Parse. Unspecified
+/// parameters (`oid == 0`) pass through verbatim after UTF-8 validation.
+fn validate_pg_json_param(s: &str) -> Result<String, (&'static str, String)> {
+    serde_json::from_str::<serde_json::Value>(s)
+        .map_err(|e| ("22P02", format!("invalid input syntax for type json: {e}")))?;
+    Ok(s.to_string())
+}
+
+fn decode_pg_utf8_no_nul(bytes: &[u8]) -> Result<&str, (&'static str, String)> {
+    let s = std::str::from_utf8(bytes).map_err(|e| {
+        (
+            "22021",
+            format!("invalid byte sequence for encoding \"UTF8\": {e}"),
+        )
+    })?;
+    if s.contains('\0') {
+        return Err((
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\": 0x00".to_string(),
+        ));
+    }
+    Ok(s)
+}
+
+fn decode_text_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str, String)> {
+    let s = decode_pg_utf8_no_nul(bytes)?;
+    if oid == 0 {
+        return Ok(s.to_string());
+    }
+    let trimmed = s.trim();
+    match oid {
+        16 => crate::sql::parse_pg_bool_literal(trimmed)
+            .map(|b| b.to_string())
+            .ok_or_else(|| {
+                (
+                    "22P02",
+                    format!("invalid input syntax for type boolean: \"{s}\""),
+                )
+            }),
+        21 => parse_pg_text_int::<i16>(s, "smallint"),
+        23 => parse_pg_text_int::<i32>(s, "integer"),
+        20 => parse_pg_text_int::<i64>(s, "bigint"),
+        700 => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| if f == 0.0 { 0.0 } else { f }.to_string())
+            .ok_or_else(|| {
+                (
+                    "22P02",
+                    format!("invalid input syntax for type real: \"{s}\""),
+                )
+            }),
+        701 => trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| if f == 0.0 { 0.0 } else { f }.to_string())
+            .ok_or_else(|| {
+                (
+                    "22P02",
+                    format!("invalid input syntax for type double precision: \"{s}\""),
+                )
+            }),
+        1700 => crate::sql::normalize_exact_numeric_literal(trimmed).ok_or_else(|| {
+            (
+                "22P02",
+                format!("invalid input syntax for type numeric: \"{s}\""),
+            )
+        }),
+        114 | 3802 => validate_pg_json_param(s),
+        2950 => crate::sql::parse_pg_uuid_literal(s).ok_or_else(|| {
+            (
+                "22P02",
+                format!("invalid input syntax for type uuid: \"{s}\""),
+            )
+        }),
+        _ => Ok(s.to_string()),
+    }
+}
+
+fn parse_pg_text_int<T>(raw: &str, type_name: &str) -> Result<String, (&'static str, String)>
+where
+    T: std::str::FromStr + ToString,
+{
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<T>() {
+        return Ok(n.to_string());
+    }
+    if crate::sql::is_unquoted_signed_digits(trimmed) {
+        return Err((
+            "22003",
+            format!("value \"{raw}\" is out of range for type {type_name}"),
+        ));
+    }
+    Err((
+        "22P02",
+        format!("invalid input syntax for type {type_name}: \"{raw}\""),
+    ))
+}
+
+/// Decodes a PostgreSQL wire-protocol binary-encoded parameter (format code 1)
+/// into its canonical SQL text representation based on the parameter type OID
+/// declared in Parse.
+fn decode_binary_pg_param(oid: u32, bytes: &[u8]) -> Result<String, (&'static str, String)> {
+    match oid {
+        // BOOL
+        16 => match bytes {
+            [0] => Ok("false".to_string()),
+            [1] => Ok("true".to_string()),
+            _ => Err((
+                "22P03",
+                "incorrect binary data format for bool parameter".to_string(),
+            )),
+        },
+        // INT2
+        21 => <[u8; 2]>::try_from(bytes)
+            .map(|b| i16::from_be_bytes(b).to_string())
+            .map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for int2 parameter".to_string(),
+                )
+            }),
+        // INT4
+        23 => <[u8; 4]>::try_from(bytes)
+            .map(|b| i32::from_be_bytes(b).to_string())
+            .map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for int4 parameter".to_string(),
+                )
+            }),
+        // INT8
+        20 => <[u8; 8]>::try_from(bytes)
+            .map(|b| i64::from_be_bytes(b).to_string())
+            .map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for int8 parameter".to_string(),
+                )
+            }),
+        // FLOAT4
+        700 => {
+            let arr = <[u8; 4]>::try_from(bytes).map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for float4 parameter".to_string(),
+                )
+            })?;
+            let val = f32::from_be_bytes(arr);
+            if !val.is_finite() {
+                return Err((
+                    "22P03",
+                    "non-finite float4 binary parameter is not supported".to_string(),
+                ));
+            }
+            let normalized = if val == 0.0 { 0.0 } else { val };
+            Ok(normalized.to_string())
+        }
+        // FLOAT8
+        701 => {
+            let arr = <[u8; 8]>::try_from(bytes).map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for float8 parameter".to_string(),
+                )
+            })?;
+            let val = f64::from_be_bytes(arr);
+            if !val.is_finite() {
+                return Err((
+                    "22P03",
+                    "non-finite float8 binary parameter is not supported".to_string(),
+                ));
+            }
+            Ok(val.to_string())
+        }
+        // NUMERIC (base-10000 PostgreSQL wire encoding)
+        1700 => decode_binary_pg_numeric(bytes),
+        // TEXT, VARCHAR, BPCHAR, NAME
+        25 | 1043 | 1042 | 19 => decode_pg_utf8_no_nul(bytes).map(str::to_string),
+        // JSON
+        114 => validate_pg_json_param(decode_pg_utf8_no_nul(bytes)?),
+        // JSONB (leading version byte 1 + UTF-8 JSON)
+        3802 => {
+            if bytes.first() != Some(&1) {
+                return Err(("22P03", "unsupported binary jsonb version".to_string()));
+            }
+            validate_pg_json_param(decode_pg_utf8_no_nul(&bytes[1..])?)
+        }
+        // UUID (16 raw bytes)
+        2950 => {
+            let b = <[u8; 16]>::try_from(bytes).map_err(|_| {
+                (
+                    "22P03",
+                    "incorrect binary data format for uuid parameter".to_string(),
+                )
+            })?;
+            Ok(format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15]
+            ))
+        }
+        _ => Err((
+            "08P01",
+            format!("binary parameter format for OID {oid} is not supported; use text format (0)"),
+        )),
+    }
+}
+
+/// Decodes PostgreSQL's binary NUMERIC wire representation (base-10000 digits)
+/// into a decimal string. Rejects NaN/Inf, malformed lengths, and oversized scales.
+fn decode_binary_pg_numeric(bytes: &[u8]) -> Result<String, (&'static str, String)> {
+    const MAX_NUMERIC_DIGITS: usize = 1024;
+    const MAX_NUMERIC_SCALE: usize = 1000;
+    if bytes.len() < 8 {
+        return Err((
+            "22P03",
+            "truncated binary numeric parameter header".to_string(),
+        ));
+    }
+    let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    let weight = i16::from_be_bytes([bytes[2], bytes[3]]) as i32;
+    let sign = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let dscale = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
+
+    if ndigits > MAX_NUMERIC_DIGITS || dscale > MAX_NUMERIC_SCALE {
+        return Err((
+            "22P03",
+            "binary numeric parameter exceeds supported precision".to_string(),
+        ));
+    }
+    if bytes.len() != 8 + ndigits * 2 {
+        return Err((
+            "22P03",
+            "incorrect binary data length for numeric parameter".to_string(),
+        ));
+    }
+    let negative = match sign {
+        0x0000 => false,
+        0x4000 => true,
+        _ => {
+            return Err((
+                "22P03",
+                "special numeric values (NaN/Infinity) are not supported".to_string(),
+            ));
+        }
+    };
+
+    let mut digits = Vec::with_capacity(ndigits);
+    for idx in 0..ndigits {
+        let off = 8 + idx * 2;
+        let d = u16::from_be_bytes([bytes[off], bytes[off + 1]]);
+        if d >= 10_000 {
+            return Err((
+                "22P03",
+                "out-of-range base-10000 digit in binary numeric parameter".to_string(),
+            ));
+        }
+        digits.push(d);
+    }
+
+    let mut weight = weight;
+    // Strip leading/trailing zero base-10000 digits (matching PostgreSQL strip_var)
+    // so non-canonical inputs normalize cleanly and zero never carries a '-' sign.
+    let mut start = 0usize;
+    while start < digits.len() && digits[start] == 0 {
+        start += 1;
+        weight -= 1;
+    }
+    let mut end = digits.len();
+    while end > start && digits[end - 1] == 0 {
+        end -= 1;
+    }
+    let trimmed = &digits[start..end];
+
+    if trimmed.is_empty() {
+        return if dscale == 0 {
+            Ok("0".to_string())
+        } else {
+            Ok(format!("0.{}", "0".repeat(dscale)))
+        };
+    }
+
+    if weight > MAX_NUMERIC_DIGITS as i32 || weight < -(MAX_NUMERIC_DIGITS as i32) {
+        return Err((
+            "22P03",
+            "binary numeric weight exceeds supported exponent range".to_string(),
+        ));
+    }
+
+    // Retain all significant fractional digits even if dscale under-reports precision.
+    let min_exp = weight - (trimmed.len() as i32 - 1);
+    let actual_frac_digits = if min_exp < 0 {
+        let last = trimmed[trimmed.len() - 1];
+        let tail_sig = if last % 10 != 0 {
+            4
+        } else if last % 100 != 0 {
+            3
+        } else if last % 1000 != 0 {
+            2
+        } else {
+            1
+        };
+        ((-min_exp - 1) as usize) * 4 + tail_sig
+    } else {
+        0
+    };
+    let effective_scale = dscale.max(actual_frac_digits);
+    if effective_scale > MAX_NUMERIC_SCALE {
+        return Err((
+            "22P03",
+            "binary numeric parameter exceeds supported precision".to_string(),
+        ));
+    }
+
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+
+    // Integer part: groups at exponent weight, weight - 1, ..., 0.
+    if weight < 0 {
+        out.push('0');
+    } else {
+        let int_groups = (weight as usize) + 1;
+        for g in 0..int_groups {
+            let d = trimmed.get(g).copied().unwrap_or(0);
+            if g == 0 {
+                out.push_str(&d.to_string());
+            } else {
+                out.push_str(&format!("{d:04}"));
+            }
+        }
+    }
+
+    // Fractional part: groups at exponent -1, -2, ..., padded to effective_scale.
+    if effective_scale > 0 {
+        out.push('.');
+        let mut frac = String::new();
+        let frac_groups = effective_scale.div_ceil(4);
+        for fg in 0..frac_groups {
+            let exp = -(fg as i32) - 1;
+            let idx = weight - exp;
+            let d = if idx >= 0 {
+                trimmed.get(idx as usize).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            frac.push_str(&format!("{d:04}"));
+        }
+        out.push_str(&frac[..effective_scale]);
+    }
+    Ok(out)
 }
 
 /// Derives a display label for a SELECT column for RowDescription, the
@@ -1372,6 +2161,9 @@ fn read_bind_list<'a>(
 /// canonical function labels; named columns keep their name.
 fn select_column_label(col: &crate::sql::SelectColumn) -> String {
     use crate::sql::{AggFunc, SelectColumn, WindowFuncType};
+    if let Some(alias) = col.alias() {
+        return alias.to_string();
+    }
     let func_name = |agg: &AggFunc| match agg {
         AggFunc::Count => "count",
         AggFunc::Sum => "sum",
@@ -1384,13 +2176,691 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
         WindowFuncType::Rank => "rank",
         WindowFuncType::DenseRank => "dense_rank",
     };
-    match col {
+    match col.unwrap_alias() {
         SelectColumn::Star => "?column?".to_string(),
         SelectColumn::Named(name) => name.clone(),
-        SelectColumn::Qualified(table, column) => format!("{table}.{column}"),
+        SelectColumn::Qualified(_, column) => column.clone(),
         SelectColumn::Aggregate(func, arg) => format!("{}({arg})", func_name(func)),
         SelectColumn::WindowFunc { func, .. } => window_name(func).to_string(),
+        SelectColumn::Aliased(..) => unreachable!("unwrap_alias removes alias layers"),
     }
+}
+
+fn sql_value_pg_oid(val: &crate::sql::SqlValue) -> i32 {
+    match val {
+        crate::sql::SqlValue::Integer(n) => {
+            if i32::try_from(*n).is_ok() {
+                23
+            } else {
+                20
+            }
+        }
+        crate::sql::SqlValue::Float(_) => 701,
+        crate::sql::SqlValue::Boolean(_) => 16,
+        crate::sql::SqlValue::Text(_)
+        | crate::sql::SqlValue::Null
+        | crate::sql::SqlValue::Placeholder(_) => 25,
+    }
+}
+
+fn catalog_for_connection(
+    db: &Arc<OmniKV>,
+    conn: &ConnectionState,
+) -> std::sync::Arc<crate::catalog::Catalog> {
+    if let Some(ref txn) = conn.txn {
+        let catalog = crate::catalog::Catalog::at_snapshot(db.clone(), txn.read_seq);
+        catalog.apply_txn_overlay(&txn.write_set);
+        std::sync::Arc::new(catalog)
+    } else {
+        std::sync::Arc::new(crate::catalog::Catalog::new(db.clone()))
+    }
+}
+
+fn table_column_pg_oid(
+    row_format: crate::catalog::RowFormat,
+    col_type: &crate::catalog::ColumnType,
+) -> i32 {
+    if row_format == crate::catalog::RowFormat::Legacy {
+        return 25;
+    }
+    match col_type {
+        // OmniKV INTEGER columns permit arbitrary-precision i128 values, so
+        // advertise NUMERIC (1700) rather than INT8 (20) to prevent driver-side
+        // i64 overflow while preserving numeric wire typing.
+        crate::catalog::ColumnType::Integer => 1700,
+        crate::catalog::ColumnType::Float => 701,
+        crate::catalog::ColumnType::Boolean => 16,
+        _ => 25,
+    }
+}
+
+fn lookup_column_info_in_from(
+    from: &crate::sql::FromClause,
+    catalog: &crate::catalog::Catalog,
+    target: &str,
+) -> Option<(crate::catalog::RowFormat, crate::catalog::ColumnType)> {
+    let tables: Vec<&str> = match from {
+        crate::sql::FromClause::Table(t) => vec![t.as_str()],
+        crate::sql::FromClause::Join { left, right, .. } => vec![left.as_str(), right.as_str()],
+    };
+    if let Some((qual, col_name)) = crate::sql::split_unquoted_dot(target) {
+        let table = tables
+            .into_iter()
+            .find(|t| t.eq_ignore_ascii_case(qual))
+            .and_then(|t| catalog.get_table(t))?;
+        return table
+            .columns
+            .iter()
+            .find(|c| c.name == col_name)
+            .map(|c| (table.row_format, c.col_type.clone()));
+    }
+    for table_name in tables {
+        if let Some(table) = catalog.get_table(table_name)
+            && let Some(col) = table.columns.iter().find(|c| c.name == target)
+        {
+            return Some((table.row_format, col.col_type.clone()));
+        }
+    }
+    None
+}
+
+fn select_column_pg_oid(
+    col: &crate::sql::SelectColumn,
+    from: &crate::sql::FromClause,
+    catalog: &crate::catalog::Catalog,
+) -> i32 {
+    use crate::catalog::ColumnType;
+    use crate::sql::{AggFunc, SelectColumn};
+    match col.unwrap_alias() {
+        SelectColumn::Aggregate(AggFunc::Count, _) | SelectColumn::WindowFunc { .. } => 20,
+        SelectColumn::Aggregate(AggFunc::Avg | AggFunc::Sum, target) => {
+            match lookup_column_info_in_from(from, catalog, target) {
+                Some((fmt, ty @ (ColumnType::Integer | ColumnType::Float))) => {
+                    table_column_pg_oid(fmt, &ty)
+                }
+                _ => 25,
+            }
+        }
+        SelectColumn::Aggregate(AggFunc::Min | AggFunc::Max, target) => {
+            match lookup_column_info_in_from(from, catalog, target) {
+                Some((
+                    fmt,
+                    ty @ (ColumnType::Integer | ColumnType::Float | ColumnType::Boolean),
+                )) => table_column_pg_oid(fmt, &ty),
+                _ => 25,
+            }
+        }
+        SelectColumn::Named(name) => lookup_column_info_in_from(from, catalog, name)
+            .map_or(25, |(fmt, ty)| table_column_pg_oid(fmt, &ty)),
+        SelectColumn::Qualified(table, name) => {
+            lookup_column_info_in_from(from, catalog, &format!("{table}.{name}"))
+                .map_or(25, |(fmt, ty)| table_column_pg_oid(fmt, &ty))
+        }
+        _ => 25,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DescribedCol {
+    name: String,
+    oid: i32,
+    /// Present when this column originates from PostgreSQL `unknown` (`'...'`,
+    /// `NULL`, or an untyped `$n` placeholder): holds any constant quoted
+    /// literal strings so `Describe` can reject invalid coercions such as
+    /// `SELECT 1 UNION SELECT 'abc'` with `22P02` while allowing `NULL`/`$n`.
+    unknown_literals: Option<Vec<String>>,
+}
+
+fn validate_unknown_literals_for_oid(
+    literals: &[String],
+    target_oid: i32,
+) -> Result<(), (&'static str, String)> {
+    for lit in literals {
+        let trimmed = lit.trim();
+        match target_oid {
+            21 => {
+                parse_pg_text_int::<i16>(lit, "smallint")?;
+            }
+            23 => {
+                parse_pg_text_int::<i32>(lit, "integer")?;
+            }
+            20 => {
+                parse_pg_text_int::<i64>(lit, "bigint")?;
+            }
+            1700 => {
+                if crate::sql::normalize_exact_numeric_literal(trimmed).is_none() {
+                    return Err((
+                        "22P02",
+                        format!("invalid input syntax for type numeric: \"{lit}\""),
+                    ));
+                }
+            }
+            700 => {
+                if !trimmed.parse::<f32>().is_ok_and(f32::is_finite) {
+                    return Err((
+                        "22P02",
+                        format!("invalid input syntax for type real: \"{lit}\""),
+                    ));
+                }
+            }
+            701 => {
+                if !trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                    return Err((
+                        "22P02",
+                        format!("invalid input syntax for type double precision: \"{lit}\""),
+                    ));
+                }
+            }
+            16 if crate::sql::parse_pg_bool_literal(trimmed).is_none() => {
+                return Err((
+                    "22P02",
+                    format!("invalid input syntax for type boolean: \"{lit}\""),
+                ));
+            }
+            114 | 3802 => {
+                validate_pg_json_param(lit)?;
+            }
+            2950 if crate::sql::parse_pg_uuid_literal(lit).is_none() => {
+                return Err((
+                    "22P02",
+                    format!("invalid input syntax for type uuid: \"{lit}\""),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn combine_described_setop_col(
+    left: DescribedCol,
+    right: DescribedCol,
+    op_name: &str,
+) -> Result<DescribedCol, (&'static str, String)> {
+    let name = left.name;
+    match (left.unknown_literals, right.unknown_literals) {
+        // Two unknown inputs resolve to TEXT at this node, exactly like
+        // PostgreSQL's per-node set-operation type resolution, so an outer
+        // `... UNION SELECT 3` then fails with 42804 instead of re-coercing.
+        (Some(_), Some(_)) => Ok(DescribedCol {
+            name,
+            oid: 25,
+            unknown_literals: None,
+        }),
+        (Some(l_lits), None) => {
+            validate_unknown_literals_for_oid(&l_lits, right.oid)?;
+            Ok(DescribedCol {
+                name,
+                oid: right.oid,
+                unknown_literals: None,
+            })
+        }
+        (None, Some(r_lits)) => {
+            validate_unknown_literals_for_oid(&r_lits, left.oid)?;
+            Ok(DescribedCol {
+                name,
+                oid: left.oid,
+                unknown_literals: None,
+            })
+        }
+        (None, None) => {
+            let oid = match (left.oid, right.oid) {
+                (l, r) if l == r => l,
+                (21, 23) | (23, 21) => 23,
+                (21 | 23, 20) | (20, 21 | 23) => 20,
+                (21 | 23 | 20, 1700) | (1700, 21 | 23 | 20) => 1700,
+                (21 | 23 | 20 | 1700 | 700, 701)
+                | (701, 21 | 23 | 20 | 1700 | 700)
+                | (21 | 23 | 20 | 1700, 700)
+                | (700, 21 | 23 | 20 | 1700) => 701,
+                (25 | 1043 | 1042 | 19, 25 | 1043 | 1042 | 19) => 25,
+                _ => {
+                    return Err(("42804", format!("{op_name} types cannot be matched")));
+                }
+            };
+            Ok(DescribedCol {
+                name,
+                oid,
+                unknown_literals: None,
+            })
+        }
+    }
+}
+
+fn sql_statement_needs_catalog_for_describe(stmt: &crate::sql::SqlStatement) -> bool {
+    match stmt {
+        crate::sql::SqlStatement::Select { .. } => true,
+        crate::sql::SqlStatement::SetOp { left, right, .. } => {
+            sql_statement_needs_catalog_for_describe(left)
+                || sql_statement_needs_catalog_for_describe(right)
+        }
+        _ => false,
+    }
+}
+
+fn describe_sql_statement_columns_inner(
+    stmt: &crate::sql::SqlStatement,
+    catalog: Option<&crate::catalog::Catalog>,
+    param_oids: &[u32],
+) -> Result<Option<Vec<DescribedCol>>, (&'static str, String)> {
+    let max_wire_cols = i16::MAX as usize;
+    match stmt {
+        crate::sql::SqlStatement::Select { columns, from, .. } => {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            let mut described = Vec::new();
+            let from_tables: Vec<&str> = match from {
+                crate::sql::FromClause::Table(t) => vec![t.as_str()],
+                crate::sql::FromClause::Join { left, right, .. } => {
+                    vec![left.as_str(), right.as_str()]
+                }
+            };
+            for col in columns {
+                if matches!(col.unwrap_alias(), crate::sql::SelectColumn::Star) {
+                    let defs: Option<Vec<_>> =
+                        from_tables.iter().map(|t| catalog.get_table(t)).collect();
+                    if let Some(defs) = defs {
+                        for def in defs {
+                            for c in &def.columns {
+                                described.push(DescribedCol {
+                                    name: c.name.clone(),
+                                    oid: table_column_pg_oid(def.row_format, &c.col_type),
+                                    unknown_literals: None,
+                                });
+                                if described.len() > max_wire_cols {
+                                    return Ok(Some(described));
+                                }
+                            }
+                        }
+                    } else {
+                        described.push(DescribedCol {
+                            name: "?column?".to_string(),
+                            oid: 25,
+                            unknown_literals: None,
+                        });
+                    }
+                } else {
+                    if let crate::sql::SelectColumn::Aggregate(
+                        func @ (crate::sql::AggFunc::Sum | crate::sql::AggFunc::Avg),
+                        target,
+                    ) = col.unwrap_alias()
+                        && let Some((_, ty)) = lookup_column_info_in_from(from, catalog, target)
+                        && !matches!(
+                            ty,
+                            crate::catalog::ColumnType::Integer | crate::catalog::ColumnType::Float
+                        )
+                    {
+                        let fn_name = if matches!(func, crate::sql::AggFunc::Sum) {
+                            "sum"
+                        } else {
+                            "avg"
+                        };
+                        let ty_name = match ty {
+                            crate::catalog::ColumnType::Text => "text",
+                            crate::catalog::ColumnType::Boolean => "boolean",
+                            crate::catalog::ColumnType::Timestamp => "timestamp without time zone",
+                            crate::catalog::ColumnType::Json => "json",
+                            crate::catalog::ColumnType::Integer
+                            | crate::catalog::ColumnType::Float => unreachable!(),
+                        };
+                        return Err((
+                            "42883",
+                            format!("function {fn_name}({ty_name}) does not exist"),
+                        ));
+                    }
+                    described.push(DescribedCol {
+                        name: select_column_label(col),
+                        oid: select_column_pg_oid(col, from, catalog),
+                        unknown_literals: None,
+                    });
+                }
+                if described.len() > max_wire_cols {
+                    return Ok(Some(described));
+                }
+            }
+            Ok(Some(described))
+        }
+        crate::sql::SqlStatement::SelectValues {
+            items,
+            type_oids,
+            tail,
+        } => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, (v, alias)) in items.iter().enumerate() {
+                let name = alias.clone().unwrap_or_else(|| "?column?".to_string());
+                let raw_oid = type_oids
+                    .get(idx)
+                    .copied()
+                    .unwrap_or_else(|| sql_value_pg_oid(v));
+                let resolved_oid = if let crate::sql::SqlValue::Placeholder(n) = v
+                    && raw_oid == crate::sql::PG_UNSPECIFIED_OID
+                {
+                    param_oids
+                        .get(n.saturating_sub(1))
+                        .copied()
+                        .and_then(|o| (o != 0).then(|| i32::try_from(o).ok()).flatten())
+                        .unwrap_or(crate::sql::PG_UNSPECIFIED_OID)
+                } else {
+                    raw_oid
+                };
+                let unknown_literals = if matches!(
+                    resolved_oid,
+                    crate::sql::PG_UNSPECIFIED_OID | crate::sql::PG_UNKNOWN_OID
+                ) {
+                    match v {
+                        crate::sql::SqlValue::Text(s) => Some(vec![s.clone()]),
+                        _ => Some(Vec::new()),
+                    }
+                } else {
+                    None
+                };
+                out.push(DescribedCol {
+                    name,
+                    oid: resolved_oid,
+                    unknown_literals,
+                });
+            }
+            tail.sort_keys(&out.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                .map_err(|e| (sqlstate_for_exec_error(&e), e))?;
+            Ok(Some(out))
+        }
+        crate::sql::SqlStatement::SetOp {
+            op,
+            left,
+            right,
+            tail,
+            ..
+        } => {
+            let op_name = match op {
+                crate::sql::SetOpType::Union => "UNION",
+                crate::sql::SetOpType::Intersect => "INTERSECT",
+                crate::sql::SetOpType::Except => "EXCEPT",
+            };
+            let Some(left_cols) = describe_sql_statement_columns_inner(left, catalog, param_oids)?
+            else {
+                return Ok(None);
+            };
+            let Some(right_cols) =
+                describe_sql_statement_columns_inner(right, catalog, param_oids)?
+            else {
+                return Ok(Some(left_cols));
+            };
+            if left_cols.len() != right_cols.len() {
+                return Err((
+                    "42601",
+                    format!(
+                        "each {op_name} query must have the same number of columns (left has {}, right has {})",
+                        left_cols.len(),
+                        right_cols.len()
+                    ),
+                ));
+            }
+            let mut combined = Vec::with_capacity(left_cols.len());
+            for (l_col, r_col) in left_cols.into_iter().zip(right_cols) {
+                combined.push(combine_described_setop_col(l_col, r_col, op_name)?);
+            }
+            tail.sort_keys(&combined.iter().map(|c| c.name.clone()).collect::<Vec<_>>())
+                .map_err(|e| (sqlstate_for_exec_error(&e), e))?;
+            Ok(Some(combined))
+        }
+        crate::sql::SqlStatement::ShowTables => Ok(Some(vec![DescribedCol {
+            name: "table_name".to_string(),
+            oid: 25,
+            unknown_literals: None,
+        }])),
+        crate::sql::SqlStatement::Explain(_) => Ok(Some(vec![DescribedCol {
+            name: "QUERY PLAN".to_string(),
+            oid: 25,
+            unknown_literals: None,
+        }])),
+        crate::sql::SqlStatement::ExplainAnalyze(_) => Ok(Some(vec![DescribedCol {
+            name: "QUERY PLAN (ANALYZE)".to_string(),
+            oid: 25,
+            unknown_literals: None,
+        }])),
+        crate::sql::SqlStatement::CreateTable { .. }
+        | crate::sql::SqlStatement::DropTable { .. }
+        | crate::sql::SqlStatement::Insert { .. }
+        | crate::sql::SqlStatement::Update { .. }
+        | crate::sql::SqlStatement::Delete { .. } => Ok(None),
+    }
+}
+
+fn describe_sql_statement_columns(
+    stmt: &crate::sql::SqlStatement,
+    catalog: Option<&crate::catalog::Catalog>,
+    param_oids: &[u32],
+) -> Result<Option<WireColumns>, (&'static str, String)> {
+    let cols = describe_sql_statement_columns_inner(stmt, catalog, param_oids)?;
+    Ok(cols.map(|list| {
+        list.into_iter()
+            .map(|c| {
+                let final_oid = if matches!(
+                    c.oid,
+                    crate::sql::PG_UNSPECIFIED_OID | crate::sql::PG_UNKNOWN_OID
+                ) {
+                    25
+                } else {
+                    c.oid
+                };
+                (c.name, final_oid)
+            })
+            .collect()
+    }))
+}
+
+fn describe_sql_text_columns(
+    db: &Arc<OmniKV>,
+    conn: &ConnectionState,
+    sql: &str,
+    param_oids: &[u32],
+) -> Result<Option<WireColumns>, (&'static str, String)> {
+    let sql_trimmed = sql.trim().trim_end_matches(';');
+    let normalized = sql_trimmed
+        .to_uppercase()
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ");
+    if is_select_version_shortcut(&normalized) {
+        return Ok(Some(vec![("version".to_string(), 25)]));
+    }
+    if let Ok(stmt) = crate::sql::parse_sql(sql_trimmed) {
+        if sql_statement_needs_catalog_for_describe(&stmt) {
+            let catalog = catalog_for_connection(db, conn);
+            return describe_sql_statement_columns(&stmt, Some(&catalog), param_oids);
+        }
+        return describe_sql_statement_columns(&stmt, None, param_oids);
+    }
+    match query::parse_query(sql_trimmed) {
+        Ok(parsed) => match parsed.action {
+            query::Action::SelectAll => Ok(Some(vec![
+                ("key".to_string(), 25),
+                ("value".to_string(), 25),
+            ])),
+            query::Action::SelectCount => Ok(Some(vec![("count".to_string(), 20)])),
+            _ => Ok(None),
+        },
+        Err(_) => Ok(None),
+    }
+}
+
+type WireColumns = Vec<(String, i32)>;
+type WireRows = Vec<Vec<Option<String>>>;
+
+fn pgwire_row_columns_and_cells(
+    stmt: &crate::sql::SqlStatement,
+    catalog: &crate::catalog::Catalog,
+    param_oids: &[u32],
+    columns: Vec<String>,
+    mut rows: WireRows,
+) -> (WireColumns, WireColumns, WireRows) {
+    let described = describe_sql_statement_columns(stmt, Some(catalog), param_oids)
+        .ok()
+        .flatten();
+    let schema_cols: WireColumns = match &described {
+        Some(desc) if desc.len() == columns.len() => desc.clone(),
+        _ => columns.iter().map(|c| (c.clone(), 25)).collect(),
+    };
+    let typed_cols: WireColumns = match described {
+        Some(desc) if desc.len() == columns.len() => columns
+            .into_iter()
+            .zip(desc)
+            .map(|(name, (_, oid))| (name, oid))
+            .collect(),
+        _ => columns.into_iter().map(|c| (c, 25)).collect(),
+    };
+
+    let mut typed_cols = typed_cols;
+    let is_valid_decimal = |val: &str| {
+        let body = val.strip_prefix('-').unwrap_or(val);
+        !body.is_empty()
+            && body.split('.').count() <= 2
+            && body
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+
+    // Guard advertised OIDs against actual cell values (for example if a
+    // table stored an untyped string in an INTEGER/FLOAT/BOOLEAN column) so
+    // typed PostgreSQL drivers never receive unparseable wire payloads.
+    for (col_idx, (_, oid)) in typed_cols.iter_mut().enumerate() {
+        match *oid {
+            21 => {
+                let all_i16 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<i16>().is_ok())
+                });
+                if !all_i16 {
+                    let all_i32 = rows.iter().all(|row| {
+                        row.get(col_idx)
+                            .and_then(|c| c.as_deref())
+                            .is_none_or(|v| v.parse::<i32>().is_ok())
+                    });
+                    if all_i32 {
+                        *oid = 23;
+                    } else {
+                        let all_i64 = rows.iter().all(|row| {
+                            row.get(col_idx)
+                                .and_then(|c| c.as_deref())
+                                .is_none_or(|v| v.parse::<i64>().is_ok())
+                        });
+                        if all_i64 {
+                            *oid = 20;
+                        } else {
+                            let all_dec = rows.iter().all(|row| {
+                                row.get(col_idx)
+                                    .and_then(|c| c.as_deref())
+                                    .is_none_or(is_valid_decimal)
+                            });
+                            *oid = if all_dec { 1700 } else { 25 };
+                        }
+                    }
+                }
+            }
+            23 => {
+                let all_i32 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<i32>().is_ok())
+                });
+                if !all_i32 {
+                    let all_i64 = rows.iter().all(|row| {
+                        row.get(col_idx)
+                            .and_then(|c| c.as_deref())
+                            .is_none_or(|v| v.parse::<i64>().is_ok())
+                    });
+                    if all_i64 {
+                        *oid = 20;
+                    } else {
+                        let all_dec = rows.iter().all(|row| {
+                            row.get(col_idx)
+                                .and_then(|c| c.as_deref())
+                                .is_none_or(is_valid_decimal)
+                        });
+                        *oid = if all_dec { 1700 } else { 25 };
+                    }
+                }
+            }
+            20 => {
+                let all_i64 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<i64>().is_ok())
+                });
+                if !all_i64 {
+                    let all_dec = rows.iter().all(|row| {
+                        row.get(col_idx)
+                            .and_then(|c| c.as_deref())
+                            .is_none_or(is_valid_decimal)
+                    });
+                    *oid = if all_dec { 1700 } else { 25 };
+                }
+            }
+            1700 => {
+                let all_dec = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(is_valid_decimal)
+                });
+                if !all_dec {
+                    *oid = 25;
+                }
+            }
+            700 => {
+                let all_f32 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<f32>().is_ok_and(f32::is_finite))
+                });
+                if !all_f32 {
+                    let all_f64 = rows.iter().all(|row| {
+                        row.get(col_idx)
+                            .and_then(|c| c.as_deref())
+                            .is_none_or(|v| v.parse::<f64>().is_ok_and(f64::is_finite))
+                    });
+                    *oid = if all_f64 { 701 } else { 25 };
+                }
+            }
+            701 => {
+                let all_f64 = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| v.parse::<f64>().is_ok_and(f64::is_finite))
+                });
+                if !all_f64 {
+                    *oid = 25;
+                }
+            }
+            16 => {
+                let all_bool = rows.iter().all(|row| {
+                    row.get(col_idx)
+                        .and_then(|c| c.as_deref())
+                        .is_none_or(|v| matches!(v, "true" | "false" | "t" | "f"))
+                });
+                if !all_bool {
+                    *oid = 25;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // PostgreSQL wire text format for BOOL (OID 16) is "t"/"f", derived from
+    // each row's own cell value (safe across UNION / multi-row results).
+    for row in &mut rows {
+        for (cell, (_, oid)) in row.iter_mut().zip(typed_cols.iter()) {
+            if *oid == 16 {
+                match cell.as_deref() {
+                    Some("true") => *cell = Some("t".to_string()),
+                    Some("false") => *cell = Some("f".to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (schema_cols, typed_cols, rows)
 }
 
 /// Handles Describe ('D'): 'S' describes a statement (ParameterDescription,
@@ -1403,6 +2873,7 @@ fn select_column_label(col: &crate::sql::SelectColumn) -> String {
 /// time and failing at Execute time). Instead the shape is derived from
 /// the parsed statement alone.
 fn handle_describe(
+    db: &Arc<OmniKV>,
     conn: &mut ConnectionState,
     stream: &mut PgStream,
     body: &[u8],
@@ -1419,74 +2890,59 @@ fn handle_describe(
         );
     }
     let kind = body[0];
-    let (name, _rest) = match take_cstr(&body[1..], "describe target name") {
+    let (name, rest) = match take_cstr(&body[1..], "describe target name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
+    if !rest.is_empty() {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Describe message has unexpected trailing bytes",
+        );
+    }
 
-    let (sql, stmt_param_oids): (String, Vec<u32>) = match kind {
-        b'S' => match conn.named_statements.get(name) {
-            Some(stmt) => (stmt.sql.clone(), stmt.param_oids.clone()),
-            None => {
-                let msg = format!("prepared statement \"{name}\" does not exist");
-                return extended_protocol_error(stream, conn, "26000", &msg);
-            }
-        },
-        b'P' => match conn.portals.get(name) {
-            Some(portal) => (portal.sql.clone(), Vec::new()),
-            None => {
-                let msg = format!("portal \"{name}\" does not exist");
-                return extended_protocol_error(stream, conn, "34000", &msg);
-            }
-        },
-        other => {
-            let msg = format!("unknown Describe kind {other:#x}");
-            return extended_protocol_error(stream, conn, "08P01", &msg);
-        }
-    };
-
-    // Derive the row shape from the statement text without executing it.
-    // Only SELECT-shaped statements (SQL SELECT, the SELECT 1/VERSION
-    // shortcuts, and legacy KV SELECT forms) produce rows; a column name
-    // cannot be derived without executing for arbitrary expressions, so
-    // row statements reply a single text column like the simple path's
-    // shortcuts do. Everything else replies NoData.
-    let sql_trimmed = sql.trim().trim_end_matches(';');
-    let normalized = sql_trimmed
-        .to_uppercase()
-        .split_whitespace()
-        .collect::<Vec<&str>>()
-        .join(" ");
-
-    let row_columns: Option<Vec<(String, i32)>> =
-        if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
-            Some(vec![("version".to_string(), 25)])
-        } else if normalized.starts_with("SELECT") || normalized.starts_with("SHOW") {
-            // Row-returning statements: derive column names from the parse when
-            // possible; fall back to a placeholder text column. Parameters are
-            // irrelevant to shape (they bind as text).
-            match crate::sql::parse_sql(sql_trimmed) {
-                Ok(crate::sql::SqlStatement::Select { columns, .. }) => Some(
-                    columns
-                        .iter()
-                        .map(|c| (select_column_label(c), 25))
-                        .collect(),
+    let (sql, stmt_param_oids, suspended_columns): (String, Vec<u32>, Option<WireColumns>) =
+        match kind {
+            b'S' => match conn.named_statements.get(name) {
+                Some(stmt) => (stmt.sql.clone(), stmt.param_oids.clone(), None),
+                None => {
+                    let msg = format!("prepared statement \"{name}\" does not exist");
+                    return extended_protocol_error(stream, conn, "26000", &msg);
+                }
+            },
+            b'P' => match conn.portals.get(name) {
+                Some(portal) => (
+                    portal.sql.clone(),
+                    portal.param_oids.clone(),
+                    portal.suspended_rows.as_ref().map(|s| s.columns.clone()),
                 ),
-                _ => Some(vec![("column".to_string(), 25)]),
-            }
-        } else {
-            // Legacy KV SELECT forms (SELECT * WHERE key = ...) also return rows.
-            match query::parse_query(sql_trimmed) {
-                Ok(parsed) => match parsed.action {
-                    query::Action::SelectAll => {
-                        Some(vec![("key".to_string(), 25), ("value".to_string(), 25)])
-                    }
-                    query::Action::SelectCount => Some(vec![("count".to_string(), 20)]),
-                    _ => None,
-                },
-                Err(_) => None,
+                None => {
+                    let msg = format!("portal \"{name}\" does not exist");
+                    return extended_protocol_error(stream, conn, "34000", &msg);
+                }
+            },
+            other => {
+                let msg = format!("unknown Describe kind {other:#x}");
+                return extended_protocol_error(stream, conn, "08P01", &msg);
             }
         };
+
+    if check_failed_transaction(conn, &sql) {
+        return extended_protocol_error(stream, conn, "25P02", "current transaction is aborted");
+    }
+    // Derive the row shape from the statement text without executing it, except
+    // for an already-suspended portal whose materialized result set retains
+    // the exact column metadata it will resume streaming.
+    let row_columns: Option<Vec<(String, i32)>> = if let Some(retained) = suspended_columns {
+        Some(retained)
+    } else {
+        match describe_sql_text_columns(db, conn, &sql, &stmt_param_oids) {
+            Ok(cols) => cols,
+            Err((code, msg)) => return extended_protocol_error(stream, conn, code, &msg),
+        }
+    };
 
     // Describe(statement) replies ParameterDescription first — even for
     // zero parameters — exactly like PostgreSQL: "The response is a
@@ -1495,12 +2951,79 @@ fn handle_describe(
     // The count is what the STATEMENT needs: the highest `$n` its text
     // references. Client-declared Parse OIDs are echoed where provided;
     // the rest stay 0 (unspecified — parameters bind as text).
+    if let Some(ref cols) = row_columns
+        && cols.len() > i16::MAX as usize
+    {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "54000",
+            "statement returns too many columns for PostgreSQL wire protocol",
+        );
+    }
+
+    let described_shape = DescribedShape::from_columns(row_columns.clone());
+    let (old, copies) = if kind == b'S' {
+        let stmt = &conn.named_statements[name];
+        (
+            stmt.described_columns.as_ref(),
+            1 + conn
+                .portals
+                .values()
+                .filter(|p| p.source_statement_id == stmt.id && p.described_columns.is_none())
+                .count(),
+        )
+    } else {
+        (conn.portals[name].described_columns.as_ref(), 1)
+    };
+    let projected = conn
+        .retained_bytes()
+        .saturating_sub(old.map_or(0, DescribedShape::approx_bytes))
+        .saturating_add(copies.saturating_mul(described_shape.approx_bytes()));
+    if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "54000",
+            "Describe exceeds PgWire connection memory budget",
+        );
+    }
     if kind == b'S' {
-        let n_params = crate::sql::count_statement_params(&sql);
+        let n_params = crate::sql::count_statement_params(&sql).max(stmt_param_oids.len());
+        if n_params > i16::MAX as usize {
+            return extended_protocol_error(
+                stream,
+                conn,
+                "54000",
+                "statement references too many parameters for PostgreSQL wire protocol",
+            );
+        }
         let oids: Vec<u32> = (1..=n_params)
             .map(|i| stmt_param_oids.get(i - 1).copied().unwrap_or(0))
             .collect();
         send_parameter_description(stream, &oids)?;
+    }
+
+    match kind {
+        b'S' => {
+            let target_id = conn.named_statements.get_mut(name).map(|stmt| {
+                stmt.described_columns = Some(described_shape.clone());
+                stmt.id
+            });
+            if let Some(stmt_id) = target_id {
+                for portal in conn.portals.values_mut() {
+                    if portal.source_statement_id == stmt_id && portal.described_columns.is_none() {
+                        portal.described_columns = Some(described_shape.clone());
+                    }
+                }
+            }
+        }
+        b'P' => {
+            if let Some(portal) = conn.portals.get_mut(name) {
+                portal.described_columns = Some(described_shape);
+            }
+        }
+        _ => {}
     }
 
     match row_columns {
@@ -1540,7 +3063,7 @@ fn handle_execute(
     }
     let (portal_name, rest) = match take_cstr(body, "portal name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
     // int32 max rows: 0 = unlimited (all rows, then CommandComplete);
     // a nonzero bound streams at most that many rows, and if the portal
@@ -1556,6 +3079,14 @@ fn handle_execute(
             "Execute message is missing its row-count field",
         );
     }
+    if rest.len() > 4 {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Execute message has unexpected trailing bytes",
+        );
+    }
     let max_rows = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
 
     // A suspended portal resumes from its RETAINED rows — the statement
@@ -1569,18 +3100,34 @@ fn handle_execute(
                 return extended_protocol_error(stream, conn, "34000", &msg);
             }
         };
+        if conn.txn_failed && (portal.completed.is_some() || portal.suspended_rows.is_some()) {
+            return extended_protocol_error(
+                stream,
+                conn,
+                "25P02",
+                "current transaction is aborted",
+            );
+        }
+        if portal.sql.trim().trim_end_matches(';').is_empty() {
+            return stream.write_all(&[b'I', 0, 0, 0, 4]);
+        }
+        if let Some(completion) = &portal.completed {
+            if matches!(completion, PortalCompletion::Select) {
+                return send_command_complete(stream, "SELECT 0");
+            }
+            return extended_protocol_error(stream, conn, "55000", "portal cannot be run");
+        }
         portal.suspended_rows.take()
     };
 
-    // Either the retained rows of a suspended portal, or a fresh run.
-    // (columns, rows, tag, resume_offset)
-    let (columns, rows, tag, resume_at) = match suspended {
+    // Either the retained unstreamed tail of a suspended portal, or a fresh run.
+    let (columns, mut rows, tag) = match suspended {
         Some(SuspendedRows {
             columns,
-            rows,
+            remaining_rows,
             tag,
-            streamed,
-        }) => (columns, rows, tag, streamed),
+            ..
+        }) => (columns, remaining_rows, tag),
         None => {
             // A fresh execution consumes a rate-limit permit, exactly like
             // a simple-protocol Query — otherwise a client could re-Execute
@@ -1594,18 +3141,99 @@ fn handle_execute(
                     &format!("rate limit exceeded; retry after {retry_after_ms}ms"),
                 );
             }
-            let portal_sql = conn
+            let (sql, param_oids, params, expected_desc) = conn
                 .portals
                 .get(portal_name)
-                .map(|p| (p.sql.clone(), p.params.clone()))
+                .map(|p| {
+                    let desc = p.described_columns.clone().or_else(|| {
+                        conn.named_statements
+                            .get(&p.source_statement)
+                            .filter(|s| s.id == p.source_statement_id)
+                            .and_then(|s| s.described_columns.clone())
+                    });
+                    (p.sql.clone(), p.param_oids.clone(), p.params.clone(), desc)
+                })
                 .expect("portal exists (checked above)");
-            let (sql, params) = portal_sql;
-            match execute_statement_with_params(db, tm, conn, &sql, &params) {
-                StepOutcome::Rows { columns, rows, tag } => (columns, rows, tag, 0),
+            if let Some(p) = conn.portals.get_mut(portal_name) {
+                p.completed = Some(PortalCompletion::Command);
+            }
+            // A failed pipeline must discard even successful earlier writes.
+            let first = sql
+                .trim_end_matches(';')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            if conn.txn.is_none()
+                && matches!(
+                    first.as_str(),
+                    "INSERT" | "UPDATE" | "DELETE" | "CREATE" | "DROP"
+                )
+            {
+                conn.txn = Some(tm.begin());
+                conn.implicit = true;
+            }
+            match execute_statement_with_params(db, tm, conn, &sql, &param_oids, &params) {
+                StepOutcome::Rows {
+                    schema_columns,
+                    columns,
+                    rows,
+                    tag,
+                } => {
+                    if let Some(expected) = expected_desc {
+                        let DescribedShape::Rows(expected_cols) = expected else {
+                            return extended_protocol_error(
+                                stream,
+                                conn,
+                                "0A000",
+                                "cached plan must not change result type",
+                            );
+                        };
+                        if schema_columns != expected_cols {
+                            return extended_protocol_error(
+                                stream,
+                                conn,
+                                "0A000",
+                                "cached plan must not change result type",
+                            );
+                        }
+                        for ((col_name, actual_oid), (_, expected_oid)) in
+                            columns.iter().zip(expected_cols.iter())
+                        {
+                            if actual_oid != expected_oid {
+                                return extended_protocol_error(
+                                    stream,
+                                    conn,
+                                    "22P02",
+                                    &format!(
+                                        "column \"{col_name}\" contains value incompatible with advertised wire type OID {expected_oid}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    (columns, rows, tag)
+                }
                 StepOutcome::Complete(tag) => {
+                    if matches!(expected_desc, Some(DescribedShape::Rows(_))) {
+                        return extended_protocol_error(
+                            stream,
+                            conn,
+                            "0A000",
+                            "cached plan must not change result type",
+                        );
+                    }
                     return send_command_complete(stream, &tag);
                 }
                 StepOutcome::Warning { code, message, tag } => {
+                    if matches!(expected_desc, Some(DescribedShape::Rows(_))) {
+                        return extended_protocol_error(
+                            stream,
+                            conn,
+                            "0A000",
+                            "cached plan must not change result type",
+                        );
+                    }
                     send_notice(stream, &code, &message)?;
                     return send_command_complete(stream, &tag);
                 }
@@ -1616,31 +3244,47 @@ fn handle_execute(
         }
     };
 
-    // Apply the max-rows bound on top of the statement's rows, starting
-    // at the offset a suspended round reached.
-    let start = resume_at.min(rows.len());
-    let end = if max_rows == 0 {
+    // Apply the max-rows bound on top of the remaining rows.
+    let emit_count = if max_rows == 0 {
         rows.len()
     } else {
-        (start + max_rows).min(rows.len())
+        max_rows.min(rows.len())
     };
-    let suspended_now = end < rows.len();
+    let suspended_now = max_rows > 0 && emit_count == max_rows;
+    let tail_bytes = if suspended_now {
+        64usize
+            .saturating_add(tag.len())
+            .saturating_add(approx_result_rows_bytes(&columns, &rows[emit_count..]))
+    } else {
+        0
+    };
+    if suspended_now {
+        let projected = conn.retained_bytes().saturating_add(tail_bytes);
+        if projected > MAX_PGWIRE_CONNECTION_RETAINED_BYTES {
+            let msg = format!(
+                "PgWire connection retained memory ({projected} bytes) exceeds maximum of {MAX_PGWIRE_CONNECTION_RETAINED_BYTES} bytes; close portals or prepared statements first"
+            );
+            return extended_protocol_error(stream, conn, "54000", &msg);
+        }
+    }
 
     // Execute NEVER sends RowDescription — PostgreSQL: "Execute doesn't
     // cause ReadyForQuery or RowDescription to be issued". The row shape
     // came from Describe(portal) or Describe(statement)+Bind; Execute
     // streams DataRows only, on every round.
-    for row in &rows[start..end] {
+    for row in &rows[..emit_count] {
         send_data_row(stream, row)?;
     }
     if suspended_now {
-        let portal = conn.portals.get_mut(portal_name);
-        if let Some(p) = portal {
+        let remaining_rows = rows.split_off(emit_count);
+        drop(rows);
+        if let Some(p) = conn.portals.get_mut(portal_name) {
+            p.completed = None;
             p.suspended_rows = Some(SuspendedRows {
                 columns,
-                rows,
+                remaining_rows,
                 tag,
-                streamed: end,
+                byte_size: tail_bytes,
             });
         }
         // PortalSuspended: 's' + int32(4). No CommandComplete this round —
@@ -1648,14 +3292,15 @@ fn handle_execute(
         let msg = [PORTAL_SUSPENDED, 0, 0, 0, 4];
         stream.write_all(&msg)
     } else {
-        send_command_complete(stream, &tag)
+        if let Some(portal) = conn.portals.get_mut(portal_name) {
+            portal.completed = Some(PortalCompletion::Select);
+        }
+        send_command_complete(stream, &format!("SELECT {emit_count}"))
     }
 }
 
 /// Handles Close ('C'): destroy a named statement or portal and reply
-/// CloseComplete. Closing a statement implicitly closes the portals
-/// constructed from it. Closing a nonexistent name is NOT an error in
-/// PostgreSQL.
+/// CloseComplete. Bound portals own their statement snapshot.
 fn handle_close(
     conn: &mut ConnectionState,
     stream: &mut PgStream,
@@ -1673,22 +3318,21 @@ fn handle_close(
         );
     }
     let kind = body[0];
-    let (name, _rest) = match take_cstr(&body[1..], "close target name") {
+    let (name, rest) = match take_cstr(&body[1..], "close target name") {
         Ok(v) => v,
-        Err(e) => return extended_protocol_error(stream, conn, "08P01", &e),
+        Err((code, e)) => return extended_protocol_error(stream, conn, code, &e),
     };
+    if !rest.is_empty() {
+        return extended_protocol_error(
+            stream,
+            conn,
+            "08P01",
+            "Close message has unexpected trailing bytes",
+        );
+    }
     match kind {
         b'S' => {
-            // Closing a prepared statement implicitly closes every open
-            // portal constructed from it — PostgreSQL's documented
-            // behavior. Portals remember their source statement name, so
-            // only this statement's portals disappear; portals of other
-            // statements (even ones with identical SQL text) survive.
-            // Closing a nonexistent name stays a silent no-op.
-            if conn.named_statements.remove(name).is_some() {
-                conn.portals
-                    .retain(|_, portal| portal.source_statement != name);
-            }
+            conn.named_statements.remove(name);
         }
         b'P' => {
             conn.portals.remove(name);
@@ -1731,7 +3375,14 @@ fn handle_query(
     stream: &mut PgStream,
     sql: &str,
 ) -> std::io::Result<()> {
-    write_step_outcome_simple(stream, execute_statement_core(db, tm, conn, sql))?;
+    let outcome = execute_statement_core(db, tm, conn, sql);
+    if conn.txn.is_none() {
+        conn.portals.clear();
+    }
+    if matches!(outcome, StepOutcome::Error { .. }) && conn.txn.is_some() {
+        conn.txn_failed = true;
+    }
+    write_step_outcome_simple(stream, outcome)?;
     send_ready_for_query_status(stream, conn.ready_status())
 }
 
@@ -1740,7 +3391,9 @@ fn handle_query(
 fn write_step_outcome_simple(stream: &mut PgStream, outcome: StepOutcome) -> std::io::Result<()> {
     match outcome {
         StepOutcome::Complete(tag) => send_command_complete(stream, &tag)?,
-        StepOutcome::Rows { columns, rows, tag } => {
+        StepOutcome::Rows {
+            columns, rows, tag, ..
+        } => {
             let col_defs: Vec<(&str, i32)> =
                 columns.iter().map(|(c, oid)| (c.as_str(), *oid)).collect();
             send_row_description(stream, &col_defs)?;
@@ -1772,7 +3425,7 @@ fn execute_statement_core(
     conn: &mut ConnectionState,
     sql: &str,
 ) -> StepOutcome {
-    execute_statement_with_params(db, tm, conn, sql, &[])
+    execute_statement_with_params(db, tm, conn, sql, &[], &[])
 }
 
 /// Params-aware execution core: the extended protocol's Execute path.
@@ -1785,6 +3438,7 @@ fn execute_statement_with_params(
     tm: &Arc<TransactionManager>,
     conn: &mut ConnectionState,
     sql: &str,
+    param_oids: &[u32],
     params: &[Option<String>],
 ) -> StepOutcome {
     let sql_trimmed = sql.trim().trim_end_matches(';');
@@ -1830,6 +3484,15 @@ fn execute_statement_with_params(
         normalized.as_str()
     };
 
+    if conn.txn_failed
+        && !matches!(
+            normalized.split_whitespace().next(),
+            Some("COMMIT" | "ROLLBACK" | "END" | "ABORT")
+        )
+    {
+        return StepOutcome::error("25P02", "current transaction is aborted");
+    }
+
     // ── SET — always accept silently ──
     if normalized == "SET" || normalized.starts_with("SET ") {
         return StepOutcome::complete("SET");
@@ -1845,6 +3508,10 @@ fn execute_statement_with_params(
         normalized,
         "BEGIN" | "BEGIN WORK" | "BEGIN TRANSACTION" | "START TRANSACTION"
     ) {
+        if conn.implicit {
+            conn.implicit = false;
+            return StepOutcome::complete("BEGIN");
+        }
         if conn.txn.is_some() {
             // Already in a transaction — PostgreSQL sends a WARNING but doesn't fail
             return StepOutcome::Warning {
@@ -1866,6 +3533,8 @@ fn execute_statement_with_params(
         normalized,
         "COMMIT" | "COMMIT WORK" | "COMMIT TRANSACTION" | "END" | "END WORK" | "END TRANSACTION"
     ) {
+        conn.portals.clear();
+        conn.implicit = false;
         if let Some(mut txn) = conn.txn.take() {
             if conn.txn_failed {
                 // Failed transaction — COMMIT acts as ROLLBACK
@@ -1914,6 +3583,8 @@ fn execute_statement_with_params(
             | "ABORT WORK"
             | "ABORT TRANSACTION"
     ) {
+        conn.portals.clear();
+        conn.implicit = false;
         // ── ROLLBACK — abort the current transaction ──
         // PostgreSQL accepts ROLLBACK [WORK|TRANSACTION] and ABORT [WORK|
         // TRANSACTION] (the TRANSACTION spellings are PostgreSQL extensions).
@@ -1938,7 +3609,7 @@ fn execute_statement_with_params(
             }
         }
     } else {
-        execute_non_transactional_statement(db, conn, sql_trimmed, normalized, params)
+        execute_non_transactional_statement(db, conn, sql_trimmed, normalized, param_oids, params)
     }
 }
 
@@ -1977,12 +3648,41 @@ fn merge_staged_writes_into_txn(
 /// 42P01 undefined table, 42P07 duplicate table, and the catch-all
 /// internal-error code.
 fn sqlstate_for_exec_error(e: &str) -> &'static str {
-    if e.contains("duplicate key value violates primary key") {
+    if e.starts_with("unsupported statement for EXPLAIN") {
+        "0A000"
+    } else if e.contains("PgWire result budget")
+        || e.contains("PgWire working memory budget")
+        || e.contains("query byte budget")
+    {
+        "54000"
+    } else if e.contains("ORDER BY position") {
+        "42P10"
+    } else if e.contains("duplicate key value violates primary key") {
         "23505"
     } else if e.contains("column \"") && e.contains("does not exist") {
         "42703"
     } else if e.contains("is ambiguous") {
         "42702"
+    } else if e.contains("must appear in the GROUP BY clause") {
+        "42803"
+    } else if e.contains("LIKE pattern must not end with escape character") {
+        "22025"
+    } else if e.contains("cannot be matched") {
+        "42804"
+    } else if e.contains("invalid input syntax for type") {
+        "22P02"
+    } else if e.contains("is out of range for type") || e.contains("value out of range") {
+        "22003"
+    } else if e.contains("canceling statement due to statement timeout")
+        || e.contains("Query timeout")
+    {
+        "57014"
+    } else if e.contains("function ") && e.contains(" does not exist") {
+        "42883"
+    } else if e.contains("must have the same number of columns")
+        || e.contains("subquery must return only one column")
+    {
+        "42601"
     } else if e.contains("does not exist") || e.contains("is not in the FROM clause") {
         // A missing FROM-clause entry is an undefined table, not an internal
         // error: PostgreSQL reports it as 42P01 too.
@@ -2003,6 +3703,7 @@ fn execute_non_transactional_statement(
     conn: &mut ConnectionState,
     sql_trimmed: &str,
     normalized: &str,
+    param_oids: &[u32],
     params: &[Option<String>],
 ) -> StepOutcome {
     // ── If in a failed transaction, reject all commands until ROLLBACK ──
@@ -2013,17 +3714,39 @@ fn execute_non_transactional_statement(
         );
     }
 
-    // ── SELECT 1 / SELECT VERSION — compatibility shortcuts ──
-    // #110 tracks real literal-SELECT support in the parser; until then these
-    // health-check shortcuts answer any case and spacing combination.
-    if normalized == "SELECT 1" || normalized.starts_with("SELECT VERSION") {
+    // SELECT VERSION() compatibility shortcut.
+    if is_select_version_shortcut(normalized) {
+        let cols = vec![("version".into(), 25)];
         return StepOutcome::Rows {
-            columns: vec![("version".into(), 25)],
+            schema_columns: cols.clone(),
+            columns: cols,
             rows: vec![vec![Some("OmniKV 0.1.0 — Distributed KV Engine".into())]],
             tag: "SELECT 1".into(),
         };
     }
 
+    // DEALLOCATE [PREPARE] { name | ALL } - PostgreSQL prepared-statement lifecycle.
+    if let Some(target) = parse_deallocate_command(sql_trimmed) {
+        return match target {
+            DeallocateTarget::All => {
+                conn.named_statements.retain(|k, _| k.is_empty());
+                StepOutcome::complete("DEALLOCATE ALL")
+            }
+            DeallocateTarget::Named(name) => {
+                if conn.named_statements.remove(&name).is_some() {
+                    StepOutcome::complete("DEALLOCATE")
+                } else {
+                    if conn.txn.is_some() {
+                        conn.txn_failed = true;
+                    }
+                    StepOutcome::error(
+                        "26000",
+                        format!("prepared statement \"{name}\" does not exist"),
+                    )
+                }
+            }
+        };
+    }
     // Binding ALWAYS runs: a statement carrying $n with an empty Bind
     // value list must fail with the missing-parameter error here, never
     // reach the executor with raw placeholder markers. Bind errors are
@@ -2032,14 +3755,24 @@ fn execute_non_transactional_statement(
     // the caller's parameters and must not be re-interpreted by another
     // parser.
     match crate::sql::parse_sql(sql_trimmed) {
-        Ok(parsed) => {
-            let stmt = match crate::sql::bind_statement_params(parsed, params) {
+        Ok(mut parsed) => {
+            crate::sql::apply_declared_param_oids(&mut parsed, param_oids);
+            let describe_stmt = parsed.clone();
+            let stmt = match crate::sql::bind_statement_params_with_oids(parsed, params, param_oids)
+            {
                 Ok(bound) => bound,
                 Err(msg) => {
                     if conn.txn.is_some() {
                         conn.txn_failed = true;
                     }
-                    return StepOutcome::error("08P01", msg);
+                    return StepOutcome::error(
+                        if msg.contains("query byte budget") {
+                            "54000"
+                        } else {
+                            "08P01"
+                        },
+                        msg,
+                    );
                 }
             };
             let stmt = match enforce_pgwire_statement_limits(stmt) {
@@ -2078,12 +3811,43 @@ fn execute_non_transactional_statement(
                 crate::sql_exec::SqlExecutor::new(db.clone(), catalog)
             };
 
+            executor.set_result_budget(MAX_PGWIRE_RESULT_ROWS, MAX_PGWIRE_RESULT_BYTES);
             match executor.execute(&stmt) {
                 Ok(crate::sql_exec::ExecResult::Rows { columns, rows }) => {
                     merge_staged_writes_into_txn(&mut executor, conn);
                     let tag = format!("SELECT {}", rows.len());
+                    if columns.len() > i16::MAX as usize {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        return StepOutcome::error(
+                            "54000",
+                            "result contains too many columns for PostgreSQL wire protocol",
+                        );
+                    }
+                    let (schema_columns, columns, rows) = pgwire_row_columns_and_cells(
+                        &describe_stmt,
+                        &executor.catalog,
+                        param_oids,
+                        columns,
+                        rows,
+                    );
+                    let result_bytes = approx_result_rows_bytes(&columns, &rows);
+                    if rows.len() > MAX_PGWIRE_RESULT_ROWS || result_bytes > MAX_PGWIRE_RESULT_BYTES
+                    {
+                        if conn.txn.is_some() {
+                            conn.txn_failed = true;
+                        }
+                        return StepOutcome::error(
+                            "54000",
+                            format!(
+                                "query result size ({result_bytes} bytes) exceeds PgWire maximum of {MAX_PGWIRE_RESULT_BYTES} bytes"
+                            ),
+                        );
+                    }
                     StepOutcome::Rows {
-                        columns: columns.into_iter().map(|c| (c, 25)).collect(),
+                        schema_columns,
+                        columns,
                         rows,
                         tag,
                     }
@@ -2103,7 +3867,15 @@ fn execute_non_transactional_statement(
                     // merge moves it into the transaction's write set so
                     // COMMIT applies it and ROLLBACK discards it.
                     merge_staged_writes_into_txn(&mut executor, conn);
-                    StepOutcome::complete(msg)
+                    match stmt {
+                        crate::sql::SqlStatement::CreateTable { .. } => {
+                            StepOutcome::complete("CREATE TABLE")
+                        }
+                        crate::sql::SqlStatement::DropTable { .. } => {
+                            StepOutcome::complete("DROP TABLE")
+                        }
+                        _ => StepOutcome::complete(msg),
+                    }
                 }
                 Err(e) => {
                     if conn.txn.is_some() {
@@ -2118,6 +3890,9 @@ fn execute_non_transactional_statement(
                     StepOutcome::error(code, format!("Exec error: {e}"))
                 }
             }
+        }
+        Err(e) if e.contains("query byte budget") || e.contains("is not in the FROM clause") => {
+            StepOutcome::error(sqlstate_for_exec_error(&e), e)
         }
         Err(_) => {
             // Fall back to legacy KV query parser. Parameterized
@@ -2164,33 +3939,55 @@ fn execute_parsed_kv_query(
             // Build scan range from conditions
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
 
-            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
-                Ok(results) => results,
-                Err(err) => return kv_scan_error_outcome(conn, err),
-            };
-
             let limit = match bounded_pgwire_query_limit(parsed.limit) {
                 Ok(limit) => limit,
                 Err(msg) => return StepOutcome::error("54000", msg),
             };
-            let mut rows = Vec::new();
-
-            let iter: Box<dyn Iterator<Item = &(String, String)>> = if parsed.order_desc {
-                Box::new(results.iter().rev())
-            } else {
-                Box::new(results.iter())
-            };
-
-            for (key, value) in iter {
-                if rows.len() >= limit {
-                    break;
+            let mut selected = std::collections::VecDeque::<(String, String)>::new();
+            let mut bytes = 0usize;
+            let scan = visit_kv_scan(db, conn, &start_key, &end_key, seq, |key, value| {
+                if limit == 0 {
+                    return Ok(false);
                 }
-                rows.push(vec![Some(key.clone()), Some(value.clone())]);
+                if selected.len() == limit
+                    && let Some((k, v)) = selected.pop_front()
+                {
+                    bytes -= 72 + k.len() + v.len();
+                }
+                bytes = bytes.saturating_add(72 + key.len() + value.len());
+                if bytes > MAX_PGWIRE_RESULT_BYTES {
+                    return Err(crate::OmniError::BatchTooLarge(bytes));
+                }
+                selected.push_back((key, value));
+                Ok(parsed.order_desc || selected.len() < limit)
+            });
+            if let Err(err) = scan {
+                return kv_scan_error_outcome(conn, err);
             }
-
+            if parsed.order_desc {
+                selected.make_contiguous().reverse();
+            }
+            let rows: WireRows = selected
+                .into_iter()
+                .map(|(k, v)| vec![Some(k), Some(v)])
+                .collect();
             let count = rows.len();
+            let cols = vec![("key".into(), 25), ("value".into(), 25)];
+            let result_bytes = approx_result_rows_bytes(&cols, &rows);
+            if result_bytes > MAX_PGWIRE_RESULT_BYTES {
+                if conn.txn.is_some() {
+                    conn.txn_failed = true;
+                }
+                return StepOutcome::error(
+                    "54000",
+                    format!(
+                        "query result size ({result_bytes} bytes) exceeds PgWire maximum of {MAX_PGWIRE_RESULT_BYTES} bytes"
+                    ),
+                );
+            }
             StepOutcome::Rows {
-                columns: vec![("key".into(), 25), ("value".into(), 25)],
+                schema_columns: cols.clone(),
+                columns: cols,
                 rows,
                 tag: format!("SELECT {count}"),
             }
@@ -2198,14 +3995,18 @@ fn execute_parsed_kv_query(
 
         query::Action::SelectCount => {
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
-            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
-                Ok(results) => results,
-                Err(err) => return kv_scan_error_outcome(conn, err),
-            };
-
+            let mut count = 0usize;
+            if let Err(err) = visit_kv_scan(db, conn, &start_key, &end_key, seq, |_, _| {
+                count += 1;
+                Ok(true)
+            }) {
+                return kv_scan_error_outcome(conn, err);
+            }
+            let cols = vec![("count".into(), 20)];
             StepOutcome::Rows {
-                columns: vec![("count".into(), 20)],
-                rows: vec![vec![Some(results.len().to_string())]],
+                schema_columns: cols.clone(),
+                columns: cols,
+                rows: vec![vec![Some(count.to_string())]],
                 tag: "SELECT 1".into(),
             }
         }
@@ -2234,17 +4035,14 @@ fn execute_parsed_kv_query(
 
         query::Action::Delete => {
             let (start_key, end_key) = build_scan_range(&parsed.conditions);
-            let results = match overlay_kv_scan(db, conn, &start_key, &end_key, seq) {
-                Ok(results) => results,
-                Err(err) => return kv_scan_error_outcome(conn, err),
-            };
-
             let mut batch = WriteBatch::new();
             let mut deleted = 0;
-            for (key, _) in &results {
-                if batch.delete(key).is_ok() {
-                    deleted += 1;
-                }
+            if let Err(err) = visit_kv_scan(db, conn, &start_key, &end_key, seq, |key, _| {
+                batch.delete(&key)?;
+                deleted += 1;
+                Ok(true)
+            }) {
+                return kv_scan_error_outcome(conn, err);
             }
 
             if deleted > 0
@@ -2295,6 +4093,9 @@ fn kv_scan_error_outcome(conn: &mut ConnectionState, err: crate::OmniError) -> S
         crate::OmniError::StaleSnapshot { .. } => {
             StepOutcome::error("40001", format!("Scan failed: {err}"))
         }
+        crate::OmniError::BatchTooLarge(_) => {
+            StepOutcome::error("54000", "KV scan exceeds PgWire budget")
+        }
         other => StepOutcome::error("XX000", format!("Scan failed: {other}")),
     }
 }
@@ -2303,13 +4104,17 @@ fn kv_scan_error_outcome(conn: &mut ConnectionState, err: crate::OmniError) -> S
 /// legacy-KV read-your-own-writes: keys this transaction wrote replace
 /// stored copies, keys it deleted vanish, uncommitted writes are visible
 /// only to this scan. Outside a transaction this is a plain scan.
-fn overlay_kv_scan(
+fn visit_kv_scan(
     db: &Arc<OmniKV>,
     conn: &mut ConnectionState,
     start_key: &str,
     end_key: &str,
     seq: u64,
-) -> Result<Vec<(String, String)>, crate::OmniError> {
+    mut visit: impl FnMut(String, String) -> Result<bool, crate::OmniError>,
+) -> Result<(), crate::OmniError> {
+    if start_key > end_key {
+        return Ok(());
+    }
     // The range scan itself is an SSI read dependency — a committed
     // write inside [start, end] after this transaction's snapshot
     // aborts its COMMIT.
@@ -2319,24 +4124,56 @@ fn overlay_kv_scan(
         end_exclusive.push('\0');
         txn.read_ranges.push((start_key.to_string(), end_exclusive));
     }
-    let mut results = db.scan(start_key, end_key, seq)?;
-    if let Some(txn) = conn.txn.as_ref() {
-        results.retain(|(key, _)| !txn.write_set.contains_key(key));
-        for (key, (value, _ttl)) in &txn.write_set {
-            if key.as_str() >= start_key
-                && key.as_str() <= end_key
-                && let Some(value) = value
-            {
-                results.push((key.clone(), value.clone()));
+    let mut staged = conn
+        .txn
+        .iter()
+        .flat_map(|txn| txn.write_set.iter())
+        .filter(|(k, _)| !k.starts_with('\0') && k.as_str() >= start_key && k.as_str() <= end_key)
+        .filter_map(|(k, (v, _))| v.as_ref().map(|v| (k, v)))
+        .collect::<Vec<_>>();
+    staged.sort_unstable_by_key(|(k, _)| *k);
+    let mut staged = staged.into_iter().peekable();
+    let mut scan = db.scan_iter_inner(start_key, end_key, seq)?;
+    while let Some((key, value)) = scan.try_next()? {
+        if key.starts_with('\0')
+            || conn
+                .txn
+                .as_ref()
+                .is_some_and(|txn| txn.write_set.contains_key(&key))
+        {
+            continue;
+        }
+        while let Some((k, v)) = staged.next_if(|(k, _)| *k < &key) {
+            if !visit(k.clone(), v.clone())? {
+                return Ok(());
             }
         }
+        if !visit(key, value)? {
+            return Ok(());
+        }
     }
-    // The stored scan is key-ordered; the staged writes above were
-    // appended in HashMap iteration order. Callers depend on key order
-    // (reverse iteration for ORDER BY ... DESC, prefix truncation for
-    // LIMIT), so the merged view must be re-sorted.
-    results.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Ok(results)
+    for (k, v) in staged {
+        if !visit(k.clone(), v.clone())? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn overlay_kv_scan(
+    db: &Arc<OmniKV>,
+    conn: &mut ConnectionState,
+    start: &str,
+    end: &str,
+    seq: u64,
+) -> Result<Vec<(String, String)>, crate::OmniError> {
+    let mut rows = Vec::new();
+    visit_kv_scan(db, conn, start, end, seq, |k, v| {
+        rows.push((k, v));
+        Ok(true)
+    })?;
+    Ok(rows)
 }
 
 fn bounded_pgwire_query_limit(limit: Option<usize>) -> Result<usize, String> {
@@ -2370,44 +4207,64 @@ fn bounded_pgwire_sql_limit(limit: Option<usize>, offset: Option<usize>) -> Resu
 }
 
 fn enforce_pgwire_statement_limits(
-    stmt: crate::sql::SqlStatement,
+    mut stmt: crate::sql::SqlStatement,
 ) -> Result<crate::sql::SqlStatement, String> {
-    match stmt {
-        crate::sql::SqlStatement::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-        } => {
-            let limit = Some(bounded_pgwire_sql_limit(limit, offset)?);
-            Ok(crate::sql::SqlStatement::Select {
-                columns,
-                from,
+    use crate::sql::{SqlStatement as S, WhereExpr as W};
+    fn predicate(expr: &mut W) -> Result<(), String> {
+        match expr {
+            W::InSubquery(_, q) => visit(q, false)?,
+            W::And(a, b) | W::Or(a, b) => {
+                predicate(a)?;
+                predicate(b)?;
+            }
+            W::Not(e) => predicate(e)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    fn visit(s: &mut S, root: bool) -> Result<(), String> {
+        match s {
+            S::Select {
                 where_clause,
-                group_by,
                 having,
-                order_by,
                 limit,
                 offset,
-            })
+                ..
+            } => {
+                let bounded = bounded_pgwire_sql_limit(*limit, *offset)?;
+                if root {
+                    *limit = Some(bounded);
+                }
+                for expr in where_clause.iter_mut().chain(having) {
+                    predicate(expr)?;
+                }
+            }
+            S::SetOp {
+                left, right, tail, ..
+            } => {
+                bounded_pgwire_sql_limit(tail.limit, tail.offset)?;
+                visit(left, false)?;
+                visit(right, false)?;
+            }
+            S::SelectValues { tail, .. } => {
+                bounded_pgwire_sql_limit(tail.limit, tail.offset)?;
+            }
+            S::Update {
+                where_clause: Some(expr),
+                ..
+            }
+            | S::Delete {
+                where_clause: Some(expr),
+                ..
+            } => predicate(expr)?,
+            S::Explain(q) => visit(q, false)?,
+            S::ExplainAnalyze(q) => visit(q, root)?,
+            _ => {}
         }
-        crate::sql::SqlStatement::SetOp {
-            op,
-            left,
-            right,
-            all,
-        } => Ok(crate::sql::SqlStatement::SetOp {
-            op,
-            left: Box::new(enforce_pgwire_statement_limits(*left)?),
-            right: Box::new(enforce_pgwire_statement_limits(*right)?),
-            all,
-        }),
-        other => Ok(other),
+        Ok(())
     }
+    visit(&mut stmt, true)?;
+    Ok(stmt)
 }
 
 /// Build scan range from WHERE conditions.
@@ -2415,19 +4272,13 @@ fn build_scan_range(conditions: &[query::Condition]) -> (String, String) {
     let mut start = String::new();
     let mut end = String::from("\u{10ffff}");
 
-    for cond in conditions {
-        match cond {
-            query::Condition::Key(query::Operator::Eq, val) => {
-                start = val.clone();
-                // For exact match, end is key + 1 byte
-                end = format!("{}~", val);
-            }
-            query::Condition::Key(query::Operator::Gte, val) => {
-                start = val.clone();
-            }
-            query::Condition::Key(query::Operator::Lte, val) => {
-                end = format!("{}~", val);
-            }
+    // Both scan endpoints are inclusive. Intersect every condition.
+    for query::Condition::Key(op, value) in conditions {
+        if matches!(op, query::Operator::Eq | query::Operator::Gte) && value > &start {
+            start.clone_from(value);
+        }
+        if matches!(op, query::Operator::Eq | query::Operator::Lte) && value < &end {
+            end.clone_from(value);
         }
     }
 
@@ -2475,8 +4326,14 @@ fn send_parameter_status(stream: &mut PgStream, key: &str, value: &str) -> std::
 }
 
 fn send_row_description(stream: &mut PgStream, columns: &[(&str, i32)]) -> std::io::Result<()> {
+    let col_count = i16::try_from(columns.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RowDescription column count exceeds i16::MAX",
+        )
+    })?;
     let mut body = Vec::new();
-    body.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+    body.extend_from_slice(&col_count.to_be_bytes());
 
     for (name, oid) in columns {
         body.extend_from_slice(name.as_bytes());
@@ -2484,8 +4341,16 @@ fn send_row_description(stream: &mut PgStream, columns: &[(&str, i32)]) -> std::
         body.extend_from_slice(&0i32.to_be_bytes()); // table OID
         body.extend_from_slice(&0i16.to_be_bytes()); // column #
         body.extend_from_slice(&oid.to_be_bytes()); // type OID
-        body.extend_from_slice(&(-1i16).to_be_bytes()); // type size
-        body.extend_from_slice(&0i32.to_be_bytes()); // type modifier
+        let width: i16 = match oid {
+            16 => 1,
+            21 => 2,
+            23 | 26 | 700 | 1082 => 4,
+            20 | 701 | 1114 | 1184 => 8,
+            2950 => 16,
+            _ => -1,
+        };
+        body.extend_from_slice(&width.to_be_bytes());
+        body.extend_from_slice(&(-1i32).to_be_bytes()); // no type modifier
         body.extend_from_slice(&0i16.to_be_bytes()); // format (text)
     }
 
@@ -2499,7 +4364,12 @@ fn send_row_description(stream: &mut PgStream, columns: &[(&str, i32)]) -> std::
 /// Sends a ParameterDescription ('t') frame: int16 parameter count,
 /// then one int32 type OID per parameter.
 fn send_parameter_description(stream: &mut PgStream, oids: &[u32]) -> std::io::Result<()> {
-    let count = i16::try_from(oids.len()).expect("parameter count fits i16");
+    let count = i16::try_from(oids.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ParameterDescription count exceeds i16::MAX",
+        )
+    })?;
     let mut body = Vec::with_capacity(2 + oids.len() * 4);
     body.extend_from_slice(&count.to_be_bytes());
     for oid in oids {
@@ -2513,6 +4383,12 @@ fn send_parameter_description(stream: &mut PgStream, oids: &[u32]) -> std::io::R
 }
 
 fn send_data_row(stream: &mut PgStream, values: &[Option<String>]) -> std::io::Result<()> {
+    if values.len() > i16::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DataRow column count exceeds i16::MAX",
+        ));
+    }
     stream.write_all(&data_row_bytes(values))
 }
 
@@ -2571,7 +4447,7 @@ fn send_error(
 fn send_notice(stream: &mut PgStream, code: &str, message: &str) -> std::io::Result<()> {
     let mut payload = Vec::new();
     payload.push(b'S');
-    payload.extend_from_slice(b"WARNING ");
+    payload.extend_from_slice(b"WARNING\0");
     payload.push(b'C');
     payload.extend_from_slice(code.as_bytes());
     payload.push(0);

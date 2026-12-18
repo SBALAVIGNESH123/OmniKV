@@ -64,20 +64,33 @@ configuration:
 
 | Message | Reply | Behavior |
 | --- | --- | --- |
-| `Parse` ('P') | `ParseComplete` ('1') | Statement syntax is checked at Parse time — a statement no grammar accepts is a `42601` error right here, like PostgreSQL. Statement stored under its name; the unnamed statement is destroyed by any Parse. Distinct names are capped per connection (see below) |
-| `Bind` ('B') | `BindComplete` ('2') | `$1..$n` parameter values resolve into a portal (text format only; binary parameter OR result format is rejected with `08P01` at Bind time); any Bind destroys the unnamed portal. Distinct portal names are capped per connection (see below) |
-| `Describe` ('D') | statement: `ParameterDescription` ('t') + `RowDescription` ('T')/`NoData` ('n'); portal: `RowDescription`/`NoData` | Side-effect-free: the row shape derives from the statement text, never by executing it. `ParameterDescription` reports the parameters the statement needs — the highest `$n` its text references — echoing the type OIDs the client declared at Parse (0 = unspecified; parameters bind as text) |
-| `Execute` ('E') | `DataRow` ('D') rows + `CommandComplete` ('C'), or `PortalSuspended` ('s') | Runs the portal's statement through the same execution core as the simple protocol — transaction semantics cannot drift between the two paths. Execute itself never sends `RowDescription` (PostgreSQL: "Execute doesn't cause ReadyForQuery or RowDescription to be issued") — clients Describe first. A fresh execution consumes a rate-limit permit like a simple-protocol Query; resuming a suspended portal is free. A nonzero max-rows bound streams at most that many rows and ends with `PortalSuspended`; the next Execute resumes from retained rows (the statement is never re-run) and the final round closes with `CommandComplete` |
-| `Close` ('C') | `CloseComplete` ('3') | Destroys a named statement or portal; closing a statement implicitly closes the portals constructed from it; closing an unknown name is not an error |
-| `Sync` ('S') | `ReadyForQuery` | Ends the pipeline; clears any pending error state |
-| `Flush` ('H') | — | Drains the socket |
+| `Parse` ('P') | `ParseComplete` ('1') | Checks syntax and stores the statement. An unnamed Parse replaces the unnamed statement. Duplicate named statements fail with `42P05`. |
+| `Bind` ('B') | `BindComplete` ('2') | Accepts text parameters and binary parameters for supported types. Results must use text format. An unnamed Bind replaces the unnamed portal. Duplicate named portals fail with `42P03`. |
+| `Describe` ('D') | `ParameterDescription` ('t') for statements, then `RowDescription` ('T') or `NoData` ('n') | Reports metadata without executing the statement. |
+| `Execute` ('E') | `DataRow` ('D') followed by `CommandComplete` ('C') or `PortalSuspended` ('s') | A zero fetch size requests all remaining rows. Reaching a positive fetch size suspends the portal even on an exact match. The next Execute resumes without rerunning the statement. Its completion count covers that fetch alone. |
+| `Close` ('C') | `CloseComplete` ('3') | Removes a statement or portal. Bound portals survive closing the source statement. |
+| `Sync` ('S') | `ReadyForQuery` | Ends the pipeline and clears the pending error state. |
+| `Flush` ('H') | — | Drains the socket. |
 
-Named statements and portals are bounded per connection: at most 1,000
-distinct prepared statement names and 1,000 distinct portal names each.
-The caps count distinct names only — replacing an existing name, or the
-unnamed statement/portal slots that every driver round rewrites, never
-grows the session. A Parse or Bind that would exceed a cap is a `54000`
-error naming the limit.
+Each connection permits 1,000 named statements and 1,000 named portals
+plus one unnamed slot of each kind. All slots count toward the 64 MiB
+retained data budget. Exceeding either limit returns `54000`.
+The result budget is 10,000 rows and 32 MiB.
+
+PgWire SQL statements also share a 64 MiB working budget across nested
+plans. It counts estimated bytes for buffered rows, keys and samples.
+Charges accumulate until the statement finishes. A small result can
+still return `54000` if it requires a large sort, aggregate or join.
+This estimate excludes some temporary allocations and storage caches.
+It does not bound the server process's total memory.
+
+Sequential scans read values on demand. Planning samples at most 128
+rows per referenced table, with a smaller sample for small limits.
+The planner uses its default row estimate when it stops sampling early.
+
+OmniKV accepts only finite `float4` and `float8` parameters (OIDs 700 and 701).
+Binding `NaN`, `Infinity` or `-Infinity` fails with `22P02` in text format
+or `22P03` in binary format. PostgreSQL 16 accepts these values.
 
 Errors inside an extended-protocol pipeline follow PostgreSQL's
 skip-until-Sync rule: the ErrorResponse is sent, the transaction (if any) is
