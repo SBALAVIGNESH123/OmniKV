@@ -19,6 +19,10 @@ Prefer backup APIs that include the WAL:
 - `create_backup_with_wal`
 - `create_encrypted_backup_with_wal`
 
+Keep each backup in a separate file. If restore reports trailing data, preserve
+the original file and obtain a verified copy of the intended backup. Do not
+trim the file or assume the first archive is the newest restore point.
+
 ## Backup policy
 
 Recommended beta policy:

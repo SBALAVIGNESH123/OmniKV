@@ -13,6 +13,11 @@ The backup format is a gzip-compressed tar archive containing:
 - optional `wal.bin`
 - `omnikv-backup.json` metadata with format version, file sizes, and CRC32 checksums
 
+Each backup must contain one gzip member. Restore accepts zero padding inside
+the member after the tar end marker. It rejects nonzero data there and any
+bytes after the gzip trailer, including a second compressed backup. These
+checks run before publication for plain, encrypted and legacy restores.
+
 ## Status
 
 This is a beta-grade recovery feature. It is suitable for development, demos, and non-critical validation flows.

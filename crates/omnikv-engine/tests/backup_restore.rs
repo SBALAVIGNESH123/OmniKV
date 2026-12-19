@@ -72,6 +72,68 @@ fn plain_backup_restore_roundtrip_uses_public_contract() {
 }
 
 #[test]
+fn restore_rejects_concatenated_backups_before_publishing() {
+    let source = tempfile::tempdir().unwrap();
+    let (db, manifest, wal) = open_db(&source);
+    let mut combined = Vec::new();
+    for key in ["early", "late"] {
+        put_keys(&db, key, 1);
+        let path = source.path().join(format!("{key}.tar.gz"));
+        create_backup_with_wal(&db, &manifest, &wal, path.to_str().unwrap()).unwrap();
+        combined.extend(std::fs::read(path).unwrap());
+    }
+
+    let target = tempfile::tempdir().unwrap();
+    let dest = target.path().to_str().unwrap();
+    let path = source.path().join("combined.tar.gz");
+    std::fs::write(&path, &combined).unwrap();
+    let err = restore_backup(path.to_str().unwrap(), dest).unwrap_err();
+    assert!(err.contains("trailing data after gzip member"), "{err}");
+    assert_eq!(target.path().read_dir().unwrap().count(), 0);
+
+    let encrypted = omni_engine::crypto::encrypt(&combined, "backup-pass").unwrap();
+    let path = source.path().join("combined.enc");
+    std::fs::write(&path, encrypted).unwrap();
+    let err = restore_encrypted_backup(path.to_str().unwrap(), dest, "backup-pass").unwrap_err();
+    assert!(err.contains("trailing data after gzip member"), "{err}");
+    assert_eq!(target.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn restore_allows_only_zero_padding_after_tar_end() {
+    use std::io::{Read, Write};
+
+    let source = tempfile::tempdir().unwrap();
+    let (db, manifest, wal) = open_db(&source);
+    put_keys(&db, "padded", 1);
+    let path = source.path().join("backup.tar.gz");
+    create_backup_with_wal(&db, &manifest, &wal, path.to_str().unwrap()).unwrap();
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(&path).unwrap())
+        .read_to_end(&mut tar)
+        .unwrap();
+    tar.extend([0; 16 * 1024]);
+    let write_archive = |bytes: &[u8]| {
+        let file = std::fs::File::create(&path).unwrap();
+        let mut gzip = GzEncoder::new(file, Compression::default());
+        gzip.write_all(bytes).unwrap();
+        gzip.finish().unwrap();
+    };
+    let target = tempfile::tempdir().unwrap();
+    let restore = || restore_backup(path.to_str().unwrap(), target.path().to_str().unwrap());
+    *tar.last_mut().unwrap() = 1;
+    write_archive(&tar);
+    let err = restore().unwrap_err();
+    assert!(err.contains("nonzero data after tar end"), "{err}");
+    assert_eq!(target.path().read_dir().unwrap().count(), 0);
+
+    *tar.last_mut().unwrap() = 0;
+    write_archive(&tar);
+    restore().unwrap();
+    verify_keys(&open_db(&target).0, "padded", 1);
+}
+
+#[test]
 fn encrypted_backup_restore_roundtrip_and_wrong_passphrase_rejection() {
     let source_dir = tempfile::tempdir().expect("source dir");
     let restore_dir = tempfile::tempdir().expect("restore dir");
@@ -1271,16 +1333,22 @@ fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
     let truncated_archive = source_dir.path().join("truncated.tar.gz");
     std::fs::write(&truncated_archive, &good_bytes[..good_bytes.len() / 2])
         .expect("write truncated archive");
-    let mut bad_trailer = good_bytes;
+    let mut bad_trailer = good_bytes.clone();
     let trailer_pos = bad_trailer.len() - 4;
     bad_trailer[trailer_pos] ^= 0x01;
     let bad_trailer_archive = source_dir.path().join("bad_gzip_trailer.tar.gz");
     std::fs::write(&bad_trailer_archive, &bad_trailer).expect("write bad trailer archive");
 
+    let extra_byte_archive = source_dir.path().join("extra_byte.tar.gz");
+    let mut extra_byte = good_bytes;
+    extra_byte.push(0);
+    std::fs::write(&extra_byte_archive, extra_byte).unwrap();
+
     for (label, archive_path) in [
         ("bad_crc", &bad_crc_archive),
         ("truncated_gzip", &truncated_archive),
         ("bad_gzip_trailer", &bad_trailer_archive),
+        ("extra_byte", &extra_byte_archive),
     ] {
         let err = restore_backup(
             archive_path.to_str().unwrap(),
@@ -1292,6 +1360,8 @@ fn restore_backup_stages_atomically_and_leaves_target_untouched_on_errors() {
                 err.contains("heap.bin") && err.contains("crc32"),
                 "{label}: restore must reach file CRC validation for heap.bin, got: {err}"
             );
+        } else if label == "extra_byte" {
+            assert!(err.contains("trailing data after gzip member"), "{err}");
         } else {
             assert!(
                 !err.is_empty(),
