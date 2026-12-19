@@ -492,47 +492,45 @@ fn test_l1_to_base_and_gc_preserve_active_snapshot_across_delete() {
     );
 }
 
-/// GC cleanup must retain the newly-published heap, base, and Bloom sidecar.
-/// This waits past the asynchronous cleanup delay and then reopens the store,
-/// catching the regression where cleanup captured the post-GC manifest.
 #[test]
 fn test_gc_cleanup_never_deletes_newly_published_files() {
-    let dir = tempfile::tempdir().unwrap();
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    let (db, dir) = create_temp_db("gc_publish");
     let manifest = dir.path().join("gc_publish_manifest.json");
     let wal = dir.path().join("gc_publish_wal.bin");
-    let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
-
     write_n(&db, "gc_publish", 64);
     db.compact_sstables().unwrap();
+    let l0 = db.load_roots().manifest.sstables[0].clone();
     db.compact_l0_to_l1().unwrap();
+    let l1 = db.load_roots().manifest.l1_sstables[0].clone();
     db.compact_l1_to_l2().unwrap();
+    let old = db.load_roots().manifest.clone();
+    let mut retired = vec![PathBuf::from(&old.heap_path)];
+    for path in [&l0, &l1, &old.base_path] {
+        let table = PathBuf::from(path);
+        retired.push(table.with_extension("bloom"));
+        retired.push(table);
+    }
     db.run_garbage_collection().unwrap();
 
-    let (heap_path, base_path) = {
-        let roots = db.load_roots();
-        let base_path = roots.manifest.base_path.clone();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while let Some(path) = retired.iter().find(|p| p.try_exists().unwrap()) {
         assert!(
-            std::path::Path::new(&base_path.replace(".bin", ".bloom")).exists(),
-            "L2 compaction must publish its Bloom sidecar"
+            Instant::now() < deadline,
+            "cleanup did not remove {}",
+            path.display()
         );
-        (roots.manifest.heap_path.clone(), base_path)
-    };
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
-    std::thread::sleep(std::time::Duration::from_secs(6));
-
-    assert!(
-        std::path::Path::new(&heap_path).exists(),
-        "GC cleanup deleted the active heap file"
-    );
-    assert!(
-        std::path::Path::new(&base_path).exists(),
-        "GC cleanup deleted the active base file"
-    );
-    assert!(
-        std::path::Path::new(&base_path.replace(".bin", ".bloom")).exists(),
-        "GC cleanup deleted the active base Bloom sidecar"
-    );
-
+    let live = db.load_roots().manifest.clone();
+    let base = PathBuf::from(&live.base_path);
+    assert!(base.exists());
+    assert!(base.with_extension("bloom").exists());
+    assert!(PathBuf::from(&live.heap_path).exists());
+    verify_n(&db, "gc_publish", 64);
     drop(db);
     let reopened = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
     verify_n(&reopened, "gc_publish", 64);

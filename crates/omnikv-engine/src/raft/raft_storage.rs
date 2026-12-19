@@ -1720,6 +1720,8 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         // manifest and data files. Retire only directories explicitly marked
         // `.install_complete`, and refuse promotion if any unresolved rollback
         // directory remains.
+        // Both merge locks are held, so no new retirements can race promotion.
+        self.db.drain_obsolete_files();
         let is_rollback_dir_name = |name: &std::ffi::OsStr| -> bool {
             name == LEGACY_OLD_SNAPSHOT_DIR
                 || name
@@ -3344,6 +3346,72 @@ mod tests {
                 .expect("read preserved key"),
             Some("local_ok".into()),
             "live DB must remain untouched after rejected snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_reinstall_survives_pending_compaction_and_gc_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let wal = dir.path().join("wal.bin");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        let mut storage = OmniRaftStorage::new(db.clone());
+        for index in 1..=3 {
+            let id = LogId::new(CommittedLeaderId::new(1, 1), index);
+            let meta = SnapshotMeta {
+                last_log_id: Some(id),
+                last_membership: StoredMembership::default(),
+                snapshot_id: format!("reinstall-{index}"),
+            };
+            let envelope = SnapshotEnvelope {
+                version: SNAPSHOT_VERSION,
+                last_log_id: Some(id),
+                membership: StoredMembership::default(),
+                max_seq: 100 * index,
+                entries: vec![("key".into(), format!("value-{index}"))],
+                ssi_history: Vec::new(),
+                ssi_eviction_floor: 0,
+            };
+            let bytes = serde_json::to_vec(&envelope).unwrap();
+            storage
+                .install_snapshot(&meta, Box::new(Cursor::new(bytes)))
+                .await
+                .unwrap();
+            assert_eq!(
+                db.find_latest_internal("key").unwrap(),
+                Some(format!("value-{index}"))
+            );
+            match index {
+                1 => {
+                    db.compact_l0_to_l1().unwrap();
+                    db.compact_l1_to_l2().unwrap();
+                }
+                2 => db.run_garbage_collection().unwrap(),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        let live = db.load_roots().manifest.clone();
+        assert!(
+            std::path::Path::new(&live.base_path).exists(),
+            "missing live base"
+        );
+        assert!(
+            std::path::Path::new(&live.heap_path).exists(),
+            "missing live heap"
+        );
+        assert!(
+            std::path::Path::new(&live.base_path)
+                .with_extension("bloom")
+                .exists()
+        );
+        drop(storage);
+        drop(db);
+        let reopened = open();
+        assert_eq!(
+            reopened.find_latest_internal("key").unwrap().as_deref(),
+            Some("value-3")
         );
     }
 

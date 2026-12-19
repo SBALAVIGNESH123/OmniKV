@@ -8,7 +8,7 @@ use arc_swap::ArcSwap;
 use crossbeam_skiplist::SkipMap;
 use memmap2::{Mmap, MmapOptions};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, ErrorKind, Read, Write};
@@ -195,11 +195,6 @@ fn cleanup_obsolete_file(path: impl AsRef<Path>, context: &'static str) -> Clean
     cleanup_obsolete_file_with(path.as_ref(), context, |path| std::fs::remove_file(path))
 }
 
-fn cleanup_obsolete_sstable_pair(path: &str, context: &'static str) {
-    cleanup_obsolete_file(path, context);
-    cleanup_obsolete_file(bloom_path_for_base(path), context);
-}
-
 /// Return the Bloom sidecar path for a base file. Base files use `.bin` in a
 /// fresh database and `.sst` after L1-to-base compaction, so replacing only
 /// `.bin` would make a reopen treat the SSTable itself as the Bloom file.
@@ -220,9 +215,60 @@ pub(crate) fn bloom_path_for_base(path: &str) -> String {
     }
 }
 
-fn cleanup_obsolete_base_pair(path: &str, context: &'static str) {
-    cleanup_obsolete_file(path, context);
-    cleanup_obsolete_file(bloom_path_for_base(path), context);
+struct RetiredFiles {
+    deadline: std::time::Instant,
+    paths: Vec<String>,
+    context: &'static str,
+}
+
+#[derive(Default)]
+struct CleanupQueue {
+    pending: VecDeque<RetiredFiles>,
+    running: bool,
+}
+
+impl CleanupQueue {
+    // Keep the queue locked through unlink. Snapshot promotion and database
+    // close drain this same queue before any old filename can be reused.
+    fn drain(&mut self, manifest_path: &str, wal_path: &str, all: bool) {
+        let now = std::time::Instant::now();
+        let count = self
+            .pending
+            .iter()
+            .take_while(|batch| all || batch.deadline <= now)
+            .count();
+        if count == 0 {
+            return;
+        }
+        let batches = self.pending.drain(..count);
+        let manifest = match Manifest::load(manifest_path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                tracing::warn!(%error, "skipping file cleanup without a readable manifest");
+                return;
+            }
+        };
+        let mut live = HashSet::from([
+            manifest_path.to_owned(),
+            wal_path.to_owned(),
+            manifest.heap_path,
+        ]);
+        live.extend(manifest.wal_path);
+        for table in std::iter::once(manifest.base_path)
+            .chain(manifest.sstables)
+            .chain(manifest.l1_sstables)
+        {
+            live.insert(bloom_path_for_base(&table));
+            live.insert(table);
+        }
+        for batch in batches {
+            for path in batch.paths {
+                if !live.contains(&path) {
+                    cleanup_obsolete_file(path, batch.context);
+                }
+            }
+        }
+    }
 }
 
 /// Removes newly-created compaction outputs if publication fails. A failed
@@ -2882,6 +2928,7 @@ pub struct OmniKV {
     base_merge: Mutex<()>,
     base_history_changed: AtomicBool,
     l0_merge: Mutex<()>,
+    cleanup: Arc<Mutex<CleanupQueue>>,
 
     // Wakes writers stalled on L0 compaction backlog.
     compaction_cv: (std::sync::Mutex<()>, std::sync::Condvar),
@@ -2947,6 +2994,12 @@ pub struct OmniKV {
     // all mmap-bearing roots and files are released before the database LOCK
     // file is unlocked and closed.
     db_lock: DatabaseLock,
+}
+
+impl Drop for OmniKV {
+    fn drop(&mut self) {
+        self.drain_obsolete_files();
+    }
 }
 
 /// RAII registration for a storage read snapshot. Keeping the registration
@@ -3369,6 +3422,7 @@ impl OmniKV {
             snapshot_install_epoch: AtomicU64::new(0),
             scan_buffer_pool: Arc::new(ScanBufferPool::default()),
             compaction_policy: RwLock::new(CompactionPolicy::default()),
+            cleanup: Arc::default(),
             base_merge: Mutex::new(()),
             base_history_changed: AtomicBool::new(false),
             l0_merge: Mutex::new(()),
@@ -6601,6 +6655,67 @@ impl OmniKV {
         Ok(())
     }
 
+    pub(crate) fn drain_obsolete_files(&self) {
+        let mut queue = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.drain(&self.manifest_path, &self.wal_path, true);
+    }
+
+    fn retire_files(
+        &self,
+        tables: impl IntoIterator<Item = String>,
+        heap: Option<String>,
+        context: &'static str,
+    ) {
+        let paths = tables
+            .into_iter()
+            .flat_map(|path| {
+                let bloom = bloom_path_for_base(&path);
+                [path, bloom]
+            })
+            .chain(heap)
+            .collect();
+        let mut queue = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.pending.push_back(RetiredFiles {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            paths,
+            context,
+        });
+        if queue.running {
+            return;
+        }
+        let cleanup = Arc::downgrade(&self.cleanup);
+        let manifest = self.manifest_path.clone();
+        let wal = self.wal_path.clone();
+        queue.running = std::thread::Builder::new()
+            .name("omni-cleanup".into())
+            .spawn(move || {
+                while let Some(cleanup) = cleanup.upgrade() {
+                    let mut queue = cleanup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    queue.drain(&manifest, &wal, false);
+                    let Some(deadline) = queue.pending.front().map(|batch| batch.deadline) else {
+                        queue.running = false;
+                        return;
+                    };
+                    drop(queue);
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                    );
+                }
+            })
+            .is_ok();
+        if !queue.running {
+            queue.drain(&self.manifest_path, &self.wal_path, true);
+        }
+    }
+
     pub(crate) fn lock_table_merges(
         &self,
     ) -> Result<(MutexGuard<'_, ()>, MutexGuard<'_, ()>), OmniError> {
@@ -6795,17 +6910,11 @@ impl OmniKV {
             });
         }
         self.notify_compaction_waiters();
-        let old_paths: Vec<_> = merge
-            .inputs
-            .iter()
-            .map(|(_, _, path)| path.clone())
-            .collect();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            for path in old_paths {
-                cleanup_obsolete_sstable_pair(&path, "l0_to_l1_cleanup");
-            }
-        });
+        self.retire_files(
+            merge.inputs.iter().map(|table| table.2.clone()),
+            None,
+            "l0_to_l1_cleanup",
+        );
         merge.stats.record(
             "l0_to_l1",
             merge.started_at,
@@ -6979,14 +7088,12 @@ impl OmniKV {
                 ..r.clone()
             });
         }
-        let old_paths: Vec<_> = merge.inputs.iter().map(|(_, _, p)| p.clone()).collect();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            cleanup_obsolete_base_pair(&merge.base_path, "l1_to_base_cleanup");
-            for path in old_paths {
-                cleanup_obsolete_sstable_pair(&path, "l1_to_base_cleanup");
-            }
-        });
+        self.retire_files(
+            std::iter::once(merge.base_path)
+                .chain(merge.inputs.iter().map(|table| table.2.clone())),
+            None,
+            "l1_to_base_cleanup",
+        );
         merge.stats.record(
             "l1_to_base",
             merge.started_at,
@@ -7307,19 +7414,6 @@ impl OmniKV {
         output_guard.disarm();
         self.block_cache.invalidate_all();
 
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(5));
-            cleanup_obsolete_file(&old_manifest.heap_path, "heap_gc_cleanup");
-            cleanup_obsolete_base_pair(&old_manifest.base_path, "heap_gc_cleanup");
-            for p in old_manifest
-                .sstables
-                .iter()
-                .chain(old_manifest.l1_sstables.iter())
-            {
-                cleanup_obsolete_sstable_pair(p, "heap_gc_cleanup");
-            }
-        });
-
         let wal_clear_result = match self.wal.lock() {
             Ok(wal) if wal.is_empty() => Ok(()),
             Ok(mut wal) => match wal.clear() {
@@ -7341,6 +7435,13 @@ impl OmniKV {
         drop(heap_lock);
         drop(write_guard);
         self.notify_compaction_waiters();
+        self.retire_files(
+            std::iter::once(old_manifest.base_path)
+                .chain(old_manifest.sstables)
+                .chain(old_manifest.l1_sstables),
+            Some(old_manifest.heap_path),
+            "heap_gc_cleanup",
+        );
         wal_clear_result
     }
 
@@ -8019,6 +8120,94 @@ mod tests {
     #[test]
     fn scan_persisted_base_skips_unreadable_prefix() {
         check_persisted_scan_bounds(ScanTestTier::Base, true);
+    }
+
+    #[test]
+    fn cleanup_rechecks_all_live_files_and_removes_only_retired_paths() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        flush_value(&db, "a", "one");
+        db.compact_l0_to_l1().unwrap();
+        flush_value(&db, "b", "two");
+        let live = db.load_roots().manifest.clone();
+        let obsolete = dir.path().join("retired.sst");
+        let sidecar = obsolete.with_extension("bloom");
+        for path in [&obsolete, &sidecar] {
+            std::fs::write(path, b"retired").unwrap();
+        }
+        let tables = [
+            live.base_path.clone(),
+            live.sstables[0].clone(),
+            live.l1_sstables[0].clone(),
+        ];
+        db.retire_files(
+            tables
+                .iter()
+                .cloned()
+                .chain([obsolete.to_str().unwrap().into()]),
+            Some(live.heap_path.clone()),
+            "heap_gc_cleanup",
+        );
+        db.drain_obsolete_files();
+        assert!(!obsolete.exists() && !sidecar.exists());
+        for table in tables {
+            assert!(Path::new(&table).exists());
+            assert!(Path::new(&bloom_path_for_base(&table)).exists());
+        }
+        assert!(Path::new(&live.heap_path).exists());
+        drop(db);
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        assert_eq!(db.find("a", db.get_seq()).unwrap().as_deref(), Some("one"));
+        assert_eq!(db.find("b", db.get_seq()).unwrap().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn cleanup_finishes_before_reopen_can_reuse_a_retired_path() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        flush_value(&db, "key", "saved");
+        let old = db.load_roots().manifest.clone();
+        db.run_garbage_collection().unwrap();
+        let queue = db.cleanup.clone();
+        drop(db);
+        assert!(queue.lock().unwrap().pending.is_empty());
+        let db = open();
+        assert!(!Path::new(&old.heap_path).exists());
+        assert!(!Path::new(&old.base_path).exists());
+        assert!(!Path::new(&old.sstables[0]).exists());
+        std::fs::write(&old.base_path, b"reused").unwrap();
+        queue
+            .lock()
+            .unwrap()
+            .drain(&db.manifest_path, &db.wal_path, true);
+        assert_eq!(std::fs::read(&old.base_path).unwrap(), b"reused");
+        assert_eq!(
+            db.find("key", db.get_seq()).unwrap().as_deref(),
+            Some("saved")
+        );
+    }
+
+    #[test]
+    fn cleanup_skips_a_batch_when_the_manifest_is_unreadable() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let path = dir.path().join("table.sst");
+        std::fs::write(&manifest, b"invalid").unwrap();
+        std::fs::write(&path, b"keep").unwrap();
+        let mut queue = CleanupQueue::default();
+        queue.pending.push_back(RetiredFiles {
+            deadline: std::time::Instant::now(),
+            paths: vec![path.to_str().unwrap().into()],
+            context: "l0_to_l1_cleanup",
+        });
+        queue.drain(manifest.to_str().unwrap(), "wal", false);
+        assert!(queue.pending.is_empty());
+        assert!(path.exists());
     }
 
     #[test]
