@@ -177,7 +177,7 @@ fn write_backup_archive_to_file(
         .map_err(|_| "storage transition lock poisoned while creating backup".to_string())?;
 
     // Keep every manifest input available until the archive has been written.
-    let _merge = db.lock_l0_merge().map_err(|e| e.to_string())?;
+    let _merge = db.lock_table_merges().map_err(|e| e.to_string())?;
     db.compact_sstables_locked()
         .map_err(|e| format!("Flush active memtable before backup: {e}"))?;
     db.sync_all_locked(&backup_guard)
