@@ -1460,6 +1460,11 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .transition_guard
             .write()
             .map_err(|_| io_err("transition_guard poisoned"))?;
+        // Snapshot promotion moves the whole data directory, including staged files.
+        let _merge = self
+            .db
+            .lock_l0_merge()
+            .map_err(|e| io_err(&e.to_string()))?;
         self.db
             .ensure_writes_not_fenced()
             .map_err(|e| io_err(&format!("refusing snapshot install on fenced storage: {e}")))?;

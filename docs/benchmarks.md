@@ -126,6 +126,41 @@ For a comparative [write amplification](https://github.com/facebook/rocksdb/wiki
 study, hold offered load, durability, compression and hardware constant.
 Include catch-up time, rejected requests and remaining backlog in the report.
 
+### Foreground commit and L0 worker timing
+
+Use a separate Cargo target directory for each revision to avoid reusing
+build artifacts. If the baseline lacks the benchmark, copy
+`crates/omnikv-engine/benches/l0_overlap.rs` to the same path there and
+add only the following target declaration. Leave the engine code unchanged.
+
+```toml
+# crates/omnikv-engine/Cargo.toml
+[[bench]]
+name = "l0_overlap"
+path = "benches/l0_overlap.rs"
+harness = false
+```
+
+From the root of each worktree, run
+
+```sh
+cargo bench --target-dir ./target --locked -p omnikv-engine --bench l0_overlap
+```
+
+Each of five trials flushes four tables of 10,000 distinct keys with
+64-byte values. The worker starts a timer, signals the foreground thread,
+calls L0-to-L1 compaction and samples the timer after the call returns.
+The foreground thread targets one commit 1 ms after the timer starts.
+Each trial reopens the database and checks a foreground key and a merged key.
+
+The CSV reports the commit start offset, commit duration, worker window
+and total merge mutex hold time in microseconds. `started_in_worker_window`
+and `finished_in_worker_window` compare the commit timestamps with the
+worker timer. Scheduling gaps before or after the compaction call can fall
+inside this window. Neither flag proves the calls overlapped. Include all
+attempts and compare summed lock time per merge across revisions. This
+probe cannot establish sustained throughput or tail latency under load.
+
 ## Regression process
 
 Use benchmark results as trend evidence, not single-run truth.

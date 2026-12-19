@@ -84,3 +84,8 @@ harness = false
 name = "reproducible_bench"
 path = "benches/reproducible_bench.rs"
 harness = false
+
+[[bench]]
+name = "l0_overlap"
+path = "benches/l0_overlap.rs"
+harness = false

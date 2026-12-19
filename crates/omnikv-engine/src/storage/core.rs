@@ -1105,6 +1105,17 @@ type SharedMemtable = Arc<Memtable>;
 type SstableHandle = (Arc<Mmap>, Arc<BloomFilter>, String);
 type SharedSstables = Arc<Vec<SstableHandle>>;
 
+struct PendingL0Merge<'a> {
+    inputs: SharedSstables,
+    heap_generation: u64,
+    retention_floor: u64,
+    output: Option<(SstableHandle, CompactionOutputGuard)>,
+    stats: CompactionStats,
+    started_at: std::time::Instant,
+    // Keep staged files protected from snapshot replacement through cleanup.
+    _merge: MutexGuard<'a, ()>,
+}
+
 fn retain_versions_needed_by_floor(
     versions: &mut VersionedValuePointers,
     retention_floor: Option<u64>,
@@ -2840,6 +2851,9 @@ pub struct OmniKV {
     pub(crate) snapshot_install_epoch: AtomicU64,
     scan_buffer_pool: Arc<ScanBufferPool>,
     compaction_policy: RwLock<CompactionPolicy>,
+    // Lock order: transition_guard, l0_merge, write_mutex. L0 never waits
+    // for transition_guard because a stalled writer may already hold it.
+    l0_merge: Mutex<()>,
 
     // Wakes writers stalled on L0 compaction backlog.
     compaction_cv: (std::sync::Mutex<()>, std::sync::Condvar),
@@ -2849,8 +2863,7 @@ pub struct OmniKV {
     group_commit: crate::hardening::GroupCommitEngine,
 
     // ── Storage transition barrier ──
-    // Shared (read) lock: commit_batch, compaction, flush.
-    // Exclusive (write) lock: snapshot install only — freezes all writers/compactors.
+    // Quiesces commits, flushes and base compaction. File replacement also takes l0_merge.
     pub(crate) transition_guard: RwLock<()>,
     /// When clustered: routes client writes through consensus before
     /// they touch local storage (the leader proposes, every node's raft
@@ -3328,6 +3341,7 @@ impl OmniKV {
             snapshot_install_epoch: AtomicU64::new(0),
             scan_buffer_pool: Arc::new(ScanBufferPool::default()),
             compaction_policy: RwLock::new(CompactionPolicy::default()),
+            l0_merge: Mutex::new(()),
             compaction_cv: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             // Group commit: wait up to 200µs for more writers to join each batch.
             // On SSDs, this batches 5-50 concurrent writes into a single fsync.
@@ -3979,23 +3993,27 @@ impl OmniKV {
     }
 
     pub fn snapshot(&self) -> u64 {
-        // Writers hold the transition read lock from sequence reservation
-        // through memtable publication. Take the exclusive side while
-        // choosing a snapshot so the returned sequence is a fully published
-        // commit point rather than a range reserved by an in-flight batch.
-        // The lock is held only for the sequence/pin operation; readers use
-        // the retained MVCC history after it is released.
-        let _transition_guard = self
+        self.pin_latest_snapshot()
+            .expect("FATAL: snapshot lock poisoned")
+    }
+
+    fn pin_latest_snapshot(&self) -> Result<u64, OmniError> {
+        // Drain in-flight reservations, then pin atomically with respect to L0 publication.
+        let _transition = self
             .transition_guard
             .write()
-            .expect("FATAL: transition lock poisoned");
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _write = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("snapshot".into()))?;
         let seq = self.latest_committed_seq();
         let mut snaps = self
             .active_snapshots
             .lock()
-            .expect("FATAL: snapshot lock poisoned");
+            .map_err(|_| OmniError::LockPoisoned("active_snapshots".into()))?;
         *snaps.entry(seq).or_insert(0) += 1;
-        seq
+        Ok(seq)
     }
 
     pub fn unregister_snapshot(&self, seq: u64) {
@@ -4047,13 +4065,12 @@ impl OmniKV {
             ));
         }
 
-        // Synchronize against in-flight L0->L1 / L1->L2 compactions (matching
-        // `snapshot()`) so no running compaction can drop versions `<= seq`
-        // after `pin_replica_retention` has returned `Ok(())`.
+        // Unlike a new snapshot, a replica pin can move the retention floor backwards.
         let _transition_guard = self
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _merge = self.lock_l0_merge()?;
         let floor = {
             let mut floors = self
                 .replica_retention_floors
@@ -4881,17 +4898,7 @@ impl OmniKV {
     /// tombstones above `snapshot` until the guard is dropped.
     pub(crate) fn consistent_snapshot_guard(self: &Arc<Self>) -> Result<SnapshotGuard, OmniError> {
         self.ensure_cluster_linearizable()?;
-        let _quiesce = self
-            .transition_guard
-            .write()
-            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let seq = self.latest_committed_seq();
-        let mut snaps = self
-            .active_snapshots
-            .lock()
-            .map_err(|_| OmniError::LockPoisoned("active_snapshots".into()))?;
-        *snaps.entry(seq).or_insert(0) += 1;
-        drop(snaps);
+        let seq = self.pin_latest_snapshot()?;
         Ok(SnapshotGuard {
             db: self.clone(),
             sequence: seq,
@@ -6559,28 +6566,43 @@ impl OmniKV {
         Ok(())
     }
 
-    /// Compacts multiple L0 SSTables into a single L1 SSTable while preserving
-    /// deletion markers so lower-level values cannot reappear.
-    pub fn compact_l0_to_l1(&self) -> Result<(), OmniError> {
-        let started_at = std::time::Instant::now();
-        let mut stats = CompactionStats::default();
-        let _topology_guard = self
-            .transition_guard
-            .read()
-            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let write_guard = self.maintenance_lock("l0_to_l1", "compact_l0")?;
-        self.ensure_writes_not_fenced()?;
-        let sstables = self.roots.load().sstables.clone();
-        if sstables.is_empty() {
-            return Ok(());
-        }
+    pub(crate) fn lock_l0_merge(&self) -> Result<MutexGuard<'_, ()>, OmniError> {
+        self.l0_merge
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("l0_merge".into()))
+    }
 
-        let retention_floor = self.compaction_retention_floor()?;
+    /// Merge a fixed L0 prefix while allowing new writes, snapshots and flushes.
+    pub fn compact_l0_to_l1(&self) -> Result<(), OmniError> {
+        if let Some(merge) = self.prepare_l0_merge()? {
+            self.publish_l0_merge(merge)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_l0_merge(&self) -> Result<Option<PendingL0Merge<'_>>, OmniError> {
+        let started_at = std::time::Instant::now();
+        let merge_guard = self.lock_l0_merge()?;
+        let (sstables, heap_generation, retention_floor) = {
+            let _write = self.maintenance_lock("l0_to_l1", "compact_l0")?;
+            if self.transition_guard.is_poisoned() {
+                return Err(OmniError::LockPoisoned("transition_guard".into()));
+            }
+            self.ensure_writes_not_fenced()?;
+            let roots = self.roots.load();
+            if roots.sstables.is_empty() {
+                return Ok(None);
+            }
+            let floor = self.l0_retention_floor()?;
+            (roots.sstables.clone(), roots.heap_generation, floor)
+        };
+        let mut stats = CompactionStats::default();
         let mut merged: BTreeMap<Vec<u8>, VersionedValuePointers> = BTreeMap::new();
 
         for (mmap, _, _) in &**sstables {
             let reader = SSTableReader::from_mmap(mmap.clone());
-            for rec in reader.try_iter_all(false)? {
+            let records = reader.try_iter_all(false)?;
+            for rec in records {
                 let rec = rec?;
                 if rec.length == 0 {
                     stats.tombstones += 1;
@@ -6591,7 +6613,7 @@ impl OmniKV {
 
         let mut records = Vec::new();
         for (key, mut versions) in merged {
-            retain_versions_needed_by_floor(&mut versions, retention_floor);
+            retain_versions_needed_by_floor(&mut versions, Some(retention_floor));
             for (seq, (offset, length, crc, expiry)) in versions {
                 stats.referenced_bytes += length & !UNCOMPRESSED_FLAG;
                 records.push(OmniRecord::new(
@@ -6605,31 +6627,32 @@ impl OmniKV {
             }
         }
 
-        if records.is_empty() {
-            let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
-            manifest.sstables.clear();
-            self.publish_manifest_or_fence(&manifest, None)?;
-            self.update_roots(|r| StorageRoots {
-                manifest: Arc::new(manifest),
-                sstables: Arc::new(Vec::new()),
-                ..r.clone()
-            });
+        let output = if records.is_empty() {
+            None
+        } else {
+            Some(self.build_l1_output(&records, &mut stats)?)
+        };
+        Ok(Some(PendingL0Merge {
+            inputs: sstables,
+            heap_generation,
+            retention_floor,
+            output,
+            stats,
+            started_at,
+            _merge: merge_guard,
+        }))
+    }
 
-            let old_paths: Vec<String> = sstables.iter().map(|(_, _, p)| p.clone()).collect();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(5));
-                for path in old_paths {
-                    cleanup_obsolete_sstable_pair(&path, "l0_empty_cleanup");
-                }
-            });
+    fn l0_retention_floor(&self) -> Result<u64, OmniError> {
+        let seq = self.latest_committed_seq();
+        Ok(self.compaction_retention_floor()?.unwrap_or(seq).min(seq))
+    }
 
-            stats.record("l0_to_l1", started_at, self.compaction_backlog_sstables());
-            drop(write_guard);
-            self.notify_compaction_waiters();
-            return Ok(());
-        }
-
-        // `merged` iterates in strictly ascending `(key, seq)` order.
+    fn build_l1_output(
+        &self,
+        records: &[OmniRecord],
+        stats: &mut CompactionStats,
+    ) -> Result<(SstableHandle, CompactionOutputGuard), OmniError> {
         debug_assert!(
             records
                 .windows(2)
@@ -6637,7 +6660,7 @@ impl OmniKV {
         );
 
         let mut bloom = BloomFilter::new(records.len().max(100));
-        for rec in &records {
+        for rec in records {
             bloom.add(bloom_key_hash(&rec.key));
         }
 
@@ -6653,10 +6676,9 @@ impl OmniKV {
             )
         })?;
         let bloom_path = bloom_path_for_base(&sst_path);
-        let mut output_guard =
-            CompactionOutputGuard::new(vec![sst_path.clone(), bloom_path.clone()]);
+        let output_guard = CompactionOutputGuard::new(vec![sst_path.clone(), bloom_path.clone()]);
         let mut writer = SSTableWriter::new(&file);
-        for rec in &records {
+        for rec in records {
             writer.append(rec)?;
         }
         writer.finish()?;
@@ -6672,36 +6694,80 @@ impl OmniKV {
         stats.table_bytes = summary.table_len;
         stats.bloom_bytes = bloom.save_with_size(&bloom_path)?;
 
-        let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
-        manifest.sstables.clear();
-        manifest.l1_sstables.push(sst_path.clone());
-        manifest.max_seq = manifest
-            .max_seq
-            .max(self.global_seq.load(Ordering::SeqCst).saturating_sub(1));
-        self.publish_manifest_or_fence(&manifest, Some(&mut output_guard))?;
+        Ok(((Arc::new(mmap), Arc::new(bloom), sst_path), output_guard))
+    }
 
-        // CRITICAL: Publish manifest + l1_sstables + cleared L0 in a SINGLE atomic swap.
-        let mut l1_sstables = self.roots.load().l1_sstables.clone().as_ref().clone();
-        l1_sstables.push((Arc::new(mmap), Arc::new(bloom), sst_path));
-        self.update_roots(|r| StorageRoots {
-            manifest: Arc::new(manifest),
-            l1_sstables: Arc::new(l1_sstables),
-            sstables: Arc::new(Vec::new()),
-            ..r.clone()
-        });
-        output_guard.disarm();
-
-        let old_paths: Vec<String> = sstables.iter().map(|(_, _, p)| p.clone()).collect();
+    fn publish_l0_merge(&self, mut merge: PendingL0Merge<'_>) -> Result<(), OmniError> {
+        {
+            let _write = self.maintenance_lock("l0_to_l1", "compact_l0_publish")?;
+            if self.transition_guard.is_poisoned() {
+                return Err(OmniError::LockPoisoned("transition_guard".into()));
+            }
+            self.ensure_writes_not_fenced()?;
+            // An explicit sequence reset can admit an older snapshot during the build.
+            if self.l0_retention_floor()? < merge.retention_floor {
+                return Err(OmniError::IoError(
+                    "L0 merge retention floor moved backwards before publication".into(),
+                ));
+            }
+            let current = self.roots.load();
+            let count = merge.inputs.len();
+            // Flushes append to L0. Only the captured prefix may be retired.
+            if current.heap_generation != merge.heap_generation
+                || current.sstables.len() < count
+                || !merge
+                    .inputs
+                    .iter()
+                    .zip(current.sstables.iter())
+                    .all(|(input, live)| Arc::ptr_eq(&input.0, &live.0) && input.2 == live.2)
+                || !current
+                    .manifest
+                    .sstables
+                    .iter()
+                    .eq(current.sstables.iter().map(|file| &file.2))
+            {
+                return Err(OmniError::IoError(
+                    "L0 merge inputs changed before publication".into(),
+                ));
+            }
+            let mut manifest = current.manifest.as_ref().clone();
+            manifest.sstables.drain(..count);
+            let remaining = Arc::new(current.sstables[count..].to_vec());
+            let mut l1 = current.l1_sstables.as_ref().clone();
+            if let Some((table, _)) = &merge.output {
+                manifest.l1_sstables.push(table.2.clone());
+                l1.push(table.clone());
+                manifest.max_seq = manifest.max_seq.max(self.latest_committed_seq());
+            }
+            let guard = merge.output.as_mut().map(|(_, guard)| guard);
+            self.publish_manifest_or_fence(&manifest, guard)?;
+            if let Some((_, guard)) = &mut merge.output {
+                guard.disarm();
+            }
+            self.update_roots(|r| StorageRoots {
+                manifest: Arc::new(manifest),
+                sstables: remaining,
+                l1_sstables: Arc::new(l1),
+                ..r.clone()
+            });
+        }
+        self.notify_compaction_waiters();
+        let old_paths: Vec<_> = merge
+            .inputs
+            .iter()
+            .map(|(_, _, path)| path.clone())
+            .collect();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(5));
             for path in old_paths {
                 cleanup_obsolete_sstable_pair(&path, "l0_to_l1_cleanup");
             }
         });
-
-        stats.record("l0_to_l1", started_at, self.compaction_backlog_sstables());
-        drop(write_guard);
-        self.notify_compaction_waiters();
+        merge.stats.record(
+            "l0_to_l1",
+            merge.started_at,
+            self.compaction_backlog_sstables(),
+        );
         Ok(())
     }
 
@@ -6892,6 +6958,7 @@ impl OmniKV {
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _merge = self.lock_l0_merge()?;
         let write_guard = self.maintenance_lock("heap_gc", "GC write mutex")?;
         self.ensure_writes_not_fenced()?;
         let now = std::time::SystemTime::now()
@@ -7386,6 +7453,133 @@ mod tests {
             db.scan_buffer_pool_available(),
             1,
             "a failed scan must return its one reusable heap buffer"
+        );
+    }
+
+    fn flush_value(db: &OmniKV, key: &str, value: &str) {
+        let mut batch = WriteBatch::new();
+        batch.set(key, value.to_owned()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        db.compact_sstables().unwrap();
+    }
+
+    #[test]
+    fn l0_merge_preserves_concurrent_flushes_base_swap_snapshots_and_wal() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        flush_value(&db, "base", "untouched");
+        db.compact_l0_to_l1().unwrap();
+        flush_value(&db, "key", "old");
+        let old = db.snapshot();
+        flush_value(&db, "key", "middle");
+
+        let pending = db.prepare_l0_merge().unwrap().unwrap();
+        assert!(db.l0_merge.try_lock().is_err());
+        assert!(db.write_mutex.try_lock().is_ok());
+        assert!(db.transition_guard.try_write().is_ok());
+        let (during, newer) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let during = db.snapshot();
+                    db.compact_l1_to_l2().unwrap();
+                    flush_value(&db, "key", "new");
+                    flush_value(&db, "other", "saved");
+                    let newer = db.snapshot();
+                    let mut batch = WriteBatch::new();
+                    batch.delete("key").unwrap();
+                    db.commit_batch(&batch).unwrap();
+                    (during, newer)
+                })
+                .join()
+                .unwrap()
+        });
+        db.publish_l0_merge(pending).unwrap();
+        assert_eq!((db.sstable_count(), db.l1_sstable_count()), (2, 1));
+        for (seq, value) in [(old, "old"), (during, "middle"), (newer, "new")] {
+            assert_eq!(db.find("key", seq).unwrap().as_deref(), Some(value));
+            assert_eq!(
+                db.scan_prefix("key", seq).unwrap(),
+                vec![("key".to_owned(), value.to_owned())]
+            );
+            db.unregister_snapshot(seq);
+        }
+        let check = |db: &OmniKV| {
+            let seq = db.get_seq();
+            assert_eq!(db.find("key", seq).unwrap(), None);
+            assert_eq!(db.find("base", seq).unwrap().as_deref(), Some("untouched"));
+            assert_eq!(db.find("other", seq).unwrap().as_deref(), Some("saved"));
+        };
+        check(&db);
+        drop(db);
+        let db = open();
+        check(&db);
+        db.compact_sstables().unwrap();
+        db.compact_l0_to_l1().unwrap();
+        db.compact_l1_to_l2().unwrap();
+        check(&db);
+    }
+
+    #[test]
+    fn l0_merge_retries_with_an_older_snapshot_after_sequence_reset() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        flush_value(&db, "key", "old");
+        let earlier = db.get_seq();
+        flush_value(&db, "key", "new");
+        let latest = db.get_seq();
+        let pending = db.prepare_l0_merge().unwrap().unwrap();
+        db.set_global_seq(earlier);
+        let snapshot = db.snapshot();
+        db.set_global_seq(latest);
+        assert!(db.publish_l0_merge(pending).is_err());
+        assert_eq!((db.sstable_count(), db.l1_sstable_count()), (2, 0));
+        db.compact_l0_to_l1().unwrap();
+        assert_eq!(db.find("key", snapshot).unwrap().as_deref(), Some("old"));
+        assert_eq!(db.find("key", latest).unwrap().as_deref(), Some("new"));
+        db.unregister_snapshot(snapshot);
+    }
+
+    #[test]
+    fn l0_merge_rejects_stale_or_fenced_publication_and_discards_output() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        flush_value(&db, "key", "saved");
+        let original = std::fs::read(&manifest).unwrap();
+        let check_rejected = |pending: PendingL0Merge<'_>| {
+            let ((_, _, path), _) = pending.output.as_ref().unwrap();
+            let path = path.clone();
+            let bloom = bloom_path_for_base(&path);
+            assert!(Path::new(&path).exists() && Path::new(&bloom).exists());
+            assert!(db.publish_l0_merge(pending).is_err());
+            assert!(!Path::new(&path).exists() && !Path::new(&bloom).exists());
+            assert_eq!(std::fs::read(&manifest).unwrap(), original);
+            assert_eq!((db.sstable_count(), db.l1_sstable_count()), (1, 0));
+        };
+        let mut pending = db.prepare_l0_merge().unwrap().unwrap();
+        pending.heap_generation = pending.heap_generation.wrapping_add(1);
+        check_rejected(pending);
+        let mut pending = db.prepare_l0_merge().unwrap().unwrap();
+        Arc::make_mut(&mut pending.inputs)[0].2.push_str(".changed");
+        check_rejected(pending);
+        let pending = db.prepare_l0_merge().unwrap().unwrap();
+        db.trip_write_fence("test fence".into());
+        check_rejected(pending);
+        drop(db);
+        let db = open();
+        db.compact_l0_to_l1().unwrap();
+        assert_eq!(
+            db.find("key", db.get_seq()).unwrap().as_deref(),
+            Some("saved")
         );
     }
 
@@ -7926,6 +8120,77 @@ mod tests {
             no_leader.to_string(),
             "not the leader; no leader elected yet"
         );
+    }
+
+    fn stalled_l0_db(dir: &TempDir) -> Arc<OmniKV> {
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        db.set_compaction_policy(CompactionPolicy {
+            l0_compaction_trigger: 1,
+            l1_compaction_trigger: 1,
+            l0_write_stall_threshold: 2,
+            write_stall_wait_attempts: 1,
+            write_stall_wait_ms: 5000,
+        })
+        .unwrap();
+        flush_value(&db, "first", "one");
+        flush_value(&db, "second", "two");
+        assert_eq!(db.sstable_count(), 2);
+        db
+    }
+
+    fn wait_for_lock_state(mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "lock state timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn l0_merge_wakes_stalled_writer_with_snapshot_queued() {
+        let dir = TempDir::new().unwrap();
+        let db = stalled_l0_db(&dir);
+        let pending = db.prepare_l0_merge().unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut batch = WriteBatch::new();
+                batch.set("after", "ok".into()).unwrap();
+                db.commit_batch(&batch)
+            });
+            wait_for_lock_state(|| db.transition_guard.try_write().is_err());
+            let snapshot = scope.spawn(|| db.snapshot());
+            // Linux blocks new readers once the exclusive snapshot request queues.
+            wait_for_lock_state(|| db.transition_guard.try_read().is_err());
+            assert!(!writer.is_finished());
+            db.publish_l0_merge(pending).unwrap();
+            let committed = writer.join().unwrap().unwrap();
+            let seq = snapshot.join().unwrap();
+            assert_eq!(seq, committed);
+            assert_eq!(db.find("after", seq).unwrap().as_deref(), Some("ok"));
+            db.unregister_snapshot(seq);
+        });
+    }
+
+    #[test]
+    fn l0_merge_can_start_while_conditional_writer_holds_transition() {
+        let dir = TempDir::new().unwrap();
+        let db = stalled_l0_db(&dir);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut batch = WriteBatch::new();
+                batch.set("after", "ok".into()).unwrap();
+                db.commit_batch_if_keys_unchanged(batch, &["after".into()], db.get_seq())
+            });
+            wait_for_lock_state(|| db.transition_guard.try_read().is_err());
+            db.compact_l0_to_l1().unwrap();
+            let seq = writer.join().unwrap().unwrap().unwrap();
+            assert_eq!(db.find("after", seq).unwrap().as_deref(), Some("ok"));
+        });
     }
 
     #[test]
@@ -9132,7 +9397,7 @@ mod tests {
             .expect("stage l1 trigger");
         l1_seed.delete("k_l1_tomb").expect("stage l1 tombstone");
         db.update_roots(|r| StorageRoots {
-            sstables: Arc::new(Vec::new()),
+            sstables: cur_roots.sstables.clone(),
             ..r.clone()
         });
         db.commit_batch(&l1_seed).expect("commit l1 trigger");
