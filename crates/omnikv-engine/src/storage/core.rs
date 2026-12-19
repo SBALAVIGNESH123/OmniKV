@@ -217,7 +217,10 @@ pub(crate) fn bloom_path_for_base(path: &str) -> String {
 
 const CLEANUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
+const DELETE_RETRY_SECONDS: [u64; 5] = [1, 2, 4, 5, 5];
+
 struct RetiredFiles {
+    delete_retries: usize,
     deadline: std::time::Instant,
     paths: Vec<String>,
     context: &'static str,
@@ -280,12 +283,33 @@ impl CleanupQueue {
             live.insert(bloom_path_for_base(&table));
             live.insert(table);
         }
-        for batch in self.pending.drain(..count) {
-            for path in batch.paths {
-                if !live.contains(&path) {
-                    cleanup_obsolete_file(path, batch.context);
-                }
+        let mut retries = Vec::new();
+        for mut batch in self.pending.drain(..count) {
+            batch.paths.retain(|path| {
+                !live.contains(path)
+                    && cleanup_obsolete_file(path, batch.context) == CleanupDeleteOutcome::Failed
+            });
+            if batch.paths.is_empty() || matches!(mode, CleanupMode::Final) {
+                continue;
             }
+            if let Some(&seconds) = DELETE_RETRY_SECONDS.get(batch.delete_retries) {
+                batch.delete_retries += 1;
+                batch.deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+                retries.push(batch);
+            } else {
+                tracing::warn!(
+                    context = batch.context,
+                    paths = batch.paths.len(),
+                    "obsolete file deletion retries exhausted"
+                );
+            }
+        }
+        if !retries.is_empty() {
+            self.pending.extend(retries);
+            self.pending
+                .make_contiguous()
+                .sort_unstable_by_key(|batch| batch.deadline);
         }
     }
 }
@@ -6705,6 +6729,7 @@ impl OmniKV {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.pending.push_back(RetiredFiles {
+            delete_retries: 0,
             deadline: std::time::Instant::now() + CLEANUP_DELAY,
             paths,
             context,
@@ -8234,6 +8259,7 @@ mod tests {
             live.base_path.clone(),
         ] {
             queue.pending.push_back(RetiredFiles {
+                delete_retries: 0,
                 deadline: std::time::Instant::now(),
                 paths: vec![path],
                 context: "l1_to_base_cleanup",
@@ -8260,6 +8286,97 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_retries_only_failed_deletes_and_rechecks_the_manifest() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let retired = dir.path().join("retired.sst");
+        let reused = dir.path().join("reused.sst");
+        let deleted = dir.path().join("deleted.sst");
+        let missing = dir.path().join("missing.sst");
+        // Directories make remove_file fail even when running as root.
+        std::fs::create_dir(&retired).unwrap();
+        std::fs::create_dir(&reused).unwrap();
+        std::fs::write(&deleted, b"obsolete").unwrap();
+        let mut queue = CleanupQueue::default();
+        queue.pending.push_back(RetiredFiles {
+            delete_retries: 0,
+            deadline: std::time::Instant::now(),
+            paths: [&retired, &reused, &deleted, &missing]
+                .map(|p| p.to_str().unwrap().to_string())
+                .into(),
+            context: "l1_to_base_cleanup",
+        });
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+        assert!(!deleted.exists());
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(
+            queue.pending[0].paths,
+            [retired.to_str().unwrap(), reused.to_str().unwrap()]
+        );
+
+        for path in [&retired, &reused] {
+            std::fs::remove_dir(path).unwrap();
+            std::fs::write(path, b"table").unwrap();
+        }
+        let mut live = db.load_roots().manifest.as_ref().clone();
+        live.sstables.push(reused.to_str().unwrap().to_owned());
+        live.save(&db.manifest_path).unwrap();
+        queue.pending[0].deadline = std::time::Instant::now();
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+        assert!(queue.pending.is_empty());
+        assert!(!retired.exists());
+        assert_eq!(std::fs::read(reused).unwrap(), b"table");
+    }
+
+    #[test]
+    fn cleanup_bounds_delete_retries_and_cancels_them_on_final_drain() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let blocked = dir.path().join("blocked.sst");
+        std::fs::create_dir(&blocked).unwrap();
+        let batch = || RetiredFiles {
+            delete_retries: 0,
+            deadline: std::time::Instant::now(),
+            paths: vec![blocked.to_str().unwrap().into()],
+            context: "heap_gc_cleanup",
+        };
+        let mut queue = CleanupQueue::default();
+        queue.pending.push_back(batch());
+        queue.pending.push_back(RetiredFiles {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            ..batch()
+        });
+        for seconds in [1, 2, 4, 5, 5] {
+            let now = std::time::Instant::now();
+            queue.pending[0].deadline = now;
+            queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+            assert_eq!(queue.pending.len(), 2);
+            assert!(queue.pending[0].deadline >= now + std::time::Duration::from_secs(seconds));
+            assert!(queue.pending[0].deadline < queue.pending[1].deadline);
+            assert_eq!(queue.pending[1].delete_retries, 0);
+        }
+        queue.pending[0].deadline = std::time::Instant::now();
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+        assert_eq!(queue.pending.len(), 1);
+        queue.drain(
+            &db.manifest_path,
+            &db.wal_path,
+            CleanupMode::WorkerUnavailable,
+        );
+        assert_eq!(queue.pending[0].delete_retries, 1);
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Final);
+        assert!(queue.pending.is_empty());
+        std::fs::remove_dir(&blocked).unwrap();
+        std::fs::write(&blocked, b"replacement").unwrap();
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+        assert_eq!(std::fs::read(blocked).unwrap(), b"replacement");
+    }
+
+    #[test]
     fn cleanup_cancels_unverified_retries_before_path_reuse() {
         let dir = TempDir::new().unwrap();
         let manifest = dir.path().join("manifest");
@@ -8270,6 +8387,7 @@ mod tests {
         std::fs::write(&path, b"old").unwrap();
         let mut queue = CleanupQueue::default();
         queue.pending.push_back(RetiredFiles {
+            delete_retries: 0,
             deadline: std::time::Instant::now(),
             paths: vec![path.to_str().unwrap().into()],
             context: "heap_gc_cleanup",

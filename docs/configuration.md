@@ -137,13 +137,15 @@ so a long base merge can still delay its next L0 pass.
 
 Cleanup normally waits five seconds before removing obsolete files.
 If the manifest is unreadable, the worker keeps the pending batches and
-retries after 1, 2, 4 and then every 5 seconds. Each attempt checks the
-current manifest before deleting files.
+retries after 1, 2, 4 and then every 5 seconds. If a deletion fails, the
+worker retries only the failed paths after 1, 2, 4, 5 and 5 seconds.
+Each attempt checks the current manifest and skips live files. Missing
+files count as already removed. Persistent failures leave files on disk
+and produce a warning. The failure metric counts each failed attempt.
 
 Raft snapshot installation and database close make one final attempt
-before filenames can be reused. If the manifest is still unreadable,
-cleanup logs a warning, leaves the files on disk and cancels the old
-requests. Retries are in memory and do not survive a restart.
+on pending files and cancel all remaining requests before filenames
+can be reused. Retries are in memory and do not survive a restart.
 
 Prometheus metrics expose maintenance health:
 
