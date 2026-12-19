@@ -126,6 +126,25 @@ For a comparative [write amplification](https://github.com/facebook/rocksdb/wiki
 study, hold offered load, durability, compression and hardware constant.
 Include catch-up time, rejected requests and remaining backlog in the report.
 
+### One commit during an L0 merge
+
+```sh
+cargo bench --locked -p omnikv-engine --bench l0_overlap
+```
+
+Each of five trials flushes four tables of 10,000 distinct keys with
+64-byte values, starts one L0-to-L1 merge and targets one foreground commit
+1 ms after the merge starts. Each trial reopens the database and checks
+the foreground key and a merged key.
+
+The CSV reports the actual commit start offset, commit and merge durations,
+and total write mutex hold time for the merge in microseconds. The two
+booleans measure overlap with the merge call, including scheduling delays.
+Keep missed overlaps in the results. Use the same harness on both revisions
+and compare total mutex time per merge. A sample of individual lock holds
+can cover only part of the merge. This probe cannot establish sustained
+throughput or tail latency under load.
+
 ## Regression process
 
 Use benchmark results as trend evidence, not single-run truth.

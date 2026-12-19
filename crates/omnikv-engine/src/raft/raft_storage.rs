@@ -1454,6 +1454,11 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let manifest_path = self.db.manifest_path.clone();
         let wal_path = self.db.wal_path.clone();
 
+        // Snapshot promotion moves the whole data directory, including staged files.
+        let _merge = self
+            .db
+            .lock_l0_merge()
+            .map_err(|e| io_err(&e.to_string()))?;
         // ── Phase A: Acquire EXCLUSIVE transition lock (freezes all writers) ──
         let _exclusive = self
             .db

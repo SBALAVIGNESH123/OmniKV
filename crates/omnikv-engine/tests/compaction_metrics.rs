@@ -89,6 +89,12 @@ fn compaction_metrics_match_published_files_and_committed_input() {
     let l1 = db.load_roots().manifest.l1_sstables.clone();
     assert_eq!(l1.len(), 1);
     assert_output("l0_to_l1", &l1, 0);
+    assert_eq!(
+        metrics::COMPACTION_WRITE_LOCK_SECONDS
+            .with_label_values(&["l0_to_l1"])
+            .get_sample_count(),
+        2
+    );
     assert_backlog(&db, size(&l1[0]));
     db.compact_l0_to_l1().unwrap();
     assert_output("l0_to_l1", &l1, 0);

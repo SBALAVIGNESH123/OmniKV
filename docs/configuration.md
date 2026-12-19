@@ -118,6 +118,13 @@ The server starts a background compaction worker at startup. The worker flushes
 the memtable to L0, compacts L0 into L1, compacts L1 into the immutable base
 table, and periodically runs heap garbage collection.
 
+An L0-to-L1 merge takes the write mutex twice. It captures the input tables,
+releases the mutex while building and syncing L1, then takes it again to
+publish the manifest and swap the live tables. Flushes that finish during
+the build stay in L0 for the next merge. Manifest sync and L0 backpressure
+can still delay foreground writes. Heap GC, Raft snapshot installation and
+new replica retention pins wait for an active L0 merge to finish.
+
 Prometheus metrics expose maintenance health:
 
 - `omnikv_compaction_latency_seconds{stage=...}`
