@@ -81,6 +81,39 @@ Page if write stalls begin:
 increase(omnikv_write_stalls_total[5m]) > 0
 ```
 
+### Compaction accounting
+
+Measure published bytes per second by stage and file, alongside live backlog
+bytes. The latency histogram count gives completed passes per second,
+including empty flushes. Neither measurement counts unfinished work.
+
+```promql
+sum by (instance, stage, file) (rate(omnikv_compaction_output_bytes_total[5m]))
+```
+
+```promql
+rate(omnikv_compaction_latency_seconds_count[5m])
+```
+
+Read the write mutex p99 beside foreground batch p99.9. Check counts for
+all outcomes in the same window, especially rejected writes.
+
+```promql
+histogram_quantile(0.99, rate(omnikv_compaction_write_lock_seconds_bucket[10m]))
+```
+
+```promql
+histogram_quantile(0.999, rate(omnikv_commit_batch_seconds_bucket{outcome="ok"}[10m]))
+```
+
+```promql
+increase(omnikv_commit_batch_seconds_count[10m])
+```
+
+These are [bucket estimates](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile).
+Inspect the overflow bucket and raw sample counts before drawing conclusions.
+Report individual observations for sparse maintenance runs.
+
 ### Compaction latency
 
 ```promql

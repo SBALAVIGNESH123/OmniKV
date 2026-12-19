@@ -818,8 +818,8 @@ fn bounded_rest_scan_limit(limit: Option<usize>) -> Result<usize, String> {
     }
 }
 
-async fn metrics_handler() -> impl IntoResponse {
-    let text = omni_engine::metrics_prometheus::render_metrics();
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let text = omni_engine::metrics_prometheus::render_metrics_for(&state.db);
     (
         StatusCode::OK,
         [(
@@ -1350,6 +1350,27 @@ mod tests {
             .await
             .expect("response body bytes");
         serde_json::from_slice(&bytes).expect("json response body")
+    }
+
+    #[tokio::test]
+    async fn admin_metrics_scrape_includes_live_compaction_backlog() {
+        let (router, _dir, secret) = test_router();
+        let token = crate::auth::generate_token("operator", "admin", &secret, 60).unwrap();
+        let response = router
+            .oneshot(
+                Request::get("/metrics")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_REST_BODY_BYTES)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains("omnikv_compaction_backlog_bytes "));
     }
 
     #[tokio::test]

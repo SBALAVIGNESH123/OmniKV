@@ -140,9 +140,18 @@ impl CompactionPolicy {
     }
 }
 
+// Fields drop in order, so histogram updates run after unlocking.
+struct MaintenanceLock<'a> {
+    _guard: MutexGuard<'a, ()>,
+    _timer: prometheus::HistogramTimer,
+}
+
 #[derive(Default)]
 struct CompactionStats {
-    bytes_rewritten: u64,
+    referenced_bytes: u64,
+    table_bytes: u64,
+    bloom_bytes: u64,
+    heap_bytes: u64,
     tombstones: u64,
     expired_records_dropped: u64,
 }
@@ -152,11 +161,20 @@ impl CompactionStats {
         metrics_prometheus::record_compaction(
             stage,
             started_at.elapsed(),
-            self.bytes_rewritten,
+            self.referenced_bytes,
             self.tombstones,
             self.expired_records_dropped,
             backlog_sstables,
         );
+        for (file, bytes) in [
+            ("sstable", self.table_bytes),
+            ("bloom", self.bloom_bytes),
+            ("heap", self.heap_bytes),
+        ] {
+            metrics_prometheus::COMPACTION_OUTPUT_BYTES_TOTAL
+                .with_label_values(&[stage, file])
+                .inc_by(bytes);
+        }
     }
 }
 
@@ -909,9 +927,14 @@ const MAX_BLOOM_HASHES: usize = 64;
 
 impl BloomFilter {
     pub fn save(&self, path: &str) -> Result<(), OmniError> {
+        self.save_with_size(path).map(|_| ())
+    }
+
+    fn save_with_size(&self, path: &str) -> Result<u64, OmniError> {
         let content = serde_json::to_string(self)
             .map_err(|e| OmniError::IoError(format!("Bloom filter serialize: {}", e)))?;
-        atomic_replace(path, content.as_bytes())
+        atomic_replace(path, content.as_bytes())?;
+        Ok(content.len() as u64)
     }
 
     pub fn load(path: &str) -> Result<Self, OmniError> {
@@ -3404,7 +3427,25 @@ impl OmniKV {
 
     #[inline]
     fn compaction_backlog_sstables(&self) -> usize {
-        self.sstable_count() + self.l1_sstable_count()
+        let roots = self.roots.load();
+        roots.sstables.len() + roots.l1_sstables.len()
+    }
+
+    fn maintenance_lock(
+        &self,
+        stage: &'static str,
+        context: &'static str,
+    ) -> Result<MaintenanceLock<'_>, OmniError> {
+        let histogram =
+            metrics_prometheus::COMPACTION_WRITE_LOCK_SECONDS.with_label_values(&[stage]);
+        let guard = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned(context.into()))?;
+        Ok(MaintenanceLock {
+            _guard: guard,
+            _timer: histogram.start_timer(),
+        })
     }
 
     /// Returns `true` when this database instance has entered fail-stop
@@ -3478,10 +3519,7 @@ impl OmniKV {
     }
 
     fn remove_frozen_memtable(&self, target: &SharedMemtable) -> Result<(), OmniError> {
-        let _guard = self
-            .write_mutex
-            .lock()
-            .map_err(|_| OmniError::LockPoisoned("compact".into()))?;
+        let _guard = self.maintenance_lock("memtable_to_l0", "compact")?;
         let mut frozen = self.roots.load().frozen_memtables.clone().as_ref().clone();
         if let Some(pos) = frozen.iter().position(|entry| Arc::ptr_eq(entry, target)) {
             frozen.remove(pos);
@@ -4786,6 +4824,21 @@ impl OmniKV {
     /// This allows multiple concurrent batches to overlap CPU compression and
     /// disk I/O while keeping sequence reservation and memtable swaps atomic.
     pub fn commit_batch(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
+        let started = std::time::Instant::now();
+        let result = self.commit_client_batch(tx);
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(OmniError::WriteStall) => "stall",
+            Err(_) => "error",
+        };
+        let elapsed = started.elapsed();
+        metrics_prometheus::COMMIT_BATCH_SECONDS
+            .with_label_values(&[outcome])
+            .observe(elapsed.as_secs_f64());
+        result
+    }
+
+    fn commit_client_batch(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
         if tx.op_count() > MAX_BATCH_SIZE {
             return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
@@ -5327,14 +5380,17 @@ impl OmniKV {
         if tx.op_count() >= wal::MAX_WAL_BATCH_RECORDS {
             return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
         }
+        let mut logical_bytes = 0u64;
         for (key, value, _) in &tx.buffered_writes {
             validate_key_len(key)?;
             if value.len() > MAX_VALUE_SIZE {
                 return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
             }
+            logical_bytes += key.len() as u64 + value.len() as u64;
         }
         for key in &tx.buffered_deletes {
             validate_key_len(key)?;
+            logical_bytes += key.len() as u64;
         }
         let start_time = std::time::Instant::now();
 
@@ -5345,6 +5401,7 @@ impl OmniKV {
         let l0_sstables = self.sstable_count();
         metrics_prometheus::record_compaction_backlog(self.compaction_backlog_sstables());
         if l0_sstables >= compaction_policy.l0_write_stall_threshold {
+            let _wait = metrics_prometheus::WRITE_STALL_WAIT_SECONDS.start_timer();
             // Cap the stall wait budget so an extreme policy cannot overflow
             // `Instant` or block indefinitely while holding `transition_guard`.
             const MAX_WRITE_STALL_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -5680,6 +5737,7 @@ impl OmniKV {
         metrics_prometheus::SSTABLE_COUNT
             .set((self.sstable_count() + self.l1_sstable_count()) as i64);
         metrics_prometheus::COMMIT_RATE.inc();
+        metrics_prometheus::COMMITTED_LOGICAL_BYTES_TOTAL.inc_by(logical_bytes);
 
         Ok(current_seq)
     }
@@ -6295,7 +6353,7 @@ impl OmniKV {
         // unflushed memtable entries exist. Otherwise keep the WAL intact so
         // concurrent writes are never lost on crash.
         if let Ok(_exclusive) = self.transition_guard.try_write()
-            && let Ok(_write_guard) = self.write_mutex.lock()
+            && let Ok(_write_guard) = self.maintenance_lock("memtable_to_l0", "rotate")
             && !self.is_write_fenced()
         {
             let roots = self.roots.load();
@@ -6326,7 +6384,7 @@ impl OmniKV {
     /// flush fails before manifest rename (while the engine is not fenced) so
     /// subsequent flushes and backups never leave those records orphaned.
     fn restore_frozen_memtable(&self, frozen_arc: &SharedMemtable) {
-        let Ok(_guard) = self.write_mutex.lock() else {
+        let Ok(_guard) = self.maintenance_lock("memtable_to_l0", "rollback") else {
             return;
         };
         if self.is_write_fenced() {
@@ -6359,10 +6417,7 @@ impl OmniKV {
         let started_at = std::time::Instant::now();
         let mut stats = CompactionStats::default();
         let frozen_arc = {
-            let _guard = self
-                .write_mutex
-                .lock()
-                .map_err(|_| OmniError::LockPoisoned("compact".into()))?;
+            let _guard = self.maintenance_lock("memtable_to_l0", "compact")?;
             self.ensure_writes_not_fenced()?;
             let new_empty: SharedMemtable = Arc::new(std::array::from_fn(|_| SkipMap::new()));
             // Atomically: swap memtable to empty and add old one to frozen list.
@@ -6398,7 +6453,7 @@ impl OmniKV {
                     if val.1 == 0 {
                         stats.tombstones += 1;
                     }
-                    stats.bytes_rewritten += val.1 & !UNCOMPRESSED_FLAG;
+                    stats.referenced_bytes += val.1 & !UNCOMPRESSED_FLAG;
                     records.push(OmniRecord::new(seq, key, val.0, val.1, val.2, val.3));
                 }
             }
@@ -6452,12 +6507,10 @@ impl OmniKV {
             let mmap = unsafe { MmapOptions::new().map(&file)? };
             let summary = SSTableReader::validate_table_layout(&mmap, false)?;
             bloom.bind_to_table(summary.table_len, summary.table_sha256);
-            bloom.save(&bloom_path)?;
+            stats.table_bytes = summary.table_len;
+            stats.bloom_bytes = bloom.save_with_size(&bloom_path)?;
 
-            let _publish_guard = self
-                .write_mutex
-                .lock()
-                .map_err(|_| OmniError::LockPoisoned("compact_publish".into()))?;
+            let _publish_guard = self.maintenance_lock("memtable_to_l0", "compact_publish")?;
             self.ensure_writes_not_fenced()?;
 
             let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
@@ -6515,10 +6568,7 @@ impl OmniKV {
             .transition_guard
             .read()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let write_guard = self
-            .write_mutex
-            .lock()
-            .map_err(|_| OmniError::LockPoisoned("compact_l0".into()))?;
+        let write_guard = self.maintenance_lock("l0_to_l1", "compact_l0")?;
         self.ensure_writes_not_fenced()?;
         let sstables = self.roots.load().sstables.clone();
         if sstables.is_empty() {
@@ -6543,7 +6593,7 @@ impl OmniKV {
         for (key, mut versions) in merged {
             retain_versions_needed_by_floor(&mut versions, retention_floor);
             for (seq, (offset, length, crc, expiry)) in versions {
-                stats.bytes_rewritten += length & !UNCOMPRESSED_FLAG;
+                stats.referenced_bytes += length & !UNCOMPRESSED_FLAG;
                 records.push(OmniRecord::new(
                     seq,
                     key.clone(),
@@ -6619,7 +6669,8 @@ impl OmniKV {
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         let summary = SSTableReader::validate_table_layout(&mmap, false)?;
         bloom.bind_to_table(summary.table_len, summary.table_sha256);
-        bloom.save(&bloom_path)?;
+        stats.table_bytes = summary.table_len;
+        stats.bloom_bytes = bloom.save_with_size(&bloom_path)?;
 
         let mut manifest = self.roots.load().manifest.clone().as_ref().clone();
         manifest.sstables.clear();
@@ -6661,10 +6712,7 @@ impl OmniKV {
             .transition_guard
             .read()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let _guard = self
-            .write_mutex
-            .lock()
-            .map_err(|_| OmniError::LockPoisoned("compact_l1_l2".into()))?;
+        let _guard = self.maintenance_lock("l1_to_base", "compact_l1_l2")?;
         self.ensure_writes_not_fenced()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6744,7 +6792,7 @@ impl OmniKV {
                         }
                         continue;
                     }
-                    stats.bytes_rewritten += length & !UNCOMPRESSED_FLAG;
+                    stats.referenced_bytes += length & !UNCOMPRESSED_FLAG;
                     records.push(OmniRecord::new(
                         seq,
                         key.clone(),
@@ -6797,7 +6845,8 @@ impl OmniKV {
         let new_base_mmap = unsafe { MmapOptions::new().map(&file)? };
         let summary = SSTableReader::validate_table_layout(&new_base_mmap, false)?;
         bloom.bind_to_table(summary.table_len, summary.table_sha256);
-        bloom.save(&bloom_path)?;
+        stats.table_bytes = summary.table_len;
+        stats.bloom_bytes = bloom.save_with_size(&bloom_path)?;
 
         // Critical Section: Swap ALL topology in a SINGLE atomic update from
         // the same `cur_roots` snapshot held across `write_mutex`.
@@ -6843,10 +6892,7 @@ impl OmniKV {
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let write_guard = self
-            .write_mutex
-            .lock()
-            .map_err(|_| OmniError::LockPoisoned("GC write mutex".into()))?;
+        let write_guard = self.maintenance_lock("heap_gc", "GC write mutex")?;
         self.ensure_writes_not_fenced()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -7067,7 +7113,7 @@ impl OmniKV {
                 }
                 let new_crc = crc;
                 let new_length = length;
-                stats.bytes_rewritten += raw_len;
+                stats.referenced_bytes += raw_len;
 
                 new_heap_writer.write_all(&final_bytes)?;
 
@@ -7118,7 +7164,9 @@ impl OmniKV {
             .heap_file
             .lock()
             .map_err(|_| OmniError::LockPoisoned("heap_file".into()))?;
-        bloom.save(&bloom_path_for_base(&new_base_path))?;
+        stats.table_bytes = summary.table_len;
+        stats.heap_bytes = current_offset;
+        stats.bloom_bytes = bloom.save_with_size(&bloom_path_for_base(&new_base_path))?;
         self.publish_manifest_or_fence(&manifest_for_roots, Some(&mut output_guard))?;
 
         // Writers and compactions are fenced by exclusive `transition_guard` +

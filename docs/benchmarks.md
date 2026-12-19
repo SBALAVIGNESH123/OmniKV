@@ -73,7 +73,7 @@ The benchmark emits:
       "errors": 0,
       "elapsed_ms": 0,
       "throughput_ops_per_sec": 0.0,
-      "latency_us": { "p50": 0.0, "p95": 0.0, "p99": 0.0 },
+      "latency_us": { "samples": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "p999": null },
       "resources": {
         "rss_bytes_start": null,
         "rss_bytes_end": null,
@@ -94,6 +94,37 @@ The benchmark emits:
 Linux runs populate process RSS and CPU deltas from `/proc`. Other operating
 systems may emit `null` for those fields; use OS-native profilers for formal
 publication.
+
+## Compaction measurements
+
+Latency percentiles use nearest rank on sorted observations. Earlier reports
+used the next sample at exact rank boundaries. Re-run both versions with the
+same harness. `p999` is null below 1,000 samples. Even 1,000 observations
+provide little evidence about the tail.
+
+The `compaction-l0-to-l1` workload issues writes and maintenance serially.
+Its latency samples time write attempts, excluding the separate flush and
+merge steps. It cannot establish performance under concurrent compaction.
+
+| Field under `compaction` | Measurement |
+| --- | --- |
+| `logical_bytes` | Successful local batch key and value bytes before compression |
+| `published_bytes` | Newly published SSTables and Bloom filters from flush and merge |
+| `device.major_minor` | Linux block device associated with the temporary database directory |
+| `device.bytes` | Change in completed [512-byte write sectors](https://docs.kernel.org/block/stat.html) across the workload |
+| `device.bytes_per_second` | Device bytes divided by workload seconds |
+| `device.bytes_per_logical_byte` | Device bytes divided by logical input, null for zero input |
+
+The device object is null when counters are unavailable, the device changes
+or the counter goes backwards. Measure on a quiet, dedicated volume by setting
+`TMPDIR`. Device traffic includes filesystem and unrelated writes and can miss
+delayed writeback. It cannot measure SSD-internal writes. On a shared volume or
+VM, treat this ratio only as a diagnostic. Directory growth, published output
+and device traffic answer different questions.
+
+For a comparative [write amplification](https://github.com/facebook/rocksdb/wiki/RocksDB-Tuning-Guide)
+study, hold offered load, durability, compression and hardware constant.
+Include catch-up time, rejected requests and remaining backlog in the report.
 
 ## Regression process
 
