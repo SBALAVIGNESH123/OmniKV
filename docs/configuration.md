@@ -121,12 +121,40 @@ table, and periodically runs heap garbage collection.
 Prometheus metrics expose maintenance health:
 
 - `omnikv_compaction_latency_seconds{stage=...}`
-- `omnikv_compaction_bytes_rewritten_total{stage=...}`
+- `omnikv_compaction_bytes_rewritten_total{stage=...}` counts stored payload
+  bytes referenced by the output records. Merging pointers can count a value
+  without copying it. This legacy counter cannot measure disk writes.
+- `omnikv_compaction_output_bytes_total{stage,file}` counts published file
+  lengths. The file label is `sstable` (including index and footer), `bloom`
+  (serialized sidecar) or `heap` (copied values during GC). Excludes WAL,
+  manifests, failed publications, temporary files and filesystem overhead.
+  A published GC result counts even if subsequent WAL rotation fails.
+- `omnikv_committed_logical_bytes_total` counts key and uncompressed value
+  bytes in successful local batches, including internal writes. Deletes
+  contribute their key. Count only one node when estimating local cost.
+- `omnikv_compaction_write_lock_seconds{stage}` samples each maintenance
+  acquisition of the write mutex from acquisition through release. One
+  flush can acquire it several times. This excludes waiting to acquire it
+  and does not measure the exclusive topology guard.
 - `omnikv_compaction_tombstones_total{stage=...}`
 - `omnikv_compaction_expired_records_dropped_total{stage=...}`
 - `omnikv_compaction_backlog_sstables`
+- `omnikv_compaction_backlog_bytes` sums live L0 and L1 SSTable lengths at
+  scrape time. Excludes the base table, heap and Bloom filters. This gauges
+  inventory, which can differ from the work needed to clear it.
 - `omnikv_replica_retention_floor` (`0` means no replica retention pin is active)
-- `omnikv_write_stalls_total`
+- `omnikv_write_stalls_total` counts local batches rejected by L0 backpressure.
+- `omnikv_write_stall_wait_seconds` samples time in the pressure check for
+  batches that reach the threshold, including those that resume or fail.
+- `omnikv_commit_batch_seconds{outcome}` times the public Rust `commit_batch`
+  call including validation, lock waits and any replication. Outcomes are
+  `ok`, `stall` and `error`. Other commit paths and client network time are outside this measurement.
+
+The Prometheus registry is process-wide. The admin metrics endpoint samples
+the serving database's backlog. Embedded callers can use
+`metrics_prometheus::render_metrics_for(&db)` for the same refresh. Counters
+and histograms combine all instances in that process. Use an isolated process
+for comparisons. See the [measurement queries](runbooks/slo-alerts.md#compaction-accounting).
 
 ---
 

@@ -60,8 +60,8 @@ jobs:
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
     - name: Storage codec unit tests
       run: cargo test -p omnikv-codec --locked -- --test-threads=1
-    - name: Storage tests (76 tests)
-      run: cargo test -p omnikv-engine --test storage_tests --locked -- --test-threads=1
+    - name: Storage and compaction accounting
+      run: cargo test -p omnikv-engine --test storage_tests --test compaction_metrics --locked -- --test-threads=1
     - name: Storage core unit tests
       run: cargo test -p omnikv-engine storage::core::tests --lib --locked -- --test-threads=1
     - name: Storage correctness (14 tests)

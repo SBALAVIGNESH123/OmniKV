@@ -11,6 +11,12 @@ use prometheus::{
 use std::io::ErrorKind;
 use std::time::Duration;
 
+fn latency_options(name: &str, help: &str) -> HistogramOpts {
+    HistogramOpts::new(name, help).buckets(
+        prometheus::exponential_buckets(0.000_001, 2.0, 27).expect("valid latency buckets"),
+    )
+}
+
 lazy_static! {
     pub static ref WRITES_TOTAL: IntCounter =
         register_int_counter!("omnikv_writes_total", "Total number of write operations").expect(
@@ -40,10 +46,47 @@ lazy_static! {
     .expect("OmniKV metric registration failed at startup: duplicate or invalid metric name");
     pub static ref COMPACTION_BYTES_REWRITTEN_TOTAL: IntCounterVec = register_int_counter_vec!(
         "omnikv_compaction_bytes_rewritten_total",
-        "Total bytes rewritten by compaction stage",
+        "Stored payload bytes referenced by retained records, excluding table and Bloom encoding",
         &["stage"]
     )
     .expect("OmniKV metric registration failed at startup: duplicate or invalid metric name");
+    pub static ref COMPACTION_OUTPUT_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "omnikv_compaction_output_bytes_total",
+        "Published file bytes by maintenance stage and file type, excluding manifest and WAL",
+        &["stage", "file"]
+    )
+    .expect("register compaction output bytes");
+    pub static ref COMMITTED_LOGICAL_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "omnikv_committed_logical_bytes_total",
+        "Input key and uncompressed value bytes in successful local batches including internal writes"
+    )
+    .expect("register committed logical bytes");
+    pub static ref COMPACTION_BACKLOG_BYTES: IntGauge = register_int_gauge!(
+        "omnikv_compaction_backlog_bytes",
+        "Current L0 and L1 SSTable file bytes excluding Bloom filters and the base table"
+    )
+    .expect("register compaction backlog bytes");
+    pub static ref COMPACTION_WRITE_LOCK_SECONDS: HistogramVec = register_histogram_vec!(
+        latency_options(
+            "omnikv_compaction_write_lock_seconds",
+            "Time holding the write mutex per maintenance acquisition, including failed attempts"
+        ),
+        &["stage"]
+    )
+    .expect("register compaction lock duration");
+    pub static ref WRITE_STALL_WAIT_SECONDS: Histogram = register_histogram!(latency_options(
+        "omnikv_write_stall_wait_seconds",
+        "Time in L0 backpressure per affected local batch, including rejected batches"
+    ))
+    .expect("register write stall duration");
+    pub static ref COMMIT_BATCH_SECONDS: HistogramVec = register_histogram_vec!(
+        latency_options(
+            "omnikv_commit_batch_seconds",
+            "Public commit_batch latency including validation, lock waits and replication"
+        ),
+        &["outcome"]
+    )
+    .expect("register batch latency");
     pub static ref COMPACTION_TOMBSTONES_TOTAL: IntCounterVec = register_int_counter_vec!(
         "omnikv_compaction_tombstones_total",
         "Total tombstone records observed or dropped by compaction stage",
@@ -116,6 +159,22 @@ lazy_static! {
         &["context", "error_kind"]
     )
     .expect("OmniKV metric registration failed at startup: duplicate or invalid metric name");
+}
+
+/// Sample the live table set once per scrape, outside the commit path.
+pub fn render_metrics_for(db: &crate::OmniKV) -> String {
+    let roots = db.load_roots();
+    let bytes = roots
+        .sstables
+        .iter()
+        .chain(roots.l1_sstables.iter())
+        .fold(0u64, |sum, (map, _, _)| {
+            sum.saturating_add(map.len() as u64)
+        });
+    COMPACTION_BACKLOG_BYTES.set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    record_compaction_backlog(roots.sstables.len() + roots.l1_sstables.len());
+    drop(roots);
+    render_metrics()
 }
 
 /// Render all metrics in Prometheus text format.

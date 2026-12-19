@@ -15,6 +15,9 @@
     reason = "Benchmark binaries intentionally print human progress and keep workload definitions in one auditable file."
 )]
 
+use omni_engine::metrics_prometheus::{
+    COMMITTED_LOGICAL_BYTES_TOTAL, COMPACTION_OUTPUT_BYTES_TOTAL,
+};
 use omni_engine::raft_storage::OmniRaftStorage;
 use omni_engine::transaction::TransactionManager;
 use omni_engine::{OmniKV, WriteBatch};
@@ -135,9 +138,11 @@ struct WorkloadResult {
 
 #[derive(Default, Serialize)]
 struct LatencySummary {
+    samples: usize,
     p50: f64,
     p95: f64,
     p99: f64,
+    p999: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -154,11 +159,62 @@ struct ResourceSummary {
 
 #[derive(Serialize)]
 struct CompactionSummary {
+    logical_bytes: u64,
+    published_bytes: u64,
+    device: Option<DeviceWrites>,
     memtable_to_l0_ms: u128,
     l0_to_l1_ms: u128,
     l0_sstables_before_l1: usize,
     l0_sstables_after_l1: usize,
     l1_sstables_after_l1: usize,
+}
+
+#[derive(Serialize)]
+struct DeviceWrites {
+    major_minor: String,
+    bytes: u64,
+    bytes_per_second: f64,
+    bytes_per_logical_byte: Option<f64>,
+}
+
+#[cfg(target_os = "linux")]
+fn written_sectors(root: &Path) -> Option<(String, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dev = root.metadata().ok()?.dev();
+    let id = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
+    let stat = std::fs::read_to_string(format!("/sys/dev/block/{id}/stat")).ok()?;
+    Some((id, stat.split_whitespace().nth(6)?.parse().ok()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn written_sectors(_root: &Path) -> Option<(String, u64)> {
+    None
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Ratios use approximate floating point values."
+)]
+fn device_writes(
+    before: Option<(String, u64)>,
+    after: Option<(String, u64)>,
+    elapsed: Duration,
+    logical_bytes: u64,
+) -> Option<DeviceWrites> {
+    let (major_minor, start) = before?;
+    let (id, end) = after?;
+    if id != major_minor || elapsed.is_zero() {
+        return None;
+    }
+    // Linux block statistics count completed sectors in units of 512 bytes.
+    let bytes = end.checked_sub(start)?.checked_mul(512)?;
+    Some(DeviceWrites {
+        major_minor,
+        bytes,
+        bytes_per_second: per_second(bytes, elapsed),
+        bytes_per_logical_byte: (logical_bytes != 0).then(|| bytes as f64 / logical_bytes as f64),
+    })
 }
 
 struct LatencyTracker {
@@ -183,15 +239,17 @@ impl LatencyTracker {
         }
         self.samples.sort_unstable();
         LatencySummary {
-            p50: nanos_to_micros(self.percentile_nanos(50)),
-            p95: nanos_to_micros(self.percentile_nanos(95)),
-            p99: nanos_to_micros(self.percentile_nanos(99)),
+            samples: self.samples.len(),
+            p50: self.percentile_us(500),
+            p95: self.percentile_us(950),
+            p99: self.percentile_us(990),
+            p999: (self.samples.len() >= 1000).then(|| self.percentile_us(999)),
         }
     }
 
-    fn percentile_nanos(&self, percentile: usize) -> u64 {
-        let index = percentile.saturating_mul(self.samples.len()) / 100;
-        self.samples[index.min(self.samples.len() - 1)]
+    fn percentile_us(&self, per_mille: usize) -> f64 {
+        let rank = (per_mille * self.samples.len()).div_ceil(1000);
+        nanos_to_micros(self.samples[rank - 1])
     }
 }
 
@@ -452,6 +510,24 @@ fn bench_compaction(segments: u64, writes_per_segment: u64) -> WorkloadResult {
     let start_sample = sample_resources(&bench.root);
     let mut latencies =
         LatencyTracker::with_capacity(to_capacity(segments.saturating_mul(writes_per_segment)));
+    let output_bytes = || {
+        ["memtable_to_l0", "l0_to_l1"]
+            .into_iter()
+            .map(|stage| {
+                ["sstable", "bloom"]
+                    .into_iter()
+                    .map(|file| {
+                        COMPACTION_OUTPUT_BYTES_TOTAL
+                            .with_label_values(&[stage, file])
+                            .get()
+                    })
+                    .sum::<u64>()
+            })
+            .sum::<u64>()
+    };
+    let output_before = output_bytes();
+    let logical_before = COMMITTED_LOGICAL_BYTES_TOTAL.get();
+    let sectors_before = written_sectors(&bench.root);
     let started = Instant::now();
     let mut success = 0u64;
     let mut errors = 0u64;
@@ -484,8 +560,14 @@ fn bench_compaction(segments: u64, writes_per_segment: u64) -> WorkloadResult {
         errors += 1;
     }
     let l0_to_l1_ms = l0_l1_started.elapsed().as_millis();
+    let elapsed = started.elapsed();
+    let sectors_after = written_sectors(&bench.root);
+    let logical_bytes = COMMITTED_LOGICAL_BYTES_TOTAL.get() - logical_before;
 
     let compaction = CompactionSummary {
+        logical_bytes,
+        published_bytes: output_bytes() - output_before,
+        device: device_writes(sectors_before, sectors_after, elapsed, logical_bytes),
         memtable_to_l0_ms,
         l0_to_l1_ms,
         l0_sstables_before_l1: l0_before,
@@ -499,14 +581,15 @@ fn bench_compaction(segments: u64, writes_per_segment: u64) -> WorkloadResult {
         segments.saturating_mul(writes_per_segment),
         success,
         errors,
-        started.elapsed(),
+        elapsed,
         latencies,
         &bench,
         start_sample,
         Some(compaction),
-        vec![format!(
-            "{segments} memtable flushes before L0-to-L1 compaction"
-        )],
+        vec![
+            format!("{segments} memtable flushes before L0-to-L1 compaction"),
+            "Write timings exclude the serial maintenance steps. Device traffic includes unrelated writes.".to_string(),
+        ],
     )
 }
 

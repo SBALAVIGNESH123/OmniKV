@@ -11,6 +11,9 @@ use common::{
     BatchItem, apply_multi_batch, compressed_val, normalize_model, open_db, read_db_state,
 };
 use omni_engine::failpoints::FailRegistry;
+use omni_engine::metrics_prometheus::{
+    COMMITTED_LOGICAL_BYTES_TOTAL, COMPACTION_OUTPUT_BYTES_TOTAL,
+};
 use omni_engine::{OmniKV, WriteBatch};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -56,6 +59,16 @@ fn seed_failpoint_state(db: &OmniKV) -> BTreeMap<String, Option<String>> {
     normalize_model(&committed)
 }
 
+fn published_bytes() -> [[u64; 3]; 4] {
+    ["memtable_to_l0", "l0_to_l1", "l1_to_base", "heap_gc"].map(|stage| {
+        ["sstable", "bloom", "heap"].map(|file| {
+            COMPACTION_OUTPUT_BYTES_TOTAL
+                .with_label_values(&[stage, file])
+                .get()
+        })
+    })
+}
+
 #[test]
 fn failpoint_injected_crashes_preserve_durability_and_atomicity() {
     let _serial = FAILPOINT_TEST_LOCK
@@ -82,6 +95,8 @@ fn failpoint_injected_crashes_preserve_durability_and_atomicity() {
         let db = open_db(dir.path());
         let expected_before = seed_failpoint_state(&db);
 
+        let before_output = published_bytes();
+        let before_logical = COMMITTED_LOGICAL_BYTES_TOTAL.get();
         registry.arm(fp);
         let outcome = match phase {
             "commit" => {
@@ -103,6 +118,12 @@ fn failpoint_injected_crashes_preserve_durability_and_atomicity() {
         assert!(
             outcome.is_err(),
             "failpoint {fp} during {phase} must return an error"
+        );
+        assert_eq!(published_bytes(), before_output, "{fp} during {phase}");
+        assert_eq!(
+            COMMITTED_LOGICAL_BYTES_TOTAL.get(),
+            before_logical,
+            "{fp} during {phase}"
         );
         // Live in-memory state must remain untouched on failed commit/compaction.
         assert_eq!(
