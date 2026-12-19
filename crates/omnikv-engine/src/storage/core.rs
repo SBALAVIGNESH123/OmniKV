@@ -2851,7 +2851,8 @@ pub struct OmniKV {
     pub(crate) snapshot_install_epoch: AtomicU64,
     scan_buffer_pool: Arc<ScanBufferPool>,
     compaction_policy: RwLock<CompactionPolicy>,
-    // Lock order: l0_merge, transition_guard, write_mutex.
+    // Lock order: transition_guard, l0_merge, write_mutex. L0 never waits
+    // for transition_guard because a stalled writer may already hold it.
     l0_merge: Mutex<()>,
 
     // Wakes writers stalled on L0 compaction backlog.
@@ -2862,8 +2863,7 @@ pub struct OmniKV {
     group_commit: crate::hardening::GroupCommitEngine,
 
     // ── Storage transition barrier ──
-    // Shared (read) lock: commit_batch, compaction, flush.
-    // Exclusive (write) lock: snapshot install only — freezes all writers/compactors.
+    // Quiesces commits, flushes and base compaction. File replacement also takes l0_merge.
     pub(crate) transition_guard: RwLock<()>,
     /// When clustered: routes client writes through consensus before
     /// they touch local storage (the leader proposes, every node's raft
@@ -3993,23 +3993,27 @@ impl OmniKV {
     }
 
     pub fn snapshot(&self) -> u64 {
-        // Writers hold the transition read lock from sequence reservation
-        // through memtable publication. Take the exclusive side while
-        // choosing a snapshot so the returned sequence is a fully published
-        // commit point rather than a range reserved by an in-flight batch.
-        // The lock is held only for the sequence/pin operation; readers use
-        // the retained MVCC history after it is released.
-        let _transition_guard = self
+        self.pin_latest_snapshot()
+            .expect("FATAL: snapshot lock poisoned")
+    }
+
+    fn pin_latest_snapshot(&self) -> Result<u64, OmniError> {
+        // Drain in-flight reservations, then pin atomically with respect to L0 publication.
+        let _transition = self
             .transition_guard
             .write()
-            .expect("FATAL: transition lock poisoned");
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _write = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("snapshot".into()))?;
         let seq = self.latest_committed_seq();
         let mut snaps = self
             .active_snapshots
             .lock()
-            .expect("FATAL: snapshot lock poisoned");
+            .map_err(|_| OmniError::LockPoisoned("active_snapshots".into()))?;
         *snaps.entry(seq).or_insert(0) += 1;
-        seq
+        Ok(seq)
     }
 
     pub fn unregister_snapshot(&self, seq: u64) {
@@ -4062,11 +4066,11 @@ impl OmniKV {
         }
 
         // Unlike a new snapshot, a replica pin can move the retention floor backwards.
-        let _merge = self.lock_l0_merge()?;
         let _transition_guard = self
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _merge = self.lock_l0_merge()?;
         let floor = {
             let mut floors = self
                 .replica_retention_floors
@@ -4894,17 +4898,7 @@ impl OmniKV {
     /// tombstones above `snapshot` until the guard is dropped.
     pub(crate) fn consistent_snapshot_guard(self: &Arc<Self>) -> Result<SnapshotGuard, OmniError> {
         self.ensure_cluster_linearizable()?;
-        let _quiesce = self
-            .transition_guard
-            .write()
-            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let seq = self.latest_committed_seq();
-        let mut snaps = self
-            .active_snapshots
-            .lock()
-            .map_err(|_| OmniError::LockPoisoned("active_snapshots".into()))?;
-        *snaps.entry(seq).or_insert(0) += 1;
-        drop(snaps);
+        let seq = self.pin_latest_snapshot()?;
         Ok(SnapshotGuard {
             db: self.clone(),
             sequence: seq,
@@ -6590,11 +6584,10 @@ impl OmniKV {
         let started_at = std::time::Instant::now();
         let merge_guard = self.lock_l0_merge()?;
         let (sstables, heap_generation, retention_floor) = {
-            let _topology = self
-                .transition_guard
-                .read()
-                .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
             let _write = self.maintenance_lock("l0_to_l1", "compact_l0")?;
+            if self.transition_guard.is_poisoned() {
+                return Err(OmniError::LockPoisoned("transition_guard".into()));
+            }
             self.ensure_writes_not_fenced()?;
             let roots = self.roots.load();
             if roots.sstables.is_empty() {
@@ -6706,11 +6699,10 @@ impl OmniKV {
 
     fn publish_l0_merge(&self, mut merge: PendingL0Merge<'_>) -> Result<(), OmniError> {
         {
-            let _topology = self
-                .transition_guard
-                .read()
-                .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
             let _write = self.maintenance_lock("l0_to_l1", "compact_l0_publish")?;
+            if self.transition_guard.is_poisoned() {
+                return Err(OmniError::LockPoisoned("transition_guard".into()));
+            }
             self.ensure_writes_not_fenced()?;
             // An explicit sequence reset can admit an older snapshot during the build.
             if self.l0_retention_floor()? < merge.retention_floor {
@@ -6958,7 +6950,6 @@ impl OmniKV {
     pub fn run_garbage_collection(&self) -> Result<(), OmniError> {
         let started_at = std::time::Instant::now();
         let mut stats = CompactionStats::default();
-        let _merge = self.lock_l0_merge()?;
         // Acquire the exclusive transition barrier plus write_mutex so no
         // writer or L0/L1 compaction can mutate memtables, publish stale-heap
         // SSTables, or race heap swaps until GC publishes the replacement root.
@@ -6967,6 +6958,7 @@ impl OmniKV {
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _merge = self.lock_l0_merge()?;
         let write_guard = self.maintenance_lock("heap_gc", "GC write mutex")?;
         self.ensure_writes_not_fenced()?;
         let now = std::time::SystemTime::now()
@@ -8128,6 +8120,77 @@ mod tests {
             no_leader.to_string(),
             "not the leader; no leader elected yet"
         );
+    }
+
+    fn stalled_l0_db(dir: &TempDir) -> Arc<OmniKV> {
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        db.set_compaction_policy(CompactionPolicy {
+            l0_compaction_trigger: 1,
+            l1_compaction_trigger: 1,
+            l0_write_stall_threshold: 2,
+            write_stall_wait_attempts: 1,
+            write_stall_wait_ms: 5000,
+        })
+        .unwrap();
+        flush_value(&db, "first", "one");
+        flush_value(&db, "second", "two");
+        assert_eq!(db.sstable_count(), 2);
+        db
+    }
+
+    fn wait_for_lock_state(mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "lock state timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn l0_merge_wakes_stalled_writer_with_snapshot_queued() {
+        let dir = TempDir::new().unwrap();
+        let db = stalled_l0_db(&dir);
+        let pending = db.prepare_l0_merge().unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut batch = WriteBatch::new();
+                batch.set("after", "ok".into()).unwrap();
+                db.commit_batch(&batch)
+            });
+            wait_for_lock_state(|| db.transition_guard.try_write().is_err());
+            let snapshot = scope.spawn(|| db.snapshot());
+            // Linux blocks new readers once the exclusive snapshot request queues.
+            wait_for_lock_state(|| db.transition_guard.try_read().is_err());
+            assert!(!writer.is_finished());
+            db.publish_l0_merge(pending).unwrap();
+            let committed = writer.join().unwrap().unwrap();
+            let seq = snapshot.join().unwrap();
+            assert_eq!(seq, committed);
+            assert_eq!(db.find("after", seq).unwrap().as_deref(), Some("ok"));
+            db.unregister_snapshot(seq);
+        });
+    }
+
+    #[test]
+    fn l0_merge_can_start_while_conditional_writer_holds_transition() {
+        let dir = TempDir::new().unwrap();
+        let db = stalled_l0_db(&dir);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut batch = WriteBatch::new();
+                batch.set("after", "ok".into()).unwrap();
+                db.commit_batch_if_keys_unchanged(batch, &["after".into()], db.get_seq())
+            });
+            wait_for_lock_state(|| db.transition_guard.try_read().is_err());
+            db.compact_l0_to_l1().unwrap();
+            let seq = writer.join().unwrap().unwrap().unwrap();
+            assert_eq!(db.find("after", seq).unwrap().as_deref(), Some("ok"));
+        });
     }
 
     #[test]

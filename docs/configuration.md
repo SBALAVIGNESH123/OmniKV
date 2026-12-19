@@ -122,8 +122,11 @@ An L0-to-L1 merge takes the write mutex twice. It captures the input tables,
 releases the mutex while building and syncing L1, then takes it again to
 publish the manifest and swap the live tables. Flushes that finish during
 the build stay in L0 for the next merge. Manifest sync and L0 backpressure
-can still delay foreground writes. Heap GC, Raft snapshot installation and
-new replica retention pins wait for an active L0 merge to finish.
+can still delay foreground writes. A stalled writer or queued snapshot cannot block
+L0 publication through the transition lock. Backups, heap GC, Raft snapshot
+installation and new replica retention pins hold the exclusive transition
+lock while waiting for an active L0 merge to finish. During that wait,
+new commits also wait.
 
 Prometheus metrics expose maintenance health:
 

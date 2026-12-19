@@ -1,4 +1,4 @@
-//! One foreground commit during an L0 merge. Report every attempt, including misses.
+//! Time a foreground commit relative to the L0 worker window, including scheduling gaps.
 
 use omni_engine::metrics_prometheus::COMPACTION_WRITE_LOCK_SECONDS;
 use omni_engine::{OmniKV, WriteBatch};
@@ -28,7 +28,7 @@ fn trial(trial: u32) {
     let lock = COMPACTION_WRITE_LOCK_SECONDS.with_label_values(&["l0_to_l1"]);
     let held_before = lock.get_sample_sum();
     let (tx, rx) = mpsc::sync_channel(1);
-    let (offset, latency, merge) = std::thread::scope(|scope| {
+    let (offset, latency, window) = std::thread::scope(|scope| {
         let owner = &db;
         let worker = scope.spawn(move || {
             let start = Instant::now();
@@ -57,15 +57,17 @@ fn trial(trial: u32) {
         "{trial},{},{},{},{},{},{}",
         offset.as_micros(),
         latency.as_micros(),
-        merge.as_micros(),
+        window.as_micros(),
         held.as_micros(),
-        offset < merge,
-        offset + latency < merge,
+        offset < window,
+        offset + latency < window,
     );
 }
 
 fn main() {
-    println!("trial,offset_us,commit_us,merge_us,mutex_us,started_during,finished_during");
+    println!(
+        "trial,offset_us,commit_us,worker_window_us,mutex_us,started_in_worker_window,finished_in_worker_window"
+    );
     for i in 1..=5 {
         trial(i);
     }
