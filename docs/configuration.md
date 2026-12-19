@@ -135,11 +135,15 @@ exclusive transition lock while waiting for both merges. New commits wait
 during those operations. The background worker processes levels in order,
 so a long base merge can still delay its next L0 pass.
 
-Cleanup normally waits five seconds before removing obsolete files. It
-checks the live manifest before deleting anything. If the manifest is
-unreadable, cleanup logs a warning and leaves that batch on disk. Raft
-snapshot installation and database close finish pending cleanup before
-filenames can be reused, so both can take longer on slow storage.
+Cleanup normally waits five seconds before removing obsolete files.
+If the manifest is unreadable, the worker keeps the pending batches and
+retries after 1, 2, 4 and then every 5 seconds. Each attempt checks the
+current manifest before deleting files.
+
+Raft snapshot installation and database close make one final attempt
+before filenames can be reused. If the manifest is still unreadable,
+cleanup logs a warning, leaves the files on disk and cancels the old
+requests. Retries are in memory and do not survive a restart.
 
 Prometheus metrics expose maintenance health:
 

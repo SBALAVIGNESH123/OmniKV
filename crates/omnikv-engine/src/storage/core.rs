@@ -215,6 +215,8 @@ pub(crate) fn bloom_path_for_base(path: &str) -> String {
     }
 }
 
+const CLEANUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct RetiredFiles {
     deadline: std::time::Instant,
     paths: Vec<String>,
@@ -224,30 +226,47 @@ struct RetiredFiles {
 #[derive(Default)]
 struct CleanupQueue {
     pending: VecDeque<RetiredFiles>,
+    retry_delay: std::time::Duration,
     running: bool,
+}
+
+enum CleanupMode {
+    Scheduled,
+    WorkerUnavailable,
+    Final,
 }
 
 impl CleanupQueue {
     // Keep the queue locked through unlink. Snapshot promotion and database
     // close drain this same queue before any old filename can be reused.
-    fn drain(&mut self, manifest_path: &str, wal_path: &str, all: bool) {
+    fn drain(&mut self, manifest_path: &str, wal_path: &str, mode: CleanupMode) {
         let now = std::time::Instant::now();
         let count = self
             .pending
             .iter()
-            .take_while(|batch| all || batch.deadline <= now)
+            .take_while(|batch| !matches!(mode, CleanupMode::Scheduled) || batch.deadline <= now)
             .count();
         if count == 0 {
             return;
         }
-        let batches = self.pending.drain(..count);
         let manifest = match Manifest::load(manifest_path) {
             Ok(manifest) => manifest,
             Err(error) => {
-                tracing::warn!(%error, "skipping file cleanup without a readable manifest");
+                if matches!(mode, CleanupMode::Final) {
+                    // Retrying after close or snapshot promotion could delete reused names.
+                    tracing::warn!(%error, batches = count, "leaving retired files on disk before storage replacement or close");
+                    self.pending.clear();
+                    self.retry_delay = std::time::Duration::ZERO;
+                } else if let Some(first) = self.pending.front_mut() {
+                    self.retry_delay = (self.retry_delay * 2)
+                        .clamp(std::time::Duration::from_secs(1), CLEANUP_DELAY);
+                    first.deadline = std::time::Instant::now() + self.retry_delay;
+                    tracing::warn!(%error, retry_in = ?self.retry_delay, "deferring cleanup until the manifest is readable");
+                }
                 return;
             }
         };
+        self.retry_delay = std::time::Duration::ZERO;
         let mut live = HashSet::from([
             manifest_path.to_owned(),
             wal_path.to_owned(),
@@ -261,7 +280,7 @@ impl CleanupQueue {
             live.insert(bloom_path_for_base(&table));
             live.insert(table);
         }
-        for batch in batches {
+        for batch in self.pending.drain(..count) {
             for path in batch.paths {
                 if !live.contains(&path) {
                     cleanup_obsolete_file(path, batch.context);
@@ -4685,6 +4704,10 @@ impl OmniKV {
         Ok(())
     }
 
+    /// Sets the next sequence number. Moving it backwards invalidates a pending base merge.
+    ///
+    /// # Panics
+    /// Panics if a previous writer poisoned the write mutex.
     pub fn set_global_seq(&self, seq: u64) {
         let _write = self
             .write_mutex
@@ -6660,7 +6683,7 @@ impl OmniKV {
             .cleanup
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.drain(&self.manifest_path, &self.wal_path, true);
+        queue.drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
     }
 
     fn retire_files(
@@ -6682,7 +6705,7 @@ impl OmniKV {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.pending.push_back(RetiredFiles {
-            deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+            deadline: std::time::Instant::now() + CLEANUP_DELAY,
             paths,
             context,
         });
@@ -6699,7 +6722,7 @@ impl OmniKV {
                     let mut queue = cleanup
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    queue.drain(&manifest, &wal, false);
+                    queue.drain(&manifest, &wal, CleanupMode::Scheduled);
                     let Some(deadline) = queue.pending.front().map(|batch| batch.deadline) else {
                         queue.running = false;
                         return;
@@ -6712,7 +6735,11 @@ impl OmniKV {
             })
             .is_ok();
         if !queue.running {
-            queue.drain(&self.manifest_path, &self.wal_path, true);
+            queue.drain(
+                &self.manifest_path,
+                &self.wal_path,
+                CleanupMode::WorkerUnavailable,
+            );
         }
     }
 
@@ -8184,7 +8211,7 @@ mod tests {
         queue
             .lock()
             .unwrap()
-            .drain(&db.manifest_path, &db.wal_path, true);
+            .drain(&db.manifest_path, &db.wal_path, CleanupMode::Final);
         assert_eq!(std::fs::read(&old.base_path).unwrap(), b"reused");
         assert_eq!(
             db.find("key", db.get_seq()).unwrap().as_deref(),
@@ -8193,21 +8220,77 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_skips_a_batch_when_the_manifest_is_unreadable() {
+    fn cleanup_retries_unreadable_manifest_and_rechecks_live_paths() {
         let dir = TempDir::new().unwrap();
         let manifest = dir.path().join("manifest");
-        let path = dir.path().join("table.sst");
+        let wal = dir.path().join("wal");
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let live = db.load_roots().manifest.clone();
+        let obsolete = dir.path().join("obsolete.sst");
+        std::fs::write(&obsolete, b"retired").unwrap();
+        let mut queue = CleanupQueue::default();
+        for path in [
+            obsolete.to_str().unwrap().to_owned(),
+            live.base_path.clone(),
+        ] {
+            queue.pending.push_back(RetiredFiles {
+                deadline: std::time::Instant::now(),
+                paths: vec![path],
+                context: "l1_to_base_cleanup",
+            });
+        }
         std::fs::write(&manifest, b"invalid").unwrap();
-        std::fs::write(&path, b"keep").unwrap();
+        for seconds in [1, 2, 4, 5, 5] {
+            let now = std::time::Instant::now();
+            queue.pending.front_mut().unwrap().deadline = now;
+            queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+            assert_eq!(queue.pending.len(), 2);
+            assert_eq!(queue.retry_delay, std::time::Duration::from_secs(seconds));
+            assert!(queue.pending[0].deadline >= now + queue.retry_delay);
+        }
+        assert!(obsolete.exists());
+        assert!(Path::new(&live.base_path).exists());
+        live.save(&db.manifest_path).unwrap();
+        queue.pending.front_mut().unwrap().deadline = std::time::Instant::now();
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+        assert!(queue.pending.is_empty());
+        assert!(!obsolete.exists());
+        assert!(Path::new(&live.base_path).exists());
+        assert!(queue.retry_delay.is_zero());
+    }
+
+    #[test]
+    fn cleanup_cancels_unverified_retries_before_path_reuse() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let live = db.load_roots().manifest.clone();
+        let path = dir.path().join("data_base.bin");
+        std::fs::write(&path, b"old").unwrap();
         let mut queue = CleanupQueue::default();
         queue.pending.push_back(RetiredFiles {
             deadline: std::time::Instant::now(),
             paths: vec![path.to_str().unwrap().into()],
-            context: "l0_to_l1_cleanup",
+            context: "heap_gc_cleanup",
         });
-        queue.drain(manifest.to_str().unwrap(), "wal", false);
+        std::fs::remove_file(&manifest).unwrap();
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Scheduled);
+        assert_eq!(queue.pending.len(), 1);
+        queue.drain(
+            &db.manifest_path,
+            &db.wal_path,
+            CleanupMode::WorkerUnavailable,
+        );
+        assert_eq!(queue.pending.len(), 1);
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Final);
         assert!(queue.pending.is_empty());
-        assert!(path.exists());
+        assert!(queue.retry_delay.is_zero());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        live.save(&db.manifest_path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        queue.drain(&db.manifest_path, &db.wal_path, CleanupMode::Final);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
     }
 
     #[test]
