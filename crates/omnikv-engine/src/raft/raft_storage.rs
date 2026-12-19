@@ -1463,7 +1463,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         // Snapshot promotion moves the whole data directory, including staged files.
         let _merge = self
             .db
-            .lock_l0_merge()
+            .lock_table_merges()
             .map_err(|e| io_err(&e.to_string()))?;
         self.db
             .ensure_writes_not_fenced()

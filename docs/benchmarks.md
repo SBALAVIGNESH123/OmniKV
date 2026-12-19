@@ -151,7 +151,7 @@ Each of five trials flushes four tables of 10,000 distinct keys with
 64-byte values. The worker starts a timer, signals the foreground thread,
 calls L0-to-L1 compaction and samples the timer after the call returns.
 The foreground thread targets one commit 1 ms after the timer starts.
-Each trial reopens the database and checks a foreground key and a merged key.
+Each trial reopens the database and checks a foreground key and two merged keys.
 
 The CSV reports the commit start offset, commit duration, worker window
 and total merge mutex hold time in microseconds. `started_in_worker_window`
@@ -160,6 +160,22 @@ worker timer. Scheduling gaps before or after the compaction call can fall
 inside this window. Neither flag proves the calls overlapped. Include all
 attempts and compare summed lock time per merge across revisions. This
 probe cannot establish sustained throughput or tail latency under load.
+
+### Foreground commit and base compaction
+
+For an L1-to-base merge, use the same harness in both worktrees, including
+the `--base` option below. A revision with the earlier L0-only harness will
+ignore this option. Copy the updated `l0_overlap.rs` into the baseline first.
+
+```sh
+cargo bench --target-dir ./target --locked -p omnikv-engine --bench l0_overlap -- --base
+```
+
+The first 10,000 keys form the existing base. The next three sets of
+10,000 keys become separate L1 tables. The timed worker merges those
+tables into the base. Setup is excluded from the mutex total. Each trial
+checks one key from the old base, one from L1 and the foreground commit
+after reopening. Keep results for the two workloads in separate files.
 
 ## Regression process
 
