@@ -7,12 +7,12 @@
 use crate::storage::core::{BloomFilter, SSTableReader, SSTableWriter, bloom_path_for_base};
 use crate::{Manifest, OmniKV};
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1176,7 +1176,7 @@ fn restore_backup_reader<R: Read>(
         .canonicalize()
         .map_err(|e| format!("Canonicalize restore staging directory: {e}"))?;
 
-    let decoder = GzDecoder::new(reader);
+    let decoder = GzDecoder::new(BufReader::new(reader));
     let mut archive = Archive::new(decoder);
     let mut extracted_files: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut extracted_dirs: Vec<PathBuf> = Vec::new();
@@ -1258,11 +1258,7 @@ fn restore_backup_reader<R: Read>(
         extracted_files.insert(path_key, safe_path);
     }
 
-    // Drain any trailing gzip stream bytes so flate2 verifies the gzip CRC32
-    // and ISIZE trailer (tar stops at the two zero EOF blocks).
-    let mut decoder = archive.into_inner();
-    std::io::copy(&mut decoder, &mut std::io::sink())
-        .map_err(|e| format!("Verify backup gzip trailer: {e}"))?;
+    verify_archive_end(archive.into_inner())?;
 
     let metadata = verify_restored_metadata(&staging_root, &extracted_files)?;
     let archive_generation = match metadata {
@@ -1304,6 +1300,28 @@ fn restore_backup_reader<R: Read>(
     created_dirs_guard.disarm();
 
     Ok(())
+}
+
+fn verify_archive_end<R: BufRead>(mut decoder: GzDecoder<R>) -> Result<(), String> {
+    // Tar stops at the first zero header. Read through the gzip trailer to verify CRC and size.
+    let mut padding = [0; 8192];
+    loop {
+        let n = match decoder.read(&mut padding) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Verify backup gzip trailer: {e}")),
+        };
+        if padding[..n].iter().any(|&byte| byte != 0) {
+            return Err("Invalid backup: nonzero data after tar end".into());
+        }
+    }
+    let mut input = decoder.into_inner();
+    match input.fill_buf() {
+        Ok([]) => Ok(()),
+        Ok(_) => Err("Invalid backup: trailing data after gzip member".into()),
+        Err(e) => Err(format!("Verify backup length: {e}")),
+    }
 }
 
 struct StagedManifestPlan {
