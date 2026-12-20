@@ -105,6 +105,7 @@ struct WorkloadScale {
 struct Options {
     profile: Profile,
     sustained_rate: Option<std::num::NonZeroU32>,
+    defer_maintenance: bool,
     json_out: Option<PathBuf>,
 }
 
@@ -301,7 +302,7 @@ struct ResourceSample {
 fn main() {
     let options = parse_options();
     if let Some(rate) = options.sustained_rate {
-        let report = sustained::run(options.profile, rate);
+        let report = sustained::run(options.profile, rate, options.defer_maintenance);
         write_report(&report, options.json_out);
         return;
     }
@@ -778,6 +779,7 @@ fn parse_options() -> Options {
     let mut profile = Profile::Smoke;
     let mut json_out = None;
     let mut sustained_rate = None;
+    let mut defer_maintenance = false;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1usize;
     while i < args.len() {
@@ -789,6 +791,10 @@ fn parse_options() -> Options {
                 profile = Profile::from_str(value)
                     .unwrap_or_else(|| panic!("unsupported profile: {value}"));
                 i += 2;
+            }
+            "--defer-maintenance" => {
+                defer_maintenance = true;
+                i += 1;
             }
             "--sustained-rate" => {
                 let rate = args
@@ -808,7 +814,7 @@ fn parse_options() -> Options {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: cargo bench -p omnikv-engine --bench reproducible_bench -- --profile smoke|standard [--sustained-rate <writes/sec>] | --profile stall-check --sustained-rate <writes/sec> --json-out <path>"
+                    "Usage: cargo bench -p omnikv-engine --bench reproducible_bench -- --profile smoke|standard [--sustained-rate <writes/sec> [--defer-maintenance]] | --profile stall-check --sustained-rate <writes/sec> --json-out <path>"
                 );
                 std::process::exit(0);
             }
@@ -817,9 +823,16 @@ fn parse_options() -> Options {
             }
         }
     }
+    if defer_maintenance && (sustained_rate.is_none() || matches!(profile, Profile::StallCheck)) {
+        eprintln!(
+            "--defer-maintenance requires --sustained-rate with the smoke or standard profile"
+        );
+        std::process::exit(2);
+    }
     Options {
         profile,
         sustained_rate,
+        defer_maintenance,
         json_out,
     }
 }
