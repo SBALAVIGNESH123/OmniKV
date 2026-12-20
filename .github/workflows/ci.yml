@@ -439,9 +439,8 @@ jobs:
     - name: Sustained compaction accounting
       run: |
         cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile smoke --sustained-rate 100000 --json-out target/omnikv-sustained-smoke.json
-        python3 scripts/check_sustained_benchmark.py target/omnikv-sustained-smoke.json
         cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile smoke --sustained-rate 100000 --defer-maintenance --json-out target/omnikv-deferred-smoke.json
-        python3 scripts/check_sustained_benchmark.py target/omnikv-deferred-smoke.json
+        python3 scripts/test_sustained_benchmark.py target/omnikv-sustained-smoke.json target/omnikv-deferred-smoke.json
     - name: Verify rejected write accounting and recovery
       run: |
         cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile stall-check --sustained-rate 1000 --json-out target/omnikv-stall-check.json

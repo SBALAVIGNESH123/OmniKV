@@ -36,7 +36,7 @@ def merge_overlaps_write(events, attempts):
 def check(report, *, require_maintenance_before_stop=False, require_merge_overlap=False):
     assert report["name"] == "sustained-compaction"
     version = report["schema_version"]
-    assert version in (1, 2)
+    assert type(version) is int and version in (1, 2), "unsupported schema version"
     completed = "completed_by_foreground_end" if version == 2 else "completed_before_last_commit"
     attempts = report["attempts"]
     profile = report["metadata"]["profile"]
