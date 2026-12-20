@@ -177,6 +177,55 @@ tables into the base. Setup is excluded from the mutex total. Each trial
 checks one key from the old base, one from L1 and the foreground commit
 after reopening. Keep results for the two workloads in separate files.
 
+### Sustained writes during compaction
+
+Pass `--sustained-rate` to run only the fixed-rate write workload. Use a
+positive integer in writes per second. A full run at 200 writes/s offers
+20,000 writes over 100 seconds. Allow more time for overload, the final
+merge and verification. Use `--profile smoke` for a 512-write wiring check.
+
+```sh
+cargo bench --locked -p omnikv-engine --bench reproducible_bench -- --profile standard --sustained-rate 200 --json-out target/sustained.json
+python3 scripts/check_sustained_benchmark.py target/sustained.json
+```
+
+Each run starts with an empty temporary database. A single writer commits
+one unique key and a deterministic 128-byte alphanumeric value per batch.
+Attempt `i` is due at `floor(i * 1e9 / rate)` nanoseconds from the start,
+with the first due at zero. Late arrivals wait implicitly behind earlier
+writes. The writer submits every attempt in order without resetting the
+schedule or retrying stalls. Low rates and slow devices can make runs long.
+
+A separate benchmark worker receives a flush request every 128 attempts
+(16 for smoke). Requests coalesce if a notification is already queued.
+After flushing, the worker checks the engine's L0 and L1 merge triggers.
+This measures the storage calls under a controlled schedule. It excludes
+heap GC, replication and the server's periodic maintenance loop.
+
+| Field | Interpretation |
+| --- | --- |
+| `commit_us` | Successful calls from entry to return, including any backpressure wait |
+| `scheduled_to_finish_us` | Successful writes from scheduled arrival to return, including accumulated delay |
+| `outstanding_at_window_end` | Attempts unfinished at the nominal end, including those still waiting to start |
+| `write_stalls` | Rejected attempts, excluded from latency percentiles and successful throughput |
+| `foreground_writes_per_sec` | Successes divided by time through the last attempt |
+| `drained_writes_per_sec` | Successes divided by time through the final base merge |
+| `catch_up_ns` | Additional time after the last attempt to join the worker and drain the memtable, L0 and L1 |
+| `backlog_at_stop` | Memtable and table counts sampled separately after the writer stops, while maintenance can still run |
+| `stages` | Call counts, published bytes and writer mutex time by stage, including drain work |
+
+Compare equal rates and profiles. Inspect `completed_before_last_commit`
+to see how much maintenance finished under load. The raw `attempts` and
+`maintenance` arrays share a monotonic clock. Overlapping windows alone
+cannot attribute a slow commit to compaction. The device counters cover
+writes through drain and share the limitations above.
+
+The harness checks the drained backlog, reopens the database and verifies
+every successful key and the absence of any rejected key outside the timed
+interval. Unexpected errors abort the run. The checker recomputes the
+percentiles, throughput and counts from the trace. A passing check validates
+accounting and does not impose a speed threshold.
+
 ## Regression process
 
 Use benchmark results as trend evidence, not single-run truth.

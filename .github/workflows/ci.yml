@@ -436,12 +436,18 @@ jobs:
       run: cargo test -p omnikv-engine --test benchmarks --release --locked -- --test-threads=1 --nocapture
     - name: Reproducible benchmark JSON smoke
       run: cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile smoke --json-out target/omnikv-benchmark-smoke.json
+    - name: Sustained compaction accounting
+      run: |
+        cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile smoke --sustained-rate 200 --json-out target/omnikv-sustained-smoke.json
+        python3 scripts/check_sustained_benchmark.py target/omnikv-sustained-smoke.json
     - name: Upload benchmark smoke artifact
       uses: actions/upload-artifact@v4
       if: always()
       with:
         name: omnikv-benchmark-smoke
-        path: target/omnikv-benchmark-smoke.json
+        path: |
+          target/omnikv-benchmark-smoke.json
+          target/omnikv-sustained-smoke.json
 
   fmt:
     name: Format Check
