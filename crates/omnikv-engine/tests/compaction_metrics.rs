@@ -99,6 +99,12 @@ fn compaction_metrics_match_published_files_and_committed_input() {
     db.compact_l0_to_l1().unwrap();
     assert_output("l0_to_l1", &l1, 0);
     db.compact_l1_to_l2().unwrap();
+    assert_eq!(
+        metrics::COMPACTION_WRITE_LOCK_SECONDS
+            .with_label_values(&["l1_to_base"])
+            .get_sample_count(),
+        2
+    );
     assert_output(
         "l1_to_base",
         std::slice::from_ref(&db.load_roots().manifest.base_path),

@@ -118,15 +118,34 @@ The server starts a background compaction worker at startup. The worker flushes
 the memtable to L0, compacts L0 into L1, compacts L1 into the immutable base
 table, and periodically runs heap garbage collection.
 
-An L0-to-L1 merge takes the write mutex twice. It captures the input tables,
-releases the mutex while building and syncing L1, then takes it again to
-publish the manifest and swap the live tables. Flushes that finish during
-the build stay in L0 for the next merge. Manifest sync and L0 backpressure
-can still delay foreground writes. A stalled writer or queued snapshot cannot block
-L0 publication through the transition lock. Backups, heap GC, Raft snapshot
-installation and new replica retention pins hold the exclusive transition
-lock while waiting for an active L0 merge to finish. During that wait,
-new commits also wait.
+L0-to-L1 and L1-to-base merges take the writer mutex twice. They capture
+the inputs, release the mutex while building and syncing the output, then
+reacquire it to publish the manifest and swap the live tables. Tables added
+to either level during a build stay there for the next merge. A queued
+snapshot cannot block publication through the transition lock.
+
+A base merge also records the oldest pending write per key so it can keep
+deletes and expired values that still hide older writes. A sequence rewind
+or a backdated replica write during the build invalidates the staged base.
+The original tables stay live and the merge can be retried.
+
+Manifest sync and L0 backpressure can still delay commits. Backups, heap
+GC, Raft snapshot installation and new replica retention pins hold the
+exclusive transition lock while waiting for both merges. New commits wait
+during those operations. The background worker processes levels in order,
+so a long base merge can still delay its next L0 pass.
+
+Cleanup normally waits five seconds before removing obsolete files.
+If the manifest is unreadable, the worker keeps the pending batches and
+retries after 1, 2, 4 and then every 5 seconds. If a deletion fails, the
+worker retries only the failed paths after 1, 2, 4, 5 and 5 seconds.
+Each attempt checks the current manifest and skips live files. Missing
+files count as already removed. Persistent failures leave files on disk
+and produce a warning. The failure metric counts each failed attempt.
+
+Raft snapshot installation and database close make one final attempt
+on pending files and cancel all remaining requests before filenames
+can be reused. Retries are in memory and do not survive a restart.
 
 Prometheus metrics expose maintenance health:
 

@@ -1,11 +1,11 @@
-//! Time a foreground commit relative to the L0 worker window, including scheduling gaps.
+//! Time a foreground commit relative to the compaction worker window, including scheduling gaps.
 
 use omni_engine::metrics_prometheus::COMPACTION_WRITE_LOCK_SECONDS;
 use omni_engine::{OmniKV, WriteBatch};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-fn trial(trial: u32) {
+fn trial(trial: u32, base: bool) {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join("manifest.json");
     let wal = dir.path().join("wal.bin");
@@ -21,11 +21,19 @@ fn trial(trial: u32) {
             db.commit_batch(&batch).unwrap();
         }
         db.compact_sstables().unwrap();
+        if base {
+            db.compact_l0_to_l1().unwrap();
+            if segment == 0 {
+                db.compact_l1_to_l2().unwrap();
+            }
+        }
     }
-    assert_eq!(db.sstable_count(), 4);
+    let stage = if base { "l1_to_base" } else { "l0_to_l1" };
+    let counts = || (db.sstable_count(), db.l1_sstable_count());
+    assert_eq!(counts(), if base { (0, 3) } else { (4, 0) });
     let mut write = WriteBatch::new();
     write.set("foreground", "committed".into()).unwrap();
-    let lock = COMPACTION_WRITE_LOCK_SECONDS.with_label_values(&["l0_to_l1"]);
+    let lock = COMPACTION_WRITE_LOCK_SECONDS.with_label_values(&[stage]);
     let held_before = lock.get_sample_sum();
     let (tx, rx) = mpsc::sync_channel(1);
     let (offset, latency, window) = std::thread::scope(|scope| {
@@ -33,7 +41,11 @@ fn trial(trial: u32) {
         let worker = scope.spawn(move || {
             let start = Instant::now();
             tx.send(start).unwrap();
-            owner.compact_l0_to_l1().unwrap();
+            if base {
+                owner.compact_l1_to_l2().unwrap();
+            } else {
+                owner.compact_l0_to_l1().unwrap();
+            }
             start.elapsed()
         });
         let start = rx.recv().unwrap();
@@ -44,7 +56,7 @@ fn trial(trial: u32) {
         (sent.duration_since(start), elapsed, worker.join().unwrap())
     });
     let held = Duration::from_secs_f64(lock.get_sample_sum() - held_before);
-    assert_eq!((db.sstable_count(), db.l1_sstable_count()), (0, 1));
+    assert_eq!(counts(), if base { (0, 0) } else { (0, 1) });
     drop(db);
     let db = open();
     let seq = db.get_seq();
@@ -52,6 +64,7 @@ fn trial(trial: u32) {
         db.find("foreground", seq).unwrap().as_deref(),
         Some("committed")
     );
+    assert_eq!(db.find("key/0/0/0000", seq).unwrap(), Some("x".repeat(64)));
     assert_eq!(db.find("key/3/9/0999", seq).unwrap(), Some("x".repeat(64)));
     println!(
         "{trial},{},{},{},{},{},{}",
@@ -68,7 +81,8 @@ fn main() {
     println!(
         "trial,offset_us,commit_us,worker_window_us,mutex_us,started_in_worker_window,finished_in_worker_window"
     );
+    let base = std::env::args().any(|arg| arg == "--base");
     for i in 1..=5 {
-        trial(i);
+        trial(i, base);
     }
 }
