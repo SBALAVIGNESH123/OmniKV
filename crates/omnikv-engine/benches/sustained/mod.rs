@@ -191,7 +191,7 @@ fn stage_metrics(stage: &str, events: &[Maintenance], foreground_ns: u64) -> Val
     let calls = events.iter().filter(|event| event.stage == stage);
     json!({
         "calls": calls.clone().count(),
-        "completed_before_last_commit": calls.filter(|event| event.end_ns <= foreground_ns).count(),
+        "completed_by_foreground_end": calls.filter(|event| event.end_ns <= foreground_ns).count(),
         "published_bytes": published_bytes,
         "writer_lock_seconds": writer_lock_seconds
     })
@@ -245,7 +245,7 @@ fn foreground_load(
     })
 }
 
-pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
+pub fn run(profile: Profile, rate: NonZeroU32, defer_maintenance: bool) -> Value {
     let bench = BenchDb::new("sustained");
     let db = &bench.db;
     let (count, flush_every) = match profile {
@@ -264,8 +264,13 @@ pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
     };
     let policy = db.compaction_policy().unwrap();
     let sectors = written_sectors(&bench.root);
-    let (epoch, attempts, mut events, at_stop) =
-        foreground_load(db, policy, count, rate, flush_every, profile);
+    let (epoch, attempts, mut events, at_stop) = if defer_maintenance {
+        let epoch = Instant::now();
+        let attempts = write_load(db, count, rate, flush_every, epoch, || {});
+        (epoch, attempts, Vec::new(), backlog(db))
+    } else {
+        foreground_load(db, policy, count, rate, flush_every, profile)
+    };
     let foreground_ns = attempts.last().unwrap().end_ns;
     let foreground = Duration::from_nanos(foreground_ns);
     maintain(db, epoch, &mut events, MaintenanceMode::Drain);
@@ -282,7 +287,7 @@ pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
         .count();
     verify(bench, &attempts);
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "name": "sustained-compaction",
         "generated_at_unix_seconds": unix_seconds(),
         "metadata": {
@@ -294,7 +299,8 @@ pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
         "offered_writes_per_sec": rate.get(),
         "offer_window_ns": offer_window_ns,
         "outstanding_at_window_end": outstanding,
-        "flush_every_attempts": flush_every,
+        "defer_maintenance": defer_maintenance,
+        "flush_every_attempts": (!defer_maintenance).then_some(flush_every),
         "l0_trigger": policy.l0_compaction_trigger,
         "l1_trigger": policy.l1_compaction_trigger,
         "successful_writes": success,

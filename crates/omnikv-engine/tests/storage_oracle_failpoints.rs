@@ -786,6 +786,80 @@ fn dir_sync_pending_marker_creation_failure_leaves_no_markerless_dir_on_retry() 
 }
 
 #[test]
+fn both_merges_publish_during_a_foreground_commit() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct HeapSyncHook<'a>(&'a FailRegistry);
+    impl Drop for HeapSyncHook<'_> {
+        fn drop(&mut self) {
+            self.0.clear_hook("heap::sync_data");
+        }
+    }
+
+    struct ResumeWriter(mpsc::Sender<()>);
+    impl Drop for ResumeWriter {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+    let dir = TempDir::new().unwrap();
+    let db = open_db(dir.path());
+    let mut seed = WriteBatch::new();
+    seed.set("seed", "merged".into()).unwrap();
+    db.commit_batch(&seed).unwrap();
+    db.compact_sstables().unwrap();
+    assert_eq!(db.sstable_count(), 1);
+    let original_base = db.load_roots().manifest.base_path.clone();
+
+    // Hold the commit between WAL append and publication while both merges run.
+    std::thread::scope(|scope| {
+        let (arrived, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let timeout = Duration::from_secs(30);
+        // Release the writer before the scope joins it, even on panic.
+        let resume = ResumeWriter(resume);
+        registry.set_hook("heap::sync_data", move || {
+            let _ = arrived.send(());
+            wait.lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .expect("merges did not finish");
+        });
+        let hook = HeapSyncHook(&registry);
+        let writer = scope.spawn(|| {
+            let mut batch = WriteBatch::new();
+            batch.set("foreground", "committed".into()).unwrap();
+            db.commit_batch(&batch).unwrap();
+        });
+        paused
+            .recv_timeout(timeout)
+            .expect("commit did not reach heap sync");
+        drop(hook);
+        db.compact_l0_to_l1().unwrap();
+        assert_eq!((db.sstable_count(), db.l1_sstable_count()), (0, 1));
+        db.compact_l1_to_l2().unwrap();
+        assert_eq!(db.l1_sstable_count(), 0);
+        assert_ne!(db.load_roots().manifest.base_path, original_base);
+        drop(resume);
+        writer.join().unwrap();
+    });
+
+    drop(db);
+    let db = open_db(dir.path());
+    for (key, value) in [("seed", "merged"), ("foreground", "committed")] {
+        assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(value));
+    }
+}
+
+#[test]
 fn cleanup_retries_a_failed_delete_without_another_retirement() {
     let _serial = FAILPOINT_TEST_LOCK
         .lock()

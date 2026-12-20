@@ -1,0 +1,133 @@
+{
+  "attempts": [
+    {
+      "end_ns": 7991818,
+      "scheduled_ns": 0,
+      "stalled": false,
+      "start_ns": 3021
+    },
+    {
+      "end_ns": 41015769,
+      "scheduled_ns": 1000000,
+      "stalled": false,
+      "start_ns": 33045293
+    },
+    {
+      "end_ns": 61308146,
+      "scheduled_ns": 2000000,
+      "stalled": true,
+      "start_ns": 61275680
+    }
+  ],
+  "backlog_after_drain": {
+    "l0_tables": 0,
+    "l1_tables": 0,
+    "memtable_entries": 0
+  },
+  "backlog_at_stop": {
+    "l0_tables": 2,
+    "l1_tables": 0,
+    "memtable_entries": 0
+  },
+  "catch_up_ns": 31051425,
+  "commit_us": {
+    "p50": 7970.476,
+    "p95": 7988.797,
+    "p99": 7988.797,
+    "p999": null,
+    "samples": 2
+  },
+  "device": {
+    "bytes": 892928,
+    "bytes_per_logical_byte": 3057.972602739726,
+    "bytes_per_second": 9667953.091726681,
+    "major_minor": "8:48"
+  },
+  "drained_writes_per_sec": 21.65449642463151,
+  "flush_every_attempts": 1,
+  "foreground_ns": 61308146,
+  "foreground_writes_per_sec": 32.62209233989884,
+  "generated_at_unix_seconds": 1797767897,
+  "l0_trigger": 1,
+  "l1_trigger": 4,
+  "logical_bytes": 292,
+  "maintenance": [
+    {
+      "end_ns": 33037858,
+      "stage": "memtable_to_l0",
+      "start_ns": 7992125
+    },
+    {
+      "end_ns": 61269298,
+      "stage": "memtable_to_l0",
+      "start_ns": 41016426
+    },
+    {
+      "end_ns": 76944959,
+      "stage": "l0_to_l1",
+      "start_ns": 61309559
+    },
+    {
+      "end_ns": 92359206,
+      "stage": "l1_to_base",
+      "start_ns": 76945549
+    }
+  ],
+  "metadata": {
+    "arch": "x86_64",
+    "git_commit": "fc049925da3dd4be4db506ff0e9e4d23658965a0",
+    "os": "linux",
+    "package_version": "0.4.0",
+    "profile": "stall-check",
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+  },
+  "name": "sustained-compaction",
+  "offer_window_ns": 3000000,
+  "offered_writes_per_sec": 1000,
+  "outstanding_at_window_end": 3,
+  "scheduled_to_finish_us": {
+    "p50": 7991.818,
+    "p95": 40015.769,
+    "p99": 40015.769,
+    "p999": null,
+    "samples": 2
+  },
+  "schema_version": 1,
+  "stages": {
+    "l0_to_l1": {
+      "calls": 1,
+      "completed_before_last_commit": 0,
+      "published_bytes": 649,
+      "writer_lock_seconds": 0.005871289
+    },
+    "l1_to_base": {
+      "calls": 1,
+      "completed_before_last_commit": 0,
+      "published_bytes": 649,
+      "writer_lock_seconds": 0.006247522
+    },
+    "memtable_to_l0": {
+      "calls": 2,
+      "completed_before_last_commit": 2,
+      "published_bytes": 1104,
+      "writer_lock_seconds": 0.020586563999999995
+    }
+  },
+  "stalled_commit_us": {
+    "p50": 32.466,
+    "p95": 32.466,
+    "p99": 32.466,
+    "p999": null,
+    "samples": 1
+  },
+  "stalled_scheduled_to_finish_us": {
+    "p50": 59308.146,
+    "p95": 59308.146,
+    "p99": 59308.146,
+    "p999": null,
+    "samples": 1
+  },
+  "successful_writes": 2,
+  "verified_after_reopen": 3,
+  "write_stalls": 1
+}

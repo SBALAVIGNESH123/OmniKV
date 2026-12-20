@@ -35,7 +35,9 @@ def merge_overlaps_write(events, attempts):
 
 def check(report, *, require_maintenance_before_stop=False, require_merge_overlap=False):
     assert report["name"] == "sustained-compaction"
-    assert report["schema_version"] == 1
+    version = report["schema_version"]
+    assert type(version) is int and version in (1, 2), "unsupported schema version"
+    completed = "completed_by_foreground_end" if version == 2 else "completed_before_last_commit"
     attempts = report["attempts"]
     profile = report["metadata"]["profile"]
     count = {"smoke": 512, "standard": 20_000, "stall-check": 3}[profile]
@@ -91,9 +93,23 @@ def check(report, *, require_maintenance_before_stop=False, require_merge_overla
         calls = [e for e in events if e["stage"] == name]
         assert stage["calls"] == len(calls) > 0, name
         assert stage["published_bytes"] > 0, name
-        assert stage["completed_before_last_commit"] == sum(
+        assert stage[completed] == sum(
             e["end_ns"] <= previous for e in calls
         )
+    if version == 2:
+        deferred = report["defer_maintenance"]
+        assert isinstance(deferred, bool)
+        if deferred:
+            assert profile != "stall-check"
+            assert report["flush_every_attempts"] is None
+            assert report["backlog_at_stop"] == {
+                "memtable_entries": success, "l0_tables": 0, "l1_tables": 0
+            }
+            assert all(event["start_ns"] >= previous for event in events)
+        else:
+            assert report["flush_every_attempts"] == {
+                "smoke": 16, "standard": 128, "stall-check": 1
+            }[profile]
     if profile == "stall-check":
         assert report["backlog_at_stop"]["l0_tables"] == 2
         assert not merge_overlaps_write(events, attempts)

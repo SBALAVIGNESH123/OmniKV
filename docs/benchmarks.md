@@ -192,9 +192,10 @@ python3 scripts/check_sustained_benchmark.py target/sustained.json
 Each run starts with an empty temporary database. A single writer commits
 one unique key and a deterministic 128-byte alphanumeric value per batch.
 Attempt `i` is due at `floor(i * 1e9 / rate)` nanoseconds from the start,
-with the first due at zero. Late arrivals wait implicitly behind earlier
-writes. The writer submits every attempt in order without resetting the
-schedule or retrying stalls. Low rates and slow devices can make runs long.
+with the first due at zero. The writer starts the next attempt only after
+the previous call returns. Missed deadlines accumulate as schedule
+lateness. The harness does not submit a queue of concurrent client
+requests. It keeps the original deadlines and never retries a stall.
 
 For standard and smoke runs, a separate worker receives a flush request
 every 128 or 16 attempts respectively. Requests coalesce if a notification
@@ -209,7 +210,7 @@ heap GC, replication and the server's periodic maintenance loop.
 | `scheduled_to_finish_us` | Successful writes from scheduled arrival to return, including accumulated delay and any batch preparation after arrival |
 | `stalled_commit_us` | Time inside commit calls that returned `WriteStall` |
 | `stalled_scheduled_to_finish_us` | Scheduled arrival to rejection for those same attempts |
-| `outstanding_at_window_end` | Attempts unfinished at the nominal end, including those still waiting to start |
+| `outstanding_at_window_end` | Scheduled attempts unfinished at the nominal end, including any the writer has yet to start |
 | `write_stalls` | Rejected attempts, excluded from successful throughput and successful write percentiles |
 | `foreground_writes_per_sec` | Successes divided by time through the last attempt |
 | `drained_writes_per_sec` | Successes divided by time through the final base merge |
@@ -221,11 +222,13 @@ Read the rejection count alongside both sets of latency percentiles.
 Each distribution is null without samples, and its `p999` is null below
 1,000 samples in that group.
 
-Compare equal rates and profiles. Inspect `completed_before_last_commit`
-to see how much maintenance finished under load. The raw `attempts` and
-`maintenance` arrays share a monotonic clock. Overlapping windows alone
-cannot attribute a slow commit to compaction. The device counters cover
-writes through drain and share the limitations above.
+Sustained report schema 2 uses `completed_by_foreground_end` for the
+number of calls in each stage that finished at or before the end of the
+last write attempt, including a rejected final attempt. The checker also
+accepts schema 1 reports with the original `completed_before_last_commit`
+field. The raw `attempts` and `maintenance` arrays share a monotonic clock.
+Overlapping windows alone cannot attribute a slow commit to compaction.
+The device counters cover writes through drain and share the limitations above.
 
 The harness checks the drained backlog, reopens the database and verifies
 every successful key and the absence of any rejected key outside the timed
@@ -233,9 +236,27 @@ interval. Unexpected errors abort the run. The checker recomputes the
 percentiles, throughput and counts from the trace. By default, it accepts
 consistent reports even if all maintenance calls finish after writes stop.
 
-CI runs the smoke profile at an offered rate of 100,000 writes/s to
-keep writes queued. The report lists achieved throughput separately.
-The checker flag `--require-merge-overlap` requires an L0-to-L1 or
+#### Comparing maintenance schedules
+
+Repeat the same smoke or standard command with `--defer-maintenance` and
+a different output path. This control keeps the key sequence, write
+deadlines and durability settings. It skips foreground flush requests
+(`flush_every_attempts` is null) and drains all levels after the writer
+finishes. Every successful key must still be in the memtable at writer
+stop. The control changes memory use, WAL rotation, the number of tables
+built and total bytes rewritten. Compare foreground and drained throughput
+together. This comparison cannot isolate the cost of a single merge.
+
+#### Checking concurrency
+
+CI uses a 10 microsecond deadline interval (100,000 scheduled writes/s)
+for both smoke runs. Achieved throughput is reported separately.
+CI checks accounting regardless of thread scheduling. The failure
+injection test `both_merges_publish_during_a_foreground_commit` pauses
+a write before heap sync, publishes both merge levels, resumes the write
+and checks both keys after reopening. This pause never runs in timed workloads.
+
+For a local trace, `--require-merge-overlap` requires an L0-to-L1 or
 L1-to-base merge to finish by the end of the last attempt and share a
 positive interval with a successful commit. A flush, a merge between
 commits or touching timestamps do not qualify. The weaker
