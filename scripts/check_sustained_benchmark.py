@@ -6,6 +6,34 @@ import math
 import sys
 from pathlib import Path
 
+PHASES = ("reserve_lock", "group_join", "heap_sync", "wal_sync", "publish_lock")
+
+
+def check_phases(op):
+    phases = op.get("phases_ns")
+    assert isinstance(phases, dict) and phases.keys() == set(PHASES), "invalid phase fields"
+    if op["stalled"]:
+        assert all(t is None for t in phases.values()), "stall reached a commit phase"
+        return
+    assert all(type(t) is int and t >= 0 for t in phases.values()), "invalid phase duration"
+    assert sum(phases.values()) <= op["end_ns"] - op["start_ns"], "phases exceed commit"
+
+
+def phase_summary(attempts):
+    def elapsed(op):
+        return op["end_ns"] - op["start_ns"]
+
+    def summarize(group):
+        total = sum(map(elapsed, group))
+        times = {key: sum(op["phases_ns"][key] for op in group) for key in PHASES}
+        times["other"] = total - sum(times.values())
+        return {"samples": len(group), "commit_ns": total, "phase_totals_ns": times}
+
+    successes = [op for op in attempts if not op["stalled"]]
+    successes.sort(key=elapsed, reverse=True)
+    tail_count = (len(successes) + 99) // 100
+    return {"all": summarize(successes), "slowest_1pct": summarize(successes[:tail_count])}
+
 
 def check_latency(summary, samples):
     if not samples:
@@ -36,8 +64,8 @@ def merge_overlaps_write(events, attempts):
 def check(report, *, require_maintenance_before_stop=False, require_merge_overlap=False):
     assert report["name"] == "sustained-compaction"
     version = report["schema_version"]
-    assert type(version) is int and version in (1, 2), "unsupported schema version"
-    completed = "completed_by_foreground_end" if version == 2 else "completed_before_last_commit"
+    assert type(version) is int and version in (1, 2, 3), "unsupported schema version"
+    completed = "completed_before_last_commit" if version == 1 else "completed_by_foreground_end"
     attempts = report["attempts"]
     profile = report["metadata"]["profile"]
     count = {"smoke": 512, "standard": 20_000, "stall-check": 3}[profile]
@@ -55,6 +83,10 @@ def check(report, *, require_maintenance_before_stop=False, require_merge_overla
         previous = op["end_ns"]
         outstanding += previous > report["offer_window_ns"]
         assert isinstance(op["stalled"], bool)
+        if version == 3:
+            check_phases(op)
+        else:
+            assert "phases_ns" not in op, "commit phases require schema 3"
         if op["stalled"]:
             stalled_commit.append(previous - op["start_ns"])
             stalled_scheduled.append(previous - due)
@@ -96,7 +128,7 @@ def check(report, *, require_maintenance_before_stop=False, require_merge_overla
         assert stage[completed] == sum(
             e["end_ns"] <= previous for e in calls
         )
-    if version == 2:
+    if version >= 2:
         deferred = report["defer_maintenance"]
         assert isinstance(deferred, bool)
         if deferred:
@@ -129,6 +161,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument(
+        "--phase-summary", action="store_true",
+        help="Show time spent in each phase across all successes and the slowest 1%%.",
+    )
+    parser.add_argument(
         "--require-maintenance-before-stop",
         action="store_true",
         help="Require a maintenance call to finish by the end of the last write attempt.",
@@ -139,8 +175,13 @@ if __name__ == "__main__":
         help="Require a merge to overlap a successful commit and finish by the last write.",
     )
     args = parser.parse_args()
+    report = json.loads(args.report.read_text(encoding="utf-8"))
     check(
-        json.loads(args.report.read_text(encoding="utf-8")),
+        report,
         require_maintenance_before_stop=args.require_maintenance_before_stop,
         require_merge_overlap=args.require_merge_overlap,
     )
+    if args.phase_summary:
+        if report["schema_version"] != 3:
+            parser.error("--phase-summary requires a report built with --features commit-timing")
+        print(json.dumps(phase_summary(report["attempts"]), indent=2))

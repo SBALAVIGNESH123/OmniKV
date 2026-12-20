@@ -25,6 +25,8 @@ struct Attempt {
     start_ns: u64,
     end_ns: u64,
     stalled: bool,
+    #[cfg(feature = "commit-timing")]
+    phases_ns: omni_engine::CommitTimings,
 }
 
 #[derive(Serialize)]
@@ -119,6 +121,9 @@ fn write_load(
             std::thread::sleep(remaining);
         }
         let start_ns = ns(epoch.elapsed());
+        #[cfg(feature = "commit-timing")]
+        let (result, phases_ns) = db.commit_batch_timed(&batch);
+        #[cfg(not(feature = "commit-timing"))]
         let result = db.commit_batch(&batch);
         let end_ns = ns(epoch.elapsed());
         let stalled = match result {
@@ -131,6 +136,8 @@ fn write_load(
             start_ns,
             end_ns,
             stalled,
+            #[cfg(feature = "commit-timing")]
+            phases_ns,
         });
         if (i + 1).is_multiple_of(flush_every) {
             request_flush();
@@ -287,7 +294,7 @@ pub fn run(profile: Profile, rate: NonZeroU32, defer_maintenance: bool) -> Value
         .count();
     verify(bench, &attempts);
     json!({
-        "schema_version": 2,
+        "schema_version": if cfg!(feature = "commit-timing") { 3 } else { 2 },
         "name": "sustained-compaction",
         "generated_at_unix_seconds": unix_seconds(),
         "metadata": {

@@ -14,6 +14,7 @@ path = "src/lib.rs"
 [features]
 default = []
 failpoints = []
+commit-timing = []
 
 [lints]
 workspace = true
