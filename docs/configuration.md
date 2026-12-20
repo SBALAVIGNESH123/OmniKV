@@ -146,14 +146,16 @@ and produce a warning. The failure metric counts each failed attempt.
 If the cleanup thread cannot start, the caller checks the manifest and
 tries to remove retired files immediately. While files remain pending,
 it retries worker startup after 10, 50 and 200 ms, releasing the storage
-locks before waiting. A recovered worker resumes scheduled cleanup.
-If all four starts fail, the caller makes a final inline attempt,
-logs a warning on failure and clears the remaining requests. Files
+locks before waiting. Each caller retries only the batches it took
+at startup. New requests get their own retries. A recovered worker takes
+over all pending batches in deadline order. If all four starts fail,
+the caller makes a final inline attempt and logs any failure. Files
 that could not be removed stay on disk.
 
 Raft snapshot installation and database close make one final attempt
-on pending files and cancel all remaining requests before filenames
-can be reused. Retries are in memory and do not survive a restart.
+on pending files, including those waiting for a retry. They cancel all
+remaining requests before filenames can be reused. Retries are in memory
+and do not survive a restart.
 
 Prometheus metrics expose maintenance health:
 

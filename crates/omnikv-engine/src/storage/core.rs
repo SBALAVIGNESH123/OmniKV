@@ -231,7 +231,34 @@ struct RetiredFiles {
 struct CleanupQueue {
     pending: VecDeque<RetiredFiles>,
     retry_delay: std::time::Duration,
-    running: bool,
+}
+
+#[derive(Default)]
+struct CleanupState {
+    scheduled: CleanupQueue,
+    sleeping: HashMap<std::thread::ThreadId, CleanupQueue>,
+    worker_running: bool,
+}
+
+impl CleanupState {
+    fn collect_pending(&mut self, current: Option<CleanupQueue>) {
+        let mut needs_sort = false;
+        for work in current
+            .into_iter()
+            .chain(self.sleeping.drain().map(|(_, work)| work))
+        {
+            if self.scheduled.pending.is_empty() {
+                self.scheduled = work;
+            } else {
+                needs_sort = true;
+                self.scheduled.retry_delay = self.scheduled.retry_delay.max(work.retry_delay);
+                self.scheduled.pending.extend(work.pending);
+            }
+        }
+        if needs_sort {
+            self.scheduled.sort_by_deadline();
+        }
+    }
 }
 
 enum CleanupMode {
@@ -241,6 +268,12 @@ enum CleanupMode {
 }
 
 impl CleanupQueue {
+    fn sort_by_deadline(&mut self) {
+        self.pending
+            .make_contiguous()
+            .sort_unstable_by_key(|batch| batch.deadline);
+    }
+
     // Keep the queue locked through unlink. Snapshot promotion and database
     // close drain this same queue before any old filename can be reused.
     fn drain(&mut self, manifest_path: &str, wal_path: &str, mode: CleanupMode) {
@@ -308,9 +341,7 @@ impl CleanupQueue {
         }
         if !retries.is_empty() {
             self.pending.extend(retries);
-            self.pending
-                .make_contiguous()
-                .sort_unstable_by_key(|batch| batch.deadline);
+            self.sort_by_deadline();
         }
     }
 }
@@ -2972,7 +3003,7 @@ pub struct OmniKV {
     base_merge: Mutex<()>,
     base_history_changed: AtomicBool,
     l0_merge: Mutex<()>,
-    cleanup: Arc<Mutex<CleanupQueue>>,
+    cleanup: Arc<Mutex<CleanupState>>,
 
     // Wakes writers stalled on L0 compaction backlog.
     compaction_cv: (std::sync::Mutex<()>, std::sync::Condvar),
@@ -6704,11 +6735,14 @@ impl OmniKV {
     }
 
     pub(crate) fn drain_obsolete_files(&self) {
-        let mut queue = self
+        let mut state = self
             .cleanup
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
+        state.collect_pending(None);
+        state
+            .scheduled
+            .drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
     }
 
     fn enqueue_retired_files(
@@ -6725,11 +6759,11 @@ impl OmniKV {
             })
             .chain(heap)
             .collect();
-        let mut queue = self
+        let mut state = self
             .cleanup
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queue.pending.push_back(RetiredFiles {
+        state.scheduled.pending.push_back(RetiredFiles {
             delete_retries: 0,
             deadline: std::time::Instant::now() + CLEANUP_DELAY,
             paths,
@@ -6740,40 +6774,57 @@ impl OmniKV {
     // Enqueue under the merge locks so snapshot promotion can cancel old paths.
     // Release those locks before starting the worker or waiting for a retry.
     fn start_cleanup(&self) {
+        self.start_cleanup_with(|| self.spawn_cleanup_worker(), std::thread::sleep);
+    }
+
+    fn start_cleanup_with(
+        &self,
+        mut spawn: impl FnMut() -> std::io::Result<()>,
+        mut wait: impl FnMut(std::time::Duration),
+    ) {
         let lock = || {
             self.cleanup
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let mut queue = lock();
-        if queue.running || queue.pending.is_empty() {
+        let mut state = lock();
+        if state.worker_running || state.scheduled.pending.is_empty() {
             return;
         }
-        queue.running = true;
+        let mut work = std::mem::take(&mut state.scheduled);
         let mut delays = WORKER_RETRY_MILLIS.into_iter();
-        while !queue.pending.is_empty() {
-            let Err(error) = self.spawn_cleanup_worker() else {
+        loop {
+            let Err(error) = spawn() else {
+                state.worker_running = true;
+                state.collect_pending(Some(work));
                 return;
             };
             let Some(delay) = delays.next() else {
                 tracing::warn!(%error, "cleanup worker unavailable, making final inline attempt");
-                queue.drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
-                break;
+                work.drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
+                return;
             };
             tracing::warn!(%error, "cleanup worker unavailable, trying inline cleanup");
-            queue.drain(
+            work.drain(
                 &self.manifest_path,
                 &self.wal_path,
                 CleanupMode::WorkerUnavailable,
             );
-            if queue.pending.is_empty() {
-                break;
+            if work.pending.is_empty() {
+                return;
             }
-            drop(queue);
-            std::thread::sleep(std::time::Duration::from_millis(delay));
-            queue = lock();
+            // A sleeping caller owns only its original batches. A worker or
+            // snapshot promotion can take them while the queue is unlocked.
+            let owner = std::thread::current().id();
+            state.sleeping.insert(owner, work);
+            drop(state);
+            wait(std::time::Duration::from_millis(delay));
+            state = lock();
+            let Some(remaining) = state.sleeping.remove(&owner) else {
+                return;
+            };
+            work = remaining;
         }
-        queue.running = false;
     }
 
     fn spawn_cleanup_worker(&self) -> std::io::Result<()> {
@@ -6785,15 +6836,19 @@ impl OmniKV {
             .name("omni-cleanup".into())
             .spawn(move || {
                 while let Some(cleanup) = cleanup.upgrade() {
-                    let mut queue = cleanup
+                    let mut state = cleanup
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    queue.drain(&manifest, &wal, CleanupMode::Scheduled);
-                    let Some(deadline) = queue.pending.front().map(|batch| batch.deadline) else {
-                        queue.running = false;
+                    state
+                        .scheduled
+                        .drain(&manifest, &wal, CleanupMode::Scheduled);
+                    let Some(deadline) =
+                        state.scheduled.pending.front().map(|batch| batch.deadline)
+                    else {
+                        state.worker_running = false;
                         return;
                     };
-                    drop(queue);
+                    drop(state);
                     std::thread::sleep(
                         deadline.saturating_duration_since(std::time::Instant::now()),
                     );
@@ -8269,7 +8324,7 @@ mod tests {
         db.run_garbage_collection().unwrap();
         let queue = db.cleanup.clone();
         drop(db);
-        assert!(queue.lock().unwrap().pending.is_empty());
+        assert!(queue.lock().unwrap().scheduled.pending.is_empty());
         let db = open();
         assert!(!Path::new(&old.heap_path).exists());
         assert!(!Path::new(&old.base_path).exists());
@@ -8278,12 +8333,132 @@ mod tests {
         queue
             .lock()
             .unwrap()
+            .scheduled
             .drain(&db.manifest_path, &db.wal_path, CleanupMode::Final);
         assert_eq!(std::fs::read(&old.base_path).unwrap(), b"reused");
         assert_eq!(
             db.find("key", db.get_seq()).unwrap().as_deref(),
             Some("saved")
         );
+    }
+
+    fn check_cleanup_during_last_backoff(snapshot: bool) {
+        use std::time::Duration;
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let first = dir.path().join("first.sst");
+        let second = dir.path().join("second.sst");
+        let retire = |path: &Path| {
+            std::fs::create_dir(path).unwrap();
+            db.enqueue_retired_files(
+                [path.to_str().unwrap().to_owned()],
+                None,
+                "l0_to_l1_cleanup",
+            );
+        };
+        let unavailable = || Err(io::Error::other("worker unavailable"));
+        retire(&first);
+        let mut attempts = 0;
+        db.start_cleanup_with(
+            || {
+                attempts += 1;
+                unavailable()
+            },
+            |delay| {
+                if delay != Duration::from_millis(200) {
+                    return;
+                }
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::fs::remove_dir(&first).unwrap();
+                        std::fs::write(&first, b"old").unwrap();
+                        if snapshot {
+                            db.drain_obsolete_files();
+                            assert!(!first.try_exists().unwrap());
+                            std::fs::write(&first, b"replacement").unwrap();
+                        }
+                        retire(&second);
+                        let mut waits = Vec::new();
+                        db.start_cleanup_with(unavailable, |delay| {
+                            waits.push(delay.as_millis());
+                            if delay == Duration::from_millis(200) {
+                                std::fs::remove_dir(&second).unwrap();
+                                std::fs::write(&second, b"retired").unwrap();
+                            }
+                        });
+                        assert_eq!(waits, [10, 50, 200]);
+                        assert!(!second.try_exists().unwrap());
+                    });
+                });
+            },
+        );
+        if snapshot {
+            assert_eq!(attempts, 3);
+            assert_eq!(std::fs::read(first).unwrap(), b"replacement");
+        } else {
+            assert_eq!(attempts, 4);
+            assert!(!first.try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn cleanup_concurrent_retirement_gets_its_own_retry_budget() {
+        check_cleanup_during_last_backoff(false);
+    }
+
+    #[test]
+    fn cleanup_snapshot_cancels_sleeping_retries_before_new_retirement() {
+        check_cleanup_during_last_backoff(true);
+    }
+
+    #[test]
+    fn cleanup_recovered_worker_takes_sleeping_batches_in_deadline_order() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let first = dir.path().join("first.sst");
+        let later = dir.path().join("later.sst");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::write(&later, b"later").unwrap();
+        db.enqueue_retired_files([first.to_str().unwrap().into()], None, "l0_to_l1_cleanup");
+        let mut attempts = 0;
+        db.start_cleanup_with(
+            || {
+                attempts += 1;
+                Err(io::Error::other("worker unavailable"))
+            },
+            |_| {
+                std::fs::remove_dir(&first).unwrap();
+                std::fs::write(&first, b"first").unwrap();
+                db.enqueue_retired_files(
+                    [later.to_str().unwrap().into()],
+                    None,
+                    "l1_to_base_cleanup",
+                );
+                db.start_cleanup_with(|| Ok(()), |_| panic!("unexpected retry"));
+            },
+        );
+        assert_eq!(attempts, 1);
+        {
+            let state = db.cleanup.lock().unwrap();
+            assert!(state.worker_running);
+            assert!(state.sleeping.is_empty());
+            let batches = &state.scheduled.pending;
+            assert_eq!(batches.len(), 2);
+            assert_eq!(batches[0].paths[0], first.to_str().unwrap());
+            assert_eq!(batches[1].paths[0], later.to_str().unwrap());
+            assert!(batches[0].deadline < batches[1].deadline);
+        }
+        db.drain_obsolete_files();
+        assert!(!first.try_exists().unwrap());
+        assert!(!later.try_exists().unwrap());
     }
 
     #[test]
