@@ -223,8 +223,13 @@ writes through drain and share the limitations above.
 The harness checks the drained backlog, reopens the database and verifies
 every successful key and the absence of any rejected key outside the timed
 interval. Unexpected errors abort the run. The checker recomputes the
-percentiles, throughput and counts from the trace. A passing check validates
-accounting and does not impose a speed threshold.
+percentiles, throughput and counts from the trace. By default, it accepts
+consistent reports even if all maintenance calls finish after writes stop.
+
+CI adds `--require-maintenance-before-stop` to the checker command. This
+requires at least one maintenance call to finish by the end of the last
+write attempt. A call that starts during the load and finishes afterward
+does not satisfy this check.
 
 ## Regression process
 

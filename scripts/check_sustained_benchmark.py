@@ -1,5 +1,6 @@
 """Check sustained benchmark accounting against the raw event trace."""
 
+import argparse
 import json
 import math
 import sys
@@ -20,7 +21,7 @@ def check_latency(summary, samples):
             assert summary[label] == samples[(rank * n - 1) // 1000] / 1000, label
 
 
-def check(report):
+def check(report, *, require_maintenance_before_stop=False):
     assert report["name"] == "sustained-compaction"
     assert report["schema_version"] == 1
     attempts = report["attempts"]
@@ -50,6 +51,7 @@ def check(report):
     check_latency(report["scheduled_to_finish_us"], scheduled)
 
     assert previous == report["foreground_ns"]
+    assert report["catch_up_ns"] >= 0, "catch_up_ns must be nonnegative"
     elapsed = previous + report["catch_up_ns"]
     assert math.isclose(report["foreground_writes_per_sec"], success * 10**9 / previous)
     assert math.isclose(report["drained_writes_per_sec"], success * 10**9 / elapsed)
@@ -70,10 +72,24 @@ def check(report):
         assert stage["completed_before_last_commit"] == sum(
             e["end_ns"] <= previous for e in calls
         )
-    assert any(e["end_ns"] <= previous for e in events), "no maintenance during load"
+    if require_maintenance_before_stop:
+        assert any(e["end_ns"] <= previous for e in events), (
+            "no maintenance call finished by the end of the last write attempt"
+        )
 
 
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Run without Python optimization to enable checks")
-    check(json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", type=Path)
+    parser.add_argument(
+        "--require-maintenance-before-stop",
+        action="store_true",
+        help="Require a maintenance call to finish by the end of the last write attempt.",
+    )
+    args = parser.parse_args()
+    check(
+        json.loads(args.report.read_text(encoding="utf-8")),
+        require_maintenance_before_stop=args.require_maintenance_before_stop,
+    )
