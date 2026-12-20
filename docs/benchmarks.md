@@ -196,8 +196,9 @@ with the first due at zero. Late arrivals wait implicitly behind earlier
 writes. The writer submits every attempt in order without resetting the
 schedule or retrying stalls. Low rates and slow devices can make runs long.
 
-A separate benchmark worker receives a flush request every 128 attempts
-(16 for smoke). Requests coalesce if a notification is already queued.
+For standard and smoke runs, a separate worker receives a flush request
+every 128 or 16 attempts respectively. Requests coalesce if a notification
+is already queued.
 After flushing, the worker checks the engine's L0 and L1 merge triggers.
 This measures the storage calls under a controlled schedule. It excludes
 heap GC, replication and the server's periodic maintenance loop.
@@ -205,14 +206,20 @@ heap GC, replication and the server's periodic maintenance loop.
 | Field | Interpretation |
 | --- | --- |
 | `commit_us` | Successful calls from entry to return, including any backpressure wait |
-| `scheduled_to_finish_us` | Successful writes from scheduled arrival to return, including accumulated delay |
+| `scheduled_to_finish_us` | Successful writes from scheduled arrival to return, including accumulated delay and any batch preparation after arrival |
+| `stalled_commit_us` | Time inside commit calls that returned `WriteStall` |
+| `stalled_scheduled_to_finish_us` | Scheduled arrival to rejection for those same attempts |
 | `outstanding_at_window_end` | Attempts unfinished at the nominal end, including those still waiting to start |
-| `write_stalls` | Rejected attempts, excluded from latency percentiles and successful throughput |
+| `write_stalls` | Rejected attempts, excluded from successful throughput and successful write percentiles |
 | `foreground_writes_per_sec` | Successes divided by time through the last attempt |
 | `drained_writes_per_sec` | Successes divided by time through the final base merge |
 | `catch_up_ns` | Additional time after the last attempt to join the worker and drain the memtable, L0 and L1 |
 | `backlog_at_stop` | Memtable and table counts sampled separately after the writer stops, while maintenance can still run |
 | `stages` | Call counts, published bytes and writer mutex time by stage, including drain work |
+
+Read the rejection count alongside both sets of latency percentiles.
+Each distribution is null without samples, and its `p999` is null below
+1,000 samples in that group.
 
 Compare equal rates and profiles. Inspect `completed_before_last_commit`
 to see how much maintenance finished under load. The raw `attempts` and
@@ -226,10 +233,26 @@ interval. Unexpected errors abort the run. The checker recomputes the
 percentiles, throughput and counts from the trace. By default, it accepts
 consistent reports even if all maintenance calls finish after writes stop.
 
-CI adds `--require-maintenance-before-stop` to the checker command. This
-requires at least one maintenance call to finish by the end of the last
-write attempt. A call that starts during the load and finishes afterward
-does not satisfy this check.
+CI runs the smoke profile at an offered rate of 100,000 writes/s to
+keep writes queued. The report lists achieved throughput separately.
+The checker flag `--require-merge-overlap` requires an L0-to-L1 or
+L1-to-base merge to finish by the end of the last attempt and share a
+positive interval with a successful commit. A flush, a merge between
+commits or touching timestamps do not qualify. The weaker
+`--require-maintenance-before-stop` option accepts a completed flush.
+
+CI also runs a deterministic rejection check in a fresh process.
+
+```sh
+cargo bench --locked -p omnikv-engine --bench reproducible_bench -- --profile stall-check --sustained-rate 1000 --json-out target/omnikv-stall-check.json
+python3 scripts/check_sustained_benchmark.py target/omnikv-stall-check.json
+```
+
+The `stall-check` profile flushes two writes synchronously and defers
+merges. With a two-table L0 limit and zero wait budget, the third write
+must return `WriteStall`. After draining and reopening, the first two keys
+must be present and the third absent. This profile checks accounting and
+recovery only. Its timings are unsuitable for performance comparisons.
 
 ## Regression process
 

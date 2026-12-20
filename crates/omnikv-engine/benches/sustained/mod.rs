@@ -64,13 +64,14 @@ fn row(i: u32) -> (String, String) {
     )
 }
 
-fn maintain(
-    db: &OmniKV,
-    policy: CompactionPolicy,
-    epoch: Instant,
-    events: &mut Vec<Maintenance>,
-    drain: bool,
-) {
+#[derive(Clone, Copy)]
+enum MaintenanceMode {
+    FlushOnly,
+    Thresholds(CompactionPolicy),
+    Drain,
+}
+
+fn maintain(db: &OmniKV, epoch: Instant, events: &mut Vec<Maintenance>, mode: MaintenanceMode) {
     let mut record = |stage, run: fn(&OmniKV) -> Result<(), OmniError>| {
         let start_ns = ns(epoch.elapsed());
         run(db).unwrap_or_else(|error| panic!("{stage} failed: {error}"));
@@ -83,10 +84,12 @@ fn maintain(
     if db.memtable_size() > 0 {
         record("memtable_to_l0", OmniKV::compact_sstables);
     }
-    let (l0_trigger, l1_trigger) = if drain {
-        (1, 1)
-    } else {
-        (policy.l0_compaction_trigger, policy.l1_compaction_trigger)
+    let (l0_trigger, l1_trigger) = match mode {
+        MaintenanceMode::FlushOnly => return,
+        MaintenanceMode::Thresholds(policy) => {
+            (policy.l0_compaction_trigger, policy.l1_compaction_trigger)
+        }
+        MaintenanceMode::Drain => (1, 1),
     };
     if db.sstable_count() >= l0_trigger {
         record("l0_to_l1", OmniKV::compact_l0_to_l1);
@@ -102,7 +105,7 @@ fn write_load(
     rate: NonZeroU32,
     flush_every: u32,
     epoch: Instant,
-    wake: &mpsc::SyncSender<Instant>,
+    mut request_flush: impl FnMut(),
 ) -> Vec<Attempt> {
     let mut attempts = Vec::with_capacity(count as usize);
     for i in 0..count {
@@ -130,8 +133,7 @@ fn write_load(
             stalled,
         });
         if (i + 1).is_multiple_of(flush_every) {
-            // A queued notification already covers everything in the memtable.
-            assert_ne!(wake.try_send(epoch), Err(TrySendError::Disconnected(epoch)));
+            request_flush();
         }
     }
     attempts
@@ -164,10 +166,11 @@ fn verify(bench: BenchDb, attempts: &[Attempt]) {
 
 fn latencies(
     attempts: &[Attempt],
+    stalled: bool,
     elapsed: impl Fn(&Attempt) -> u64,
 ) -> Option<super::LatencySummary> {
     let mut samples = LatencyTracker::with_capacity(attempts.len());
-    for attempt in attempts.iter().filter(|op| !op.stalled) {
+    for attempt in attempts.iter().filter(|op| op.stalled == stalled) {
         samples.record(Duration::from_nanos(elapsed(attempt)));
     }
     (!samples.samples.is_empty()).then(|| samples.summary())
@@ -194,26 +197,43 @@ fn stage_metrics(stage: &str, events: &[Maintenance], foreground_ns: u64) -> Val
     })
 }
 
-pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
-    let (count, flush_every) = match profile {
-        Profile::Smoke => (512, 16),
-        Profile::Standard => (20_000, 128),
-    };
-    let bench = BenchDb::new("sustained");
-    let db = &bench.db;
-    let policy = db.compaction_policy().unwrap();
-    let sectors = written_sectors(&bench.root);
-    let (epoch, attempts, mut events, at_stop) = std::thread::scope(|scope| {
+fn foreground_load(
+    db: &OmniKV,
+    policy: CompactionPolicy,
+    count: u32,
+    rate: NonZeroU32,
+    flush_every: u32,
+    profile: Profile,
+) -> (Instant, Vec<Attempt>, Vec<Maintenance>, Backlog) {
+    if matches!(profile, Profile::StallCheck) {
+        // Keep both L0 tables until the third commit hits the stall threshold.
+        let mut events = Vec::new();
+        let epoch = Instant::now();
+        let attempts = write_load(db, count, rate, flush_every, epoch, || {
+            maintain(db, epoch, &mut events, MaintenanceMode::FlushOnly);
+        });
+        assert!(
+            attempts
+                .iter()
+                .map(|op| op.stalled)
+                .eq([false, false, true])
+        );
+        return (epoch, attempts, events, backlog(db));
+    }
+    std::thread::scope(|scope| {
         let (wake, requests) = mpsc::sync_channel(1);
         let worker = scope.spawn(move || {
             let mut events = Vec::new();
             for epoch in requests {
-                maintain(db, policy, epoch, &mut events, false);
+                maintain(db, epoch, &mut events, MaintenanceMode::Thresholds(policy));
             }
             events
         });
         let epoch = Instant::now();
-        let attempts = write_load(db, count, rate, flush_every, epoch, &wake);
+        let attempts = write_load(db, count, rate, flush_every, epoch, || {
+            // A queued notification already covers everything in the memtable.
+            assert_ne!(wake.try_send(epoch), Err(TrySendError::Disconnected(epoch)));
+        });
         let at_stop = backlog(db);
         drop(wake);
         (
@@ -222,10 +242,33 @@ pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
             worker.join().expect("maintenance worker panicked"),
             at_stop,
         )
-    });
+    })
+}
+
+pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
+    let bench = BenchDb::new("sustained");
+    let db = &bench.db;
+    let (count, flush_every) = match profile {
+        Profile::Smoke => (512, 16),
+        Profile::Standard => (20_000, 128),
+        Profile::StallCheck => {
+            db.set_compaction_policy(CompactionPolicy {
+                l0_compaction_trigger: 1,
+                l0_write_stall_threshold: 2,
+                write_stall_wait_attempts: 0,
+                ..CompactionPolicy::default()
+            })
+            .unwrap();
+            (3, 1)
+        }
+    };
+    let policy = db.compaction_policy().unwrap();
+    let sectors = written_sectors(&bench.root);
+    let (epoch, attempts, mut events, at_stop) =
+        foreground_load(db, policy, count, rate, flush_every, profile);
     let foreground_ns = attempts.last().unwrap().end_ns;
     let foreground = Duration::from_nanos(foreground_ns);
-    maintain(db, policy, epoch, &mut events, true);
+    maintain(db, epoch, &mut events, MaintenanceMode::Drain);
     let elapsed = epoch.elapsed();
     let after = written_sectors(&bench.root);
     let drained = backlog(db);
@@ -260,8 +303,10 @@ pub fn run(profile: Profile, rate: NonZeroU32) -> Value {
         "drained_writes_per_sec": per_second(success, elapsed),
         "foreground_ns": foreground_ns,
         "catch_up_ns": ns(elapsed.checked_sub(foreground).unwrap()),
-        "commit_us": latencies(&attempts, |op| op.end_ns - op.start_ns),
-        "scheduled_to_finish_us": latencies(&attempts, |op| op.end_ns - op.scheduled_ns),
+        "commit_us": latencies(&attempts, false, |op| op.end_ns - op.start_ns),
+        "scheduled_to_finish_us": latencies(&attempts, false, |op| op.end_ns - op.scheduled_ns),
+        "stalled_commit_us": latencies(&attempts, true, |op| op.end_ns - op.start_ns),
+        "stalled_scheduled_to_finish_us": latencies(&attempts, true, |op| op.end_ns - op.scheduled_ns),
         "backlog_at_stop": at_stop,
         "backlog_after_drain": drained,
         "logical_bytes": logical,

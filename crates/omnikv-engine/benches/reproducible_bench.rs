@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 enum Profile {
     Smoke,
     Standard,
+    StallCheck,
 }
 
 impl Profile {
@@ -40,6 +41,7 @@ impl Profile {
         match self {
             Self::Smoke => "smoke",
             Self::Standard => "standard",
+            Self::StallCheck => "stall-check",
         }
     }
 
@@ -47,12 +49,14 @@ impl Profile {
         match value {
             "smoke" => Some(Self::Smoke),
             "standard" => Some(Self::Standard),
+            "stall-check" => Some(Self::StallCheck),
             _ => None,
         }
     }
 
     const fn scale(self) -> WorkloadScale {
         match self {
+            Self::StallCheck => panic!("--profile stall-check requires --sustained-rate"),
             Self::Smoke => WorkloadScale {
                 write_ops: 300,
                 read_seed: 400,
@@ -781,7 +785,7 @@ fn parse_options() -> Options {
             "--profile" => {
                 let value = args
                     .get(i + 1)
-                    .unwrap_or_else(|| panic!("--profile requires smoke or standard"));
+                    .unwrap_or_else(|| panic!("--profile requires smoke, standard or stall-check"));
                 profile = Profile::from_str(value)
                     .unwrap_or_else(|| panic!("unsupported profile: {value}"));
                 i += 2;
@@ -804,7 +808,7 @@ fn parse_options() -> Options {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: cargo bench -p omnikv-engine --bench reproducible_bench -- --profile smoke|standard [--sustained-rate <writes/sec>] --json-out <path>"
+                    "Usage: cargo bench -p omnikv-engine --bench reproducible_bench -- --profile smoke|standard [--sustained-rate <writes/sec>] | --profile stall-check --sustained-rate <writes/sec> --json-out <path>"
                 );
                 std::process::exit(0);
             }
