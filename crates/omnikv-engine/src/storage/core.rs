@@ -217,6 +217,7 @@ pub(crate) fn bloom_path_for_base(path: &str) -> String {
 
 const CLEANUP_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 
+const WORKER_RETRY_MILLIS: [u64; 3] = [10, 50, 200];
 const DELETE_RETRY_SECONDS: [u64; 5] = [1, 2, 4, 5, 5];
 
 struct RetiredFiles {
@@ -257,7 +258,7 @@ impl CleanupQueue {
             Err(error) => {
                 if matches!(mode, CleanupMode::Final) {
                     // Retrying after close or snapshot promotion could delete reused names.
-                    tracing::warn!(%error, batches = count, "leaving retired files on disk before storage replacement or close");
+                    tracing::warn!(%error, batches = count, "manifest unreadable on final cleanup attempt, leaving retired files on disk");
                     self.pending.clear();
                     self.retry_delay = std::time::Duration::ZERO;
                 } else if let Some(first) = self.pending.front_mut() {
@@ -6710,7 +6711,7 @@ impl OmniKV {
         queue.drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
     }
 
-    fn retire_files(
+    fn enqueue_retired_files(
         &self,
         tables: impl IntoIterator<Item = String>,
         heap: Option<String>,
@@ -6734,13 +6735,53 @@ impl OmniKV {
             paths,
             context,
         });
-        if queue.running {
+    }
+
+    // Enqueue under the merge locks so snapshot promotion can cancel old paths.
+    // Release those locks before starting the worker or waiting for a retry.
+    fn start_cleanup(&self) {
+        let lock = || {
+            self.cleanup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut queue = lock();
+        if queue.running || queue.pending.is_empty() {
             return;
         }
+        queue.running = true;
+        let mut delays = WORKER_RETRY_MILLIS.into_iter();
+        while !queue.pending.is_empty() {
+            let Err(error) = self.spawn_cleanup_worker() else {
+                return;
+            };
+            let Some(delay) = delays.next() else {
+                tracing::warn!(%error, "cleanup worker unavailable, making final inline attempt");
+                queue.drain(&self.manifest_path, &self.wal_path, CleanupMode::Final);
+                break;
+            };
+            tracing::warn!(%error, "cleanup worker unavailable, trying inline cleanup");
+            queue.drain(
+                &self.manifest_path,
+                &self.wal_path,
+                CleanupMode::WorkerUnavailable,
+            );
+            if queue.pending.is_empty() {
+                break;
+            }
+            drop(queue);
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            queue = lock();
+        }
+        queue.running = false;
+    }
+
+    fn spawn_cleanup_worker(&self) -> std::io::Result<()> {
+        crate::failpoints::maybe_fail("cleanup::spawn")?;
         let cleanup = Arc::downgrade(&self.cleanup);
         let manifest = self.manifest_path.clone();
         let wal = self.wal_path.clone();
-        queue.running = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("omni-cleanup".into())
             .spawn(move || {
                 while let Some(cleanup) = cleanup.upgrade() {
@@ -6757,15 +6798,8 @@ impl OmniKV {
                         deadline.saturating_duration_since(std::time::Instant::now()),
                     );
                 }
-            })
-            .is_ok();
-        if !queue.running {
-            queue.drain(
-                &self.manifest_path,
-                &self.wal_path,
-                CleanupMode::WorkerUnavailable,
-            );
-        }
+            })?;
+        Ok(())
     }
 
     pub(crate) fn lock_table_merges(
@@ -6962,7 +6996,7 @@ impl OmniKV {
             });
         }
         self.notify_compaction_waiters();
-        self.retire_files(
+        self.enqueue_retired_files(
             merge.inputs.iter().map(|table| table.2.clone()),
             None,
             "l0_to_l1_cleanup",
@@ -6972,6 +7006,8 @@ impl OmniKV {
             merge.started_at,
             self.compaction_backlog_sstables(),
         );
+        drop(merge);
+        self.start_cleanup();
         Ok(())
     }
 
@@ -7140,8 +7176,8 @@ impl OmniKV {
                 ..r.clone()
             });
         }
-        self.retire_files(
-            std::iter::once(merge.base_path)
+        self.enqueue_retired_files(
+            std::iter::once(merge.base_path.clone())
                 .chain(merge.inputs.iter().map(|table| table.2.clone())),
             None,
             "l1_to_base_cleanup",
@@ -7151,6 +7187,8 @@ impl OmniKV {
             merge.started_at,
             self.compaction_backlog_sstables(),
         );
+        drop(merge);
+        self.start_cleanup();
         Ok(())
     }
 
@@ -7160,11 +7198,11 @@ impl OmniKV {
         let started_at = std::time::Instant::now();
         let mut stats = CompactionStats::default();
         // Both merge outputs contain offsets into the heap being replaced.
-        let _topology_guard = self
+        let topology_guard = self
             .transition_guard
             .write()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        let _merges = self.lock_table_merges()?;
+        let merge_guards = self.lock_table_merges()?;
         let write_guard = self.maintenance_lock("heap_gc", "GC write mutex")?;
         self.ensure_writes_not_fenced()?;
         let now = std::time::SystemTime::now()
@@ -7487,13 +7525,17 @@ impl OmniKV {
         drop(heap_lock);
         drop(write_guard);
         self.notify_compaction_waiters();
-        self.retire_files(
+        self.enqueue_retired_files(
             std::iter::once(old_manifest.base_path)
                 .chain(old_manifest.sstables)
                 .chain(old_manifest.l1_sstables),
             Some(old_manifest.heap_path),
             "heap_gc_cleanup",
         );
+        drop(cur_roots);
+        drop(merge_guards);
+        drop(topology_guard);
+        self.start_cleanup();
         wal_clear_result
     }
 
@@ -8194,7 +8236,7 @@ mod tests {
             live.sstables[0].clone(),
             live.l1_sstables[0].clone(),
         ];
-        db.retire_files(
+        db.enqueue_retired_files(
             tables
                 .iter()
                 .cloned()

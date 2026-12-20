@@ -16,7 +16,8 @@ use omni_engine::metrics_prometheus::{
 };
 use omni_engine::{OmniKV, WriteBatch};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 /// Serializes failpoint tests inside this binary because `FailRegistry` is
@@ -782,4 +783,130 @@ fn dir_sync_pending_marker_creation_failure_leaves_no_markerless_dir_on_retry() 
     let db = OmniKV::open(m_str, w_str).expect("open after clearing marker failpoint succeeds");
     assert!(!target_dir.join(".omnikv_dir_sync_pending").exists());
     drop(db);
+}
+
+#[test]
+fn cleanup_retries_a_failed_delete_without_another_retirement() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+    let dir = TempDir::new().unwrap();
+    let db = open_db(dir.path());
+    let mut batch = WriteBatch::new();
+    batch.set("key", "value".into()).unwrap();
+    db.commit_batch(&batch).unwrap();
+    db.compact_sstables().unwrap();
+    let table = std::path::PathBuf::from(&db.load_roots().manifest.sstables[0]);
+    let bloom = table.with_extension("bloom");
+    let saved = dir.path().join("saved.bloom");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    registry.arm("cleanup::spawn");
+    registry.set_hook("cleanup::spawn", {
+        let attempts = attempts.clone();
+        let bloom = bloom.clone();
+        move || match attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                std::fs::rename(&bloom, &saved).unwrap();
+                std::fs::create_dir(&bloom).unwrap();
+            }
+            1 => {
+                std::fs::remove_dir(&bloom).unwrap();
+                std::fs::rename(&saved, &bloom).unwrap();
+            }
+            _ => panic!("unexpected extra worker attempt"),
+        }
+    });
+    db.compact_l0_to_l1().unwrap();
+    registry.reset();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(!table.try_exists().unwrap());
+    assert!(!bloom.try_exists().unwrap());
+    drop(db);
+    let db = open_db(dir.path());
+    assert_eq!(
+        db.find("key", db.get_seq()).unwrap().as_deref(),
+        Some("value")
+    );
+}
+
+#[test]
+fn cleanup_bounds_worker_retries_and_forgets_unverified_paths() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+    let dir = TempDir::new().unwrap();
+    let db = open_db(dir.path());
+    let manifest = dir.path().join("manifest.json");
+    let saved = dir.path().join("offline");
+    let old = db.load_roots().manifest.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    registry.arm("cleanup::spawn");
+    registry.set_hook("cleanup::spawn", {
+        let attempts = attempts.clone();
+        let manifest = manifest.clone();
+        let saved = saved.clone();
+        move || {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::fs::rename(&manifest, &saved).unwrap();
+            }
+        }
+    });
+    db.run_garbage_collection().unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    std::fs::rename(saved, manifest).unwrap();
+    let previous = db.load_roots().manifest.clone();
+    db.run_garbage_collection().unwrap();
+    registry.reset();
+    assert_eq!(attempts.load(Ordering::SeqCst), 5);
+    assert!(
+        !std::path::Path::new(&previous.heap_path)
+            .try_exists()
+            .unwrap()
+    );
+    drop(db);
+    assert!(std::path::Path::new(&old.heap_path).try_exists().unwrap());
+    assert!(std::path::Path::new(&old.base_path).try_exists().unwrap());
+}
+
+#[test]
+fn cleanup_hands_pending_files_to_a_recovered_worker() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+    let dir = TempDir::new().unwrap();
+    let db = open_db(dir.path());
+    let manifest = dir.path().join("manifest.json");
+    let saved = dir.path().join("offline");
+    let old = db.load_roots().manifest.clone();
+    registry.arm("cleanup::spawn");
+    registry.set_hook("cleanup::spawn", move || {
+        if saved.exists() {
+            std::fs::rename(&saved, &manifest).unwrap();
+            FailRegistry::new().disarm("cleanup::spawn");
+        } else {
+            std::fs::rename(&manifest, &saved).unwrap();
+        }
+    });
+    db.run_garbage_collection().unwrap();
+    assert!(!registry.is_armed("cleanup::spawn"));
+    registry.reset();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::path::Path::new(&old.heap_path).try_exists().unwrap() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker left retired heap behind"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        std::path::Path::new(&db.load_roots().manifest.heap_path)
+            .try_exists()
+            .unwrap()
+    );
 }
