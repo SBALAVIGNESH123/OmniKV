@@ -15,6 +15,8 @@
     reason = "Benchmark binaries intentionally print human progress and keep workload definitions in one auditable file."
 )]
 
+mod sustained;
+
 use omni_engine::metrics_prometheus::{
     COMMITTED_LOGICAL_BYTES_TOTAL, COMPACTION_OUTPUT_BYTES_TOTAL,
 };
@@ -31,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 enum Profile {
     Smoke,
     Standard,
+    StallCheck,
 }
 
 impl Profile {
@@ -38,6 +41,7 @@ impl Profile {
         match self {
             Self::Smoke => "smoke",
             Self::Standard => "standard",
+            Self::StallCheck => "stall-check",
         }
     }
 
@@ -45,12 +49,14 @@ impl Profile {
         match value {
             "smoke" => Some(Self::Smoke),
             "standard" => Some(Self::Standard),
+            "stall-check" => Some(Self::StallCheck),
             _ => None,
         }
     }
 
     const fn scale(self) -> WorkloadScale {
         match self {
+            Self::StallCheck => panic!("--profile stall-check requires --sustained-rate"),
             Self::Smoke => WorkloadScale {
                 write_ops: 300,
                 read_seed: 400,
@@ -98,6 +104,7 @@ struct WorkloadScale {
 
 struct Options {
     profile: Profile,
+    sustained_rate: Option<std::num::NonZeroU32>,
     json_out: Option<PathBuf>,
 }
 
@@ -293,6 +300,11 @@ struct ResourceSample {
 
 fn main() {
     let options = parse_options();
+    if let Some(rate) = options.sustained_rate {
+        let report = sustained::run(options.profile, rate);
+        write_report(&report, options.json_out);
+        return;
+    }
     let scale = options.profile.scale();
     let mut results = Vec::new();
 
@@ -333,8 +345,12 @@ fn main() {
         results,
     };
 
-    let json = serde_json::to_string_pretty(&report).expect("serialize benchmark report");
-    if let Some(path) = options.json_out {
+    write_report(&report, options.json_out);
+}
+
+fn write_report(report: &impl Serialize, json_out: Option<PathBuf>) {
+    let json = serde_json::to_string_pretty(report).expect("serialize benchmark report");
+    if let Some(path) = json_out {
         let path = resolve_workspace_path(path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create benchmark JSON parent directory");
@@ -761,6 +777,7 @@ fn make_result(
 fn parse_options() -> Options {
     let mut profile = Profile::Smoke;
     let mut json_out = None;
+    let mut sustained_rate = None;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1usize;
     while i < args.len() {
@@ -768,9 +785,18 @@ fn parse_options() -> Options {
             "--profile" => {
                 let value = args
                     .get(i + 1)
-                    .unwrap_or_else(|| panic!("--profile requires smoke or standard"));
+                    .unwrap_or_else(|| panic!("--profile requires smoke, standard or stall-check"));
                 profile = Profile::from_str(value)
                     .unwrap_or_else(|| panic!("unsupported profile: {value}"));
+                i += 2;
+            }
+            "--sustained-rate" => {
+                let rate = args
+                    .get(i + 1)
+                    .and_then(|value| value.parse::<std::num::NonZeroU32>().ok())
+                    .filter(|value| value.get() <= 1_000_000_000)
+                    .expect("--sustained-rate requires 1..=1000000000 writes per second");
+                sustained_rate = Some(rate);
                 i += 2;
             }
             "--json-out" => {
@@ -782,7 +808,7 @@ fn parse_options() -> Options {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: cargo bench -p omnikv-engine --bench reproducible_bench -- --profile smoke|standard --json-out <path>"
+                    "Usage: cargo bench -p omnikv-engine --bench reproducible_bench -- --profile smoke|standard [--sustained-rate <writes/sec>] | --profile stall-check --sustained-rate <writes/sec> --json-out <path>"
                 );
                 std::process::exit(0);
             }
@@ -791,7 +817,11 @@ fn parse_options() -> Options {
             }
         }
     }
-    Options { profile, json_out }
+    Options {
+        profile,
+        sustained_rate,
+        json_out,
+    }
 }
 
 fn resolve_workspace_path(path: PathBuf) -> PathBuf {
