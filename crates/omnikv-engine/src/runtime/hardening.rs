@@ -35,6 +35,14 @@ pub struct GroupCommitEngine {
     cond: Condvar,
 }
 
+#[cfg(feature = "commit-timing")]
+#[derive(Default)]
+pub(crate) struct GroupTrace {
+    pub queued: Option<(u64, Instant)>,
+    pub opened: Option<Instant>,
+    pub closed: Option<Instant>,
+}
+
 struct GroupState {
     /// Followers waiting for a covering sync, keyed by the epoch they need
     /// completed. A leader is never counted here.
@@ -102,6 +110,16 @@ impl GroupCommitEngine {
     /// Returns `Err` if the covering sync failed, or if the engine is
     /// poisoned by an earlier failure.
     pub fn join_group(&self) -> Result<GroupCommitGuard<'_>, OmniError> {
+        self.join_group_inner(
+            #[cfg(feature = "commit-timing")]
+            None,
+        )
+    }
+
+    pub(crate) fn join_group_inner(
+        &self,
+        #[cfg(feature = "commit-timing")] mut trace: Option<&mut GroupTrace>,
+    ) -> Result<GroupCommitGuard<'_>, OmniError> {
         let mut state = self.state.lock().expect("group state");
 
         if let Some(err) = state.poisoned.clone() {
@@ -110,6 +128,10 @@ impl GroupCommitEngine {
 
         if state.current_epoch == 0 {
             let epoch = state.begin_next_sync();
+            #[cfg(feature = "commit-timing")]
+            if let Some(trace) = trace {
+                trace.opened = Some(Instant::now());
+            }
             drop(state);
             return Ok(GroupCommitGuard {
                 engine: self,
@@ -123,6 +145,10 @@ impl GroupCommitEngine {
         // which cannot start until this writer is queued.
         let needed = state.current_epoch + 1;
         *state.waiters.entry(needed).or_default() += 1;
+        #[cfg(feature = "commit-timing")]
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.queued = Some((needed, Instant::now()));
+        }
 
         loop {
             state = self.cond.wait(state).expect("condvar wait");
@@ -149,6 +175,10 @@ impl GroupCommitEngine {
                 // Epochs are handed out in order, so the next one is the
                 // epoch this writer needs.
                 let epoch = state.begin_next_sync();
+                #[cfg(feature = "commit-timing")]
+                if let Some(trace) = trace {
+                    trace.opened = Some(Instant::now());
+                }
                 debug_assert_eq!(epoch, needed, "epochs are sequential");
                 // Leaving the queue for an epoch that has not synced yet can
                 // only withdraw this writer's own slot.
@@ -165,10 +195,19 @@ impl GroupCommitEngine {
 
     /// Publishes the leader's fsync outcome so the group's followers are
     /// released with the same result.
-    fn complete_sync(&self, epoch: u64, result: Result<(), OmniError>) {
+    fn complete_sync(
+        &self,
+        epoch: u64,
+        result: Result<(), OmniError>,
+        #[cfg(feature = "commit-timing")] trace: Option<&mut GroupTrace>,
+    ) {
         let mut state = self.state.lock().expect("group state");
         state.completed_epoch = state.completed_epoch.max(epoch);
         state.current_epoch = 0;
+        #[cfg(feature = "commit-timing")]
+        if let Some(trace) = trace {
+            trace.closed = Some(Instant::now());
+        }
         if let Err(err) = result {
             state.poisoned = Some(err.clone());
             if state.waiters.contains_key(&epoch) {
@@ -216,8 +255,25 @@ impl GroupCommitGuard<'_> {
     /// Leader only: publishes the fsync outcome so the group's followers are
     /// released with the same result.
     pub fn mark_synced(self, result: Result<(), OmniError>) {
+        self.mark_synced_inner(
+            result,
+            #[cfg(feature = "commit-timing")]
+            None,
+        );
+    }
+
+    pub(crate) fn mark_synced_inner(
+        self,
+        result: Result<(), OmniError>,
+        #[cfg(feature = "commit-timing")] trace: Option<&mut GroupTrace>,
+    ) {
         if self.is_leader {
-            self.engine.complete_sync(self.epoch, result);
+            self.engine.complete_sync(
+                self.epoch,
+                result,
+                #[cfg(feature = "commit-timing")]
+                trace,
+            );
         }
     }
 }

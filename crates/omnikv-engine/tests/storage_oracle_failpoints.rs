@@ -324,24 +324,55 @@ fn timed_commit_stops_at_the_failed_sync() {
     let registry = FailRegistry::new();
     registry.reset();
     for point in ["heap::sync_data", "wal::sync"] {
-        let dir = TempDir::new().unwrap();
-        let db = open_db(dir.path());
-        let mut batch = WriteBatch::new();
-        batch.set("pending", "value".into()).unwrap();
-        registry.arm(point);
+        check_failed_sync(&registry, point, false);
+        check_failed_sync(&registry, point, true);
+    }
+}
+
+#[cfg(feature = "commit-timing")]
+fn check_failed_sync(registry: &FailRegistry, point: &str, timeline: bool) {
+    let dir = TempDir::new().unwrap();
+    let db = open_db(dir.path());
+    let mut batch = WriteBatch::new();
+    batch.set("pending", "value".into()).unwrap();
+    registry.arm(point);
+    let result = if timeline {
+        let (result, group, timeline) =
+            db.commit_batch_with_timeline(&batch, std::time::Instant::now());
+        registry.reset();
+        assert!(group.unwrap().leader);
+        let windows = timeline.windows;
+        let events = timeline.events;
+        assert!(events.queued_ns.is_none() && events.queued_for.is_none());
+        assert!(events.opened_ns.unwrap() <= events.closed_ns.unwrap());
+        let reserve = windows.reserve.unwrap();
+        assert!(windows.reserve_lock.unwrap().end_ns <= reserve.start_ns);
+        assert!(reserve.start_ns <= reserve.end_ns);
+        assert!(reserve.end_ns <= windows.heap_write_lock.unwrap().start_ns);
+        assert!(windows.heap_write.is_some());
+        assert!(windows.wal_append.is_some());
+        assert!(windows.sync_heap_lock.is_some());
+        assert!(windows.sync_wal_lock.is_some());
+        assert_eq!(windows.heap_sync.is_some(), point == "wal::sync");
+        assert_eq!(windows.wal_sync.is_some(), point == "wal::sync");
+        assert!(windows.publish_lock.is_none());
+        assert!(windows.publish.is_none());
+        result
+    } else {
         let (result, times) = db.commit_batch_timed(&batch);
         registry.reset();
-        assert!(result.unwrap_err().to_string().contains(point));
         assert!(times.reserve_lock.is_some());
         assert!(times.group_join.is_some());
         // The heap hook precedes sync_data. The WAL hook runs inside wal.sync().
         assert_eq!(times.heap_sync.is_some(), point == "wal::sync");
         assert_eq!(times.wal_sync.is_some(), point == "wal::sync");
         assert!(times.publish_lock.is_none());
-        drop(db);
-        let db = open_db(dir.path());
-        assert_eq!(db.find("pending", db.get_seq()).unwrap(), None);
-    }
+        result
+    };
+    assert!(result.unwrap_err().to_string().contains(point));
+    drop(db);
+    let db = open_db(dir.path());
+    assert_eq!(db.find("pending", db.get_seq()).unwrap(), None);
 }
 
 #[test]

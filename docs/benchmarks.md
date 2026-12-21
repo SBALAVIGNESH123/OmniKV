@@ -319,7 +319,7 @@ of heap and WAL syncs. Keep the profile fixed across writer counts.
 
 ```sh
 cargo bench --locked -p omnikv-engine --bench reproducible_bench --features commit-timing -- --profile smoke --group-writers 8 --json-out target/group-eight.json
-python3 scripts/check_group_commit.py target/group-eight.json --writers 8
+python3 scripts/check_group_commit.py target/group-eight.json --writers 8 --phase-summary
 ```
 
 `--group-writers` accepts 1 to 64 writers. Use 1 as the control. The
@@ -329,12 +329,14 @@ count equal to `i`. Each worker prepares its next batch only after the
 previous commit returns. This closed-loop workload has no offered rate,
 scheduled maintenance or stall retries. Any commit error fails the run.
 
-Throughput covers the common start signal through the last return,
-including worker wake-up and row preparation. Latency covers each
+Once all workers signal readiness, the coordinator publishes one shared
+start timestamp to release them. Scheduling can still delay a worker.
+Throughput covers that signal through the last return, including worker
+wake-up and row preparation. Latency covers each
 commit call. The benchmark reopens the database and verifies every key
 outside the timed interval. This checks recovery after an orderly close.
 
-Group-commit report schema 1 records the sync epoch and leader flag from
+Group-commit reports record the sync epoch and leader flag from
 the engine. Each epoch has one leader. Only that leader records heap and
 WAL sync durations. A follower waits in `group_join` and has null sync
 fields. Writers queued during an active sync need a later epoch to cover
@@ -348,15 +350,64 @@ attempt. Always check the commit result before treating the write as
 durable. `commit_batch_timed` returns the result and durations alone.
 
 The checker reconstructs groups, validates writer order and phase
-durations, and prints a histogram of group sizes. It computes the earliest
-possible sync completion in epoch order. Every member must have enough
-time left to acquire the publication lock after that sync. A follower
-can return after a later epoch completes. `writes_per_group`
+timing, and prints a histogram of group sizes. A follower can return
+after a later epoch completes. `writes_per_group`
 counts successful writes per sync pair. A value of one is valid even
 with several writers. A separate test queues writers deterministically.
 Compare throughput alongside p99 latency, since a larger group can also
 mean more waiting. The fixed-rate single-writer benchmark above keeps
 its own schemas and requires all five timings on timed successful writes.
+
+#### Reading the group commit timeline
+
+Group-commit schemas 2 through 4 store `windows` in place of `phases_ns`. Each
+window has `start_ns` and `end_ns` offsets from the common monotonic
+start. Rust callers can pass that start to `commit_batch_with_timeline`.
+Use an origin that precedes every call. The checker still accepts schema
+1 reports without `--phase-summary` and checks their timing bounds.
+
+| Window | Measured operation |
+| --- | --- |
+| `reserve_lock` | Acquire the writer mutex for sequence and offset reservation |
+| `reserve` (schemas 3 and 4) | Check conflicts, allocate sequences, reserve heap space and register in-flight writes under the writer mutex |
+| `heap_write_lock`, `heap_write` | Acquire the heap mutex, then write the batch at its reserved offsets |
+| `wal_append_lock`, `wal_append` | Acquire the WAL mutex, then append the batch without syncing |
+| `group_join` | Join a group, including the covering sync for a follower |
+| `sync_heap_lock`, `sync_wal_lock` | Leader acquires the heap mutex, then the WAL mutex |
+| `heap_sync`, `wal_sync` | Leader syncs the heap and then the WAL while holding both mutexes |
+| `publish_lock`, `publish` | Reacquire the writer mutex, then publish to the memtable and finish bookkeeping |
+
+The checker rejects overlapping windows within a call, overlapping known
+critical sections on the same mutex and followers whose join window
+misses the leader's sync. All four leader-only windows are null for followers.
+In schemas 3 and 4, reservations and publications share the same writer mutex.
+Their protected intervals can touch but cannot overlap. Schema 2 measures
+only the wait for reservation, so the checker can compare publications
+with each other but cannot check them against reservations.
+
+Schema 4 also records `events` under the group state mutex. A leader
+opens its epoch during `group_join` and closes it after the WAL sync,
+before requesting the publication lock. Only leaders have `opened_ns`
+and `closed_ns`. Every queued writer records `queued_ns` and its target
+epoch in `queued_for`, including a waiter promoted to leader. A writer
+that immediately becomes leader has null queue fields.
+
+Registration for epoch N must occur while N−1 is active. A follower
+must stay in `group_join` through the close of N. Timestamps can tie at
+the clock's resolution. Schemas 2 and 3 only bound the previous close
+between WAL sync and publication. They cannot distinguish registration
+after close from registration just before it. The extra clock reads can
+affect contention, so keep the schema fixed when comparing trials.
+
+The summary totals each window for all calls and for the slowest 1% by
+call duration, rounding the count up and breaking ties by key index.
+Divide each total by that group's `commit_ns` to get its share of summed
+writer time. Concurrent calls overlap, so these totals can exceed the
+elapsed runtime. `other` includes preparation inside the engine, validation
+outside the measured phases, metrics and gaps between windows. In schema
+2 it also includes reservation work. Lock acquisition
+time includes scheduling delay. A long acquisition alone cannot identify
+the lock holder or establish how much time the device spent servicing I/O.
 
 ## Regression process
 
