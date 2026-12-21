@@ -135,6 +135,8 @@ jobs:
       run: |
         cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- --exact \
           failpoints::tests::scoped_failures_are_ordered_and_restore_unconsumed_faults \
+          storage::core::tests::queued_writers_reuse_a_synced_prefix_until_the_next_append \
+          storage::core::tests::failed_sync_preserves_only_the_already_durable_batches_in_a_group \
           storage::core::tests::failed_group_sync_fences_all_queued_writers_and_recovers
     - name: Verify one sync covers queued writers
       run: |

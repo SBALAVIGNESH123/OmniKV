@@ -15,21 +15,9 @@ use std::time::{Duration, Instant};
 
 use crate::OmniError;
 
-/// Coalesces concurrent fsync calls into one fsync per batch.
-///
-/// ## Coverage rule
-///
-/// A leader's fsync covers a writer only if the writer appended to the
-/// heap/WAL *before* that fsync began. Writers append before calling
-/// `join_group`, so the engine never lets a writer piggyback on a sync that
-/// was already in flight when it arrived:
-///
-/// - A writer that finds the engine **idle** leads a new group; its own
-///   fsync trivially covers its own append.
-/// - A writer that arrives while epoch `E` is syncing cannot be covered by
-///   `E` (the fsync may already have flushed past its append), so it queues
-///   for epoch `E + 1`. That sync is guaranteed to start after the writer
-///   queued, hence after its append.
+/// Writers append before joining. A writer arriving during epoch E queues
+/// for E + 1 because E may already have started syncing. The next leader
+/// must establish durability for every member before reporting success.
 pub struct GroupCommitEngine {
     state: Mutex<GroupState>,
     cond: Condvar,
@@ -101,7 +89,7 @@ impl GroupCommitEngine {
 
     /// Join the current write group.
     ///
-    /// - **Leader** (`is_leader == true`): fsync, then call
+    /// - **Leader** (`is_leader == true`): sync or verify coverage, then call
     ///   `guard.mark_synced(result)` so the group's followers are released
     ///   with the same outcome.
     /// - **Follower** (`is_leader == false`): the covering sync already
@@ -140,9 +128,7 @@ impl GroupCommitEngine {
             });
         }
 
-        // The in-flight sync began before this writer's append, so it may
-        // already have flushed past these bytes. Wait for the next epoch,
-        // which cannot start until this writer is queued.
+        // The active leader may have synced before this writer appended.
         let needed = state.current_epoch + 1;
         *state.waiters.entry(needed).or_default() += 1;
         #[cfg(feature = "commit-timing")]
@@ -193,8 +179,7 @@ impl GroupCommitEngine {
         }
     }
 
-    /// Publishes the leader's fsync outcome so the group's followers are
-    /// released with the same result.
+    /// Release followers with the leader's result.
     fn complete_sync(
         &self,
         epoch: u64,
@@ -237,11 +222,11 @@ impl GroupCommitEngine {
 }
 
 /// Guard returned by `join_group()`.
-/// If `is_leader` is true, perform fsync then call `mark_synced(result)`.
+/// The leader calls `mark_synced(result)` after checking durability.
 /// If `is_leader` is false, the sync is already done — just proceed.
 pub struct GroupCommitGuard<'a> {
     engine: &'a GroupCommitEngine,
-    /// If true, this writer must perform the fsync.
+    /// Whether this writer is responsible for the group outcome.
     pub is_leader: bool,
     epoch: u64,
 }

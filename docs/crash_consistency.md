@@ -19,6 +19,16 @@ crash-consistency test suite.
 | Backup/restore | Restored state matches exact backup point; no post-backup writes |
 | Path traversal in restore | Rejected with explicit error |
 
+## When an earlier sync covers a group
+
+Writers finish heap writes before WAL append and append before entering
+the commit queue. A leader may therefore sync batches belonging to a
+later epoch. Every leader still acquires the heap and WAL locks in that
+order. It can reuse the earlier sync only with an open, nonempty WAL,
+no pending bytes and an unfenced engine. A new append makes the next
+sync mandatory. The transition guard excludes rotation, heap replacement
+and snapshot installation while the writers are active.
+
 ## When a shared sync fails
 
 The engine blocks further writes before waking the affected writers.
@@ -29,10 +39,15 @@ with both failures and reports `group commit outcome unknown`.
 
 Reopen the database and reconcile the affected writes before retrying a
 non-idempotent operation. A complete WAL batch can replay even when the
-caller received an error. A failed sync of the truncation leaves its
-durability uncertain even if the shorter file is visible to the OS.
+caller received an error. For example, if an earlier sync covered three
+writers and a fourth appended later, successful rollback of a failed
+group sync preserves the first three batches. A failed sync of the
+truncation leaves its durability uncertain even if the shorter file is
+visible to the OS.
 
-The queued-writer test injects heap and WAL sync failures separately.
+The queued-writer test injects failures before each sync and immediately
+after a successful syscall, before accepting the result as durable.
+The latter simulates an ambiguous completion.
 For each, it checks successful rollback, failure before truncation
 (`wal::truncate_open`), and failure after truncation but before syncing
 the shortened file (`wal::truncate_sync`). It checks an orderly reopen

@@ -319,6 +319,16 @@ impl WriteAheadLog {
         self.durable_offset == 0 && self.pending == 0
     }
 
+    pub(crate) fn synced_end(&self) -> Option<u64> {
+        (self.pending == 0 && self.durable_offset != 0 && !self.is_fenced())
+            .then_some(self.durable_offset)
+    }
+
+    #[cfg(feature = "commit-timing")]
+    pub(crate) fn append_end(&self) -> u64 {
+        self.durable_offset + self.pending
+    }
+
     fn detach_and_fence_writer(&mut self) {
         if let WalWriterState::Open(old_writer) =
             std::mem::replace(&mut self.writer, WalWriterState::Fenced)
@@ -763,6 +773,8 @@ impl WriteAheadLog {
             .map_err(|e| OmniError::IoError(format!("WAL failure point: {e}")))?;
         match writer.get_ref().sync_data() {
             Ok(()) => {
+                crate::failpoints::maybe_fail("wal::after_sync_data")
+                    .map_err(|e| OmniError::IoError(format!("WAL sync completion: {e}")))?;
                 self.mark_pending_durable();
                 Ok(())
             }
@@ -857,6 +869,27 @@ mod tests {
                 None,
             ),
         ]
+    }
+
+    #[test]
+    fn only_a_nonempty_fully_synced_open_wal_can_be_reused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wal");
+        let mut wal = WriteAheadLog::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(wal.synced_end(), None);
+        wal.append_batch_nosync(&sample_batch("a", 1)).unwrap();
+        assert_eq!(wal.synced_end(), None);
+        wal.sync().unwrap();
+        let first = wal.synced_end().unwrap();
+        wal.append_batch_nosync(&sample_batch("b", 3)).unwrap();
+        assert_eq!(wal.synced_end(), None);
+        wal.sync().unwrap();
+        assert!(wal.synced_end().unwrap() > first);
+        wal.rotate_segment().unwrap();
+        assert_eq!(wal.synced_end(), None);
+        wal.append_batch(&sample_batch("c", 5)).unwrap();
+        wal.detach_and_fence_writer();
+        assert_eq!(wal.synced_end(), None);
     }
 
     #[test]

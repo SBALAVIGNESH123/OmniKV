@@ -314,8 +314,8 @@ conclusions. Add `--defer-maintenance` to the benchmark for a control run.
 
 ### Concurrent group commit
 
-Use a fresh local database to measure how many writes share each pair
-of heap and WAL syncs. Keep the profile fixed across writer counts.
+Use a fresh local database to measure commit groups and heap/WAL sync
+pairs. Keep the profile fixed across writer counts.
 
 ```sh
 cargo bench --locked -p omnikv-engine --bench reproducible_bench --features commit-timing -- --profile smoke --group-writers 8 --json-out target/group-eight.json
@@ -337,22 +337,22 @@ commit call. The benchmark reopens the database and verifies every key
 outside the timed interval. This checks recovery after an orderly close.
 
 Group-commit reports record the sync epoch and leader flag from
-the engine. Each epoch has one leader. Only that leader records heap and
-WAL sync durations. A follower waits in `group_join` and has null sync
-fields. Writers queued during an active sync need a later epoch to cover
-their writes. Epochs are local to this database instance. Cluster gateway
-calls do not expose the apply thread's local group or timings.
+the engine. Each epoch has one leader. A follower waits in `group_join`
+and has null sync fields. Writers arriving during an active epoch queue
+for the next one. A leader can reuse a prior sync when it covers every
+append in the group. Epochs are local to this database instance. Cluster
+gateway calls do not expose the apply thread's local group or timings.
 
 With `commit-timing` enabled, Rust callers can use
 `commit_batch_timed_with_group` to get the commit result, the five phase
-durations and an optional group identity. A group identifies the sync
-attempt. Always check the commit result before treating the write as
-durable. `commit_batch_timed` returns the result and durations alone.
+durations and an optional group identity. Always check the commit result
+before treating the write as durable. `commit_batch_timed` returns the
+result and durations alone.
 
 The checker reconstructs groups, validates writer order and phase
 timing, and prints a histogram of group sizes. A follower can return
 after a later epoch completes. `writes_per_group`
-counts successful writes per sync pair. A value of one is valid even
+counts successful writes per epoch. A value of one is valid even
 with several writers. A separate test queues writers deterministically.
 Compare throughput alongside p99 latency, since a larger group can also
 mean more waiting. The fixed-rate single-writer benchmark above keeps
@@ -360,7 +360,7 @@ its own schemas and requires all five timings on timed successful writes.
 
 #### Reading the group commit timeline
 
-Group-commit schemas 2 through 4 store `windows` in place of `phases_ns`. Each
+Group-commit schemas 2 through 5 store `windows` in place of `phases_ns`. Each
 window has `start_ns` and `end_ns` offsets from the common monotonic
 start. Rust callers can pass that start to `commit_batch_with_timeline`.
 Use an origin that precedes every call. The checker still accepts schema
@@ -369,28 +369,41 @@ Use an origin that precedes every call. The checker still accepts schema
 | Window | Measured operation |
 | --- | --- |
 | `reserve_lock` | Acquire the writer mutex for sequence and offset reservation |
-| `reserve` (schemas 3 and 4) | Check conflicts, allocate sequences, reserve heap space and register in-flight writes under the writer mutex |
+| `reserve` (schemas 3–5) | Check conflicts, allocate sequences, reserve heap space and register in-flight writes under the writer mutex |
 | `heap_write_lock`, `heap_write` | Acquire the heap mutex, then write the batch at its reserved offsets |
 | `wal_append_lock`, `wal_append` | Acquire the WAL mutex, then append the batch without syncing |
-| `group_join` | Join a group, including the covering sync for a follower |
+| `group_join` | Join a group and, for followers, wait for the leader's result |
 | `sync_heap_lock`, `sync_wal_lock` | Leader acquires the heap mutex, then the WAL mutex |
-| `heap_sync`, `wal_sync` | Leader syncs the heap and then the WAL while holding both mutexes |
+| `heap_sync`, `wal_sync` | Leader syncs the heap and then the WAL while holding both mutexes. Both are null when reusing a sync |
 | `publish_lock`, `publish` | Reacquire the writer mutex, then publish to the memtable and finish bookkeeping |
 
 The checker rejects overlapping windows within a call, overlapping known
-critical sections on the same mutex and followers whose join window
-misses the leader's sync. All four leader-only windows are null for followers.
-In schemas 3 and 4, reservations and publications share the same writer mutex.
+critical sections on the same mutex and followers that return before
+the leader confirms durability. All four leader-only windows are null
+for followers.
+In schemas 3–5, reservations and publications share the same writer mutex.
 Their protected intervals can touch but cannot overlap. Schema 2 measures
 only the wait for reservation, so the checker can compare publications
 with each other but cannot check them against reservations.
 
-Schema 4 also records `events` under the group state mutex. A leader
-opens its epoch during `group_join` and closes it after the WAL sync,
+Schemas 4 and 5 record group transitions under the group state mutex. A leader
+opens its epoch during `group_join` and closes it after confirming durability,
 before requesting the publication lock. Only leaders have `opened_ns`
 and `closed_ns`. Every queued writer records `queued_ns` and its target
 epoch in `queued_for`, including a waiter promoted to leader. A writer
 that immediately becomes leader has null queue fields.
+
+Schema 5 records byte offsets under the WAL mutex. Each writer reports
+`events.wal_end` after appending. The leader reports `events.durable_end`
+after a successful sync or reuse. In this single-segment benchmark the
+checker compares these positions against append order and lock times.
+It requires every member's batch to be covered and rejects reuse that
+advances the durable end.
+
+`sync_pairs` counts physical heap and WAL sync pairs. `reused_groups`
+counts epochs that reused an earlier pair. Their sum is `sync_groups`.
+Divide `verified_after_reopen` by `sync_pairs` for writes per physical
+pair. Earlier report versions have one pair per epoch.
 
 Registration for epoch N must occur while N−1 is active. A follower
 must stay in `group_join` through the close of N. Timestamps can tie at

@@ -75,6 +75,68 @@ def event_smoke():
     return report
 
 
+def coverage_smoke():
+    report = event_smoke()
+    report.update(schema_version=5, writers=4, sync_pairs=510, reused_groups=1)
+    for i, call in enumerate(report["calls"]):
+        call["writer"] = i % 4
+        end = (i + 1) * 10
+        call["events"].update(wal_end=end, durable_end=end if call["group"]["leader"] else None)
+
+    # Epoch 3 appends before epoch 2 takes the file locks.
+    report["calls"][2]["events"]["durable_end"] = 40
+    early = report["calls"][3]
+    early["start_ns"] = 205
+    early["events"].update(queued_ns=215, queued_for=3)
+    for name, window in early["windows"].items():
+        window["start_ns"] -= 95
+        if name == "group_join":
+            break
+        window["end_ns"] -= 95
+    early["windows"].update(heap_sync=None, wal_sync=None)
+    return report
+
+
+class CoverageTests(unittest.TestCase):
+    def test_reused_prefix(self):
+        report = coverage_smoke()
+        self.assertEqual(check(report), {1: 510, 2: 1})
+        totals = phase_summary(report["calls"])["all"]["phase_totals_ns"]
+        self.assertEqual(totals["wal_sync"], 510 * 10)
+        self.assertEqual(totals["sync_wal_lock"], 511)
+
+    def test_invalid_coverage(self):
+        for index, changes in [
+            (0, {"wal_end": True}), (0, {"durable_end": 20}),
+            (1, {"durable_end": 40}), (1, {"wal_end": 30}),
+            (2, {"durable_end": 30}), (2, {"durable_end": 39}),
+            (3, {"durable_end": 50}), (3, {"wal_end": 45}),
+            (4, {"durable_end": 40}),
+        ]:
+            with self.subTest(index=index, changes=changes), self.assertRaises(AssertionError):
+                report = coverage_smoke()
+                report["calls"][index]["events"].update(changes)
+                check(report)
+
+    def test_missing_or_partial_sync(self):
+        for phase in ("heap_sync", "wal_sync", "sync_heap_lock", "sync_wal_lock"):
+            with self.subTest(phase=phase), self.assertRaises(AssertionError):
+                report = coverage_smoke()
+                report["calls"][0]["windows"][phase] = None
+                check(report)
+        report = coverage_smoke()
+        report["calls"][0]["windows"].update(heap_sync=None, wal_sync=None)
+        with self.assertRaisesRegex(AssertionError, "reused sync advanced"):
+            check(report)
+
+    def test_sync_accounting(self):
+        for field in ("sync_pairs", "reused_groups"):
+            with self.subTest(field=field), self.assertRaises(AssertionError):
+                report = coverage_smoke()
+                report[field] += 1
+                check(report)
+
+
 class GroupEventTests(unittest.TestCase):
     def test_registration_after_close_before_publication(self):
         report = event_smoke()
