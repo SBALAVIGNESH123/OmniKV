@@ -2,8 +2,7 @@
 //!
 //! This module contains critical production infrastructure:
 //!
-//! 1. **Group Commit** — coalesces multiple concurrent fsyncs into one,
-//!    reducing I/O syscalls by 10-50x under high write load.
+//! 1. **Group Commit** — lets eligible writers share a heap and WAL sync pair.
 //!
 //! 2. **Per-User Rate Limiter** — token bucket rate limiting keyed by
 //!    user/IP, preventing any single client from monopolizing the database.
@@ -209,6 +208,11 @@ pub struct GroupCommitGuard<'a> {
 }
 
 impl GroupCommitGuard<'_> {
+    #[cfg(feature = "commit-timing")]
+    pub(crate) const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Leader only: publishes the fsync outcome so the group's followers are
     /// released with the same result.
     pub fn mark_synced(self, result: Result<(), OmniError>) {

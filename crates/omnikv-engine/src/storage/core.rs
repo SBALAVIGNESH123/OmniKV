@@ -20,6 +20,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
+/// The local sync that covers a write. Epoch numbers are scoped to an open database.
+#[cfg(feature = "commit-timing")]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct CommitGroup {
+    pub epoch: u64,
+    pub leader: bool,
+}
+
 /// Per-call wall times in nanoseconds. A missing value means the phase did not run.
 #[cfg(feature = "commit-timing")]
 #[derive(Default, Debug, serde::Serialize)]
@@ -29,6 +37,9 @@ pub struct CommitTimings {
     pub heap_sync: Option<u64>,
     pub wal_sync: Option<u64>,
     pub publish_lock: Option<u64>,
+    // Keep group identity separate from the schema 3 duration fields.
+    #[serde(skip)]
+    pub group: Option<CommitGroup>,
 }
 
 #[cfg(not(feature = "commit-timing"))]
@@ -5041,6 +5052,8 @@ impl OmniKV {
     }
 
     /// Measure local phases on the calling thread, including partial progress on error.
+    /// Followers wait in `group_join` and leave both sync times empty. Cluster
+    /// gateway calls do not report the apply thread's phases or sync group.
     #[cfg(feature = "commit-timing")]
     pub fn commit_batch_timed(&self, tx: &WriteBatch) -> (Result<u64, OmniError>, CommitTimings) {
         let mut times = CommitTimings::default();
@@ -5922,6 +5935,13 @@ impl OmniKV {
         // ── GROUP COMMIT: batch heap + WAL fsyncs ──
         let sync_outcome = {
             let guard = time_phase!(times.group_join, self.group_commit.join_group())?;
+            #[cfg(feature = "commit-timing")]
+            {
+                times.group = Some(CommitGroup {
+                    epoch: guard.epoch(),
+                    leader: guard.is_leader,
+                });
+            }
             if guard.is_leader {
                 let result = self.sync_group_commit_files(times);
                 // Followers are released with this outcome.
@@ -7737,6 +7757,68 @@ mod tests {
     use super::*;
     use std::io;
     use tempfile::TempDir;
+
+    #[cfg(feature = "commit-timing")]
+    #[test]
+    fn timed_writers_report_the_same_covering_sync() {
+        use std::time::{Duration, Instant};
+
+        struct EmptyEpoch<'a>(Option<crate::hardening::GroupCommitGuard<'a>>);
+        impl Drop for EmptyEpoch<'_> {
+            fn drop(&mut self) {
+                if let Some(guard) = self.0.take() {
+                    guard.mark_synced(Ok(()));
+                }
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        let keys = ["one", "two", "three"];
+        let samples = std::thread::scope(|scope| {
+            // An empty first epoch holds all real writers for the next sync.
+            let gate = EmptyEpoch(Some(db.group_commit.join_group().unwrap()));
+            let writers = keys.map(|key| {
+                let db = &db;
+                scope.spawn(move || {
+                    let mut batch = WriteBatch::new();
+                    batch.set(key, key.into()).unwrap();
+                    let (result, times) = db.commit_batch_timed(&batch);
+                    result.unwrap();
+                    times
+                })
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while db.group_commit.stats().1 < keys.len() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let queued = db.group_commit.stats().1;
+            drop(gate);
+            assert_eq!(queued, keys.len());
+            writers.map(|writer| writer.join().unwrap())
+        });
+
+        assert_eq!(db.group_commit.stats(), (2, 0));
+        let mut leaders = 0;
+        for times in samples {
+            let group = times.group.unwrap();
+            assert_eq!(group.epoch, 2);
+            assert!(times.group_join.is_some());
+            assert_eq!(times.heap_sync.is_some(), group.leader);
+            assert_eq!(times.wal_sync.is_some(), group.leader);
+            assert!(times.publish_lock.is_some());
+            leaders += usize::from(group.leader);
+        }
+        assert_eq!(leaders, 1);
+        drop(db);
+        let db = open();
+        for key in keys {
+            assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(key));
+        }
+    }
 
     #[test]
     fn prefix_cursor_keeps_its_heap_and_exact_resume_key() {

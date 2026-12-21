@@ -51,14 +51,14 @@ fn backlog(db: &OmniKV) -> Backlog {
     }
 }
 
-fn ns(duration: Duration) -> u64 {
+pub fn ns(duration: Duration) -> u64 {
     duration
         .as_nanos()
         .try_into()
         .expect("duration exceeds u64 nanoseconds")
 }
 
-fn row(i: u32) -> (String, String) {
+pub fn row(i: u32) -> (String, String) {
     let mut rng = StdRng::seed_from_u64(u64::from(i));
     (
         format!("sustained:{i:08}"),

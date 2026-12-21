@@ -131,6 +131,8 @@ jobs:
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: Verify commit timings on sync failure
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints,commit-timing --locked -- timed_commit_stops_at_the_failed_sync --exact
+    - name: Verify one sync covers queued writers
+      run: cargo test -p omnikv-engine --lib --features commit-timing --locked -- storage::core::tests::timed_writers_report_the_same_covering_sync --exact
     - name: Deterministic storage simulator with failure injection enabled
       run: cargo test -p omnikv-engine --test storage_simulator_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: External OS process-kill crash oracle with deterministic mid-operation pause hooks
@@ -447,6 +449,13 @@ jobs:
         python3 scripts/check_sustained_benchmark.py target/omnikv-timed-smoke.json --phase-summary
         cargo bench -p omnikv-engine --bench reproducible_bench --features commit-timing --locked -- --profile stall-check --sustained-rate 1000 --json-out target/omnikv-timed-stall.json
         python3 scripts/test_sustained_benchmark.py target/omnikv-sustained-smoke.json target/omnikv-deferred-smoke.json target/omnikv-timed-stall.json
+    - name: Group commit accounting
+      run: |
+        cargo bench -p omnikv-engine --bench reproducible_bench --features commit-timing --locked -- --profile smoke --group-writers 1 --json-out target/omnikv-group-single.json
+        cargo bench -p omnikv-engine --bench reproducible_bench --features commit-timing --locked -- --profile smoke --group-writers 8 --json-out target/omnikv-group-eight.json
+        python3 scripts/check_group_commit.py target/omnikv-group-single.json --writers 1
+        python3 scripts/check_group_commit.py target/omnikv-group-eight.json --writers 8
+        python3 -m unittest scripts/test_group_commit.py
     - name: Verify rejected write accounting and recovery
       run: |
         cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile stall-check --sustained-rate 1000 --json-out target/omnikv-stall-check.json
@@ -462,6 +471,8 @@ jobs:
           target/omnikv-deferred-smoke.json
           target/omnikv-timed-smoke.json
           target/omnikv-timed-stall.json
+          target/omnikv-group-single.json
+          target/omnikv-group-eight.json
           target/omnikv-stall-check.json
 
   fmt:

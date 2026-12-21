@@ -29,6 +29,8 @@ omni.toml
 *.py
 !scripts/ci_all_integration_tests.py
 !scripts/check_sustained_benchmark.py
+!scripts/check_group_commit.py
+!scripts/test_group_commit.py
 !scripts/test_sustained_benchmark.py
 !scripts/pg16_diff_oracle.py
 !scripts/test_pg16_diff_oracle.py
