@@ -108,7 +108,21 @@ impl FailRegistry {
 
 #[cfg(all(test, feature = "failpoints"))]
 thread_local! {
-    pub(crate) static FAIL_ONCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static FAIL_SEQUENCE: std::cell::Cell<&'static [&'static str]> = const { std::cell::Cell::new(&[]) };
+}
+
+/// Fail matching calls in order on this thread, restoring the outer scope on exit.
+#[cfg(all(test, feature = "failpoints"))]
+pub(crate) fn with_failures<T>(points: &'static [&'static str], run: impl FnOnce() -> T) -> T {
+    struct Restore(&'static [&'static str]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_SEQUENCE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(FAIL_SEQUENCE.replace(points));
+    run()
 }
 
 /// Trigger a named failure point when the `failpoints` feature is enabled.
@@ -121,8 +135,10 @@ pub fn maybe_fail(name: &str) -> std::io::Result<()> {
     #[cfg(feature = "failpoints")]
     {
         #[cfg(test)]
-        if FAIL_ONCE.get() == Some(name) {
-            FAIL_ONCE.set(None);
+        if let Some((&next, rest)) = FAIL_SEQUENCE.get().split_first()
+            && next == name
+        {
+            FAIL_SEQUENCE.set(rest);
             return Err(std::io::Error::other(format!(
                 "failure point armed: {name}"
             )));
@@ -147,6 +163,22 @@ mod tests {
     use std::sync::Mutex;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn scoped_failures_are_ordered_and_restore_unconsumed_faults() {
+        with_failures(&["outer"], || {
+            with_failures(&["first", "second", "unused"], || {
+                maybe_fail("second").unwrap();
+                maybe_fail("first").unwrap_err();
+                maybe_fail("first").unwrap();
+                maybe_fail("second").unwrap_err();
+            });
+            maybe_fail("unused").unwrap();
+            maybe_fail("outer").unwrap_err();
+        });
+        maybe_fail("outer").unwrap();
+    }
 
     #[test]
     fn arm_and_disarm() {

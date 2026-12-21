@@ -260,10 +260,10 @@ fn wal_rollback_failure_after_fsync_trips_engine_write_fence() {
             .commit_batch(&failing)
             .expect_err("commit with failed fsync + rollback must fail");
         registry.reset();
-        assert!(
-            err.to_string().contains(sync_fp),
-            "{sync_fp}: failing commit must report injected fsync error, got: {err}"
-        );
+        let message = err.to_string();
+        assert!(message.contains(sync_fp), "{message}");
+        assert!(message.contains("wal::truncate_open"), "{message}");
+        assert!(message.contains("commit outcome unknown"), "{message}");
 
         // Before reopening, prove that `discard_undurable()` actually reached
         // the injected `wal::truncate_open` failure and recorded that rollback

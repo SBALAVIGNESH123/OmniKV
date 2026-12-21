@@ -649,6 +649,8 @@ impl WriteAheadLog {
         file.set_len(target_offset)
             .map_err(|e| OmniError::IoError(format!("WAL truncate: {}", e)))?;
         if sync_truncation {
+            crate::failpoints::maybe_fail("wal::truncate_sync")
+                .map_err(|e| OmniError::IoError(format!("WAL truncate fsync: {e}")))?;
             file.sync_all()
                 .map_err(|e| OmniError::IoError(format!("WAL truncate fsync: {}", e)))?;
         }
