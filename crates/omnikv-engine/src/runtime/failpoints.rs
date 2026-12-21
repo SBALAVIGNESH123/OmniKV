@@ -106,6 +106,11 @@ impl FailRegistry {
     }
 }
 
+#[cfg(all(test, feature = "failpoints"))]
+thread_local! {
+    pub(crate) static FAIL_ONCE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// Trigger a named failure point when the `failpoints` feature is enabled.
 ///
 /// In a normal build this is an inlined no-op. With the feature enabled, an
@@ -115,6 +120,13 @@ impl FailRegistry {
 pub fn maybe_fail(name: &str) -> std::io::Result<()> {
     #[cfg(feature = "failpoints")]
     {
+        #[cfg(test)]
+        if FAIL_ONCE.get() == Some(name) {
+            FAIL_ONCE.set(None);
+            return Err(std::io::Error::other(format!(
+                "failure point armed: {name}"
+            )));
+        }
         let registry = FailRegistry::new();
         if let Some(hook) = registry.get_hook(name) {
             hook();

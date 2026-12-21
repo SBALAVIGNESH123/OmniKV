@@ -7980,6 +7980,30 @@ mod tests {
     fn queued_writers<T: Send>(
         commit: impl Fn(&OmniKV, &WriteBatch) -> (T, CommitGroup) + Sync,
     ) -> [(T, CommitGroup); 3] {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        let keys = ["one", "two", "three"];
+        let samples = run_queued(&db, keys, commit);
+        assert_eq!(db.group_commit.stats(), (2, 0));
+        assert!(samples.iter().all(|(_, group)| group.epoch == 2));
+        assert_eq!(samples.iter().filter(|(_, group)| group.leader).count(), 1);
+        drop(db);
+        let db = open();
+        for key in keys {
+            assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(key));
+        }
+        samples
+    }
+
+    #[cfg(feature = "commit-timing")]
+    fn run_queued<T: Send>(
+        db: &OmniKV,
+        keys: [&str; 3],
+        commit: impl Fn(&OmniKV, &WriteBatch) -> T + Sync,
+    ) -> [T; 3] {
         use std::time::{Duration, Instant};
 
         struct EmptyEpoch<'a>(Option<crate::hardening::GroupCommitGuard<'a>>);
@@ -7991,17 +8015,10 @@ mod tests {
             }
         }
 
-        let dir = TempDir::new().unwrap();
-        let manifest = dir.path().join("manifest");
-        let wal = dir.path().join("wal");
-        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
-        let db = open();
-        let keys = ["one", "two", "three"];
-        let samples = std::thread::scope(|scope| {
-            // An empty first epoch holds all real writers for the next sync.
+        std::thread::scope(|scope| {
+            // Hold all writers for the same covering sync.
             let gate = EmptyEpoch(Some(db.group_commit.join_group().unwrap()));
             let writers = keys.map(|key| {
-                let db = &db;
                 let commit = &commit;
                 scope.spawn(move || {
                     let mut batch = WriteBatch::new();
@@ -8017,17 +8034,85 @@ mod tests {
             drop(gate);
             assert_eq!(queued, keys.len());
             writers.map(|writer| writer.join().unwrap())
-        });
+        })
+    }
 
-        assert_eq!(db.group_commit.stats(), (2, 0));
-        assert!(samples.iter().all(|(_, group)| group.epoch == 2));
-        assert_eq!(samples.iter().filter(|(_, group)| group.leader).count(), 1);
-        drop(db);
-        let db = open();
-        for key in keys {
-            assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(key));
+    #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
+    #[test]
+    fn failed_group_sync_fences_all_queued_writers_and_recovers() {
+        for point in ["heap::sync_data", "wal::sync"] {
+            let dir = TempDir::new().unwrap();
+            let manifest = dir.path().join("manifest");
+            let wal = dir.path().join("wal");
+            let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+            let db = open();
+            let mut seed = WriteBatch::new();
+            seed.set("one", "durable".into()).unwrap();
+            db.commit_batch(&seed).unwrap();
+
+            let origin = std::time::Instant::now();
+            let samples = run_queued(&db, ["one", "two", "three"], |db, batch| {
+                // Only the elected leader will reach the fault. Other tests share the process.
+                crate::failpoints::FAIL_ONCE.set(Some(point));
+                let (result, group, timeline) = db.commit_batch_with_timeline(batch, origin);
+                let error = result.unwrap_err().to_string();
+                assert!(db.is_write_fenced());
+                assert!(error.contains(point), "{error}");
+                (group, timeline)
+            });
+            assert_eq!(db.group_commit.stats(), (3, 0));
+            assert!(db.group_commit.is_poisoned());
+            assert!(db.in_flight_write_keys.lock().unwrap().is_empty());
+            assert_eq!(
+                samples.iter().filter(|(group, _)| group.is_some()).count(),
+                1
+            );
+            for (group, timeline) in samples {
+                let events = timeline.events;
+                let windows = timeline.windows;
+                let join = windows.group_join.unwrap();
+                assert_eq!(events.queued_for, Some(3));
+                let queued = events.queued_ns.unwrap();
+                assert!(join.start_ns <= queued && queued <= join.end_ns);
+                assert!(windows.wal_append.is_some());
+                assert!(windows.publish_lock.is_none() && windows.publish.is_none());
+                let leader = group.is_some();
+                assert_eq!(events.opened_ns.is_some(), leader);
+                assert_eq!(events.closed_ns.is_some(), leader);
+                assert_eq!(windows.sync_heap_lock.is_some(), leader);
+                assert_eq!(windows.sync_wal_lock.is_some(), leader);
+                assert_eq!(windows.heap_sync.is_some(), leader && point == "wal::sync");
+                assert_eq!(windows.wal_sync.is_some(), leader && point == "wal::sync");
+                if let Some(group) = group {
+                    assert!(group.leader);
+                    assert_eq!(group.epoch, 3);
+                    assert!(queued <= events.opened_ns.unwrap());
+                    assert!(join.end_ns <= events.closed_ns.unwrap());
+                }
+            }
+
+            let check = |db: &OmniKV| {
+                let seq = db.get_seq();
+                assert_eq!(db.find("one", seq).unwrap().as_deref(), Some("durable"));
+                for key in ["two", "three", "later"] {
+                    assert_eq!(db.find(key, seq).unwrap(), None);
+                }
+            };
+            let mut later = WriteBatch::new();
+            later.set("later", "ok".into()).unwrap();
+            assert!(db.commit_batch(&later).is_err());
+            check(&db);
+            drop(db);
+            let db = open();
+            check(&db);
+            db.commit_batch(&later).unwrap();
+            drop(db);
+            let db = open();
+            assert_eq!(
+                db.find("later", db.get_seq()).unwrap().as_deref(),
+                Some("ok")
+            );
         }
-        samples
     }
 
     #[test]
