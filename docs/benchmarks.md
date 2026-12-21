@@ -358,7 +358,7 @@ its own schemas and requires all five timings on timed successful writes.
 
 #### Reading the group commit timeline
 
-Group-commit schema 2 stores `windows` in place of `phases_ns`. Each
+Group-commit schemas 2 and 3 store `windows` in place of `phases_ns`. Each
 window has `start_ns` and `end_ns` offsets from the common monotonic
 start. Rust callers can pass that start to `commit_batch_with_timeline`.
 Use an origin that precedes every call. The checker still accepts schema
@@ -367,6 +367,7 @@ Use an origin that precedes every call. The checker still accepts schema
 | Window | Measured operation |
 | --- | --- |
 | `reserve_lock` | Acquire the writer mutex for sequence and offset reservation |
+| `reserve` (schema 3) | Check conflicts, allocate sequences, reserve heap space and register in-flight writes under the writer mutex |
 | `heap_write_lock`, `heap_write` | Acquire the heap mutex, then write the batch at its reserved offsets |
 | `wal_append_lock`, `wal_append` | Acquire the WAL mutex, then append the batch without syncing |
 | `group_join` | Join a group, including the covering sync for a follower |
@@ -377,13 +378,18 @@ Use an origin that precedes every call. The checker still accepts schema
 The checker rejects overlapping windows within a call, overlapping known
 critical sections on the same mutex and followers whose join window
 misses the leader's sync. All four leader-only windows are null for followers.
+In schema 3, reservations and publications share the same writer mutex.
+Their protected intervals can touch but cannot overlap. Schema 2 measures
+only the wait for reservation, so the checker can compare publications
+with each other but cannot check them against reservations.
 
 The summary totals each window for all calls and for the slowest 1% by
 call duration, rounding the count up and breaking ties by key index.
 Divide each total by that group's `commit_ns` to get its share of summed
 writer time. Concurrent calls overlap, so these totals can exceed the
-elapsed runtime. `other` includes preparation inside the engine, validation,
-reservation work, metrics and gaps between windows. Lock acquisition
+elapsed runtime. `other` includes preparation inside the engine, validation
+outside the measured phases, metrics and gaps between windows. In schema
+2 it also includes reservation work. Lock acquisition
 time includes scheduling delay. A long acquisition alone cannot identify
 the lock holder or establish how much time the device spent servicing I/O.
 

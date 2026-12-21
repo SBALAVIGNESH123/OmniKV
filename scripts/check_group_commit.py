@@ -13,17 +13,22 @@ else:
     from check_sustained_benchmark import PHASES, check_latency
 
 LEADER_ONLY = ("sync_heap_lock", "sync_wal_lock", "heap_sync", "wal_sync")
-WINDOWS = (
-    "reserve_lock", "heap_write_lock", "heap_write", "wal_append_lock",
+AFTER_RESERVATION = (
+    "heap_write_lock", "heap_write", "wal_append_lock",
     "wal_append", "group_join", *LEADER_ONLY, "publish_lock", "publish",
 )
+WINDOWS = {
+    2: ("reserve_lock", *AFTER_RESERVATION),
+    3: ("reserve_lock", "reserve", *AFTER_RESERVATION),
+}
 
 
-def check_windows(call, held):
+def check_windows(call, held, version):
     windows = call["windows"]
-    assert isinstance(windows, dict) and windows.keys() == set(WINDOWS), "invalid commit windows"
+    expected = WINDOWS[version]
+    assert isinstance(windows, dict) and windows.keys() == set(expected), "invalid commit windows"
     previous = call["start_ns"]
-    for name in WINDOWS:
+    for name in expected:
         span = windows[name]
         if name in LEADER_ONLY and not call["group"]["leader"]:
             assert span is None, f"follower executed {name}"
@@ -42,6 +47,8 @@ def check_windows(call, held):
         if end > start:
             held[lock].append((start, end))
 
+    if version == 3:
+        record("writer", "reserve_lock", "reserve")
     record("heap", "heap_write_lock", "heap_write")
     record("wal", "wal_append_lock", "wal_append")
     record("writer", "publish_lock", "publish")
@@ -76,7 +83,7 @@ def phase_summary(calls):
 
     def summarize(group):
         total = sum(map(elapsed, group))
-        times = dict.fromkeys(WINDOWS, 0)
+        times = dict.fromkeys(group[0]["windows"], 0)
         for call in group:
             for name, window in call["windows"].items():
                 if window is not None:
@@ -120,7 +127,7 @@ def check_group(calls, previous_sync_end=0):
 def check(report):
     assert report["name"] == "group-commit"
     version = report["schema_version"]
-    assert type(version) is int and version in (1, 2)
+    assert type(version) is int and version in (1, *WINDOWS)
     writers = report["writers"]
     assert type(writers) is int and 1 <= writers <= 64
     count = {"smoke": 512, "standard": 20_000}[report["metadata"]["profile"]]
@@ -140,9 +147,9 @@ def check(report):
         epoch = call["group"]["epoch"]
         assert type(epoch) is int and epoch > last_epoch[w], "writer reused an epoch"
         assert type(call["group"]["leader"]) is bool
-        if version == 2:
+        if version in WINDOWS:
             assert "windows" in call and "phases_ns" not in call
-            check_windows(call, held)
+            check_windows(call, held, version)
         else:
             assert "phases_ns" in call and "windows" not in call
         groups[epoch].append(call)
@@ -156,7 +163,7 @@ def check(report):
         spans.sort()
         for (_, end), (start, _) in zip(spans, spans[1:]):
             assert end <= start, f"overlapping {lock} critical sections"
-    if version == 2:
+    if version in WINDOWS:
         previous = None
         for epoch in range(1, n + 1):
             previous = check_sync(groups[epoch], previous)
@@ -181,14 +188,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--writers", type=int, help="Require the requested writer count")
-    parser.add_argument("--phase-summary", action="store_true", help="Show schema 2 phase totals")
+    parser.add_argument("--phase-summary", action="store_true", help="Show timeline phase totals")
     args = parser.parse_args()
     data = json.loads(args.report.read_text(encoding="utf-8"))
     if args.writers is not None:
         assert data["writers"] == args.writers
     output = {"groups_by_write_count": check(data)}
     if args.phase_summary:
-        if data["schema_version"] != 2:
-            parser.error("--phase-summary requires group-commit schema 2")
+        if data["schema_version"] not in WINDOWS:
+            parser.error("--phase-summary requires group-commit schema 2 or 3")
         output.update(phase_summary(data["calls"]))
     print(json.dumps(output, indent=2))

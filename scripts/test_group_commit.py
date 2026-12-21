@@ -31,7 +31,7 @@ def smoke():
 
 def timeline_smoke():
     report = smoke()
-    report["schema_version"] = 2
+    report["schema_version"] = 3
     for i, call in enumerate(report["calls"]):
         del call["phases_ns"]
         leader = i != 1
@@ -43,9 +43,10 @@ def timeline_smoke():
             return {"start_ns": start + a, "end_ns": start + b}
 
         call["windows"] = {
-            "reserve_lock": window(0, 1), "heap_write_lock": window(1, 2),
-            "heap_write": window(2, 3), "wal_append_lock": window(3, 4),
-            "wal_append": window(4, 5), "group_join": window(5, 10 if leader else 84),
+            "reserve_lock": window(0, 1), "reserve": window(1, 2),
+            "heap_write_lock": window(2, 3), "heap_write": window(3, 4),
+            "wal_append_lock": window(4, 5), "wal_append": window(5, 6),
+            "group_join": window(6, 10 if leader else 84),
             "sync_heap_lock": window(10, 11) if leader else None,
             "sync_wal_lock": window(11, 12) if leader else None,
             "heap_sync": window(12, 30) if leader else None,
@@ -64,9 +65,25 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(summary["all"]["phase_totals_ns"]["heap_sync"], 511 * 18)
         tail = summary["slowest_1pct"]
         self.assertEqual(tail["samples"], 6)
+        self.assertEqual(tail["phase_totals_ns"]["reserve"], 6)
         self.assertEqual(tail["phase_totals_ns"]["wal_sync"], 5 * 10)
         self.assertEqual(sum(tail["phase_totals_ns"].values()), 600)
         self.assertEqual(tail["phase_totals_ns"]["other"], 5 * 57 + 13)
+
+    def test_reservation_required_only_in_schema_three(self):
+        report = timeline_smoke()
+        for call in report["calls"]:
+            del call["windows"]["reserve"]
+        with self.assertRaisesRegex(AssertionError, "invalid commit windows"):
+            check(report)
+        report["schema_version"] = 2
+        self.assertEqual(check(report), {1: 510, 2: 1})
+        totals = phase_summary(report["calls"])["all"]["phase_totals_ns"]
+        self.assertNotIn("reserve", totals)
+        self.assertEqual(totals["other"], 511 * 58 + 14)
+        report["calls"][0]["windows"]["reserve"] = {"start_ns": 101, "end_ns": 102}
+        with self.assertRaisesRegex(AssertionError, "invalid commit windows"):
+            check(report)
 
     def test_invalid_or_missing_windows(self):
         for i, phase, replacement in [
@@ -75,6 +92,8 @@ class TimelineTests(unittest.TestCase):
             (0, "publish", {"start_ns": 191, "end_ns": 201}),
             (0, "heap_sync", {"start_ns": 130, "end_ns": 129}),
             (0, "reserve_lock", {"start_ns": True, "end_ns": 101}),
+            (0, "reserve", None),
+            (0, "reserve", {"start_ns": 101, "end_ns": 103}),
             (1, "group_join", {"start_ns": 191, "end_ns": 244}),
             (1, "group_join", {"start_ns": 211, "end_ns": 244}),
             (1, "group_join", {"start_ns": 165, "end_ns": 239}),
@@ -88,6 +107,47 @@ class TimelineTests(unittest.TestCase):
         report = timeline_smoke()
         report["calls"][0]["windows"]["wal_sync"]["end_ns"] = 170
         with self.assertRaisesRegex(AssertionError, "overlapping heap"):
+            check(report)
+
+    def test_wal_append_during_sync(self):
+        report = timeline_smoke()
+        follower = report["calls"][1]
+        follower["start_ns"] = 105
+        for phase in ("reserve_lock", "reserve", "heap_write_lock", "heap_write"):
+            for edge in ("start_ns", "end_ns"):
+                follower["windows"][phase][edge] -= 55
+        follower["windows"]["wal_append_lock"] = {"start_ns": 109, "end_ns": 120}
+        follower["windows"]["wal_append"]["start_ns"] = 120
+        with self.assertRaisesRegex(AssertionError, "overlapping wal"):
+            check(report)
+
+    def test_concurrent_reservations(self):
+        report = timeline_smoke()
+        follower = report["calls"][1]
+        follower["start_ns"] = 100
+        follower["windows"]["reserve_lock"] = {"start_ns": 100, "end_ns": 101}
+        follower["windows"]["reserve"] = {"start_ns": 101, "end_ns": 102}
+        with self.assertRaisesRegex(AssertionError, "overlapping writer"):
+            check(report)
+
+    def test_reservation_during_publication(self):
+        report = timeline_smoke()
+        next_call = report["calls"][3]
+        next_call["start_ns"] = 290
+        next_call["windows"]["reserve_lock"] = {"start_ns": 290, "end_ns": 291}
+        next_call["windows"]["reserve"] = {"start_ns": 291, "end_ns": 292}
+        with self.assertRaisesRegex(AssertionError, "overlapping writer"):
+            check(report)
+        next_call["windows"]["reserve_lock"]["end_ns"] = 293
+        next_call["windows"]["reserve"] = {"start_ns": 293, "end_ns": 294}
+        check(report)
+
+    def test_concurrent_publications(self):
+        report = timeline_smoke()
+        leader = report["calls"][2]["windows"]
+        leader["publish_lock"] = {"start_ns": 250, "end_ns": 251}
+        leader["publish"] = {"start_ns": 251, "end_ns": 253}
+        with self.assertRaisesRegex(AssertionError, "overlapping writer"):
             check(report)
 
     def test_epoch_order(self):

@@ -341,6 +341,10 @@ fn check_failed_sync(registry: &FailRegistry, point: &str, timeline: bool) {
             db.commit_batch_with_timeline(&batch, std::time::Instant::now());
         registry.reset();
         assert!(group.unwrap().leader);
+        let reserve = windows.reserve.unwrap();
+        assert!(windows.reserve_lock.unwrap().end_ns <= reserve.start_ns);
+        assert!(reserve.start_ns <= reserve.end_ns);
+        assert!(reserve.end_ns <= windows.heap_write_lock.unwrap().start_ns);
         assert!(windows.heap_write.is_some());
         assert!(windows.wal_append.is_some());
         assert!(windows.sync_heap_lock.is_some());

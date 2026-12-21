@@ -54,6 +54,7 @@ pub struct CommitWindow {
 #[non_exhaustive]
 pub struct CommitTimeline {
     pub reserve_lock: Option<CommitWindow>,
+    pub reserve: Option<CommitWindow>,
     pub heap_write_lock: Option<CommitWindow>,
     pub heap_write: Option<CommitWindow>,
     pub wal_append_lock: Option<CommitWindow>,
@@ -5856,6 +5857,8 @@ impl OmniKV {
         let (base_seq, reserved_offset, in_flight_guard, plain_write_guard) = {
             let _guard = time_phase!(times.reserve_lock, self.write_mutex.lock())
                 .map_err(|_| OmniError::LockPoisoned("commit_seq".into()))?;
+            #[cfg(feature = "commit-timing")]
+            let _reserve = times.timer(|w| &mut w.reserve);
             self.ensure_writes_not_fenced()?;
             if let Some(ssi_txn) = ssi_recheck {
                 if let Some(conflict) = self.ssi_history.check_prepared_txn_conflicts(ssi_txn) {

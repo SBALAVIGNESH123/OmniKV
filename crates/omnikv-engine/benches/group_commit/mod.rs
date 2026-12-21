@@ -108,7 +108,7 @@ pub fn run(profile: Profile, writers: u32) -> Value {
     verify(bench, count);
     json!({
         "name": "group-commit",
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_at_unix_seconds": unix_seconds(),
         "metadata": {
             "profile": profile.as_str(),
