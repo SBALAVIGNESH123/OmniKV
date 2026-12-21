@@ -312,6 +312,52 @@ share of elapsed call time. A long lock acquisition alone cannot identify
 the lock holder. Compare like builds and repeat runs before drawing
 conclusions. Add `--defer-maintenance` to the benchmark for a control run.
 
+### Concurrent group commit
+
+Use a fresh local database to measure how many writes share each pair
+of heap and WAL syncs. Keep the profile fixed across writer counts.
+
+```sh
+cargo bench --locked -p omnikv-engine --bench reproducible_bench --features commit-timing -- --profile smoke --group-writers 8 --json-out target/group-eight.json
+python3 scripts/check_group_commit.py target/group-eight.json --writers 8
+```
+
+`--group-writers` accepts 1 to 64 writers. Use 1 as the control. The
+smoke profile distributes 512 writes across the workers and standard
+distributes 20,000. Writer `i` owns keys with index modulo the writer
+count equal to `i`. Each worker prepares its next batch only after the
+previous commit returns. This closed-loop workload has no offered rate,
+scheduled maintenance or stall retries. Any commit error fails the run.
+
+Throughput covers the common start signal through the last return,
+including worker wake-up and row preparation. Latency covers each
+commit call. The benchmark reopens the database and verifies every key
+outside the timed interval. This checks recovery after an orderly close.
+
+Group-commit report schema 1 records the sync epoch and leader flag from
+the engine. Each epoch has one leader. Only that leader records heap and
+WAL sync durations. A follower waits in `group_join` and has null sync
+fields. Writers queued during an active sync need a later epoch to cover
+their writes. Epochs are local to this database instance. Cluster gateway
+calls do not expose the apply thread's local group or timings.
+
+With `commit-timing` enabled, Rust callers can use
+`commit_batch_timed_with_group` to get the commit result, the five phase
+durations and an optional group identity. A group identifies the sync
+attempt. Always check the commit result before treating the write as
+durable. `commit_batch_timed` returns the result and durations alone.
+
+The checker reconstructs groups, validates writer order and phase
+durations, and prints a histogram of group sizes. It computes the earliest
+possible sync completion in epoch order. Every member must have enough
+time left to acquire the publication lock after that sync. A follower
+can return after a later epoch completes. `writes_per_group`
+counts successful writes per sync pair. A value of one is valid even
+with several writers. A separate test queues writers deterministically.
+Compare throughput alongside p99 latency, since a larger group can also
+mean more waiting. The fixed-rate single-writer benchmark above keeps
+its own schemas and requires all five timings on timed successful writes.
+
 ## Regression process
 
 Use benchmark results as trend evidence, not single-run truth.
