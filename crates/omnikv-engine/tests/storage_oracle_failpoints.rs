@@ -337,10 +337,14 @@ fn check_failed_sync(registry: &FailRegistry, point: &str, timeline: bool) {
     batch.set("pending", "value".into()).unwrap();
     registry.arm(point);
     let result = if timeline {
-        let (result, group, windows) =
+        let (result, group, timeline) =
             db.commit_batch_with_timeline(&batch, std::time::Instant::now());
         registry.reset();
         assert!(group.unwrap().leader);
+        let windows = timeline.windows;
+        let events = timeline.events;
+        assert!(events.queued_ns.is_none() && events.queued_for.is_none());
+        assert!(events.opened_ns.unwrap() <= events.closed_ns.unwrap());
         let reserve = windows.reserve.unwrap();
         assert!(windows.reserve_lock.unwrap().end_ns <= reserve.start_ns);
         assert!(reserve.start_ns <= reserve.end_ns);

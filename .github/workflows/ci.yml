@@ -132,7 +132,9 @@ jobs:
     - name: Verify commit timings on sync failure
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints,commit-timing --locked -- timed_commit_stops_at_the_failed_sync --exact
     - name: Verify one sync covers queued writers
-      run: cargo test -p omnikv-engine --lib --features commit-timing --locked -- storage::core::tests::timed_writers_report_the_same_covering_sync --exact
+      run: |
+        cargo test -p omnikv-engine --lib --features commit-timing --locked -- storage::core::tests::timed_writers_report_the_same_covering_sync --exact
+        cargo test -p omnikv-engine --lib --features commit-timing --locked -- storage::core::tests::queued_writers_record_registration_and_epoch_boundaries --exact
     - name: Deterministic storage simulator with failure injection enabled
       run: cargo test -p omnikv-engine --test storage_simulator_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: External OS process-kill crash oracle with deterministic mid-operation pause hooks

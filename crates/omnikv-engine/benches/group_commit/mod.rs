@@ -5,7 +5,7 @@ use super::{BenchDb, LatencyTracker, Profile, command_output, per_second, unix_s
 use omni_engine::{CommitGroup, CommitTimeline, OmniKV, WriteBatch};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Serialize)]
@@ -15,27 +15,41 @@ struct Call {
     start_ns: u64,
     end_ns: u64,
     group: CommitGroup,
-    windows: CommitTimeline,
+    #[serde(flatten)]
+    timeline: CommitTimeline,
+}
+
+struct StartGate<'a>(&'a OnceLock<Option<Instant>>);
+
+impl Drop for StartGate<'_> {
+    fn drop(&mut self) {
+        // Release waiting workers if setup fails before the common start.
+        let _ = self.0.set(None);
+    }
 }
 
 fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
+    let start = OnceLock::new();
     std::thread::scope(|scope| {
+        let gate = StartGate(&start);
         let (ready, waiting) = mpsc::channel();
         let mut handles = Vec::new();
         for writer in 0..writers {
             let ready = ready.clone();
+            let start = &start;
             handles.push(scope.spawn(move || {
                 let mut calls = Vec::with_capacity(count.div_ceil(writers) as usize);
-                let (start, wait) = mpsc::channel::<Instant>();
-                ready.send(start).unwrap();
+                ready.send(()).unwrap();
                 drop(ready);
-                let epoch = wait.recv().unwrap();
+                let Some(epoch) = *start.wait() else {
+                    return calls;
+                };
                 for i in (writer..count).step_by(writers as usize) {
                     let (key, value) = row(i);
                     let mut batch = WriteBatch::new();
                     batch.set(&key, value).unwrap();
                     let start_ns = ns(epoch.elapsed());
-                    let (result, group, windows) = db.commit_batch_with_timeline(&batch, epoch);
+                    let (result, group, timeline) = db.commit_batch_with_timeline(&batch, epoch);
                     let end_ns = ns(epoch.elapsed());
                     result.unwrap_or_else(|e| panic!("writer {writer} key {i}: {e}"));
                     calls.push(Call {
@@ -44,19 +58,15 @@ fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
                         start_ns,
                         end_ns,
                         group: group.expect("missing local group"),
-                        windows,
+                        timeline,
                     });
                 }
                 calls
             }));
         }
         drop(ready);
-        let starts: Vec<_> = waiting.into_iter().collect();
-        assert_eq!(starts.len(), writers as usize);
-        let epoch = Instant::now();
-        for start in starts {
-            start.send(epoch).unwrap();
-        }
+        assert_eq!(waiting.into_iter().count(), writers as usize);
+        gate.0.set(Some(Instant::now())).unwrap();
         handles
             .into_iter()
             .flat_map(|h| h.join().unwrap())
@@ -108,7 +118,7 @@ pub fn run(profile: Profile, writers: u32) -> Value {
     verify(bench, count);
     json!({
         "name": "group-commit",
-        "schema_version": 3,
+        "schema_version": 4,
         "generated_at_unix_seconds": unix_seconds(),
         "metadata": {
             "profile": profile.as_str(),

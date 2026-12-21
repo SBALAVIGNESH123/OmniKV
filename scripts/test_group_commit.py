@@ -56,6 +56,88 @@ def timeline_smoke():
     return report
 
 
+def event_smoke():
+    report = timeline_smoke()
+    report["schema_version"] = 4
+    for call in report["calls"]:
+        start = call["start_ns"]
+        if call["group"]["leader"]:
+            call["events"] = {
+                "opened_ns": start + 8, "closed_ns": start + 42,
+                "queued_for": None, "queued_ns": None,
+            }
+        else:
+            call["events"] = {
+                "opened_ns": None, "closed_ns": None,
+                "queued_for": 2, "queued_ns": start + 7,
+            }
+    report["calls"][0]["events"]["closed_ns"] = 180
+    return report
+
+
+class GroupEventTests(unittest.TestCase):
+    def test_registration_after_close_before_publication(self):
+        report = event_smoke()
+        first, follower = report["calls"][:2]
+        self.assertEqual(check(report), {1: 510, 2: 1})
+        first["events"]["closed_ns"] = 150
+        self.assertLess(150, follower["windows"]["group_join"]["start_ns"])
+        self.assertLess(follower["events"]["queued_ns"], first["windows"]["publish_lock"]["start_ns"])
+        with self.assertRaisesRegex(AssertionError, "outside the preceding epoch"):
+            check(report)
+
+    def test_registration_time_is_stronger_than_join_start(self):
+        report = event_smoke()
+        follower = report["calls"][1]
+        follower["events"]["queued_ns"] = 181
+        with self.assertRaisesRegex(AssertionError, "outside the preceding epoch"):
+            check(report)
+        follower["events"]["queued_ns"] = 180
+        check(report)
+
+    def test_queued_leader_can_open_before_previous_publication(self):
+        report = event_smoke()
+        report["writers"] = 3
+        for i, call in enumerate(report["calls"]):
+            call["writer"] = i % 3
+        leader = report["calls"][2]
+        leader["start_ns"] = 170
+        for name, window in leader["windows"].items():
+            window["start_ns"] -= 30
+            if name == "group_join":
+                break
+            window["end_ns"] -= 30
+        leader["events"].update(queued_for=2, queued_ns=177, opened_ns=181)
+        check(report)
+        leader["events"]["opened_ns"] = 179
+        with self.assertRaisesRegex(AssertionError, "opened before previous close"):
+            check(report)
+
+    def test_invalid_events(self):
+        for i, changes in [
+            (0, {"opened_ns": 111}), (0, {"closed_ns": 139}), (0, {"closed_ns": 191}),
+            (0, {"queued_ns": 107, "queued_for": 1}), (0, {"opened_ns": True}),
+            (1, {"queued_for": 3}), (1, {"queued_ns": 165}), (1, {"queued_ns": True}),
+            (1, {"queued_ns": None, "queued_for": None}), (1, {"opened_ns": 208}),
+            (1, {"closed_ns": 242}), (2, {"closed_ns": 245}),
+            (2, {"queued_for": 2}), (2, {"queued_ns": 207}),
+        ]:
+            with self.subTest(i=i, changes=changes), self.assertRaises(AssertionError):
+                report = event_smoke()
+                report["calls"][i]["events"].update(changes)
+                check(report)
+
+    def test_events_are_required_and_versioned(self):
+        report = event_smoke()
+        report["schema_version"] = 3
+        with self.assertRaisesRegex(AssertionError, "require schema 4"):
+            check(report)
+        report["schema_version"] = 4
+        del report["calls"][1]["events"]
+        with self.assertRaisesRegex(AssertionError, "invalid group events"):
+            check(report)
+
+
 class TimelineTests(unittest.TestCase):
     def test_phase_accounting_and_stable_tail(self):
         report = timeline_smoke()

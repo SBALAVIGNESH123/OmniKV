@@ -17,9 +17,11 @@ AFTER_RESERVATION = (
     "heap_write_lock", "heap_write", "wal_append_lock",
     "wal_append", "group_join", *LEADER_ONLY, "publish_lock", "publish",
 )
+RESERVATION_WINDOWS = ("reserve_lock", "reserve", *AFTER_RESERVATION)
 WINDOWS = {
     2: ("reserve_lock", *AFTER_RESERVATION),
-    3: ("reserve_lock", "reserve", *AFTER_RESERVATION),
+    3: RESERVATION_WINDOWS,
+    4: RESERVATION_WINDOWS,
 }
 
 
@@ -47,7 +49,7 @@ def check_windows(call, held, version):
         if end > start:
             held[lock].append((start, end))
 
-    if version == 3:
+    if "reserve" in windows:
         record("writer", "reserve_lock", "reserve")
     record("heap", "heap_write_lock", "heap_write")
     record("wal", "wal_append_lock", "wal_append")
@@ -57,10 +59,41 @@ def check_windows(call, held, version):
         record("wal", "sync_wal_lock", "wal_sync")
 
 
-def check_sync(calls, previous):
-    leaders = [c["windows"] for c in calls if c["group"]["leader"]]
+def check_events(calls, leader, previous):
+    events = leader["events"]
+    opened, closed = events["opened_ns"], events["closed_ns"]
+    windows = leader["windows"]
+    join = windows["group_join"]
+    assert type(opened) is int and join["start_ns"] <= opened <= join["end_ns"], "invalid epoch open"
+    assert type(closed) is int and windows["wal_sync"]["end_ns"] <= closed <= windows["publish_lock"]["start_ns"], (
+        "invalid epoch close"
+    )
+    if previous is not None:
+        assert previous["closed_ns"] <= opened, "epoch opened before previous close"
+    for call in calls:
+        event = call["events"]
+        wait = call["windows"]["group_join"]
+        if call is not leader:
+            assert event["opened_ns"] is None and event["closed_ns"] is None, "follower led an epoch"
+            assert closed <= wait["end_ns"], "follower returned before epoch close"
+        elif event["queued_for"] is None and event["queued_ns"] is None:
+            continue
+
+        target, queued = event["queued_for"], event["queued_ns"]
+        assert type(target) is int and target == call["group"]["epoch"], "wrong queue target"
+        assert type(queued) is int and wait["start_ns"] <= queued <= wait["end_ns"], "invalid queue time"
+        assert previous is not None and previous["opened_ns"] <= queued <= previous["closed_ns"], (
+            "writer queued outside the preceding epoch"
+        )
+    return events
+
+
+def check_sync(calls, previous, version):
+    leaders = [c for c in calls if c["group"]["leader"]]
     assert len(leaders) == 1, "expected one sync leader per epoch"
-    leader = leaders[0]
+    if version == 4:
+        return check_events(calls, leaders[0], previous)
+    leader = leaders[0]["windows"]
     joined = leader["group_join"]["end_ns"]
     if previous is not None:
         assert previous["wal_sync"]["end_ns"] <= joined, "leader joined before the previous sync finished"
@@ -68,7 +101,7 @@ def check_sync(calls, previous):
     for call in calls:
         if not call["group"]["leader"]:
             wait = call["windows"]["group_join"]
-            # A follower queues while the preceding epoch is still active.
+            # Older reports only bound the close by the start of publication.
             assert previous is not None and wait["start_ns"] <= previous["publish_lock"]["start_ns"], (
                 "follower joined after the preceding leader began publication"
             )
@@ -152,6 +185,13 @@ def check(report):
             check_windows(call, held, version)
         else:
             assert "phases_ns" in call and "windows" not in call
+        if version == 4:
+            events = call.get("events")
+            assert isinstance(events, dict) and events.keys() == {
+                "queued_for", "queued_ns", "opened_ns", "closed_ns",
+            }, "invalid group events"
+        else:
+            assert "events" not in call, "group events require schema 4"
         groups[epoch].append(call)
         last_end[w], last_epoch[w] = end, epoch
         durations.append(end - start)
@@ -166,7 +206,7 @@ def check(report):
     if version in WINDOWS:
         previous = None
         for epoch in range(1, n + 1):
-            previous = check_sync(groups[epoch], previous)
+            previous = check_sync(groups[epoch], previous, version)
     else:
         sync_end = 0
         for epoch in range(1, n + 1):
@@ -196,6 +236,6 @@ if __name__ == "__main__":
     output = {"groups_by_write_count": check(data)}
     if args.phase_summary:
         if data["schema_version"] not in WINDOWS:
-            parser.error("--phase-summary requires group-commit schema 2 or 3")
+            parser.error("--phase-summary requires group-commit schema 2, 3 or 4")
         output.update(phase_summary(data["calls"]))
     print(json.dumps(output, indent=2))

@@ -48,11 +48,29 @@ pub struct CommitWindow {
     pub end_ns: u64,
 }
 
+/// Group transitions sampled under the group state mutex, in nanoseconds.
+#[cfg(feature = "commit-timing")]
+#[derive(Default, Debug, serde::Serialize)]
+#[non_exhaustive]
+pub struct GroupEvents {
+    pub queued_for: Option<u64>,
+    pub queued_ns: Option<u64>,
+    pub opened_ns: Option<u64>,
+    pub closed_ns: Option<u64>,
+}
+
+#[cfg(feature = "commit-timing")]
+#[derive(Default, Debug, serde::Serialize)]
+pub struct CommitTimeline {
+    pub windows: CommitWindows,
+    pub events: GroupEvents,
+}
+
 /// Local commit operations in execution order. Skipped operations have no window.
 #[cfg(feature = "commit-timing")]
 #[derive(Default, Debug, serde::Serialize)]
 #[non_exhaustive]
-pub struct CommitTimeline {
+pub struct CommitWindows {
     pub reserve_lock: Option<CommitWindow>,
     pub reserve: Option<CommitWindow>,
     pub heap_write_lock: Option<CommitWindow>,
@@ -77,7 +95,9 @@ struct CommitTrace {
     #[cfg(feature = "commit-timing")]
     origin: Option<std::time::Instant>,
     #[cfg(feature = "commit-timing")]
-    windows: CommitTimeline,
+    windows: CommitWindows,
+    #[cfg(feature = "commit-timing")]
+    events: crate::hardening::GroupTrace,
 }
 
 #[cfg(feature = "commit-timing")]
@@ -96,14 +116,16 @@ impl Drop for WindowTimer<'_> {
 }
 
 #[cfg(feature = "commit-timing")]
+fn offset_ns(origin: std::time::Instant, t: std::time::Instant) -> u64 {
+    u64::try_from(t.duration_since(origin).as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(feature = "commit-timing")]
 impl CommitWindow {
     fn new(origin: std::time::Instant, start: std::time::Instant, end: std::time::Instant) -> Self {
-        let offset = |t: std::time::Instant| {
-            u64::try_from(t.duration_since(origin).as_nanos()).unwrap_or(u64::MAX)
-        };
         Self {
-            start_ns: offset(start),
-            end_ns: offset(end),
+            start_ns: offset_ns(origin, start),
+            end_ns: offset_ns(origin, end),
         }
     }
 }
@@ -112,7 +134,7 @@ impl CommitWindow {
 impl CommitTrace {
     fn timer(
         &mut self,
-        field: impl FnOnce(&mut CommitTimeline) -> &mut Option<CommitWindow>,
+        field: impl FnOnce(&mut CommitWindows) -> &mut Option<CommitWindow>,
     ) -> Option<WindowTimer<'_>> {
         Some(WindowTimer {
             origin: self.origin?,
@@ -5174,7 +5196,17 @@ impl OmniKV {
             ..CommitTrace::default()
         };
         let result = self.commit_batch_inner(tx, &mut trace);
-        (result, trace.group, trace.windows)
+        let offset = |t| offset_ns(origin, t);
+        let timeline = CommitTimeline {
+            windows: trace.windows,
+            events: GroupEvents {
+                queued_for: trace.events.queued.map(|(epoch, _)| epoch),
+                queued_ns: trace.events.queued.map(|(_, t)| offset(t)),
+                opened_ns: trace.events.opened.map(offset),
+                closed_ns: trace.events.closed.map(offset),
+            },
+        };
+        (result, trace.group, timeline)
     }
 
     fn commit_batch_inner(
@@ -6050,7 +6082,13 @@ impl OmniKV {
 
         // ── GROUP COMMIT: batch heap + WAL fsyncs ──
         let sync_outcome = {
-            let guard = time_phase!(times.group_join, self.group_commit.join_group())?;
+            let guard = time_phase!(
+                times.group_join,
+                self.group_commit.join_group_inner(
+                    #[cfg(feature = "commit-timing")]
+                    times.origin.map(|_| &mut times.events),
+                )
+            )?;
             #[cfg(feature = "commit-timing")]
             {
                 times.group = Some(CommitGroup {
@@ -6061,7 +6099,11 @@ impl OmniKV {
             if guard.is_leader {
                 let result = self.sync_group_commit_files(times);
                 // Followers are released with this outcome.
-                guard.mark_synced(result.clone());
+                guard.mark_synced_inner(
+                    result.clone(),
+                    #[cfg(feature = "commit-timing")]
+                    times.origin.map(|_| &mut times.events),
+                );
                 result
             } else {
                 Ok(())
@@ -7879,6 +7921,65 @@ mod tests {
     #[cfg(feature = "commit-timing")]
     #[test]
     fn timed_writers_report_the_same_covering_sync() {
+        let samples = queued_writers(|db, batch| {
+            let (result, times, group) = db.commit_batch_timed_with_group(batch);
+            result.unwrap();
+            (times, group.unwrap())
+        });
+        for (times, group) in samples {
+            let CommitTimings {
+                reserve_lock,
+                group_join,
+                heap_sync,
+                wal_sync,
+                publish_lock,
+            } = times;
+            assert!(reserve_lock.is_some());
+            assert!(group_join.is_some());
+            assert_eq!(heap_sync.is_some(), group.leader);
+            assert_eq!(wal_sync.is_some(), group.leader);
+            assert!(publish_lock.is_some());
+        }
+    }
+
+    #[cfg(feature = "commit-timing")]
+    #[test]
+    fn queued_writers_record_registration_and_epoch_boundaries() {
+        let origin = std::time::Instant::now();
+        let samples = queued_writers(|db, batch| {
+            let (result, group, timeline) = db.commit_batch_with_timeline(batch, origin);
+            result.unwrap();
+            (timeline, group.unwrap())
+        });
+        let leader = &samples.iter().find(|(_, group)| group.leader).unwrap().0;
+        let opened = leader.events.opened_ns.unwrap();
+        let closed = leader.events.closed_ns.unwrap();
+        assert!(opened <= leader.windows.group_join.as_ref().unwrap().end_ns);
+        assert!(leader.windows.wal_sync.as_ref().unwrap().end_ns <= closed);
+        assert!(closed <= leader.windows.publish_lock.as_ref().unwrap().start_ns);
+        for (timeline, group) in samples {
+            let events = timeline.events;
+            let windows = timeline.windows;
+            let join = windows.group_join.unwrap();
+            assert_eq!(events.queued_for, Some(group.epoch));
+            let queued = events.queued_ns.unwrap();
+            assert!(join.start_ns <= queued && queued <= opened);
+            assert_eq!(events.opened_ns.is_some(), group.leader);
+            assert_eq!(events.closed_ns.is_some(), group.leader);
+            assert_eq!(windows.sync_heap_lock.is_some(), group.leader);
+            assert_eq!(windows.sync_wal_lock.is_some(), group.leader);
+            assert_eq!(windows.heap_sync.is_some(), group.leader);
+            assert_eq!(windows.wal_sync.is_some(), group.leader);
+            if !group.leader {
+                assert!(closed <= join.end_ns);
+            }
+        }
+    }
+
+    #[cfg(feature = "commit-timing")]
+    fn queued_writers<T: Send>(
+        commit: impl Fn(&OmniKV, &WriteBatch) -> (T, CommitGroup) + Sync,
+    ) -> [(T, CommitGroup); 3] {
         use std::time::{Duration, Instant};
 
         struct EmptyEpoch<'a>(Option<crate::hardening::GroupCommitGuard<'a>>);
@@ -7901,12 +8002,11 @@ mod tests {
             let gate = EmptyEpoch(Some(db.group_commit.join_group().unwrap()));
             let writers = keys.map(|key| {
                 let db = &db;
+                let commit = &commit;
                 scope.spawn(move || {
                     let mut batch = WriteBatch::new();
                     batch.set(key, key.into()).unwrap();
-                    let (result, times, group) = db.commit_batch_timed_with_group(&batch);
-                    result.unwrap();
-                    (times, group.unwrap())
+                    commit(db, &batch)
                 })
             });
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -7920,29 +8020,14 @@ mod tests {
         });
 
         assert_eq!(db.group_commit.stats(), (2, 0));
-        let mut leaders = 0;
-        for (times, group) in samples {
-            let CommitTimings {
-                reserve_lock,
-                group_join,
-                heap_sync,
-                wal_sync,
-                publish_lock,
-            } = times;
-            assert_eq!(group.epoch, 2);
-            assert!(reserve_lock.is_some());
-            assert!(group_join.is_some());
-            assert_eq!(heap_sync.is_some(), group.leader);
-            assert_eq!(wal_sync.is_some(), group.leader);
-            assert!(publish_lock.is_some());
-            leaders += usize::from(group.leader);
-        }
-        assert_eq!(leaders, 1);
+        assert!(samples.iter().all(|(_, group)| group.epoch == 2));
+        assert_eq!(samples.iter().filter(|(_, group)| group.leader).count(), 1);
         drop(db);
         let db = open();
         for key in keys {
             assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(key));
         }
+        samples
     }
 
     #[test]
