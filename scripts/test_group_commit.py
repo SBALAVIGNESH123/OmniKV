@@ -2,7 +2,7 @@
 
 import unittest
 
-from .check_group_commit import check
+from .check_group_commit import check, check_group
 
 
 def smoke():
@@ -33,6 +33,43 @@ class GroupCommitTests(unittest.TestCase):
     def test_shared_sync(self):
         report = smoke()
         report["calls"].reverse()
+        self.assertEqual(check(report), {1: 510, 2: 1})
+
+    def test_follower_must_wait_for_leader_and_sync_before_publication(self):
+        leader, follower = smoke()["calls"][1:3]
+        leader.update(start_ns=0, end_ns=600)
+        leader["phases_ns"].update(reserve_lock=450, group_join=50, heap_sync=50,
+                                   wal_sync=50, publish_lock=0)
+        follower.update(start_ns=0, end_ns=100)
+        follower["phases_ns"].update(reserve_lock=0, group_join=100, publish_lock=0)
+        with self.assertRaises(AssertionError):
+            check_group([leader, follower])
+        follower.update(end_ns=600)
+        follower["phases_ns"]["publish_lock"] = 1
+        with self.assertRaises(AssertionError):
+            check_group([leader, follower])
+        follower.update(end_ns=601)
+        check_group([leader, follower])
+
+    def test_swapped_epochs(self):
+        report = smoke()
+        first, second = report["calls"][3:5]
+        first["group"]["epoch"], second["group"]["epoch"] = 4, 3
+        with self.assertRaises(AssertionError):
+            check(report)
+
+    def test_group_join_can_overlap_previous_sync(self):
+        leader = smoke()["calls"][0]
+        # Joining from 102 to 143 leaves exactly 55 ns for sync and 2 ns for publication.
+        leader["phases_ns"]["group_join"] = 41
+        self.assertEqual(check_group([leader], previous_sync_end=143), 198)
+        with self.assertRaises(AssertionError):
+            check_group([leader], previous_sync_end=144)
+
+    def test_follower_can_return_after_the_next_leader(self):
+        report = smoke()
+        report["calls"][2]["end_ns"] = 400
+        report["calls"][3]["end_ns"] = 395
         self.assertEqual(check(report), {1: 510, 2: 1})
 
     def test_invalid_membership(self):

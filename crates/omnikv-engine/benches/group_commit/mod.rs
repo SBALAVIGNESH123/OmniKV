@@ -35,7 +35,7 @@ fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
                     let mut batch = WriteBatch::new();
                     batch.set(&key, value).unwrap();
                     let start_ns = ns(epoch.elapsed());
-                    let (result, phases_ns) = db.commit_batch_timed(&batch);
+                    let (result, phases_ns, group) = db.commit_batch_timed_with_group(&batch);
                     let end_ns = ns(epoch.elapsed());
                     result.unwrap_or_else(|e| panic!("writer {writer} key {i}: {e}"));
                     calls.push(Call {
@@ -43,7 +43,7 @@ fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
                         key_index: i,
                         start_ns,
                         end_ns,
-                        group: phases_ns.group.expect("missing local group"),
+                        group: group.expect("missing local group"),
                         phases_ns,
                     });
                 }

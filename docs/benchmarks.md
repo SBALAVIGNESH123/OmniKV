@@ -341,8 +341,17 @@ fields. Writers queued during an active sync need a later epoch to cover
 their writes. Epochs are local to this database instance. Cluster gateway
 calls do not expose the apply thread's local group or timings.
 
+With `commit-timing` enabled, Rust callers can use
+`commit_batch_timed_with_group` to get the commit result, the five phase
+durations and an optional group identity. A group identifies the sync
+attempt. Always check the commit result before treating the write as
+durable. `commit_batch_timed` returns the result and durations alone.
+
 The checker reconstructs groups, validates writer order and phase
-durations, and prints a histogram of group sizes. `writes_per_group`
+durations, and prints a histogram of group sizes. It computes the earliest
+possible sync completion in epoch order. Every member must have enough
+time left to acquire the publication lock after that sync. A follower
+can return after a later epoch completes. `writes_per_group`
 counts successful writes per sync pair. A value of one is valid even
 with several writers. A separate test queues writers deterministically.
 Compare throughput alongside p99 latency, since a larger group can also
