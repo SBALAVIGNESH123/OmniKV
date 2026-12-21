@@ -6109,7 +6109,6 @@ impl OmniKV {
                 Ok(())
             }
         };
-        // The batch is not on disk; it must not become visible.
         sync_outcome?;
 
         // Memtable insertion must serialize with `compact_sstables_locked`'s
@@ -6196,7 +6195,7 @@ impl OmniKV {
                     .map_err(|e| OmniError::IoError(format!("group commit wal fsync failed: {e}")))
             });
 
-        if let Err(ref e) = result {
+        result.map_err(|e| {
             // Order is critical:
             // 1. Roll back undurable WAL bytes while group-commit followers are
             //    still blocked holding their `InFlightWriteGuard`s.
@@ -6205,21 +6204,22 @@ impl OmniKV {
             //    `InFlightWriteGuard` guarantees concurrent `compact_l1_to_l2`
             //    observes `write_fenced == true` (`Acquire`) and aborts rather
             //    than dropping a tombstone above an unrolled-back WAL batch.
-            let reason = match wal.discard_undurable() {
-                Ok(()) => {
-                    format!("group commit fsync failed ({e}); writes halted until database reopen")
-                }
+            let (reason, error) = match wal.discard_undurable() {
+                Ok(()) => (
+                    format!("group commit fsync failed ({e}); writes halted until database reopen"),
+                    e,
+                ),
                 Err(te) => {
                     let msg = format!(
-                        "WAL rollback after fsync failure ({e}) failed ({te}); writes halted until database reopen"
+                        "WAL rollback after fsync failure ({e}) failed ({te}); group commit outcome unknown; writes halted until database reopen"
                     );
                     tracing::warn!("{msg}");
-                    msg
+                    (msg.clone(), OmniError::IoError(msg))
                 }
             };
-            self.fence_and_poison_group_commit(reason, Some(e.clone()));
-        }
-        result
+            self.fence_and_poison_group_commit(reason, Some(error.clone()));
+            error
+        })
     }
 
     fn read_from_heap_with_reader(
@@ -8032,7 +8032,11 @@ mod tests {
             }
             let queued = db.group_commit.stats().1;
             drop(gate);
-            assert_eq!(queued, keys.len());
+            assert_eq!(
+                queued,
+                keys.len(),
+                "timed out after 30s waiting for all writers to queue behind the held sync"
+            );
             writers.map(|writer| writer.join().unwrap())
         })
     }
@@ -8040,7 +8044,17 @@ mod tests {
     #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
     #[test]
     fn failed_group_sync_fences_all_queued_writers_and_recovers() {
-        for point in ["heap::sync_data", "wal::sync"] {
+        const CASES: &[&[&str]] = &[
+            &["heap::sync_data"],
+            &["wal::sync"],
+            &["heap::sync_data", "wal::truncate_open"],
+            &["wal::sync", "wal::truncate_open"],
+            &["heap::sync_data", "wal::truncate_sync"],
+            &["wal::sync", "wal::truncate_sync"],
+        ];
+        for &points in CASES {
+            let point = points[0];
+            let rollback = points.get(1).copied();
             let dir = TempDir::new().unwrap();
             let manifest = dir.path().join("manifest");
             let wal = dir.path().join("wal");
@@ -8049,32 +8063,43 @@ mod tests {
             let mut seed = WriteBatch::new();
             seed.set("one", "durable".into()).unwrap();
             db.commit_batch(&seed).unwrap();
+            let wal_len = || std::fs::metadata(&wal).unwrap().len();
+            let durable_len = wal_len();
 
             let origin = std::time::Instant::now();
             let samples = run_queued(&db, ["one", "two", "three"], |db, batch| {
-                // Only the elected leader will reach the fault. Other tests share the process.
-                crate::failpoints::FAIL_ONCE.set(Some(point));
-                let (result, group, timeline) = db.commit_batch_with_timeline(batch, origin);
+                let (result, group, timeline) = crate::failpoints::with_failures(points, || {
+                    db.commit_batch_with_timeline(batch, origin)
+                });
                 let error = result.unwrap_err().to_string();
                 assert!(db.is_write_fenced());
-                assert!(error.contains(point), "{error}");
-                (group, timeline)
+                for fault in points {
+                    assert!(error.contains(fault), "{points:?}: {error}");
+                }
+                assert_eq!(error.contains("commit outcome unknown"), rollback.is_some());
+                (group, timeline, error)
             });
+            assert!(samples.iter().all(|(_, _, error)| *error == samples[0].2));
             assert_eq!(db.group_commit.stats(), (3, 0));
             assert!(db.group_commit.is_poisoned());
+            assert_eq!(db.wal.lock().unwrap().is_fenced(), rollback.is_some());
             assert!(db.in_flight_write_keys.lock().unwrap().is_empty());
             assert_eq!(
-                samples.iter().filter(|(group, _)| group.is_some()).count(),
+                samples.iter().filter(|(group, ..)| group.is_some()).count(),
                 1
             );
-            for (group, timeline) in samples {
+            for (group, timeline, _) in samples {
                 let events = timeline.events;
                 let windows = timeline.windows;
                 let join = windows.group_join.unwrap();
                 assert_eq!(events.queued_for, Some(3));
                 let queued = events.queued_ns.unwrap();
                 assert!(join.start_ns <= queued && queued <= join.end_ns);
-                assert!(windows.wal_append.is_some());
+                let heap_lock = windows.heap_write_lock.unwrap();
+                let heap_write = windows.heap_write.unwrap();
+                assert!(heap_lock.end_ns <= heap_write.start_ns);
+                assert!(heap_write.end_ns <= windows.wal_append_lock.unwrap().start_ns);
+                assert!(windows.wal_append.unwrap().end_ns <= join.start_ns);
                 assert!(windows.publish_lock.is_none() && windows.publish.is_none());
                 let leader = group.is_some();
                 assert_eq!(events.opened_ns.is_some(), leader);
@@ -8091,27 +8116,41 @@ mod tests {
                 }
             }
 
-            let check = |db: &OmniKV| {
+            // An orderly reopen sees flushed bytes if rollback failed before set_len.
+            let retained = rollback == Some("wal::truncate_open");
+            if retained {
+                assert!(wal_len() > durable_len);
+            } else {
+                assert_eq!(wal_len(), durable_len);
+            }
+            let check = |db: &OmniKV, replayed: bool, later: Option<&str>| {
                 let seq = db.get_seq();
-                assert_eq!(db.find("one", seq).unwrap().as_deref(), Some("durable"));
-                for key in ["two", "three", "later"] {
-                    assert_eq!(db.find(key, seq).unwrap(), None);
+                let one = if replayed { "one" } else { "durable" };
+                assert_eq!(db.find("one", seq).unwrap().as_deref(), Some(one));
+                for key in ["two", "three"] {
+                    assert_eq!(
+                        db.find(key, seq).unwrap().as_deref(),
+                        replayed.then_some(key)
+                    );
                 }
+                assert_eq!(db.find("later", seq).unwrap().as_deref(), later);
             };
             let mut later = WriteBatch::new();
             later.set("later", "ok".into()).unwrap();
-            assert!(db.commit_batch(&later).is_err());
-            check(&db);
+            let seq = db.get_seq();
+            let fenced = db.commit_batch(&later).unwrap_err().to_string();
+            if let Some(fault) = rollback {
+                assert!(fenced.contains(fault), "{fenced}");
+            }
+            assert_eq!(db.get_seq(), seq);
+            check(&db, false, None);
             drop(db);
             let db = open();
-            check(&db);
+            check(&db, retained, None);
             db.commit_batch(&later).unwrap();
             drop(db);
             let db = open();
-            assert_eq!(
-                db.find("later", db.get_seq()).unwrap().as_deref(),
-                Some("ok")
-            );
+            check(&db, retained, Some("ok"));
         }
     }
 

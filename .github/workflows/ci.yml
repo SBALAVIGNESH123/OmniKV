@@ -131,8 +131,11 @@ jobs:
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: Verify commit timings on sync failure
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints,commit-timing --locked -- timed_commit_stops_at_the_failed_sync --exact
-    - name: Verify recovery after a shared sync fails
-      run: cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- storage::core::tests::failed_group_sync_fences_all_queued_writers_and_recovers --exact
+    - name: Verify shared sync failure and WAL rollback
+      run: |
+        cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- --exact \
+          failpoints::tests::scoped_failures_are_ordered_and_restore_unconsumed_faults \
+          storage::core::tests::failed_group_sync_fences_all_queued_writers_and_recovers
     - name: Verify one sync covers queued writers
       run: |
         cargo test -p omnikv-engine --lib --features commit-timing --locked -- storage::core::tests::timed_writers_report_the_same_covering_sync --exact

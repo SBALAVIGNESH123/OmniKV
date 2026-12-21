@@ -19,6 +19,25 @@ crash-consistency test suite.
 | Backup/restore | Restored state matches exact backup point; no post-backup writes |
 | Path traversal in restore | Rejected with explicit error |
 
+## When a shared sync fails
+
+The engine blocks further writes before waking the affected writers.
+No writer in the failed group publishes its batch to the live memtable.
+If the WAL rollback succeeds, the writers receive the original sync error.
+If rollback also fails, the embedded engine returns an `OmniError::IoError`
+with both failures and reports `group commit outcome unknown`.
+
+Reopen the database and reconcile the affected writes before retrying a
+non-idempotent operation. A complete WAL batch can replay even when the
+caller received an error. A failed sync of the truncation leaves its
+durability uncertain even if the shorter file is visible to the OS.
+
+The queued-writer test injects heap and WAL sync failures separately.
+For each, it checks successful rollback, failure before truncation
+(`wal::truncate_open`), and failure after truncation but before syncing
+the shortened file (`wal::truncate_sync`). It checks an orderly reopen
+with the OS page cache intact. Power loss can produce different outcomes.
+
 ## Failure Injection Harness
 
 The harness lives in `crates/omnikv-engine/src/runtime/failpoints.rs`. It uses a process-global registry
@@ -63,6 +82,9 @@ cargo test -p omnikv-engine --test crash_consistency -- --test-threads=1 --nocap
 
 # With failure-injection feature enabled:
 cargo test -p omnikv-engine --test crash_consistency --features failpoints -- --test-threads=1 --nocapture
+
+# Three writers sharing a failed sync:
+cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- storage::core::tests::failed_group_sync_fences_all_queued_writers_and_recovers --exact
 
 # Full storage suite:
 cargo test -p omnikv-engine --test durability_evidence -- --test-threads=1 --nocapture
