@@ -315,6 +315,35 @@ fn wal_rollback_failure_after_fsync_trips_engine_write_fence() {
     }
 }
 
+#[cfg(feature = "commit-timing")]
+#[test]
+fn timed_commit_stops_at_the_failed_sync() {
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    registry.reset();
+    for point in ["heap::sync_data", "wal::sync"] {
+        let dir = TempDir::new().unwrap();
+        let db = open_db(dir.path());
+        let mut batch = WriteBatch::new();
+        batch.set("pending", "value".into()).unwrap();
+        registry.arm(point);
+        let (result, times) = db.commit_batch_timed(&batch);
+        registry.reset();
+        assert!(result.unwrap_err().to_string().contains(point));
+        assert!(times.reserve_lock.is_some());
+        assert!(times.group_join.is_some());
+        // The heap hook precedes sync_data. The WAL hook runs inside wal.sync().
+        assert_eq!(times.heap_sync.is_some(), point == "wal::sync");
+        assert_eq!(times.wal_sync.is_some(), point == "wal::sync");
+        assert!(times.publish_lock.is_none());
+        drop(db);
+        let db = open_db(dir.path());
+        assert_eq!(db.find("pending", db.get_seq()).unwrap(), None);
+    }
+}
+
 #[test]
 fn fsync_failure_with_successful_wal_rollback_fences_engine_and_stops_phantom_seq_advances() {
     let _serial = FAILPOINT_TEST_LOCK

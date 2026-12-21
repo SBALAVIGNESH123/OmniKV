@@ -20,6 +20,34 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
+/// Per-call wall times in nanoseconds. A missing value means the phase did not run.
+#[cfg(feature = "commit-timing")]
+#[derive(Default, Debug, serde::Serialize)]
+pub struct CommitTimings {
+    pub reserve_lock: Option<u64>,
+    pub group_join: Option<u64>,
+    pub heap_sync: Option<u64>,
+    pub wal_sync: Option<u64>,
+    pub publish_lock: Option<u64>,
+}
+
+#[cfg(not(feature = "commit-timing"))]
+#[derive(Default)]
+struct CommitTimings {}
+
+macro_rules! time_phase {
+    ($times:ident.$field:ident, $operation:expr) => {{
+        #[cfg(feature = "commit-timing")]
+        let start = std::time::Instant::now();
+        let result = $operation;
+        #[cfg(feature = "commit-timing")]
+        {
+            $times.$field = Some(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        result
+    }};
+}
+
 pub struct FnvHasher(u64);
 impl Default for FnvHasher {
     fn default() -> Self {
@@ -5009,8 +5037,24 @@ impl OmniKV {
     /// This allows multiple concurrent batches to overlap CPU compression and
     /// disk I/O while keeping sequence reservation and memtable swaps atomic.
     pub fn commit_batch(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
+        self.commit_batch_inner(tx, &mut CommitTimings::default())
+    }
+
+    /// Measure local phases on the calling thread, including partial progress on error.
+    #[cfg(feature = "commit-timing")]
+    pub fn commit_batch_timed(&self, tx: &WriteBatch) -> (Result<u64, OmniError>, CommitTimings) {
+        let mut times = CommitTimings::default();
+        let result = self.commit_batch_inner(tx, &mut times);
+        (result, times)
+    }
+
+    fn commit_batch_inner(
+        &self,
+        tx: &WriteBatch,
+        times: &mut CommitTimings,
+    ) -> Result<u64, OmniError> {
         let started = std::time::Instant::now();
-        let result = self.commit_client_batch(tx);
+        let result = self.commit_client_batch(tx, times);
         let outcome = match &result {
             Ok(_) => "ok",
             Err(OmniError::WriteStall) => "stall",
@@ -5023,7 +5067,11 @@ impl OmniKV {
         result
     }
 
-    fn commit_client_batch(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
+    fn commit_client_batch(
+        &self,
+        tx: &WriteBatch,
+        times: &mut CommitTimings,
+    ) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
         if tx.op_count() > MAX_BATCH_SIZE {
             return Err(OmniError::BatchTooLarge(MAX_BATCH_SIZE));
@@ -5056,7 +5104,7 @@ impl OmniKV {
         if let Some(gateway) = self.cluster_gateway.get() {
             return gateway.commit_batch_checked(tx, &self.ssi_history);
         }
-        self.commit_batch_local(tx)
+        self.commit_batch_local_inner(tx, times)
     }
 
     /// Captures a linearizable, pinned read snapshot after briefly quiescing
@@ -5504,6 +5552,14 @@ impl OmniKV {
     /// itself when it applies entries: raft's own bookkeeping must
     /// never route back through the cluster gateway.
     pub(crate) fn commit_batch_local(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
+        self.commit_batch_local_inner(tx, &mut CommitTimings::default())
+    }
+
+    fn commit_batch_local_inner(
+        &self,
+        tx: &WriteBatch,
+        times: &mut CommitTimings,
+    ) -> Result<u64, OmniError> {
         // Acquire shared topology lock — blocks only during an exclusive
         // snapshot install or a build_snapshot's capture window. Thousands
         // of concurrent writers can hold this simultaneously.
@@ -5511,7 +5567,7 @@ impl OmniKV {
             .transition_guard
             .read()
             .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
-        self.commit_batch_local_locked(tx)
+        self.commit_batch_local_locked_inner(tx, false, true, None, times)
     }
 
     /// The commit body for a caller that ALREADY holds the transition guard's
@@ -5521,7 +5577,7 @@ impl OmniKV {
     /// record missing (or the reverse), and pairing them under the shared lock
     /// is what matches build_snapshot's exclusive capture window.
     pub(crate) fn commit_batch_local_locked(&self, tx: &WriteBatch) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, false, true, None)
+        self.commit_batch_local_locked_inner(tx, false, true, None, &mut CommitTimings::default())
     }
 
     pub(crate) fn commit_ssi_batch_local_locked(
@@ -5529,14 +5585,20 @@ impl OmniKV {
         tx: &WriteBatch,
         txn: &crate::transaction::Transaction,
     ) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, false, false, Some(txn))
+        self.commit_batch_local_locked_inner(
+            tx,
+            false,
+            false,
+            Some(txn),
+            &mut CommitTimings::default(),
+        )
     }
 
     pub(crate) fn commit_batch_local_locked_skip_prepared(
         &self,
         tx: &WriteBatch,
     ) -> Result<u64, OmniError> {
-        self.commit_batch_local_locked_inner(tx, true, false, None)
+        self.commit_batch_local_locked_inner(tx, true, false, None, &mut CommitTimings::default())
     }
 
     fn commit_batch_local_locked_inner(
@@ -5545,6 +5607,7 @@ impl OmniKV {
         skip_prepared_check: bool,
         record_as_plain: bool,
         ssi_recheck: Option<&crate::transaction::Transaction>,
+        times: &mut CommitTimings,
     ) -> Result<u64, OmniError> {
         self.ensure_writes_not_fenced()?;
         // Validate batch size, every key, and every value at the shared commit
@@ -5663,9 +5726,7 @@ impl OmniKV {
         // No disk I/O happens here.
         // â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
         let (base_seq, reserved_offset, in_flight_guard, plain_write_guard) = {
-            let _guard = self
-                .write_mutex
-                .lock()
+            let _guard = time_phase!(times.reserve_lock, self.write_mutex.lock())
                 .map_err(|_| OmniError::LockPoisoned("commit_seq".into()))?;
             self.ensure_writes_not_fenced()?;
             if let Some(ssi_txn) = ssi_recheck {
@@ -5860,9 +5921,9 @@ impl OmniKV {
 
         // ── GROUP COMMIT: batch heap + WAL fsyncs ──
         let sync_outcome = {
-            let guard = self.group_commit.join_group()?;
+            let guard = time_phase!(times.group_join, self.group_commit.join_group())?;
             if guard.is_leader {
-                let result = self.sync_group_commit_files();
+                let result = self.sync_group_commit_files(times);
                 // Followers are released with this outcome.
                 guard.mark_synced(result.clone());
                 result
@@ -5877,9 +5938,7 @@ impl OmniKV {
         // memtable swap under `write_mutex` so a concurrent flush cannot rotate
         // and discard a memtable while this committed batch is still inserting.
         {
-            let _publish_guard = self
-                .write_mutex
-                .lock()
+            let _publish_guard = time_phase!(times.publish_lock, self.write_mutex.lock())
                 .map_err(|_| OmniError::LockPoisoned("commit_publish".into()))?;
             let memtable = self.roots.load().memtable.clone();
             for (rec, _) in &wal_records {
@@ -5918,7 +5977,14 @@ impl OmniKV {
     }
 
     /// fsyncs the heap then the WAL, holding the heap lock across both.
-    fn sync_group_commit_files(&self) -> Result<(), OmniError> {
+    #[cfg_attr(
+        not(feature = "commit-timing"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "only timed builds fill the per-call sample"
+        )
+    )]
+    fn sync_group_commit_files(&self, times: &mut CommitTimings) -> Result<(), OmniError> {
         let heap = match self.heap_file.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -5942,11 +6008,11 @@ impl OmniKV {
         let result = crate::failpoints::maybe_fail("heap::sync_data")
             .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))
             .and_then(|()| {
-                heap.sync_data()
+                time_phase!(times.heap_sync, heap.sync_data())
                     .map_err(|e| OmniError::IoError(format!("group commit heap fsync failed: {e}")))
             })
             .and_then(|()| {
-                wal.sync()
+                time_phase!(times.wal_sync, wal.sync())
                     .map_err(|e| OmniError::IoError(format!("group commit wal fsync failed: {e}")))
             });
 

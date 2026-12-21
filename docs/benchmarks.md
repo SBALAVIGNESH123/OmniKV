@@ -222,7 +222,7 @@ Read the rejection count alongside both sets of latency percentiles.
 Each distribution is null without samples, and its `p999` is null below
 1,000 samples in that group.
 
-Sustained report schema 2 uses `completed_by_foreground_end` for the
+Sustained report schemas 2 and 3 use `completed_by_foreground_end` for the
 number of calls in each stage that finished at or before the end of the
 last write attempt, including a rejected final attempt. The checker also
 accepts schema 1 reports with the original `completed_before_last_commit`
@@ -274,6 +274,43 @@ merges. With a two-table L0 limit and zero wait budget, the third write
 must return `WriteStall`. After draining and reopening, the first two keys
 must be present and the third absent. This profile checks accounting and
 recovery only. Its timings are unsuitable for performance comparisons.
+
+#### Where slow commits spend time
+
+Build with `commit-timing` to record phase durations on the single writer.
+The default build keeps schema 2 and skips the extra clock reads.
+
+```sh
+cargo bench --locked -p omnikv-engine --bench reproducible_bench --features commit-timing -- --profile standard --sustained-rate 200 --json-out target/timed.json
+python3 scripts/check_sustained_benchmark.py target/timed.json --phase-summary
+```
+
+Schema 3 adds `phases_ns` to each attempt. Times are elapsed nanoseconds
+on the writer thread, including any time the OS deschedules that thread.
+
+| Phase | Timed operation |
+| --- | --- |
+| `reserve_lock` | Acquire the writer mutex before reserving sequence numbers and heap offsets |
+| `group_join` | Join the commit group, including any wait for a leader |
+| `heap_sync` | Call `sync_data()` on the heap file |
+| `wal_sync` | Call `wal.sync()`, including WAL durability bookkeeping |
+| `publish_lock` | Reacquire the writer mutex before memtable publication |
+
+Both lock measurements end at acquisition. Each successful write in this
+single-writer workload leads its own sync group. A rejected write stops
+before reservation and has nulls for all five phases. A zero duration
+means the phase ran within one clock tick.
+
+The checker sums the same phases for all successful commits and for the
+slowest 1% by call duration, rounding the sample count up. It breaks ties
+in submission order. `other` is the remaining call time, including validation,
+L0 backpressure, heap and WAL writes, file lock acquisition, publication,
+metrics and timing overhead. Scheduled lateness is outside the call.
+
+Divide a phase total by the corresponding group's `commit_ns` to get its
+share of elapsed call time. A long lock acquisition alone cannot identify
+the lock holder. Compare like builds and repeat runs before drawing
+conclusions. Add `--defer-maintenance` to the benchmark for a control run.
 
 ## Regression process
 
