@@ -2,7 +2,7 @@
 
 use super::sustained::{ns, row};
 use super::{BenchDb, LatencyTracker, Profile, command_output, per_second, unix_seconds};
-use omni_engine::{CommitGroup, CommitTimings, OmniKV, WriteBatch};
+use omni_engine::{CommitGroup, CommitTimeline, OmniKV, WriteBatch};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::mpsc;
@@ -15,7 +15,7 @@ struct Call {
     start_ns: u64,
     end_ns: u64,
     group: CommitGroup,
-    phases_ns: CommitTimings,
+    windows: CommitTimeline,
 }
 
 fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
@@ -35,7 +35,7 @@ fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
                     let mut batch = WriteBatch::new();
                     batch.set(&key, value).unwrap();
                     let start_ns = ns(epoch.elapsed());
-                    let (result, phases_ns, group) = db.commit_batch_timed_with_group(&batch);
+                    let (result, group, windows) = db.commit_batch_with_timeline(&batch, epoch);
                     let end_ns = ns(epoch.elapsed());
                     result.unwrap_or_else(|e| panic!("writer {writer} key {i}: {e}"));
                     calls.push(Call {
@@ -44,7 +44,7 @@ fn write_load(db: &OmniKV, writers: u32, count: u32) -> Vec<Call> {
                         start_ns,
                         end_ns,
                         group: group.expect("missing local group"),
-                        phases_ns,
+                        windows,
                     });
                 }
                 calls
@@ -108,7 +108,7 @@ pub fn run(profile: Profile, writers: u32) -> Value {
     verify(bench, count);
     json!({
         "name": "group-commit",
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at_unix_seconds": unix_seconds(),
         "metadata": {
             "profile": profile.as_str(),

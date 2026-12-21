@@ -453,9 +453,24 @@ jobs:
       run: |
         cargo bench -p omnikv-engine --bench reproducible_bench --features commit-timing --locked -- --profile smoke --group-writers 1 --json-out target/omnikv-group-single.json
         cargo bench -p omnikv-engine --bench reproducible_bench --features commit-timing --locked -- --profile smoke --group-writers 8 --json-out target/omnikv-group-eight.json
-        python3 scripts/check_group_commit.py target/omnikv-group-single.json --writers 1
-        python3 scripts/check_group_commit.py target/omnikv-group-eight.json --writers 8
+        python3 scripts/check_group_commit.py target/omnikv-group-single.json --writers 1 --phase-summary
+        python3 scripts/check_group_commit.py target/omnikv-group-eight.json --writers 8 --phase-summary
         python3 -m unittest scripts/test_group_commit.py
+    - name: Reject invalid group commit options
+      run: |
+        expect_group_option_error() {
+          if cargo bench -p omnikv-engine --bench reproducible_bench --features commit-timing --locked -- "$@" > target/group-options.log 2>&1; then
+            echo "Unexpected success for $*"
+            exit 1
+          fi
+          grep -F -- "--group-writers requires" target/group-options.log || { cat target/group-options.log; exit 1; }
+        }
+        expect_group_option_error --group-writers
+        expect_group_option_error --group-writers 0
+        expect_group_option_error --group-writers 65
+        expect_group_option_error --group-writers 2 --sustained-rate 1000
+        expect_group_option_error --group-writers 2 --defer-maintenance
+        expect_group_option_error --group-writers 2 --profile stall-check
     - name: Verify rejected write accounting and recovery
       run: |
         cargo bench -p omnikv-engine --bench reproducible_bench --locked -- --profile stall-check --sustained-rate 1000 --json-out target/omnikv-stall-check.json

@@ -2,7 +2,7 @@
 
 import unittest
 
-from .check_group_commit import check, check_group
+from .check_group_commit import check, check_group, phase_summary
 
 
 def smoke():
@@ -27,6 +27,75 @@ def smoke():
         "writes_per_group": 512 / 511, "writes_per_sec": 10_000_000,
         "commit_us": {"samples": 512, "p50": .1, "p95": .1, "p99": .1, "p999": None},
     }
+
+
+def timeline_smoke():
+    report = smoke()
+    report["schema_version"] = 2
+    for i, call in enumerate(report["calls"]):
+        del call["phases_ns"]
+        leader = i != 1
+        call["group"]["leader"] = leader
+        start = call["group"]["epoch"] * 100 - (0 if leader else 40)
+        call.update(start_ns=start, end_ns=start + 100)
+
+        def window(a, b):
+            return {"start_ns": start + a, "end_ns": start + b}
+
+        call["windows"] = {
+            "reserve_lock": window(0, 1), "heap_write_lock": window(1, 2),
+            "heap_write": window(2, 3), "wal_append_lock": window(3, 4),
+            "wal_append": window(4, 5), "group_join": window(5, 10 if leader else 84),
+            "sync_heap_lock": window(10, 11) if leader else None,
+            "sync_wal_lock": window(11, 12) if leader else None,
+            "heap_sync": window(12, 30) if leader else None,
+            "wal_sync": window(30, 40) if leader else None,
+            "publish_lock": window(90, 91), "publish": window(91, 93),
+        }
+    return report
+
+
+class TimelineTests(unittest.TestCase):
+    def test_phase_accounting_and_stable_tail(self):
+        report = timeline_smoke()
+        report["calls"].reverse()
+        self.assertEqual(check(report), {1: 510, 2: 1})
+        summary = phase_summary(report["calls"])
+        self.assertEqual(summary["all"]["phase_totals_ns"]["heap_sync"], 511 * 18)
+        tail = summary["slowest_1pct"]
+        self.assertEqual(tail["samples"], 6)
+        self.assertEqual(tail["phase_totals_ns"]["wal_sync"], 5 * 10)
+        self.assertEqual(sum(tail["phase_totals_ns"].values()), 600)
+        self.assertEqual(tail["phase_totals_ns"]["other"], 5 * 57 + 13)
+
+    def test_invalid_or_missing_windows(self):
+        for i, phase, replacement in [
+            (0, "heap_write", None), (1, "sync_heap_lock", {"start_ns": 244, "end_ns": 244}),
+            (0, "wal_append", {"start_ns": 103, "end_ns": 105}),
+            (0, "publish", {"start_ns": 191, "end_ns": 201}),
+            (0, "heap_sync", {"start_ns": 130, "end_ns": 129}),
+            (0, "reserve_lock", {"start_ns": True, "end_ns": 101}),
+            (1, "group_join", {"start_ns": 191, "end_ns": 244}),
+            (1, "group_join", {"start_ns": 211, "end_ns": 244}),
+            (1, "group_join", {"start_ns": 165, "end_ns": 239}),
+        ]:
+            with self.subTest(phase=phase, replacement=replacement), self.assertRaises(AssertionError):
+                report = timeline_smoke()
+                report["calls"][i]["windows"][phase] = replacement
+                check(report)
+
+    def test_mutex_exclusion(self):
+        report = timeline_smoke()
+        report["calls"][0]["windows"]["wal_sync"]["end_ns"] = 170
+        with self.assertRaisesRegex(AssertionError, "overlapping heap"):
+            check(report)
+
+    def test_epoch_order(self):
+        report = timeline_smoke()
+        report["calls"][3]["group"]["epoch"] = 4
+        report["calls"][4]["group"]["epoch"] = 3
+        with self.assertRaisesRegex(AssertionError, "previous sync"):
+            check(report)
 
 
 class GroupCommitTests(unittest.TestCase):
