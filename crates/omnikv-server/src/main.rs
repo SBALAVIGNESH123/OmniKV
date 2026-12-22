@@ -382,6 +382,22 @@ const TCP_AUTH_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_s
 /// every realistic debugging workload.
 const MAX_TCP_SESSIONS: usize = 256;
 
+const MAX_CLUSTERED_TCP_WRITES: usize = 16;
+
+struct TcpLimits {
+    rate: Arc<RateLimiter>,
+    writes: tokio::sync::Semaphore,
+}
+
+impl TcpLimits {
+    fn new(rate: Arc<RateLimiter>) -> Self {
+        Self {
+            rate,
+            writes: tokio::sync::Semaphore::new(MAX_CLUSTERED_TCP_WRITES),
+        }
+    }
+}
+
 /// How long a session may remain unauthenticated. Permits are bounded,
 /// so a session holding one forever is a denial-of-service vector: 256
 /// idle strangers would drain the pool and the accept loop would stop
@@ -484,6 +500,7 @@ async fn run_tcp_server(
     // that arrives when every permit is out waits, and is served when a
     // session ends, instead of adding to the pile.
     let session_limit = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_SESSIONS));
+    let limits = Arc::new(TcpLimits::new(rate_limiter));
     let auth_failures = Arc::new(TcpAuthFailures::new());
 
     loop {
@@ -498,7 +515,7 @@ async fn run_tcp_server(
         // move it on the first iteration.
         let db = db.clone();
         let jwt_secret = jwt_secret.clone();
-        let rate_limiter = rate_limiter.clone();
+        let limits = limits.clone();
         let auth_tracker = auth_failures.clone();
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
@@ -510,12 +527,10 @@ async fn run_tcp_server(
                 // them exhaust every session slot while the accept loop
                 // blocks real clients.
                 if let Some(tls) = tcp_tls_handshake(&acceptor, socket, peer).await {
-                    handle_tcp_connection(tls, peer, db, jwt_secret, rate_limiter, auth_tracker)
-                        .await;
+                    handle_tcp_connection(tls, peer, db, jwt_secret, limits, auth_tracker).await;
                 }
             } else {
-                handle_tcp_connection(socket, peer, db, jwt_secret, rate_limiter, auth_tracker)
-                    .await;
+                handle_tcp_connection(socket, peer, db, jwt_secret, limits, auth_tracker).await;
             }
         });
     }
@@ -612,7 +627,7 @@ async fn handle_tcp_connection<S>(
     peer: std::net::SocketAddr,
     db: Arc<OmniKV>,
     jwt_secret: String,
-    rate_limiter: Arc<RateLimiter>,
+    limits: Arc<TcpLimits>,
     auth_tracker: Arc<TcpAuthFailures>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -628,7 +643,7 @@ async fn handle_tcp_connection<S>(
         peer,
         db,
         jwt_secret,
-        rate_limiter,
+        limits,
         auth_tracker,
     )
     .await;
@@ -647,7 +662,7 @@ async fn handle_tcp_session<R, W>(
     peer: std::net::SocketAddr,
     db: Arc<OmniKV>,
     jwt_secret: String,
-    rate_limiter: Arc<RateLimiter>,
+    limits: Arc<TcpLimits>,
     auth_tracker: Arc<TcpAuthFailures>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
@@ -784,14 +799,9 @@ async fn handle_tcp_session<R, W>(
             }
             // Everything else requires an authenticated session.
             _ if !authenticated => "ERR AUTH_REQUIRED\n".to_string(),
-            _ => run_authenticated_command(
-                &cmd,
-                &mut parts,
-                &db,
-                &identity,
-                &session_role,
-                &rate_limiter,
-            ),
+            _ => {
+                run_authenticated_command(&cmd, &mut parts, &db, &identity, &session_role, &limits)
+            }
         };
 
         if !write_reply(&mut *write_half, response.as_bytes()).await {
@@ -1001,7 +1011,7 @@ fn run_authenticated_command(
     db: &Arc<OmniKV>,
     identity: &str,
     session_role: &str,
-    rate_limiter: &Arc<RateLimiter>,
+    limits: &TcpLimits,
 ) -> String {
     // The same role model the REST middleware uses: the token's role has
     // to cover the command. Anything less and a `read` token could DELETE.
@@ -1017,7 +1027,14 @@ fn run_authenticated_command(
         _ => {
             // Same per-identity limiter the QUIC path uses: one
             // authenticated client cannot starve the node.
-            match rate_limiter.try_acquire(identity) {
+            match limits.rate.try_acquire(identity) {
+                Ok(_) if db.is_clustered() && matches!(cmd, "SET" | "DELETE") => {
+                    // Queuing behind a stalled proposal would tie up a session per waiter.
+                    let Ok(_permit) = limits.writes.try_acquire() else {
+                        return "ERROR: BUSY\n".into();
+                    };
+                    tokio::task::block_in_place(|| dispatch_tcp_command(cmd, parts, db))
+                }
                 Ok(_) => dispatch_tcp_command(cmd, parts, db),
                 Err(retry_after_ms) => {
                     omni_engine::metrics_prometheus::record_rate_limit_rejection("tcp");
@@ -1304,8 +1321,8 @@ mod tests {
     /// lets a test speak as the same client across "reconnections".
     const TEST_PEER: &str = "127.0.0.1:65530";
 
-    fn test_limiter() -> Arc<RateLimiter> {
-        Arc::new(RateLimiter::new(100.0, 10, 100))
+    fn test_limits() -> Arc<TcpLimits> {
+        Arc::new(TcpLimits::new(Arc::new(RateLimiter::new(100.0, 10, 100))))
     }
 
     /// A token signed with `secret`, carrying `role`.
@@ -1325,14 +1342,14 @@ mod tests {
         let client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         let secret = secret.to_string();
-        let limiter = test_limiter();
+        let limits = test_limits();
         let handle = tokio::spawn(async move {
             handle_tcp_connection(
                 server,
                 TEST_PEER.parse().unwrap(),
                 db,
                 secret,
-                limiter,
+                limits,
                 tracker,
             )
             .await;
@@ -1613,7 +1630,7 @@ mod tests {
                 TEST_PEER.parse().expect("parse the synthetic session peer"),
                 db,
                 secret.to_string(),
-                test_limiter(),
+                test_limits(),
                 Arc::new(TcpAuthFailures::new()),
             )
             .await;

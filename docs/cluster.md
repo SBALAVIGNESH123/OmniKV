@@ -7,10 +7,9 @@ that keeps committed data. This page is the operating documentation.
 
 The evidence that this works as described runs in CI:
 
-- `cargo test -p omnikv-server --test cluster_multiprocess` — spawns
-  three REAL `omnikv-server` processes, elects a leader, replicates a
-  write to all nodes, **hard-kills the leader process**, and asserts a
-  new leader is elected with zero data loss.
+- `cargo test -p omnikv-server --test cluster_multiprocess` runs three
+  server processes. Separate tests kill the leader and [isolate a live
+  leader](distributed-correctness.md#isolating-a-live-leader) from its peers.
 - `scripts/cluster-compose-smoke.sh` — the same story with Docker
   containers (kill the leader container).
 - `docker compose up` — the 3-node demo with Prometheus/Grafana.
@@ -173,16 +172,16 @@ that must finish their proposals to unpark them; the failover test drives
 
 ## Read semantics
 
-Reads (GET, scans, SQL SELECT) are served from the node's local
-applied state:
+Local reads use the node's applied state. The leader applies a write
+before acknowledging it. Followers can lag, and an isolated former leader
+can miss writes committed by the new majority. A successful TCP `GET`
+does not confirm that the node still has quorum.
 
-- On the **leader**, reads are current: the write path applies entries
-  locally before acknowledging them.
-- On **followers**, reads are eventually consistent — they see every
-  committed write the follower has applied, which can lag the leader by
-  one replication round. Read-your-writes is guaranteed only on the
-  node you wrote to (and after a failover, until you reconnect to the
-  new leader).
+Each clustered TCP listener admits up to 16 concurrent `SET` and `DELETE`
+commands combined. At capacity it returns `ERROR: BUSY` before submitting
+another write to Raft. Retry with backoff. Admitted writes can still wait
+for quorum without a proposal timeout. Tokio can serve other sessions
+during that wait. Reads and standalone writes use no write slots.
 
 For topology (not data), `GET /cluster/status` requires a `cluster` or `admin`
 JWT and reports `mode`, `node_id`, `leader_id`, `term`, `last_applied_index`,
@@ -216,5 +215,4 @@ Writes sent to a follower during a leaderless window fail with
   from node 1's env; adding/removing nodes at runtime needs the
   operator flow (add-learner / change-membership), which is follow-up
   work (the engine-side helpers exist in `raft_init.rs`).
-- Not Jepsen-tested. The kill-the-leader evidence in CI is real but
-  narrow; partitions, clocks, and long soaks are Phase 7 work.
+- Jepsen testing, silent network loss, clock skew and long soaks remain open.

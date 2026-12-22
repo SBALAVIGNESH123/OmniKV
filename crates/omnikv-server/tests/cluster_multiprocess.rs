@@ -1,4 +1,6 @@
-//! Multi-process Raft cluster failover and TCP command interface tests.
+//! Multi-process Raft failover, partition and TCP command tests.
+
+mod partition;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -7,10 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TEST_JWT_SECRET: &str = "test-jwt-secret-0123456789abcdef";
 
+type Ports = (u16, u16, u16, u16, u16);
+
 struct Node {
     child: Child,
     /// (tcp, http, quic, pgwire, raft)
-    ports: (u16, u16, u16, u16, u16),
+    ports: Ports,
     id: u64,
     dir: std::path::PathBuf,
 }
@@ -112,7 +116,7 @@ fn tcp_cmd_raw_lines(port: u16, request: &str, expect_lines: usize) -> Result<St
     Ok(lines.pop().expect("checked len above"))
 }
 
-fn allocate_port_set(count: usize) -> Vec<(u16, u16, u16, u16, u16)> {
+fn allocate_port_set(count: usize) -> Vec<Ports> {
     const MAX_UDP_BIND_RETRIES: usize = 64;
     let mut tcp_guards = Vec::with_capacity(count * 5);
     let mut udp_guards = Vec::with_capacity(count);
@@ -166,13 +170,10 @@ fn fresh_node_dir(id: u64) -> std::path::PathBuf {
     dir
 }
 
-fn spawn_node(id: u64, ports: &[(u16, u16, u16, u16, u16)], tcp_tls: bool) -> Node {
-    spawn_node_with_timers(id, ports, tcp_tls, (50, 150, 300))
-}
-
-fn spawn_node_with_timers(
+fn spawn_node(
     id: u64,
-    ports: &[(u16, u16, u16, u16, u16)],
+    ports: &[Ports],
+    advertised: &[u16],
     tcp_tls: bool,
     timers: (u64, u64, u64),
 ) -> Node {
@@ -188,14 +189,18 @@ fn spawn_node_with_timers(
         .env("OMNIKV_QUIC_ADDR", format!("127.0.0.1:{quic}"))
         .env("OMNIKV_PGWIRE_ADDR", format!("127.0.0.1:{pgwire}"))
         .env("OMNIKV_RAFT_ADDR", format!("127.0.0.1:{raft}"))
+        .env(
+            "OMNIKV_RAFT_ADVERTISE_ADDR",
+            format!("127.0.0.1:{}", advertised[idx]),
+        )
         .env("OMNIKV_NODE_ID", id.to_string())
         .env(
             "OMNIKV_RAFT_PEERS",
             if id == 1 {
-                ports
+                advertised
                     .iter()
                     .skip(1)
-                    .map(|p| format!("127.0.0.1:{}", p.4))
+                    .map(|port| format!("127.0.0.1:{port}"))
                     .collect::<Vec<_>>()
                     .join(",")
             } else {
@@ -263,12 +268,20 @@ fn boot_cluster() -> Vec<Node> {
 }
 
 fn boot_cluster_with_timers(timers: (u64, u64, u64)) -> Vec<Node> {
+    boot_with_routes(timers, |ports| (ports.iter().map(|p| p.4).collect(), ())).0
+}
+
+fn boot_with_routes<T>(
+    timers: (u64, u64, u64),
+    routes: impl Fn(&[Ports]) -> (Vec<u16>, T),
+) -> (Vec<Node>, T) {
     let mut attempt_failures = Vec::new();
     for attempt in 1..=3 {
         let ports = allocate_port_set(3);
-        let n2 = spawn_node_with_timers(2, &ports, false, timers);
-        let n3 = spawn_node_with_timers(3, &ports, false, timers);
-        let n1 = spawn_node_with_timers(1, &ports, false, timers);
+        let (advertised, network) = routes(&ports);
+        let n2 = spawn_node(2, &ports, &advertised, false, timers);
+        let n3 = spawn_node(3, &ports, &advertised, false, timers);
+        let n1 = spawn_node(1, &ports, &advertised, false, timers);
         let mut nodes = vec![n1, n2, n3];
 
         let mut failed_reason = None;
@@ -313,7 +326,7 @@ fn boot_cluster_with_timers(timers: (u64, u64, u64)) -> Vec<Node> {
             }
         }
         let Some(failure) = failed_reason else {
-            return nodes;
+            return (nodes, network);
         };
         attempt_failures.push(failure);
         drop(nodes);
@@ -548,7 +561,7 @@ fn find_leader_among(nodes: &[(u16, u64)]) -> Option<(u16, u64)> {
 
 fn boot_tls_node() -> Node {
     let ports = allocate_port_set(1);
-    let node = spawn_node(1, &ports, true);
+    let node = spawn_node(1, &ports, &[ports[0].4], true, (50, 150, 300));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         assert!(
