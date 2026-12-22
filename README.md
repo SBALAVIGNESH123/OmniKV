@@ -184,7 +184,7 @@ The engine source is grouped by domain under `storage/`, `query/`, `raft/`, and 
 ## Known limitations
 
 - Distributed transactions are not Jepsen-tested. The 2PC protocol is implemented, but has not been rigorously tested against network partitions or coordinator crashes.
-- Multi-node Raft is real and CI-tested: a multi-process test kills the leader and verifies failover with no data loss, and deterministic partition/failover/membership/snapshot evidence exists. It is still not Jepsen-grade, SSI conflict history is leader-local (transactions spanning a failover may miss conflicts), and peer traffic is plaintext HTTP on a dedicated port (see [docs/cluster.md](docs/cluster.md)).
+- Multi-process Raft tests cover leader death and [live leader isolation](docs/distributed-correctness.md#isolating-a-live-leader). The partition test uses development HTTP on loopback. [Production clusters](docs/cluster.md) require mutual TLS. Local reads can be stale during a partition.
 - SeqScan currently materializes rows before yielding them. True streaming directly from the storage engine is planned.
 - Long-running stability still needs a 24-hour soak test.
 - Fuzz/property testing is now seeded for SQL, API JSON, WAL, backup restore, Raft log operations, and storage visibility. It still needs long-duration corpus growth before fuzzing can be treated as mature assurance.

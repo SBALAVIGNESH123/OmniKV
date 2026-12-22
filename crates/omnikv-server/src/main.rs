@@ -1018,6 +1018,10 @@ fn run_authenticated_command(
             // Same per-identity limiter the QUIC path uses: one
             // authenticated client cannot starve the node.
             match rate_limiter.try_acquire(identity) {
+                // A proposal can wait for quorum while other sessions still need TCP I/O.
+                Ok(_) if db.is_clustered() && matches!(cmd, "SET" | "DELETE") => {
+                    tokio::task::block_in_place(|| dispatch_tcp_command(cmd, parts, db))
+                }
                 Ok(_) => dispatch_tcp_command(cmd, parts, db),
                 Err(retry_after_ms) => {
                     omni_engine::metrics_prometheus::record_rate_limit_rejection("tcp");

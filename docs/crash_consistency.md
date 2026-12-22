@@ -145,6 +145,7 @@ cargo test -p omnikv-engine --test crash_consistency -- --test-threads=1 --nocap
 | `test_wal_tail_corruption_detected_on_restart` | Corruption detection + prior commit recovery |
 | `test_manifest_truncation_handled_safely` | Manifest partial-write safety |
 | `test_uncommitted_data_not_visible_after_crash` | Uncommitted isolation |
+| `recover_reused_prefix` | In three simulated power cuts, the acknowledged snapshot survives and the next batch replays in full only after WAL sync |
 | `test_100_crash_restart_cycles_no_data_loss` | Repeated crash/restart stability |
 | `test_sstable_corruption_detected` | CRC32 checksum validation |
 | `test_compaction_interruption_no_data_loss` | Compaction atomicity |

@@ -1,9 +1,7 @@
 # Distributed correctness
 
-OmniKV includes Raft-oriented storage, network/RPC scaffolding, and a
-single-process distributed test harness. This document states what the current
-evidence supports, what it does not support, and which checks are required
-before stronger production high-availability claims.
+OmniKV tests Raft with a deterministic single-process harness and with
+three server processes exchanging peer RPCs over loopback.
 
 ## Current guarantee boundary
 
@@ -23,15 +21,9 @@ These are evidence claims for the current implementation and deterministic test
 harness. They are not a claim that OmniKV has completed production-grade,
 multi-process, networked consensus validation.
 
-The harness boundary extends one step further: real
-multi-process evidence exists for leader election, consensus-gated
-writes, and kill-the-leader failover (three real `omnikv-server`
-processes in CI — see `crates/omnikv-server/tests/cluster_multiprocess.rs`
-and `scripts/cluster-compose-smoke.sh`). That evidence is real but
-narrow; partitions, clock skew, and long soaks remain open, and the
-known cluster-mode limitations (development-only plaintext
-peer compatibility mode, follower read lag) are documented in
-[docs/cluster.md](cluster.md). The SSI committed history converges
+The multi-process suite covers leader election, consensus-gated writes,
+leader death and isolation of a live leader. See [cluster mode](cluster.md)
+for transport and read consistency limits. The SSI committed history converges
 cluster-wide — the record rides inside the replicated command and every
 node's apply records it — so a transaction spanning a leadership change
 still detects conflicts against pre-failover commits.
@@ -48,10 +40,9 @@ For the tested Raft path:
 - after reconciliation, all reachable nodes should agree on the committed
   key/value state for the tested key ranges.
 
-Reads from an explicitly stale or partitioned node are outside the current
-linearizable-read guarantee. Production deployments must route reads through a
-leader or a documented read-index/lease mechanism before advertising
-linearizable reads.
+A local TCP read can be stale on a partitioned node, including a former
+leader. Routing to a node that believes it is leader does not establish
+linearizability.
 
 ## Automated evidence
 
@@ -59,7 +50,25 @@ Run the distributed gate:
 
 ```bash
 cargo test -p omnikv-engine --test raft_cluster -- --test-threads=1
+cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
 ```
+
+### Isolating a live leader
+
+The partition test advertises a local HTTP proxy for each Raft peer.
+After a write reaches all three nodes, the proxies reject RPCs to and
+from the leader with HTTP 503. Client TCP connections stay open. The
+test observes an attempted replication of the minority write and traffic
+in the opposite direction. The other two nodes elect a leader and commit
+a different write. The isolated node can still serve its earlier value,
+but cannot see the new majority write or its own pending proposal.
+
+After reconnection, the pending proposal must return `NOT_LEADER`. A
+timeout fails the test. Once all nodes apply a fresh write, each must
+contain the earlier acknowledged values and lack the minority key.
+This schedule exercises explicit RPC failures in development mode.
+It leaves silent packet drops, asymmetric links, clock faults and
+general history checking open.
 
 Important coverage includes:
 
@@ -90,7 +99,7 @@ The current evidence does not yet prove:
 
 Before OmniKV is marketed as production HA, collect additional evidence:
 
-1. Multi-process partition tests with real network isolation.
+1. Extend partition testing to packet loss, asymmetric links and repeated cuts.
 2. Linearizable read/write checks against a generated history.
 3. Long-running failover soak under continuous write and read traffic.
 4. Snapshot transfer tests over real transport with interrupted transfer and

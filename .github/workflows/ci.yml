@@ -131,7 +131,7 @@ jobs:
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints --locked -- --test-threads=1 --nocapture
     - name: Verify commit timings on sync failure
       run: cargo test -p omnikv-engine --test storage_oracle_failpoints --features failpoints,commit-timing --locked -- timed_commit_stops_at_the_failed_sync --exact
-    - name: Verify shared sync failure and WAL rollback
+    - name: Verify sync reuse, simulated power loss and WAL rollback
       run: |
         cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- --exact \
           failpoints::tests::scoped_failures_are_ordered_and_restore_unconsumed_faults \
@@ -413,10 +413,14 @@ jobs:
           ~/.cargo/git
           target
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-    - name: Raft cluster (58 tests)
+    - name: Raft cluster
       run: cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1
-    - name: Multi-process cluster failover (kill the leader)
+    - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
+    - name: Check TCP responsiveness with one worker during a partition
+      env:
+        TOKIO_WORKER_THREADS: "1"
+      run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- partition::isolated_leader_loses_its_uncommitted_write_and_catches_up --exact
 
   clippy:
     name: Clippy Lint (All Targets)
