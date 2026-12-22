@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import sys
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -12,28 +13,41 @@ if __package__:
 else:
     from check_sustained_benchmark import PHASES, check_latency
 
-LEADER_ONLY = ("sync_heap_lock", "sync_wal_lock", "heap_sync", "wal_sync")
-AFTER_RESERVATION = (
-    "heap_write_lock", "heap_write", "wal_append_lock",
-    "wal_append", "group_join", *LEADER_ONLY, "publish_lock", "publish",
-)
+SYNC_LOCKS = ("sync_heap_lock", "sync_wal_lock")
+SYNC_IO = ("heap_sync", "wal_sync")
+LEADER_ONLY = (*SYNC_LOCKS, "sync_coverage", *SYNC_IO)
+APPEND = ("heap_write_lock", "heap_write", "wal_append_lock", "wal_append", "group_join")
+PUBLISH = ("publish_lock", "publish")
+AFTER_RESERVATION = (*APPEND, *SYNC_LOCKS, *SYNC_IO, *PUBLISH)
 RESERVATION_WINDOWS = ("reserve_lock", "reserve", *AFTER_RESERVATION)
 WINDOWS = {
     2: ("reserve_lock", *AFTER_RESERVATION),
     3: RESERVATION_WINDOWS,
     4: RESERVATION_WINDOWS,
+    5: RESERVATION_WINDOWS,
+    6: ("reserve_lock", "reserve", *APPEND, *LEADER_ONLY, *PUBLISH),
 }
+
+
+def last_protected_op(windows):
+    if windows["wal_sync"] is not None:
+        return "wal_sync"
+    return "sync_coverage" if "sync_coverage" in windows else "sync_wal_lock"
 
 
 def check_windows(call, held, version):
     windows = call["windows"]
     expected = WINDOWS[version]
     assert isinstance(windows, dict) and windows.keys() == set(expected), "invalid commit windows"
+    reused = version >= 5 and call["group"]["leader"] and windows["heap_sync"] is None
     previous = call["start_ns"]
     for name in expected:
         span = windows[name]
         if name in LEADER_ONLY and not call["group"]["leader"]:
             assert span is None, f"follower executed {name}"
+            continue
+        if reused and name in SYNC_IO:
+            assert span is None, "partial sync pair"
             continue
         assert isinstance(span, dict) and span.keys() == {"start_ns", "end_ns"}, name
         start, end = span["start_ns"], span["end_ns"]
@@ -46,8 +60,7 @@ def check_windows(call, held, version):
     def record(lock, acquisition, last):
         start = windows[acquisition]["end_ns"]
         end = windows[last]["end_ns"]
-        if end > start:
-            held[lock].append((start, end))
+        held[lock].append((start, end))
 
     if "reserve" in windows:
         record("writer", "reserve_lock", "reserve")
@@ -55,8 +68,9 @@ def check_windows(call, held, version):
     record("wal", "wal_append_lock", "wal_append")
     record("writer", "publish_lock", "publish")
     if call["group"]["leader"]:
-        record("heap", "sync_heap_lock", "wal_sync")
-        record("wal", "sync_wal_lock", "wal_sync")
+        last = last_protected_op(windows)
+        record("heap", "sync_heap_lock", last)
+        record("wal", "sync_wal_lock", last)
 
 
 def check_events(calls, leader, previous):
@@ -65,7 +79,8 @@ def check_events(calls, leader, previous):
     windows = leader["windows"]
     join = windows["group_join"]
     assert type(opened) is int and join["start_ns"] <= opened <= join["end_ns"], "invalid epoch open"
-    assert type(closed) is int and windows["wal_sync"]["end_ns"] <= closed <= windows["publish_lock"]["start_ns"], (
+    last = windows[last_protected_op(windows)]
+    assert type(closed) is int and last["end_ns"] <= closed <= windows["publish_lock"]["start_ns"], (
         "invalid epoch close"
     )
     if previous is not None:
@@ -88,10 +103,44 @@ def check_events(calls, leader, previous):
     return events
 
 
+def check_coverage(report, groups):
+    # The benchmark uses one fresh WAL without rotation. Byte order breaks clock ties.
+    appends = sorted(report["calls"], key=lambda c: c["events"]["wal_end"])
+    ends = [c["events"]["wal_end"] for c in appends]
+    assert len(set(ends)) == len(ends), "duplicate WAL end"
+    for left, right in zip(appends, appends[1:]):
+        assert left["windows"]["wal_append"]["end_ns"] <= right["windows"]["wal_append_lock"]["end_ns"], (
+            "WAL positions disagree with append order"
+        )
+
+    covered = pairs = 0
+    for epoch in range(1, len(groups) + 1):
+        calls = groups[epoch]
+        leader = next(c for c in calls if c["group"]["leader"])
+        windows = leader["windows"]
+        end = leader["events"]["durable_end"]
+        assert type(end) is int and end >= covered, "invalid durable WAL end"
+        assert all(c["events"]["wal_end"] <= end for c in calls), "uncovered WAL append"
+        i = bisect_left(ends, end)
+        assert i < len(ends) and ends[i] == end, "durable end is not a batch boundary"
+        cut = windows["sync_wal_lock"]["end_ns"]
+        assert appends[i]["windows"]["wal_append"]["end_ns"] <= cut, "covered a later append"
+        if i + 1 < len(ends):
+            assert cut <= appends[i + 1]["windows"]["wal_append_lock"]["end_ns"], "missed a prior append"
+        if windows["wal_sync"] is None:
+            assert end == covered, "reused sync advanced the durable end"
+        else:
+            assert end > covered, "sync repeated a durable prefix"
+            pairs += 1
+        covered = end
+    assert type(report["sync_pairs"]) is int and report["sync_pairs"] == pairs
+    assert type(report["reused_groups"]) is int and report["reused_groups"] == len(groups) - pairs
+
+
 def check_sync(calls, previous, version):
     leaders = [c for c in calls if c["group"]["leader"]]
     assert len(leaders) == 1, "expected one sync leader per epoch"
-    if version == 4:
+    if version >= 4:
         return check_events(calls, leaders[0], previous)
     leader = leaders[0]["windows"]
     joined = leader["group_join"]["end_ns"]
@@ -185,11 +234,16 @@ def check(report):
             check_windows(call, held, version)
         else:
             assert "phases_ns" in call and "windows" not in call
-        if version == 4:
+        if version >= 4:
             events = call.get("events")
-            assert isinstance(events, dict) and events.keys() == {
-                "queued_for", "queued_ns", "opened_ns", "closed_ns",
-            }, "invalid group events"
+            fields = {"queued_for", "queued_ns", "opened_ns", "closed_ns"}
+            if version >= 5:
+                fields.update(("wal_end", "durable_end"))
+            assert isinstance(events, dict) and events.keys() == fields, "invalid group events"
+            if version >= 5:
+                assert type(events["wal_end"]) is int and events["wal_end"] > 0, "invalid WAL end"
+                if not call["group"]["leader"]:
+                    assert events["durable_end"] is None, "follower supplied durable end"
         else:
             assert "events" not in call, "group events require schema 4"
         groups[epoch].append(call)
@@ -207,6 +261,8 @@ def check(report):
         previous = None
         for epoch in range(1, n + 1):
             previous = check_sync(groups[epoch], previous, version)
+        if version >= 5:
+            check_coverage(report, groups)
     else:
         sync_end = 0
         for epoch in range(1, n + 1):
@@ -236,6 +292,6 @@ if __name__ == "__main__":
     output = {"groups_by_write_count": check(data)}
     if args.phase_summary:
         if data["schema_version"] not in WINDOWS:
-            parser.error("--phase-summary requires group-commit schema 2, 3 or 4")
+            parser.error("--phase-summary requires group-commit schema 2 or later")
         output.update(phase_summary(data["calls"]))
     print(json.dumps(output, indent=2))

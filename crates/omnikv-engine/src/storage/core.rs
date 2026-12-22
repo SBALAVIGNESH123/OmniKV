@@ -48,7 +48,7 @@ pub struct CommitWindow {
     pub end_ns: u64,
 }
 
-/// Group transitions sampled under the group state mutex, in nanoseconds.
+/// Group transitions in nanoseconds and WAL positions in bytes.
 #[cfg(feature = "commit-timing")]
 #[derive(Default, Debug, serde::Serialize)]
 #[non_exhaustive]
@@ -57,6 +57,10 @@ pub struct GroupEvents {
     pub queued_ns: Option<u64>,
     pub opened_ns: Option<u64>,
     pub closed_ns: Option<u64>,
+    /// End of this writer's batch in the current WAL segment.
+    pub wal_end: Option<u64>,
+    /// End covered by a successful leader, including a reused sync.
+    pub durable_end: Option<u64>,
 }
 
 #[cfg(feature = "commit-timing")]
@@ -80,6 +84,7 @@ pub struct CommitWindows {
     pub group_join: Option<CommitWindow>,
     pub sync_heap_lock: Option<CommitWindow>,
     pub sync_wal_lock: Option<CommitWindow>,
+    pub sync_coverage: Option<CommitWindow>,
     pub heap_sync: Option<CommitWindow>,
     pub wal_sync: Option<CommitWindow>,
     pub publish_lock: Option<CommitWindow>,
@@ -98,6 +103,10 @@ struct CommitTrace {
     windows: CommitWindows,
     #[cfg(feature = "commit-timing")]
     events: crate::hardening::GroupTrace,
+    #[cfg(feature = "commit-timing")]
+    wal_end: Option<u64>,
+    #[cfg(feature = "commit-timing")]
+    durable_end: Option<u64>,
 }
 
 #[cfg(feature = "commit-timing")]
@@ -5163,7 +5172,7 @@ impl OmniKV {
     }
 
     /// Measure local phases on the calling thread, including partial progress on error.
-    /// Followers wait in `group_join` and leave both sync times empty. Cluster
+    /// Followers and leaders reusing a prior sync leave both sync times empty. Cluster
     /// gateway calls do not report the apply thread's phases or sync group.
     #[cfg(feature = "commit-timing")]
     pub fn commit_batch_timed(&self, tx: &WriteBatch) -> (Result<u64, OmniError>, CommitTimings) {
@@ -5204,6 +5213,8 @@ impl OmniKV {
                 queued_ns: trace.events.queued.map(|(_, t)| offset(t)),
                 opened_ns: trace.events.opened.map(offset),
                 closed_ns: trace.events.closed.map(offset),
+                wal_end: trace.wal_end,
+                durable_end: trace.durable_end,
             },
         };
         (result, trace.group, timeline)
@@ -6078,6 +6089,10 @@ impl OmniKV {
                 }
                 return Err(err);
             }
+            #[cfg(feature = "commit-timing")]
+            {
+                times.wal_end = Some(wal.append_end());
+            }
         }
 
         // ── GROUP COMMIT: batch heap + WAL fsyncs ──
@@ -6155,7 +6170,7 @@ impl OmniKV {
         Ok(current_seq)
     }
 
-    /// fsyncs the heap then the WAL, holding the heap lock across both.
+    /// Check coverage or sync the heap and WAL under both file locks.
     #[cfg_attr(
         not(feature = "commit-timing"),
         expect(
@@ -6184,10 +6199,28 @@ impl OmniKV {
             }
         };
 
+        // All members appended before election. The transition guard pins both
+        // files, so a fully synced WAL covers every member's earlier heap write.
+        let synced = time_io!(times.sync_coverage, {
+            let end = wal.synced_end();
+            if end.is_some() {
+                self.ensure_writes_not_fenced()?;
+            }
+            end
+        });
+        if synced.is_some() {
+            #[cfg(feature = "commit-timing")]
+            {
+                times.durable_end = synced;
+            }
+            return Ok(());
+        }
+
         let result = crate::failpoints::maybe_fail("heap::sync_data")
             .map_err(|e| OmniError::IoError(format!("heap failure point: {e}")))
             .and_then(|()| {
                 time_phase!(times.heap_sync, heap.sync_data())
+                    .and_then(|()| crate::failpoints::maybe_fail("heap::after_sync_data"))
                     .map_err(|e| OmniError::IoError(format!("group commit heap fsync failed: {e}")))
             })
             .and_then(|()| {
@@ -6195,6 +6228,10 @@ impl OmniKV {
                     .map_err(|e| OmniError::IoError(format!("group commit wal fsync failed: {e}")))
             });
 
+        #[cfg(feature = "commit-timing")]
+        if result.is_ok() {
+            times.durable_end = wal.synced_end();
+        }
         result.map_err(|e| {
             // Order is critical:
             // 1. Roll back undurable WAL bytes while group-commit followers are
@@ -7968,6 +8005,11 @@ mod tests {
             assert_eq!(events.closed_ns.is_some(), group.leader);
             assert_eq!(windows.sync_heap_lock.is_some(), group.leader);
             assert_eq!(windows.sync_wal_lock.is_some(), group.leader);
+            assert_eq!(windows.sync_coverage.is_some(), group.leader);
+            if let Some(check) = windows.sync_coverage {
+                assert!(windows.sync_wal_lock.unwrap().end_ns <= check.start_ns);
+                assert!(check.end_ns <= windows.heap_sync.as_ref().unwrap().start_ns);
+            }
             assert_eq!(windows.heap_sync.is_some(), group.leader);
             assert_eq!(windows.wal_sync.is_some(), group.leader);
             if !group.leader {
@@ -7986,7 +8028,7 @@ mod tests {
         let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
         let db = open();
         let keys = ["one", "two", "three"];
-        let samples = run_queued(&db, keys, commit);
+        let samples = run_queued(&db, keys, || {}, commit);
         assert_eq!(db.group_commit.stats(), (2, 0));
         assert!(samples.iter().all(|(_, group)| group.epoch == 2));
         assert_eq!(samples.iter().filter(|(_, group)| group.leader).count(), 1);
@@ -7999,13 +8041,27 @@ mod tests {
     }
 
     #[cfg(feature = "commit-timing")]
+    fn wait_for_queued(db: &OmniKV, count: usize) {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while db.group_commit.stats().1 < count && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            db.group_commit.stats().1,
+            count,
+            "waiting for queued writers"
+        );
+    }
+
+    #[cfg(feature = "commit-timing")]
     fn run_queued<T: Send>(
         db: &OmniKV,
         keys: [&str; 3],
+        when_queued: impl FnOnce(),
         commit: impl Fn(&OmniKV, &WriteBatch) -> T + Sync,
     ) -> [T; 3] {
-        use std::time::{Duration, Instant};
-
         struct EmptyEpoch<'a>(Option<crate::hardening::GroupCommitGuard<'a>>);
         impl Drop for EmptyEpoch<'_> {
             fn drop(&mut self) {
@@ -8026,19 +8082,198 @@ mod tests {
                     commit(db, &batch)
                 })
             });
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while db.group_commit.stats().1 < keys.len() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let queued = db.group_commit.stats().1;
+            wait_for_queued(db, keys.len());
+            when_queued();
             drop(gate);
-            assert_eq!(
-                queued,
-                keys.len(),
-                "timed out after 30s waiting for all writers to queue behind the held sync"
-            );
             writers.map(|writer| writer.join().unwrap())
         })
+    }
+
+    #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
+    #[test]
+    fn queued_writers_reuse_a_synced_prefix_until_the_next_append() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        let origin = std::time::Instant::now();
+        let keys = ["one", "two", "three"];
+        let mut first = CommitTrace {
+            origin: Some(origin),
+            ..Default::default()
+        };
+        let samples = run_queued(
+            &db,
+            keys,
+            || {
+                assert!(db.transition_guard.try_write().is_err());
+                db.sync_group_commit_files(&mut first).unwrap();
+                assert!(first.windows.heap_sync.is_some() && first.windows.wal_sync.is_some());
+                for key in keys {
+                    assert_eq!(db.find(key, db.get_seq()).unwrap(), None);
+                }
+            },
+            |db, batch| {
+                crate::failpoints::with_failures(&["heap::sync_data"], || {
+                    let (result, group, timeline) = db.commit_batch_with_timeline(batch, origin);
+                    result.unwrap();
+                    (group.unwrap(), timeline)
+                })
+            },
+        );
+        let end = first.durable_end.unwrap();
+        assert_eq!(db.group_commit.stats(), (2, 0));
+        assert_eq!(samples.iter().filter(|(group, _)| group.leader).count(), 1);
+        for (group, timeline) in samples {
+            assert_eq!(group.epoch, 2);
+            assert!(timeline.events.wal_end.unwrap() <= end);
+            assert_eq!(timeline.events.durable_end, group.leader.then_some(end));
+            assert_eq!(timeline.windows.sync_heap_lock.is_some(), group.leader);
+            assert_eq!(timeline.windows.sync_wal_lock.is_some(), group.leader);
+            assert_eq!(timeline.windows.sync_coverage.is_some(), group.leader);
+            if let Some(check) = timeline.windows.sync_coverage {
+                assert!(timeline.windows.sync_wal_lock.unwrap().end_ns <= check.start_ns);
+                assert!(check.end_ns <= timeline.events.closed_ns.unwrap());
+            }
+            assert!(timeline.windows.heap_sync.is_none() && timeline.windows.wal_sync.is_none());
+            assert!(timeline.windows.publish.is_some());
+        }
+
+        let mut next = WriteBatch::new();
+        next.set("four", "four".into()).unwrap();
+        let (result, _, next) = db.commit_batch_with_timeline(&next, origin);
+        result.unwrap();
+        assert!(next.windows.heap_sync.is_some() && next.windows.wal_sync.is_some());
+        assert!(next.events.durable_end.unwrap() > end);
+        drop(db);
+        let db = open();
+        for key in ["one", "two", "three", "four"] {
+            assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(key));
+        }
+        db.trip_write_fence("injected fence".into());
+        assert!(
+            db.sync_group_commit_files(&mut CommitTrace::default())
+                .is_err()
+        );
+    }
+
+    #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
+    #[test]
+    fn recover_after_sync_reuse_before_publication() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        const WORKER_DIR: &str = "OMNIKV_REUSE_CRASH_DIR";
+        const KEYS: [&str; 3] = ["one", "two", "three"];
+        let open = |dir: &std::path::Path| {
+            OmniKV::open(
+                dir.join("manifest").to_str().unwrap(),
+                dir.join("wal").to_str().unwrap(),
+            )
+            .unwrap()
+        };
+        if let Some(path) = std::env::var_os(WORKER_DIR) {
+            let dir = std::path::Path::new(&path);
+            let db = open(dir);
+            let gate = db.group_commit.join_group().unwrap();
+            for key in KEYS {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    let mut batch = WriteBatch::new();
+                    batch.set(key, key.repeat(1024)).unwrap();
+                    crate::failpoints::with_failures(&["heap::sync_data"], || {
+                        db.commit_batch(&batch).unwrap();
+                    });
+                });
+            }
+            wait_for_queued(&db, KEYS.len());
+            // Block publication until the parent kills this process.
+            let _publish = db.write_mutex.lock().unwrap();
+            db.sync_group_commit_files(&mut CommitTrace::default())
+                .unwrap();
+            gate.mark_synced(Ok(()));
+            while db.group_commit.stats().0 < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!db.group_commit.is_poisoned());
+            for key in KEYS {
+                assert_eq!(db.find(key, db.get_seq()).unwrap(), None);
+            }
+            std::fs::write(dir.join("ready"), []).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            panic!("parent did not terminate the worker");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::core::tests::recover_after_sync_reuse_before_publication",
+            ])
+            .env(WORKER_DIR, dir.path())
+            .spawn()
+            .unwrap();
+        let ready = dir.path().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !ready.exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("worker exited before sync reuse: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reached = ready.exists();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert!(reached, "timed out before sync reuse");
+        let db = open(dir.path());
+        for key in KEYS {
+            assert_eq!(db.find(key, db.get_seq()).unwrap(), Some(key.repeat(1024)));
+        }
+    }
+
+    #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
+    #[test]
+    fn failed_sync_preserves_only_the_already_durable_batches_in_a_group() {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest");
+        let wal = dir.path().join("wal");
+        let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let db = open();
+        let keys = ["one", "two", "three"];
+        let commit = |db: &OmniKV, batch: &WriteBatch| {
+            crate::failpoints::with_failures(&["wal::after_sync_data"], || {
+                let error = db.commit_batch(batch).unwrap_err().to_string();
+                assert!(error.contains("wal::after_sync_data"), "{error}");
+            });
+        };
+        std::thread::scope(|scope| {
+            run_queued(
+                &db,
+                keys,
+                || {
+                    db.sync_group_commit_files(&mut CommitTrace::default())
+                        .unwrap();
+                    scope.spawn(|| {
+                        let mut batch = WriteBatch::new();
+                        batch.set("four", "four".into()).unwrap();
+                        commit(&db, &batch);
+                    });
+                    wait_for_queued(&db, 4);
+                },
+                commit,
+            );
+        });
+        assert!(db.is_write_fenced());
+        for key in ["one", "two", "three", "four"] {
+            assert_eq!(db.find(key, db.get_seq()).unwrap(), None);
+        }
+        drop(db);
+        let db = open();
+        for key in keys {
+            assert_eq!(db.find(key, db.get_seq()).unwrap().as_deref(), Some(key));
+        }
+        assert_eq!(db.find("four", db.get_seq()).unwrap(), None);
     }
 
     #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
@@ -8051,6 +8286,12 @@ mod tests {
             &["wal::sync", "wal::truncate_open"],
             &["heap::sync_data", "wal::truncate_sync"],
             &["wal::sync", "wal::truncate_sync"],
+            &["heap::after_sync_data"],
+            &["wal::after_sync_data"],
+            &["heap::after_sync_data", "wal::truncate_open"],
+            &["wal::after_sync_data", "wal::truncate_open"],
+            &["heap::after_sync_data", "wal::truncate_sync"],
+            &["wal::after_sync_data", "wal::truncate_sync"],
         ];
         for &points in CASES {
             let point = points[0];
@@ -8067,18 +8308,24 @@ mod tests {
             let durable_len = wal_len();
 
             let origin = std::time::Instant::now();
-            let samples = run_queued(&db, ["one", "two", "three"], |db, batch| {
-                let (result, group, timeline) = crate::failpoints::with_failures(points, || {
-                    db.commit_batch_with_timeline(batch, origin)
-                });
-                let error = result.unwrap_err().to_string();
-                assert!(db.is_write_fenced());
-                for fault in points {
-                    assert!(error.contains(fault), "{points:?}: {error}");
-                }
-                assert_eq!(error.contains("commit outcome unknown"), rollback.is_some());
-                (group, timeline, error)
-            });
+            let samples = run_queued(
+                &db,
+                ["one", "two", "three"],
+                || {},
+                |db, batch| {
+                    let (result, group, timeline) =
+                        crate::failpoints::with_failures(points, || {
+                            db.commit_batch_with_timeline(batch, origin)
+                        });
+                    let error = result.unwrap_err().to_string();
+                    assert!(db.is_write_fenced());
+                    for fault in points {
+                        assert!(error.contains(fault), "{points:?}: {error}");
+                    }
+                    assert_eq!(error.contains("commit outcome unknown"), rollback.is_some());
+                    (group, timeline, error)
+                },
+            );
             assert!(samples.iter().all(|(_, _, error)| *error == samples[0].2));
             assert_eq!(db.group_commit.stats(), (3, 0));
             assert!(db.group_commit.is_poisoned());
@@ -8093,6 +8340,7 @@ mod tests {
                 let windows = timeline.windows;
                 let join = windows.group_join.unwrap();
                 assert_eq!(events.queued_for, Some(3));
+                assert!(events.wal_end.is_some() && events.durable_end.is_none());
                 let queued = events.queued_ns.unwrap();
                 assert!(join.start_ns <= queued && queued <= join.end_ns);
                 let heap_lock = windows.heap_write_lock.unwrap();
@@ -8106,8 +8354,14 @@ mod tests {
                 assert_eq!(events.closed_ns.is_some(), leader);
                 assert_eq!(windows.sync_heap_lock.is_some(), leader);
                 assert_eq!(windows.sync_wal_lock.is_some(), leader);
-                assert_eq!(windows.heap_sync.is_some(), leader && point == "wal::sync");
-                assert_eq!(windows.wal_sync.is_some(), leader && point == "wal::sync");
+                assert_eq!(
+                    windows.heap_sync.is_some(),
+                    leader && point != "heap::sync_data"
+                );
+                assert_eq!(
+                    windows.wal_sync.is_some(),
+                    leader && point.starts_with("wal::")
+                );
                 if let Some(group) = group {
                     assert!(group.leader);
                     assert_eq!(group.epoch, 3);

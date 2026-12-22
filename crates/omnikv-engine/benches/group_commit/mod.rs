@@ -110,15 +110,17 @@ pub fn run(profile: Profile, writers: u32) -> Value {
     let elapsed = calls.iter().map(|c| c.end_ns).max().unwrap();
     let mut latency = LatencyTracker::with_capacity(calls.len());
     let mut leaders = 0u32;
+    let mut sync_pairs = 0u32;
     for call in &calls {
         latency.record(Duration::from_nanos(call.end_ns - call.start_ns));
         leaders += u32::from(call.group.leader);
+        sync_pairs += u32::from(call.timeline.windows.wal_sync.is_some());
     }
-    assert!(leaders > 0);
+    assert!(sync_pairs > 0 && sync_pairs <= leaders);
     verify(bench, count);
     json!({
         "name": "group-commit",
-        "schema_version": 4,
+        "schema_version": 6,
         "generated_at_unix_seconds": unix_seconds(),
         "metadata": {
             "profile": profile.as_str(),
@@ -132,6 +134,8 @@ pub fn run(profile: Profile, writers: u32) -> Value {
         "writes_per_sec": per_second(u64::from(count), Duration::from_nanos(elapsed)),
         "commit_us": latency.summary(),
         "sync_groups": leaders,
+        "sync_pairs": sync_pairs,
+        "reused_groups": leaders - sync_pairs,
         "followers": count - leaders,
         "writes_per_group": f64::from(count) / f64::from(leaders),
         "verified_after_reopen": count,
