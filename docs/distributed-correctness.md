@@ -17,24 +17,20 @@ The current automated evidence supports these lower-level properties:
 - snapshot install can recover a lagging node after leader log compaction, then
   survive restart and continue applying post-snapshot logs.
 
-These are evidence claims for the current implementation and deterministic test
-harness. They are not a claim that OmniKV has completed production-grade,
-multi-process, networked consensus validation.
-
-The multi-process suite covers leader election, consensus-gated writes,
+The multi-process suite covers leader election, consensus-gated TCP writes,
 leader death, isolation of a live leader and lost replication replies.
-See [cluster mode](cluster.md)
-for transport and read consistency limits. The SSI committed history converges
-cluster-wide — the record rides inside the replicated command and every
-node's apply records it — so a transaction spanning a leadership change
-still detects conflicts against pre-failover commits.
+The partition tests use development HTTP on loopback. They exercise
+individual writes and local reads. They do not establish serializability
+for transactions spanning a leadership change. See [the write path](cluster.md#the-write-path)
+for how SSI history is replicated.
 
 ## Consistency semantics currently expected
 
 For the tested Raft path:
 
-- writes are considered safe only after they are present on a quorum and applied
-  through the Raft log path;
+- a successful TCP write reply requires commitment and local application
+  on the leader. [A missing reply](cluster.md#tcp-write-outcomes) leaves
+  the outcome unknown to the client;
 - minority-only writes are treated as uncommitted and must not be surfaced as
   durable committed data after reconciliation;
 - lagging nodes must either catch up from retained logs or install a snapshot;
@@ -47,11 +43,13 @@ linearizability.
 
 ## Automated evidence
 
-Run the distributed gate:
+Run the same Raft suites as CI. The final command limits the server's
+client runtime to one worker. The proxies run on their own runtime.
 
 ```bash
-cargo test -p omnikv-engine --test raft_cluster -- --test-threads=1
+cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1
 cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
+TOKIO_WORKER_THREADS=1 cargo test -p omnikv-server --test cluster_multiprocess --locked -- partition:: --test-threads=1
 ```
 
 ### Isolating a live leader
@@ -96,7 +94,7 @@ It does not simulate packet loss at the kernel or test retry deduplication.
 | --- | --- |
 | Log replication | 3-node replication and log consistency checks |
 | Leader failover | leader crash/recovery and leader-under-load scenarios |
-| Partitions | majority progress, stale leader supersession, asymmetric and cascading partition scenarios |
+| Partitions | Live leader isolation and lost AppendEntries replies in separate processes. The single-process harness also covers asymmetric and cascading cuts. |
 | Snapshot catch-up | simulated snapshot catch-up plus real snapshot install after partition, compaction, and restart |
 | Membership | add, remove, re-add, scale-out, and data-integrity scenarios |
 | Restarts | rolling restart, full cluster restart, and post-restart writes |
@@ -104,16 +102,19 @@ It does not simulate packet loss at the kernel or test retry deduplication.
 
 ## Non-goals for the current release
 
-The current evidence does not yet prove:
+The multi-process suite kills the leader after an acknowledged write
+and, in a separate test, [while a client awaits a reply](#losing-replication-replies).
+The following areas still need validation.
 
-- Jepsen-grade linearizability under real process/network faults;
-- production leader leases or read-index behavior;
-- multi-process cluster orchestration with real packet loss, asymmetric latency,
-  disk stalls, and process crashes;
-- long-running split-brain resistance under continuous client traffic;
-- production-grade snapshot transfer over real network streams;
-- operational Raft health metrics for leader, term, commit index, applied index,
-  peer lag, and snapshot failures.
+- Recovery across repeated crashes, real packet loss, asymmetric network
+  delays, disk stalls and combinations of these faults.
+- Jepsen-grade linearizability under process and network faults.
+- Leader leases and ReadIndex behavior.
+- Long-running split-brain resistance under continuous client traffic.
+- Snapshot transfer over real network streams.
+- Monitoring for commit index, peer lag and snapshot failures.
+  The [status endpoint](cluster.md#read-semantics) already exposes the
+  local leader ID, term and last applied index.
 
 ## Production-readiness requirements before stronger claims
 

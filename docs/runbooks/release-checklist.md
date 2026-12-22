@@ -42,11 +42,9 @@ cargo test -p omnikv-engine --test sql_v3_features -- --test-threads=1
 cargo test -p omnikv-engine --test ops_maturity -- --test-threads=1 --nocapture
 ```
 
-Run distributed gate for Raft changes:
-
-```bash
-cargo test -p omnikv-engine --test raft_cluster -- --test-threads=1
-```
+For Raft changes, run the [distributed checks](../distributed-correctness.md#automated-evidence).
+Include the engine suite, the multi-process suite and the one-worker
+partition run in the release evidence.
 
 Run packaging smoke:
 

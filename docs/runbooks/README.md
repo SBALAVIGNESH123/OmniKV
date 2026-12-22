@@ -33,7 +33,7 @@ The current codebase includes:
 - plain and encrypted backup/restore tests;
 - Docker build and Compose smoke tests;
 - `/health`, `/ready`, and Prometheus `/metrics` endpoints;
-- single-process Raft cluster correctness tests.
+- single-process Raft storage tests and [multi-process failover tests](raft-failover.md#what-is-currently-tested).
 
 Use the commands in [Test suite taxonomy](../test-suite-taxonomy.md) to choose
 the right validation scope for a change.

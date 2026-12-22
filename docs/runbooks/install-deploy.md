@@ -11,12 +11,12 @@ cargo run -p omnikv-server
 
 Default development settings:
 
-- HTTP/1.1 and HTTP/2: `127.0.0.1:7070`
+- HTTPS (HTTP/1.1 and HTTP/2): `127.0.0.1:7070`
 - QUIC/HTTP3: `127.0.0.1:7071`
 - PostgreSQL wire: `127.0.0.1:5432`
 - TCP command interface: `127.0.0.1:7072`
 - development JWT secret
-- TLS not required
+- Generated TLS identity when certificate paths are omitted
 
 Development mode is intentionally permissive. Do not use the defaults for an
 internet-facing deployment.
@@ -41,24 +41,43 @@ reference.
 
 ## Health checks
 
-After startup:
+### Local development
+
+With no certificate paths configured, the development server generates
+a self-signed certificate for `localhost` at startup. Curl does not trust
+it by default. Use `-k` only for these two unauthenticated loopback checks.
+It disables certificate verification. Never use it with credentials.
 
 ```bash
-curl -k https://127.0.0.1:8443/health
-curl -k https://127.0.0.1:8443/ready
+curl -4 -kfsS --noproxy localhost https://localhost:7070/health
+curl -4 -kfsS --noproxy localhost https://localhost:7070/ready
+```
+
+### Production and deployments with a trusted CA
+
+Set `NODE_URL` to the HTTPS base URL using a hostname covered by the
+server certificate. Set `CA_BUNDLE` to the PEM file that trusts the
+issuer of the HTTPS certificate. The metrics example also uses `jq`
+and the bootstrap admin key to request a short-lived admin JWT.
+
+```bash
+curl -fsS --cacert "${CA_BUNDLE:?set the CA bundle path}" "${NODE_URL:?set the HTTPS base URL}/health"
+curl -fsS --cacert "${CA_BUNDLE}" "${NODE_URL}/ready"
 ADMIN_TOKEN="$(
-  curl -sk -X POST https://127.0.0.1:8443/auth/token \
-    -H "x-omni-admin-key: ${OMNIKV_BOOTSTRAP_ADMIN_KEY}" \
+  curl -fsS --cacert "${CA_BUNDLE}" -X POST "${NODE_URL}/auth/token" \
+    -H "x-omni-admin-key: ${OMNIKV_BOOTSTRAP_ADMIN_KEY:?set the bootstrap key}" \
     -H "content-type: application/json" \
     -d '{"username":"ops-smoke","role":"admin","ttl_seconds":300}' \
-  | jq -r '.data'
+  | jq -er '.data'
 )"
-curl -k -H "Authorization: Bearer ${ADMIN_TOKEN}" https://127.0.0.1:8443/metrics
+curl -fsS --cacert "${CA_BUNDLE}" \
+  -H "Authorization: Bearer ${ADMIN_TOKEN:?token request failed}" "${NODE_URL}/metrics"
 ```
 
 `/health` confirms the process is alive and can report storage stats.
-`/ready` is the readiness gate. `/metrics` exposes Prometheus text metrics and
-requires an admin bearer token.
+`/ready` checks local storage. Verify quorum separately with the
+[Raft failover runbook](raft-failover.md#operator-expectations).
+`/metrics` exposes Prometheus text metrics and requires an admin bearer token.
 
 ## Docker image smoke
 
@@ -127,4 +146,6 @@ Rollback if any of these happen after deployment:
 - write stalls increase immediately and do not recover;
 - compaction backlog grows continuously;
 - logs show manifest, WAL, heap, or SSTable decode errors;
-- Raft nodes disagree about leadership or applied index in a multi-node test.
+- Raft voters fail to converge after connectivity returns, leadership
+  stabilizes and writes pause. Brief differences during elections or
+  follower catch-up are expected.
