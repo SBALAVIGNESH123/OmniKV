@@ -1,6 +1,6 @@
 use super::{CommitTrace, OmniKV, WriteBatch, run_queued};
-use crate::Manifest;
 use crate::failpoints::FailRegistry;
+use crate::{Manifest, OmniError};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -16,16 +16,15 @@ const DIR: &str = "OMNIKV_REUSE_POWER_LOSS_DIR";
 const CUT: &str = "OMNIKV_REUSE_POWER_LOSS_CUT";
 const CUT_EXIT: i32 = 73;
 
-fn open(dir: &Path) -> Arc<OmniKV> {
+fn open(dir: &Path) -> Result<Arc<OmniKV>, OmniError> {
     OmniKV::open(
-        dir.join("manifest").to_str().unwrap(),
-        dir.join("wal").to_str().unwrap(),
+        dir.join("manifest").to_str().expect("UTF-8 manifest path"),
+        dir.join("wal").to_str().expect("UTF-8 WAL path"),
     )
-    .unwrap()
 }
 
-fn run_writer(dir: &Path, cut: &str) {
-    let db = open(dir);
+fn run_writer(dir: &Path, cut: &str) -> Result<(), OmniError> {
+    let db = open(dir)?;
     let heap = db.load_roots().manifest.heap_path.clone();
     let registry = FailRegistry::new();
     let steps = Arc::new(Mutex::new(0));
@@ -38,10 +37,11 @@ fn run_writer(dir: &Path, cut: &str) {
         let steps = Arc::clone(&steps);
         let selected = point == cut;
         registry.set_hook(point, move || {
-            let mut step = steps.lock().unwrap();
+            let mut step = steps.lock().expect("sync counter poisoned");
             assert_eq!(point, CUTS[*step % CUTS.len()]);
             if let Some((live, stable)) = &files {
-                fs::copy(live, stable).unwrap();
+                fs::copy(live, stable)
+                    .unwrap_or_else(|err| panic!("save synced file at {point}: {err}"));
             }
             if *step >= CUTS.len() && selected {
                 std::process::exit(CUT_EXIT);
@@ -56,96 +56,104 @@ fn run_writer(dir: &Path, cut: &str) {
         ["a", "b", "c"],
         || {
             db.sync_group_commit_files(&mut CommitTrace::default())
-                .unwrap()
+                .expect("sync queued batches before releasing the group")
         },
         |db, batch| {
             let (result, group, trace) = db.commit_batch_with_timeline(batch, origin);
             assert!(trace.windows.heap_sync.is_none() && trace.windows.wal_sync.is_none());
-            let seq = result.unwrap();
-            let group = group.unwrap();
+            let seq = result.expect("commit queued batch using the earlier sync");
+            let group = group.expect("local commit must report its group");
             assert_eq!(group.epoch, 2);
             assert_eq!(trace.windows.sync_coverage.is_some(), group.leader);
             seq
         },
     );
     assert_eq!(db.group_commit.stats(), (2, 0));
-    assert_eq!(*steps.lock().unwrap(), CUTS.len());
+    assert_eq!(*steps.lock().expect("sync counter poisoned"), CUTS.len());
     fs::write(
         dir.join("acked"),
-        acks.into_iter().max().unwrap().to_le_bytes(),
-    )
-    .unwrap();
+        acks.into_iter()
+            .max()
+            .expect("three acknowledged writes")
+            .to_le_bytes(),
+    )?;
 
     let mut next = WriteBatch::new();
-    next.set("a", "replacement".into()).unwrap();
-    next.delete("b").unwrap();
-    next.set("d", "value".repeat(1024)).unwrap();
-    db.commit_batch(&next).unwrap();
+    next.set("a", "replacement".into())?;
+    next.delete("b")?;
+    next.set("d", "value".repeat(1024))?;
+    db.commit_batch(&next)?;
     panic!("commit returned before the cut at {cut}");
 }
 
-fn restore(live: &Path, stable: &Path, synced: bool) {
-    let visible = fs::read(live).unwrap();
-    let saved = fs::read(stable).unwrap();
+fn restore(live: &Path, stable: &Path, synced: bool) -> std::io::Result<()> {
+    let visible = fs::read(live)?;
+    let saved = fs::read(stable)?;
     assert!(!saved.is_empty() && visible.starts_with(&saved), "{live:?}");
     assert_eq!(visible.len() == saved.len(), synced, "{live:?}");
-    fs::write(live, saved).unwrap();
+    fs::write(live, saved)
 }
 
-fn cut_power(path: &Path, cut: &str) {
+fn cut_power(path: &Path, cut: &str) -> Result<(), OmniError> {
     // Isolate the process-wide hooks and stop before rollback or publication.
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
             "storage::core::tests::power_loss::recover_reused_prefix",
         ])
         .env(DIR, path)
         .env(CUT, cut)
-        .spawn()
-        .unwrap();
+        .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
+            child.kill()?;
+            child.wait()?;
             panic!("worker timed out at {cut}");
         }
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(status.code(), Some(CUT_EXIT), "{cut}");
-    let manifest = Manifest::load(path.join("manifest").to_str().unwrap()).unwrap();
+    let manifest = Manifest::load(path.join("manifest").to_str().expect("UTF-8 manifest path"))?;
     restore(
         Path::new(&manifest.heap_path),
         &path.join("stable.heap"),
         cut != BEFORE_HEAP,
-    );
+    )?;
     restore(
         &path.join("wal"),
         &path.join("stable.wal"),
         cut == AFTER_WAL,
-    );
+    )?;
+    Ok(())
 }
 
 #[test]
-fn recover_reused_prefix() {
+fn recover_reused_prefix() -> Result<(), OmniError> {
     if let Some(dir) = std::env::var_os(DIR) {
-        run_writer(Path::new(&dir), &std::env::var(CUT).unwrap());
-        return;
+        return run_writer(
+            Path::new(&dir),
+            &std::env::var(CUT).expect("worker cut point"),
+        );
     }
 
     for cut in CUTS {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new()?;
         let path = dir.path();
-        cut_power(path, cut);
-        let acked = u64::from_le_bytes(fs::read(path.join("acked")).unwrap().try_into().unwrap());
-        let db = open(path);
+        cut_power(path, cut)?;
+        let acked = u64::from_le_bytes(
+            fs::read(path.join("acked"))?
+                .try_into()
+                .expect("eight-byte commit sequence"),
+        );
+        let db = open(path)?;
         let mut expected = ["a", "b", "c"]
             .map(|k| (k.to_owned(), k.to_owned()))
             .to_vec();
-        assert_eq!(db.scan("a", "z", acked).unwrap(), expected, "{cut}");
+        assert_eq!(db.scan("a", "z", acked)?, expected, "{cut}");
         let mut recovered = acked;
         if cut == AFTER_WAL {
             expected = vec![
@@ -155,16 +163,17 @@ fn recover_reused_prefix() {
             ];
             recovered += 4; // Three records and their commit marker.
         }
-        assert_eq!(db.scan("a", "z", db.get_seq()).unwrap(), expected, "{cut}");
+        assert_eq!(db.scan("a", "z", db.get_seq())?, expected, "{cut}");
         assert_eq!(db.latest_committed_seq(), recovered, "{cut}");
         let mut post = WriteBatch::new();
-        post.set("e", "after".into()).unwrap();
-        let seq = db.commit_batch(&post).unwrap();
+        post.set("e", "after".into())?;
+        let seq = db.commit_batch(&post)?;
         assert!(seq > recovered);
         drop(db);
-        let db = open(path);
+        let db = open(path)?;
         expected.push(("e".to_owned(), "after".to_owned()));
-        assert_eq!(db.scan("a", "z", db.get_seq()).unwrap(), expected, "{cut}");
+        assert_eq!(db.scan("a", "z", db.get_seq())?, expected, "{cut}");
         assert_eq!(db.latest_committed_seq(), seq);
     }
+    Ok(())
 }
