@@ -47,6 +47,29 @@ API. Storage failures are mapped to stable client-facing codes such as
 `NOT_FOUND`, `BATCH_TOO_LARGE`, `VALUE_TOO_LARGE`, `UNSUPPORTED_VERSION`, or
 `STORAGE_ERROR`.
 
+## REST writes
+
+`POST /batch` validates the entire batch before submitting a write. A missing
+or null `set` value returns HTTP 400 with `MISSING_VALUE`. An empty string is
+valid. A key longer than 65,535 bytes returns `KEY_TOO_LARGE`. Exceeding the
+engine's limit of 10,000 staged operations returns `BATCH_TOO_LARGE`. A
+validation failure leaves every key unchanged.
+
+The Rust client requires `201 Created` for `POST /kv` and `200 OK` for
+`POST /batch` and `DELETE /kv/:key`. Each reply must indicate success, carry
+a positive `data.seq` and contain no error. The client preserves server
+error messages, including `NOT_LEADER`.
+
+Point the client directly at the write endpoint. It disables HTTP redirects
+and the request retry policy for writes. A lost or malformed reply can still
+mean the write committed. Reconcile the outcome before resubmitting a write.
+A blind retry could overwrite a later update.
+
+Pass raw keys to Rust `get` and `delete`. The client encodes each key as one
+URL path segment. It rejects empty keys, `.`, `..` and keys containing a tab,
+carriage return or newline on these routes. Use a batch for deletes that
+cannot be addressed by path.
+
 ## PgWire compatibility
 
 OmniKV implements a focused PostgreSQL wire-protocol subset. The current

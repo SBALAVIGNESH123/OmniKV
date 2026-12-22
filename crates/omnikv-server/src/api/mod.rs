@@ -716,31 +716,48 @@ async fn delete_handler(
     }
 }
 
+fn build_write_batch(req: BatchRequest) -> Result<WriteBatch, (StatusCode, String)> {
+    let mut batch = WriteBatch::new();
+    for op in req.operations {
+        if op.key.len() > omni_engine::MAX_KEY_SIZE {
+            return Err((StatusCode::BAD_REQUEST, "KEY_TOO_LARGE".into()));
+        }
+        match op.op.as_str() {
+            "set" => {
+                let value = op
+                    .value
+                    .ok_or_else(|| (StatusCode::BAD_REQUEST, "MISSING_VALUE".into()))?;
+                batch.set(&op.key, value)
+            }
+            "delete" => batch.delete(&op.key),
+            _ => return Err((StatusCode::BAD_REQUEST, format!("Unknown op: {}", op.op))),
+        }
+        .map_err(|e| (http_status_for_storage_err(&e), sanitize_storage_err(&e)))?;
+    }
+    Ok(batch)
+}
+
 async fn batch_handler(
     State(state): State<AppState>,
     Extension(claims): Extension<crate::auth::Claims>,
     Json(req): Json<BatchRequest>,
 ) -> impl IntoResponse {
-    let mut batch = WriteBatch::new();
     let has_delete = req.operations.iter().any(|op| op.op == "delete");
-    for op in &req.operations {
-        match op.op.as_str() {
-            "set" => {
-                if let Some(ref val) = op.value {
-                    let _ = batch.set(&op.key, val.clone());
-                }
-            }
-            "delete" => {
-                let _ = batch.delete(&op.key);
-            }
-            _ => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    ApiResponse::<WriteResult>::err(&format!("Unknown op: {}", op.op)),
+    let batch = match build_write_batch(req) {
+        Ok(batch) => batch,
+        Err((status, message)) => {
+            if has_delete {
+                audit_claims_event(
+                    "data.batch_delete",
+                    AuditOutcome::Failure,
+                    &claims,
+                    "/batch",
+                    "batch_with_delete_rejected",
                 );
             }
+            return (status, ApiResponse::<WriteResult>::err(&message));
         }
-    }
+    };
 
     match state.db.commit_batch(&batch) {
         Ok(seq) => {
@@ -1321,6 +1338,11 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> (Router, tempfile::TempDir, String) {
+        let (router, dir, secret, _) = test_router_with_db();
+        (router, dir, secret)
+    }
+
+    fn test_router_with_db() -> (Router, tempfile::TempDir, String, Arc<OmniKV>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("manifest.json");
         let wal = dir.path().join("wal.bin");
@@ -1332,7 +1354,7 @@ mod tests {
         let jwt_secret = "0123456789abcdef0123456789abcdef".to_string();
         let bootstrap_admin_key = "bootstrap-admin-key-0123456789abcdef".to_string();
         let router = build_router(AppState {
-            db,
+            db: Arc::clone(&db),
             jwt_secret: jwt_secret.clone(),
             bootstrap_admin_key,
             manifest_path: manifest.to_string_lossy().to_string(),
@@ -1342,7 +1364,7 @@ mod tests {
             cluster_gateway: None,
             cluster_node_id: None,
         });
-        (router, dir, jwt_secret)
+        (router, dir, jwt_secret, db)
     }
 
     async fn response_json(response: Response) -> Value {
@@ -1461,6 +1483,100 @@ mod tests {
                 "error": null
             })
         );
+    }
+
+    #[tokio::test]
+    async fn rest_contract_delete_decodes_the_key_once() {
+        let (router, _dir, secret, db) = test_router_with_db();
+        let token = crate::auth::generate_token("writer", "write", &secret, 60).unwrap();
+        let mut batch = WriteBatch::new();
+        let key = "account?old#1/%2F";
+        batch.set("account", "keep".into()).unwrap();
+        batch.set(key, "remove".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        let response = router
+            .oneshot(
+                Request::delete("/kv/account%3Fold%231%2F%252F")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let seq = response_json(response).await["data"]["seq"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(db.find(key, seq).unwrap(), None);
+        assert_eq!(db.find("account", seq).unwrap().as_deref(), Some("keep"));
+    }
+
+    #[tokio::test]
+    async fn rest_contract_batch_validates_every_operation_before_commit() {
+        let (router, _dir, secret, db) = test_router_with_db();
+        let token = crate::auth::generate_token("writer", "write", &secret, 60).unwrap();
+        let post = |operations: Vec<Value>| {
+            router.clone().oneshot(
+                Request::post("/batch")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "operations": operations }).to_string()))
+                    .unwrap(),
+            )
+        };
+        let seed = post(vec![json!({"op":"set","key":"keep","value":"original"})])
+            .await
+            .unwrap();
+        assert_eq!(seed.status(), StatusCode::OK);
+        let seq = response_json(seed).await["data"]["seq"].as_u64().unwrap();
+        let next_seq = db.get_seq();
+        let delete = json!({"op":"delete","key":"keep"});
+        let set = json!({"op":"set","key":"new","value":""});
+        let long = "k".repeat(omni_engine::MAX_KEY_SIZE + 1);
+        for (invalid, error) in [
+            (json!({"op":"set","key":"bad"}), "MISSING_VALUE"),
+            (
+                json!({"op":"set","key":"bad","value":null}),
+                "MISSING_VALUE",
+            ),
+            (json!({"op":"set","key":long,"value":"v"}), "KEY_TOO_LARGE"),
+            (json!({"op":"delete","key":long}), "KEY_TOO_LARGE"),
+            (json!({"op":"invalid","key":"bad"}), "Unknown op: invalid"),
+        ] {
+            let response = post(vec![delete.clone(), invalid, set.clone()])
+                .await
+                .unwrap();
+            assert_eq!(
+                db.find("keep", db.get_seq()).unwrap().as_deref(),
+                Some("original")
+            );
+            assert_eq!(db.find("new", db.get_seq()).unwrap(), None);
+            assert_eq!(db.get_seq(), next_seq);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response_json(response).await,
+                json!({"success":false,"data":null,"error":error})
+            );
+        }
+
+        for last in [set.clone(), delete.clone()] {
+            let mut ops = vec![json!({"op":"set","key":"x","value":"y"}); WriteBatch::MAX_OPS];
+            ops.push(last);
+            let response = post(ops).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response_json(response).await["error"], "BATCH_TOO_LARGE");
+            assert_eq!(db.get_seq(), next_seq);
+            assert_eq!(db.find("x", next_seq).unwrap(), None);
+        }
+
+        let response = post(vec![delete, set]).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let committed = response_json(response).await["data"]["seq"]
+            .as_u64()
+            .unwrap();
+        assert!(committed > seq);
+        assert_eq!(db.find("keep", committed).unwrap(), None);
+        assert_eq!(db.find("new", committed).unwrap().as_deref(), Some(""));
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ pub mod api_contracts {
         pub op: String,
         /// Key affected by the operation.
         pub key: String,
-        /// Optional value for set-like operations.
+        /// Required for a set and ignored for a delete.
         pub value: Option<String>,
     }
 
