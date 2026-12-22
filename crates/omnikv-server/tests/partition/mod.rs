@@ -7,8 +7,10 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::{Router, routing::post};
 use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_impl::TypeConfig;
+use omni_engine::raft_storage::OmniRaftStorage;
+use omni_engine::{Manifest, OmniKV};
 use openraft::raft::{AppendEntriesResponse, VoteRequest};
-use openraft::{Entry, EntryPayload, LogId, Vote};
+use openraft::{Entry, EntryPayload, RaftLogReader, Vote};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -33,7 +35,7 @@ enum Fault {
     ObserveVotes(mpsc::UnboundedSender<VoteRequest<u64>>),
     HoldAppendReplies {
         leader: u64,
-        accepted: mpsc::Sender<(u64, LogId<u64>)>,
+        accepted: mpsc::Sender<(u64, Entry<TypeConfig>)>,
     },
 }
 
@@ -61,7 +63,7 @@ struct Rpc {
 }
 
 impl Rpc {
-    fn set_log_id(&self, key: &str, value: &str) -> Option<LogId<u64>> {
+    fn set_entry(&self, key: &str, value: &str) -> Option<&Entry<TypeConfig>> {
         self.entries.iter().find_map(|entry| {
             let EntryPayload::Normal(data) = &entry.payload else {
                 return None;
@@ -70,7 +72,7 @@ impl Rpc {
                 .sets
                 .iter()
                 .any(|op| op.key == key && op.value == value)
-                .then_some(entry.log_id)
+                .then_some(entry)
         })
     }
 }
@@ -97,7 +99,7 @@ async fn forward(
     }
     if let Fault::Isolate(id) = *fault {
         if source == id {
-            if rpc.set_log_id(MINORITY, "orphan").is_some() {
+            if rpc.set_entry(MINORITY, "orphan").is_some() {
                 proxy.links.blocked_proposal.store(true, Ordering::Release);
             }
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -135,9 +137,9 @@ async fn forward(
                 serde_json::from_slice::<AppendEntriesResponse<u64>>(&bytes),
                 Ok(AppendEntriesResponse::Success)
             )
-            && let Some(id) = rpc.set_log_id(UNANSWERED, "two")
+            && let Some(entry) = rpc.set_entry(UNANSWERED, "two")
         {
-            let _ = accepted.send((proxy.destination, id)).await;
+            let _ = accepted.send((proxy.destination, entry.clone())).await;
         }
         // Suppress heartbeats and retries too, until the test reaps the leader.
         accepted.closed().await;
@@ -256,7 +258,25 @@ async fn pending_write(port: u16, command: String) -> String {
         .expect("write reply")
 }
 
-fn crash_leader_before_reply(nodes: &mut Vec<Node>, rt: &Runtime, links: &Links) -> LogId<u64> {
+fn assert_same_entry(node: u64, expected: &Entry<TypeConfig>, actual: &Entry<TypeConfig>) {
+    assert_eq!(actual.log_id, expected.log_id, "node {node}: log ID");
+    let (EntryPayload::Normal(original), EntryPayload::Normal(command)) =
+        (&expected.payload, &actual.payload)
+    else {
+        panic!("node {node}: expected a command at {}", expected.log_id);
+    };
+    assert_eq!(
+        command, original,
+        "node {node}: payload at {}",
+        expected.log_id
+    );
+}
+
+fn crash_leader_before_reply(
+    nodes: &mut Vec<Node>,
+    rt: &Runtime,
+    links: &Links,
+) -> Entry<TypeConfig> {
     let all: Vec<_> = nodes.iter().collect();
     let leader_id = write(&all, "partition:before", "one").id;
     wait_for_apply(&all, "partition:before", "one");
@@ -272,23 +292,27 @@ fn crash_leader_before_reply(nodes: &mut Vec<Node>, rt: &Runtime, links: &Links)
         leader: leader_id,
         accepted,
     };
-    let (mut client, log_id) = rt.block_on(async {
+    let (mut client, entry) = rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             let mut client = start_write(leader.tcp_port(), &format!("SET {UNANSWERED} two")).await;
-            let mut log_id = None;
+            let mut expected = None;
             // A retry proves we didn't just kill the leader before a normal reply arrived.
             for _ in 0..2 {
                 let mut pending: BTreeSet<_> = followers.iter().map(|n| n.id).collect();
                 while !pending.is_empty() {
-                    let (peer, id) = tokio::select! {
+                    let (peer, entry) = tokio::select! {
                         reply = client.fill_buf() => panic!("premature client result: {reply:?}"),
                         receipt = receipts.recv() => receipt.expect("append receipt"),
                     };
-                    assert_eq!(*log_id.get_or_insert(id), id, "different log entries");
+                    if let Some(first) = &expected {
+                        assert_same_entry(peer, first, &entry);
+                    } else {
+                        expected = Some(entry);
+                    }
                     pending.remove(&peer);
                 }
             }
-            (client, log_id.expect("replicated SET"))
+            (client, expected.expect("replicated SET"))
         })
         .await
         .expect("both followers must accept the write and a retry")
@@ -318,7 +342,7 @@ fn crash_leader_before_reply(nodes: &mut Vec<Node>, rt: &Runtime, links: &Links)
         other => panic!("expected disconnect without a write reply, got {other:?}"),
     }
 
-    log_id
+    entry
 }
 
 fn verify_survivors(nodes: &[Node]) {
@@ -340,13 +364,64 @@ fn replicated_write_survives_leader_death_without_a_client_reply() {
     verify_survivors(&nodes);
 }
 
+fn check_recovered_entry(node: &Node, expected: &Entry<TypeConfig>, rt: &Runtime) {
+    // Opening a database can heal the WAL. Only run recovery on private copies.
+    let copy = tempfile::tempdir().expect("follower recovery directory");
+    let mut manifest = Manifest::load(&node.dir.join("manifest.json").to_string_lossy())
+        .expect("load follower manifest");
+    let mut default_wal = node.dir.join("wal.bin").to_string_lossy().into_owned();
+    let active_wal = manifest.wal_path.as_mut().unwrap_or(&mut default_wal);
+    for (i, path) in [&mut manifest.base_path, &mut manifest.heap_path, active_wal]
+        .into_iter()
+        .chain(&mut manifest.sstables)
+        .chain(&mut manifest.l1_sstables)
+        .enumerate()
+    {
+        assert_eq!(
+            std::path::Path::new(path).parent(),
+            Some(node.dir.as_path()),
+            "node {}: storage file outside its data directory: {path}",
+            node.id
+        );
+        let destination = copy.path().join(format!("file-{i}"));
+        std::fs::copy(&*path, &destination)
+            .unwrap_or_else(|err| panic!("node {}: copy {path}: {err}", node.id));
+        *path = destination.to_string_lossy().into_owned();
+    }
+    let path = copy.path().join("manifest.json");
+    manifest
+        .save(&path.to_string_lossy())
+        .expect("save private manifest");
+    let db = OmniKV::open(
+        &path.to_string_lossy(),
+        manifest.wal_path.as_deref().unwrap_or(&default_wal),
+    )
+    .unwrap_or_else(|err| panic!("node {}: reopen copy: {err}", node.id));
+    let mut storage = OmniRaftStorage::new(db);
+    let index = expected.log_id.index;
+    let entries = rt
+        .block_on(storage.try_get_log_entries(index..=index))
+        .unwrap_or_else(|err| panic!("node {}: read entry {index}: {err}", node.id));
+    let [stored] = entries.as_slice() else {
+        panic!(
+            "node {}: expected one entry at {index}, found {}",
+            node.id,
+            entries.len()
+        );
+    };
+    assert_same_entry(node.id, expected, stored);
+}
+
 #[test]
 fn unanswered_write_survives_restart_of_both_followers() {
     let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
-    let log_id = crash_leader_before_reply(&mut nodes, &rt, &links);
+    let entry = crash_leader_before_reply(&mut nodes, &rt, &links);
     for node in &mut nodes {
         node.child.kill().expect("kill follower");
         node.child.wait().expect("reap follower");
+    }
+    for node in &nodes {
+        check_recovered_entry(node, &entry, &rt);
     }
 
     let (votes, mut requests) = mpsc::unbounded_channel();
@@ -366,7 +441,7 @@ fn unanswered_write_survives_restart_of_both_followers() {
                 let id = request.vote.leader_id.node_id;
                 assert_eq!(
                     request.last_log_id,
-                    Some(log_id),
+                    Some(entry.log_id),
                     "node {id} recovered log end"
                 );
                 pending.remove(&id);

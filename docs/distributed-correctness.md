@@ -76,7 +76,8 @@ general history checking open.
 The proxies forward the leader's AppendEntries requests but withhold
 the replies, including responses to retries and heartbeats. The test
 requires each follower to return Raft `Success` for the target `SET`
-and a retry with the same log ID. Waiting for retries distinguishes a
+and a retry. The log ID and full command payload must match across
+both followers and their retries. Waiting for retries distinguishes a
 lost reply from killing the leader while replies are still in transit.
 
 Before the leader dies, the key must still be absent from local reads
@@ -93,8 +94,15 @@ It does not simulate packet loss at the kernel or test retry deduplication.
 A separate test uses the same lost-reply sequence. The proxies block
 peer traffic before the leader dies. The test then kills both followers
 before restarting either one, so no server retains an in-memory copy.
-Each follower reopens its original data directory with the same node ID.
 
+With the servers stopped, the test copies each follower's base, heap,
+active WAL and SSTables into a separate temporary directory. It redirects
+the copied manifest to those files and runs normal engine recovery there.
+The Raft log reader must return the exact entry accepted by the followers,
+including the command payload. Opening a database can repair a WAL tail,
+so the test leaves the original files untouched for the server restarts.
+
+Each follower reopens its original data directory with the same node ID.
 While the proxies still block all peer traffic, they inspect vote
 requests from each restarted node. Each candidate must report the same
 last log ID that both followers accepted for the unanswered write. Local
@@ -102,7 +110,9 @@ reads must still show the earlier acknowledged key and omit the pending
 key. After reconnecting, the two voters must expose the unanswered write
 without a client retry, then replicate another write.
 
-The vote check covers the log ID. The value check happens after election.
+The offline check covers the persisted entry. The vote check covers the
+log ID reported by each restarted server. The client observes the value
+after election.
 Killing the processes leaves the OS page cache intact, so this test does
 not establish power-loss durability.
 
