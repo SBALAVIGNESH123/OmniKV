@@ -11,7 +11,7 @@ cargo run -p omnikv-server
 
 Default development settings:
 
-- HTTP/1.1 and HTTP/2: `127.0.0.1:7070`
+- HTTPS (HTTP/1.1 and HTTP/2): `127.0.0.1:7070`
 - QUIC/HTTP3: `127.0.0.1:7071`
 - PostgreSQL wire: `127.0.0.1:5432`
 - TCP command interface: `127.0.0.1:7072`
@@ -41,21 +41,37 @@ reference.
 
 ## Health checks
 
-Set `NODE_URL` to the HTTPS address for this deployment. The local
-default is `https://127.0.0.1:7070`. Use a hostname covered by the
-certificate and configure curl to trust its CA.
+### Local development
+
+With no certificate paths configured, the development server generates
+a self-signed certificate for `localhost` at startup. Curl does not trust
+it by default. Use `-k` only for these two unauthenticated loopback checks.
+It disables certificate verification. Never use it with credentials.
 
 ```bash
-curl -sS "${NODE_URL:?set the HTTPS base URL}/health"
-curl -sS "${NODE_URL}/ready"
+curl -4 -kfsS --noproxy localhost https://localhost:7070/health
+curl -4 -kfsS --noproxy localhost https://localhost:7070/ready
+```
+
+### Production and deployments with a trusted CA
+
+Set `NODE_URL` to the HTTPS base URL using a hostname covered by the
+server certificate. Set `CA_BUNDLE` to the PEM file that trusts the
+issuer of the HTTPS certificate. The metrics example also uses `jq`
+and the bootstrap admin key to request a short-lived admin JWT.
+
+```bash
+curl -fsS --cacert "${CA_BUNDLE:?set the CA bundle path}" "${NODE_URL:?set the HTTPS base URL}/health"
+curl -fsS --cacert "${CA_BUNDLE}" "${NODE_URL}/ready"
 ADMIN_TOKEN="$(
-  curl -fsS -X POST "${NODE_URL}/auth/token" \
+  curl -fsS --cacert "${CA_BUNDLE}" -X POST "${NODE_URL}/auth/token" \
     -H "x-omni-admin-key: ${OMNIKV_BOOTSTRAP_ADMIN_KEY:?set the bootstrap key}" \
     -H "content-type: application/json" \
     -d '{"username":"ops-smoke","role":"admin","ttl_seconds":300}' \
   | jq -er '.data'
 )"
-curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN:?token request failed}" "${NODE_URL}/metrics"
+curl -fsS --cacert "${CA_BUNDLE}" \
+  -H "Authorization: Bearer ${ADMIN_TOKEN:?token request failed}" "${NODE_URL}/metrics"
 ```
 
 `/health` confirms the process is alive and can report storage stats.

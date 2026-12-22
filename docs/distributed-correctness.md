@@ -102,15 +102,17 @@ It does not simulate packet loss at the kernel or test retry deduplication.
 
 ## Non-goals for the current release
 
-The current evidence does not yet prove:
+The multi-process suite kills the leader after an acknowledged write
+and, in a separate test, [while a client awaits a reply](#losing-replication-replies).
+The following areas still need validation.
 
-- Jepsen-grade linearizability under real process/network faults;
-- production leader leases or read-index behavior;
-- multi-process cluster orchestration with real packet loss, asymmetric latency,
-  disk stalls, and process crashes;
-- long-running split-brain resistance under continuous client traffic;
-- production-grade snapshot transfer over real network streams;
-- complete monitoring for commit index, peer lag and snapshot failures.
+- Recovery across repeated crashes, real packet loss, asymmetric network
+  delays, disk stalls and combinations of these faults.
+- Jepsen-grade linearizability under process and network faults.
+- Leader leases and ReadIndex behavior.
+- Long-running split-brain resistance under continuous client traffic.
+- Snapshot transfer over real network streams.
+- Monitoring for commit index, peer lag and snapshot failures.
   The [status endpoint](cluster.md#read-semantics) already exposes the
   local leader ID, term and last applied index.
 

@@ -114,6 +114,11 @@ the other voters' addresses from its peer list.
 
 ## The write path
 
+In cluster mode, key-value writes over REST, QUIC and TCP use the
+same Raft gateway as PgWire SQL writes and embedded API writes on
+the clustered engine. The reply formats and timeout behavior below
+describe the TCP command interface.
+
 A clustered TCP `SET` or `DELETE` creates a batch and calls
 `OmniKV::commit_batch`. The cluster gateway serializes proposals on
 **that node** with a lock held through local apply. An isolated former
