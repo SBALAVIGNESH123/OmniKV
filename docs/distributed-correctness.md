@@ -88,6 +88,28 @@ They must then apply a fresh write and retain both earlier values.
 This exercises an ambiguous client outcome at the RPC layer on loopback.
 It does not simulate packet loss at the kernel or test retry deduplication.
 
+### Restarting both followers before recovery
+
+A separate test uses the same lost-reply sequence. The proxies block
+peer traffic before the leader dies. The test then kills both followers
+before restarting either one, so no server retains an in-memory copy.
+Each follower reopens its original data directory with the same node ID.
+
+While the proxies still block all peer traffic, they inspect vote
+requests from each restarted node. Each candidate must report the same
+last log ID that both followers accepted for the unanswered write. Local
+reads must still show the earlier acknowledged key and omit the pending
+key. After reconnecting, the two voters must expose the unanswered write
+without a client retry, then replicate another write.
+
+The vote check covers the log ID. The value check happens after election.
+Killing the processes leaves the OS page cache intact, so this test does
+not establish power-loss durability.
+
+CI repeats the partition tests with one worker on each server's client
+runtime. The dedicated Raft runtime still has four workers per server
+and the shared proxy runtime has two.
+
 ### Coverage summary
 
 | Area | Evidence |

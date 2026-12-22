@@ -13,6 +13,7 @@ type Ports = (u16, u16, u16, u16, u16);
 
 struct Node {
     child: Child,
+    command: Command,
     /// (tcp, http, quic, pgwire, raft)
     ports: Ports,
     id: u64,
@@ -22,6 +23,30 @@ struct Node {
 impl Node {
     const fn tcp_port(&self) -> u16 {
         self.ports.0
+    }
+
+    fn wait_until_ready(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let failure = match self.child.try_wait() {
+                Ok(Some(status)) => format!("exited during startup with {status}"),
+                Err(err) => format!("try_wait failed: {err}"),
+                Ok(None) if Instant::now() >= deadline => {
+                    format!("timed out waiting for TCP port {}", self.tcp_port())
+                }
+                Ok(None) => {
+                    if matches!(tcp_cmd_unauthenticated(self.tcp_port(), "GET failover:key"),
+                        Ok(reply) if reply.contains("AUTH_REQUIRED"))
+                    {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            let log = stderr_excerpt(&self.dir);
+            return Err(format!("node {} {failure} (stderr: {log})", self.id));
+        }
     }
 }
 
@@ -183,7 +208,8 @@ fn spawn_node(
     let idx = usize::try_from(id - 1).expect("node id fits usize");
     let (tcp, http, quic, pgwire, raft) = ports[idx];
     let dir = fresh_node_dir(id);
-    let child = Command::new(env!("CARGO_BIN_EXE_omnikv-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_omnikv-server"));
+    command
         .env("OMNIKV_MODE", "development")
         .env("OMNIKV_TCP_ADDR", format!("127.0.0.1:{tcp}"))
         .env("OMNIKV_TCP_TLS", if tcp_tls { "true" } else { "false" })
@@ -230,11 +256,10 @@ fn spawn_node(
         .stdout(Stdio::null())
         .stderr(std::process::Stdio::from(
             std::fs::File::create(dir.join("stderr.log")).expect("create stderr log"),
-        ))
-        .spawn()
-        .expect("spawn omnikv-server");
+        ));
     Node {
-        child,
+        child: command.spawn().expect("spawn omnikv-server"),
+        command,
         ports: (tcp, http, quic, pgwire, raft),
         id,
         dir,
@@ -285,51 +310,10 @@ fn boot_with_routes<T>(
         let n1 = spawn_node(1, &ports, &advertised, false, timers);
         let mut nodes = vec![n1, n2, n3];
 
-        let mut failed_reason = None;
-        for node in &mut nodes {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                match node.child.try_wait() {
-                    Ok(Some(status)) => {
-                        let log = stderr_excerpt(&node.dir);
-                        failed_reason = Some(format!(
-                            "attempt {attempt}: node {} exited during startup with {status} (stderr: {log})",
-                            node.id
-                        ));
-                        break;
-                    }
-                    Err(err) => {
-                        let log = stderr_excerpt(&node.dir);
-                        failed_reason = Some(format!(
-                            "attempt {attempt}: node {} try_wait failed: {err} (stderr: {log})",
-                            node.id
-                        ));
-                        break;
-                    }
-                    Ok(None) => {}
-                }
-                if Instant::now() > deadline {
-                    let log = stderr_excerpt(&node.dir);
-                    failed_reason = Some(format!(
-                        "attempt {attempt}: node {} timed out after 30s waiting for TCP listener on port {} (stderr: {log})",
-                        node.id,
-                        node.tcp_port()
-                    ));
-                    break;
-                }
-                match tcp_cmd_unauthenticated(node.tcp_port(), "GET failover:key") {
-                    Ok(resp) if resp.contains("AUTH_REQUIRED") => break,
-                    _ => std::thread::sleep(Duration::from_millis(100)),
-                }
-            }
-            if failed_reason.is_some() {
-                break;
-            }
+        match nodes.iter_mut().try_for_each(Node::wait_until_ready) {
+            Ok(()) => return (nodes, network),
+            Err(reason) => attempt_failures.push(format!("attempt {attempt}: {reason}")),
         }
-        let Some(failure) = failed_reason else {
-            return (nodes, network);
-        };
-        attempt_failures.push(failure);
         drop(nodes);
         assert!(
             attempt < 3,
