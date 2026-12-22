@@ -5171,6 +5171,41 @@ impl OmniKV {
         self.commit_batch_inner(tx, &mut CommitTrace::default())
     }
 
+    /// Applies a nonempty batch only at the Raft position immediately after
+    /// `after`. Save the leader's applied index before the first attempt and
+    /// reuse it unchanged on retries within the same cluster history.
+    /// A conflict cannot tell which write consumed the position.
+    ///
+    /// Upgrade every voter and learner to a reader supporting `OMNI_AT_V1`
+    /// before enabling this API. Older nodes skip guarded entries.
+    #[cfg(feature = "raft-guarded-writes")]
+    pub fn commit_batch_after_raft_index(
+        &self,
+        tx: &WriteBatch,
+        after: u64,
+    ) -> Result<crate::raft_gateway::GuardedWrite, OmniError> {
+        self.validate_conditional_batch(tx)?;
+        if tx.is_empty() {
+            return Err(OmniError::IoError(
+                "guarded write requires a nonempty batch".into(),
+            ));
+        }
+        let bytes = tx
+            .writes()
+            .iter()
+            .map(|(k, v, _)| k.len() + v.len())
+            .chain(tx.deletes().iter().map(Vec::len))
+            .fold(0usize, usize::saturating_add);
+        if bytes > MAX_VALUE_SIZE {
+            return Err(OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        let gateway = self
+            .cluster_gateway
+            .get()
+            .ok_or_else(|| OmniError::IoError("guarded write requires a Raft cluster".into()))?;
+        gateway.commit_after_index(tx, after, &self.ssi_history)
+    }
+
     /// Measure local phases on the calling thread, including partial progress on error.
     /// Followers and leaders reusing a prior sync leave both sync times empty. Cluster
     /// gateway calls do not report the apply thread's phases or sync group.

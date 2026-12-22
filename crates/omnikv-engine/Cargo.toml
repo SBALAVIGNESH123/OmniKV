@@ -15,6 +15,7 @@ path = "src/lib.rs"
 default = []
 failpoints = []
 commit-timing = []
+raft-guarded-writes = []
 
 [lints]
 workspace = true

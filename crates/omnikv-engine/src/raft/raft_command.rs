@@ -11,6 +11,9 @@
 
 use crate::WriteBatch;
 
+const AT_INDEX: &str = "OMNI_AT_V1 ";
+pub(crate) const INDEX_CONFLICT: &str = "INDEX_CONFLICT";
+
 /// One set operation inside a replicated command.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SetOp {
@@ -49,6 +52,49 @@ impl RaftCommand {
     /// through the legacy parser instead.
     pub fn decode(entry: &str) -> Option<Self> {
         serde_json::from_str(entry).ok()
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) fn encode_at(&self, index: u64) -> Result<String, crate::OmniError> {
+        use crate::storage::core::MAX_VALUE_SIZE;
+        use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+
+        let data = format!("{AT_INDEX}{index} {}", self.encode());
+        if data.len() > MAX_VALUE_SIZE {
+            return Err(crate::OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        // The log stores the entire JSON entry, including a second layer
+        // of escaping. Reserve room for the largest possible leader ID.
+        let entry = Entry::<crate::raft_impl::TypeConfig> {
+            log_id: LogId::new(CommittedLeaderId::new(u64::MAX, u64::MAX), u64::MAX),
+            payload: EntryPayload::Normal(data),
+        };
+        let encoded =
+            serde_json::to_vec(&entry).map_err(|e| crate::OmniError::IoError(e.to_string()))?;
+        if encoded.len() > MAX_VALUE_SIZE {
+            return Err(crate::OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        let EntryPayload::Normal(data) = entry.payload else {
+            unreachable!()
+        };
+        Ok(data)
+    }
+
+    // Every replica checks the committed position, even when applying a group of entries.
+    pub(crate) fn decode_at(entry: &str, index: u64) -> Result<Option<Self>, &'static str> {
+        let Some(rest) = entry.strip_prefix(AT_INDEX) else {
+            return Ok(Self::decode(entry));
+        };
+        let (target, data) = rest.split_once(' ').ok_or("ERR")?;
+        let target = target.parse::<u64>().map_err(|_| "ERR")?;
+        if target != index {
+            return Err(INDEX_CONFLICT);
+        }
+        let cmd = Self::decode(data).ok_or("ERR")?;
+        if target == 0 || cmd.ssi.is_some() || cmd.protects_system_keys().is_err() {
+            return Err("ERR");
+        }
+        Ok(Some(cmd))
     }
 
     /// Builds a command from a staged write batch. Keys must be UTF-8 —
@@ -144,6 +190,25 @@ impl RaftCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_entries_reject_malformed_or_reserved_commands() {
+        for entry in [
+            "OMNI_AT_V1 1",
+            "OMNI_AT_V1 xyz {}",
+            "OMNI_AT_V1 1 SET k value",
+            r#"OMNI_AT_V1 1 {"dels":["__2PC_PREPARE__/a"]}"#,
+            r#"OMNI_AT_V1 1 {"dels":["__sys__/raft/meta"]}"#,
+        ] {
+            assert_eq!(RaftCommand::decode_at(entry, 1).unwrap_err(), "ERR");
+        }
+        let entry = r#"OMNI_AT_V1 1 {"dels":["k"]}"#;
+        assert!(RaftCommand::decode(entry).is_none());
+        assert_eq!(
+            RaftCommand::decode_at(entry, 2).unwrap_err(),
+            INDEX_CONFLICT
+        );
+    }
 
     #[test]
     fn command_round_trips_through_log_entry_form() {

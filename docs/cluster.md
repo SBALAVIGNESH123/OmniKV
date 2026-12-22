@@ -163,6 +163,41 @@ then [apply it after failover](distributed-correctness.md#losing-replication-rep
 without a client retry. A local `GET` can miss that value. Replaying
 a `SET` or `DELETE` blindly could overwrite or remove a newer value.
 
+## Guarded batches in the embedded engine
+
+The optional `raft-guarded-writes` feature adds
+`OmniKV::commit_batch_after_raft_index(&batch, after)`. It restricts a
+nonempty batch to one position in the cluster log. Ordinary writes and the
+network APIs keep their existing behaviour.
+
+**Upgrade all voters and learners before enabling the writer.** All builds
+of this version can apply `OMNI_AT_V1` entries. Older binaries skip them
+and can silently diverge. Keep old nodes out of the cluster and do not
+downgrade or replay these logs with an older binary. There is no automatic
+version negotiation.
+
+1. Obtain the leader's applied index from `ClusterGateway::applied_index()`.
+   Persist it with the exact batch before the first attempt. Do not use a
+   local storage sequence number as a Raft index.
+2. Call the method with that index. For example, `after = 41` permits the
+   batch to take effect only at log index 42.
+3. If the reply is lost, retry with the **same** batch and index in the same
+   cluster history. Refreshing the index authorizes another write. Discard
+   outstanding retries after restoring or recreating a cluster.
+
+`GuardedWrite::Applied(42)` confirms application. `GuardedWrite::Conflict`
+means that position was consumed. The first attempt, an unrelated write,
+an election or a membership change could have taken it. Reconcile the
+outcome before deciding whether to issue a new operation. A conflict
+does not recover the original acknowledgement.
+
+The leader can reject an already consumed position before proposing.
+Every replica also compares the target with the committed entry's index.
+A mismatch advances the applied index without changing user data. This
+gives at-most-once application for one saved position without retaining
+per-request records. Competing writes to unrelated keys can cause conflicts,
+so use this guard where the caller can tolerate contention across the log.
+
 ## Read semantics
 
 TCP `GET` and `SCAN` read the node's local applied state. An isolated

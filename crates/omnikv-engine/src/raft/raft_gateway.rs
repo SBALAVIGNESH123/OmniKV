@@ -17,6 +17,17 @@
 use crate::raft_command::RaftCommand;
 use crate::raft_impl::OmniRaft;
 
+/// Result of a write restricted to one Raft log position.
+#[cfg(feature = "raft-guarded-writes")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum GuardedWrite {
+    /// The batch was applied at this log index.
+    Applied(u64),
+    /// The position was consumed. An earlier attempt may have succeeded.
+    Conflict,
+}
+
 /// What a successful proposal tells the caller.
 #[derive(Debug, Clone, Copy)]
 pub struct WriteAck {
@@ -172,9 +183,14 @@ impl ClusterGateway {
                 commit_seq: 0,
             });
         }
+        let (index, data) = self.submit_locked(cmd.encode()).await?;
+        Self::applied_ack(index, &data)
+    }
+
+    async fn submit_locked(&self, entry: String) -> Result<(u64, String), RaftWriteError> {
         let resp = self
             .raft
-            .client_write(cmd.encode())
+            .client_write(entry)
             .await
             .map_err(|e| match e.api_error() {
                 Some(openraft::error::ClientWriteError::ForwardToLeader(fwd)) => {
@@ -192,15 +208,18 @@ impl ClusterGateway {
                     RaftWriteError::other(format!("cluster write applied but await failed: {e}"))
                 })?;
         }
+        Ok((index, resp.data))
+    }
+
+    fn applied_ack(index: u64, data: &str) -> Result<WriteAck, RaftWriteError> {
         // The state machine reports the commit marker it stamped for this
         // entry. Parsing it (rather than reading db.get_seq() now) is what
         // keeps the SSI commit record exact against concurrent bookkeeping
         // commits — see OmniRaftStorage::apply_to_state_machine.
-        let commit_seq = resp.data.parse::<u64>().map_err(|_| {
+        let commit_seq = data.parse::<u64>().map_err(|_| {
             RaftWriteError::other(format!(
-                "apply at index {index} returned no commit marker (got {:?}) — \
-                 the entry was rejected or the response is malformed",
-                resp.data
+                "apply at index {index} returned no commit marker (got {data:?}) — \
+                 the entry was rejected or the response is malformed"
             ))
         })?;
         Ok(WriteAck { index, commit_seq })
@@ -280,6 +299,48 @@ impl ClusterGateway {
             .block_on_ctx(async { self.propose_locked(cmd).await })
             .map_err(RaftWriteError::into_omni_error)?;
         Ok(ack.index)
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) fn commit_after_index(
+        &self,
+        batch: &crate::WriteBatch,
+        after: u64,
+        ssi_history: &crate::transaction::SsiHistory,
+    ) -> Result<GuardedWrite, crate::OmniError> {
+        let target = after
+            .checked_add(1)
+            .ok_or_else(|| crate::OmniError::IoError("Raft index exhausted".into()))?;
+        let cmd = RaftCommand::from_batch(batch);
+        cmd.protects_system_keys()
+            .map_err(crate::OmniError::IoError)?;
+        let entry = cmd.encode_at(target)?;
+        let _flight = self.flight_blocking();
+        let applied = self.applied_index();
+        if applied > after {
+            return Ok(GuardedWrite::Conflict);
+        }
+        if applied < after {
+            return Err(crate::OmniError::IoError(
+                "Raft index not yet applied".into(),
+            ));
+        }
+        if let Some(conflict) = ssi_history.check_batch_prepared_conflicts(batch) {
+            return Err(crate::OmniError::IoError(conflict));
+        }
+        let (index, data) = self
+            .block_on_ctx(self.submit_locked(entry))
+            .map_err(RaftWriteError::into_omni_error)?;
+        if data == crate::raft_command::INDEX_CONFLICT {
+            return Ok(GuardedWrite::Conflict);
+        }
+        let ack = Self::applied_ack(index, &data).map_err(RaftWriteError::into_omni_error)?;
+        if ack.index != target || ack.commit_seq == 0 {
+            return Err(crate::OmniError::IoError(
+                "invalid guarded write acknowledgement".into(),
+            ));
+        }
+        Ok(GuardedWrite::Applied(index))
     }
 
     pub(crate) fn commit_batch_checked(

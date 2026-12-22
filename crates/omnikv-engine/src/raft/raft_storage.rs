@@ -1243,7 +1243,18 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                     // legacy "SET <key> <value>" text form still applies,
                     // so pre-cluster log entries and the storage tests
                     // keep their meaning.
-                    if let Some(mut cmd) = crate::raft_command::RaftCommand::decode(req) {
+                    let command = match crate::raft_command::RaftCommand::decode_at(
+                        req,
+                        entry.log_id.index,
+                    ) {
+                        Ok(command) => command,
+                        Err(reason) => {
+                            res.push(reason.to_owned());
+                            last_applied = Some(entry.log_id);
+                            continue;
+                        }
+                    };
+                    if let Some(mut cmd) = command {
                         let system_key = cmd.sets.iter().any(|op| {
                             op.key == "__COMMIT_MARKER__" || op.key.starts_with("__sys__/raft/")
                         }) || cmd

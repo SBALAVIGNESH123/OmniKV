@@ -415,6 +415,8 @@ jobs:
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
     - name: Raft cluster
       run: cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1
+    - name: Guarded batch retries
+      run: cargo test -p omnikv-engine --test raft_cluster --locked --features raft-guarded-writes guarded_batch -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
     - name: Run partition and restart tests with one client runtime worker per server

@@ -425,6 +425,30 @@ fn roles_are_enforced_on_the_command_interface(port: u16) {
 }
 
 #[test]
+fn clustered_empty_batch_returns_zero_through_the_rust_client() {
+    let nodes = boot_cluster();
+    let refs: Vec<_> = nodes.iter().collect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let leader = retry_until(deadline, || find_leader(&refs)).expect("no leader");
+    let base = format!("https://127.0.0.1:{}", nodes[leader].ports.1);
+    let client = omni_client::OmniClient::new_insecure_for_local_dev(&base)
+        .with_token(&test_token_role("write"));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        assert_eq!(client.batch(vec![]).await.unwrap(), 0);
+        let op = omni_client::BatchOp {
+            op: "set".into(),
+            key: "batch:control".into(),
+            value: Some("committed".into()),
+        };
+        assert!(client.batch(vec![op]).await.unwrap() > 0);
+    });
+}
+
+#[test]
 fn cluster_failover_kill_leader_no_data_loss() {
     let nodes = boot_cluster();
     let refs: Vec<&Node> = nodes.iter().collect();
