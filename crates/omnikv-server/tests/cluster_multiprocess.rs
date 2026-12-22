@@ -116,7 +116,7 @@ fn tcp_cmd_raw_lines(port: u16, request: &str, expect_lines: usize) -> Result<St
     Ok(lines.pop().expect("checked len above"))
 }
 
-fn allocate_port_set(count: usize) -> Vec<Ports> {
+fn with_reserved_ports<T>(count: usize, setup: impl FnOnce(&[Ports]) -> T) -> (Vec<Ports>, T) {
     const MAX_UDP_BIND_RETRIES: usize = 64;
     let mut tcp_guards = Vec::with_capacity(count * 5);
     let mut udp_guards = Vec::with_capacity(count);
@@ -154,9 +154,11 @@ fn allocate_port_set(count: usize) -> Vec<Ports> {
         }
         ports.push(tuple.into());
     }
+    // Bind proxies while the node addresses are still reserved.
+    let routes = setup(&ports);
     drop(udp_guards);
     drop(tcp_guards);
-    ports
+    (ports, routes)
 }
 
 fn fresh_node_dir(id: u64) -> std::path::PathBuf {
@@ -277,8 +279,7 @@ fn boot_with_routes<T>(
 ) -> (Vec<Node>, T) {
     let mut attempt_failures = Vec::new();
     for attempt in 1..=3 {
-        let ports = allocate_port_set(3);
-        let (advertised, network) = routes(&ports);
+        let (ports, (advertised, network)) = with_reserved_ports(3, &routes);
         let n2 = spawn_node(2, &ports, &advertised, false, timers);
         let n3 = spawn_node(3, &ports, &advertised, false, timers);
         let n1 = spawn_node(1, &ports, &advertised, false, timers);
@@ -560,7 +561,7 @@ fn find_leader_among(nodes: &[(u16, u64)]) -> Option<(u16, u64)> {
 }
 
 fn boot_tls_node() -> Node {
-    let ports = allocate_port_set(1);
+    let (ports, ()) = with_reserved_ports(1, |_| ());
     let node = spawn_node(1, &ports, &[ports[0].4], true, (50, 150, 300));
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

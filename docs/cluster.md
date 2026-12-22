@@ -155,10 +155,9 @@ routes through the **cluster gateway**:
    entry's atomicity is never in question (one Raft log entry, applied in
    order everywhere), only the *timing* on followers.
 
-Followers reject client writes with an error naming the current leader
-(`not the leader; the leader is node 1`) — clients reconnect there. The
-leader can move after a failover; the error always names the current
-one.
+Followers reject TCP writes with `ERROR: NOT_LEADER`. If the node knows
+a leader, the reply includes its ID. Treat that ID as a routing hint
+because leadership can change again.
 
 The flight lock serializes proposals, but it does not bound how many
 client requests are *waiting* on one: REST/QUIC handlers are async and
@@ -197,8 +196,13 @@ remaining nodes elect a new leader after the election timeout (default
 never lost: a write is only acknowledged after a quorum stored it, so
 any electable leader holds everything the old leader acknowledged.
 
-Writes sent to a follower during a leaderless window fail with
-`no leader elected yet` until the election completes.
+If the connection drops or a client times out while waiting for a write
+reply, the outcome is **unknown**. A write can reach a quorum before the
+leader learns that replication succeeded. It can then become visible
+[after failover](distributed-correctness.md#losing-replication-replies)
+without a client retry. A local `GET` can miss that write while a node
+catches up. Reconcile the application state before replaying a write
+that could overwrite a newer value.
 
 ## Known limitations
 

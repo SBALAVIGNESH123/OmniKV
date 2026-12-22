@@ -22,7 +22,8 @@ harness. They are not a claim that OmniKV has completed production-grade,
 multi-process, networked consensus validation.
 
 The multi-process suite covers leader election, consensus-gated writes,
-leader death and isolation of a live leader. See [cluster mode](cluster.md)
+leader death, isolation of a live leader and lost replication replies.
+See [cluster mode](cluster.md)
 for transport and read consistency limits. The SSI committed history converges
 cluster-wide — the record rides inside the replicated command and every
 node's apply records it — so a transaction spanning a leadership change
@@ -72,7 +73,24 @@ This schedule exercises explicit RPC failures in development mode.
 It leaves silent packet drops, asymmetric links, clock faults and
 general history checking open.
 
-Important coverage includes:
+### Losing replication replies
+
+The proxies forward the leader's AppendEntries requests but withhold
+the replies, including responses to retries and heartbeats. The test
+requires each follower to return Raft `Success` for the target `SET`
+and a retry with the same log ID. Waiting for retries distinguishes a
+lost reply from killing the leader while replies are still in transit.
+
+Before the leader dies, the key must still be absent from local reads
+on all three nodes. The test kills the leader and checks that the TCP
+client disconnects without receiving a write reply. Both survivors
+must expose the write before the client submits any further writes.
+They must then apply a fresh write and retain both earlier values.
+
+This exercises an ambiguous client outcome at the RPC layer on loopback.
+It does not simulate packet loss at the kernel or test retry deduplication.
+
+### Coverage summary
 
 | Area | Evidence |
 | --- | --- |
