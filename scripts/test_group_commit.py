@@ -75,9 +75,9 @@ def event_smoke():
     return report
 
 
-def coverage_smoke():
+def coverage_smoke(version=5):
     report = event_smoke()
-    report.update(schema_version=5, writers=4, sync_pairs=510, reused_groups=1)
+    report.update(schema_version=version, writers=4, sync_pairs=510, reused_groups=1)
     for i, call in enumerate(report["calls"]):
         call["writer"] = i % 4
         end = (i + 1) * 10
@@ -94,10 +94,66 @@ def coverage_smoke():
             break
         window["end_ns"] -= 95
     early["windows"].update(heap_sync=None, wal_sync=None)
+    if version == 6:
+        for call in report["calls"]:
+            windows = call["windows"]
+            windows["sync_coverage"] = None
+            if call["group"]["leader"]:
+                start = windows["sync_wal_lock"]["end_ns"]
+                if windows["heap_sync"] is not None:
+                    windows["heap_sync"]["start_ns"] += 1
+                    end = start + 1
+                else:
+                    end = start + 24
+                windows["sync_coverage"] = {"start_ns": start, "end_ns": end}
     return report
 
 
 class CoverageTests(unittest.TestCase):
+    def test_coverage_window_required_only_for_leaders(self):
+        report = coverage_smoke(6)
+        self.assertEqual(check(report), {1: 510, 2: 1})
+        totals = phase_summary(report["calls"])["all"]["phase_totals_ns"]
+        self.assertEqual(totals["sync_coverage"], 510 + 24)
+        for i, span in [
+            (0, None), (3, None), (1, {"start_ns": 244, "end_ns": 244}),
+            (0, {"start_ns": 112, "end_ns": 114}),
+            (3, {"start_ns": 311, "end_ns": 336}),
+        ]:
+            with self.subTest(i=i, span=span), self.assertRaises(AssertionError):
+                report = coverage_smoke(6)
+                report["calls"][i]["windows"]["sync_coverage"] = span
+                check(report)
+        report = coverage_smoke(6)
+        report["calls"][3]["events"]["closed_ns"] = 335
+        with self.assertRaisesRegex(AssertionError, "invalid epoch close"):
+            check(report)
+
+    def test_reuse_excludes_heap_writes_and_wal_appends(self):
+        for lock in ("heap", "wal"):
+            with self.subTest(lock=lock):
+                report = coverage_smoke(6)
+                writer = report["calls"][4]
+                writer["start_ns"] = 300
+                windows = writer["windows"]
+                windows["reserve_lock"] = {"start_ns": 300, "end_ns": 301}
+                windows["reserve"] = {"start_ns": 301, "end_ns": 302}
+                heap = 320 if lock == "heap" else 305
+                wal = 340 if lock == "heap" else 320
+                windows["heap_write_lock"] = {"start_ns": 302, "end_ns": heap}
+                windows["heap_write"] = {"start_ns": heap, "end_ns": heap + 1}
+                windows["wal_append_lock"] = {"start_ns": heap + 1, "end_ns": wal}
+                windows["wal_append"] = {"start_ns": wal, "end_ns": wal + 1}
+                with self.assertRaisesRegex(AssertionError, f"overlapping {lock}"):
+                    check(report)
+                op = "heap_write" if lock == "heap" else "wal_append"
+                windows[op]["end_ns"] = 320
+                with self.assertRaisesRegex(AssertionError, f"overlapping {lock}"):
+                    check(report)
+                # Touching the next acquisition at the clock's resolution is valid.
+                report["calls"][3]["windows"]["sync_coverage"]["end_ns"] = 320
+                check(report)
+
     def test_reused_prefix(self):
         report = coverage_smoke()
         self.assertEqual(check(report), {1: 510, 2: 1})

@@ -29,6 +29,11 @@ no pending bytes and an unfenced engine. A new append makes the next
 sync mandatory. The transition guard excludes rotation, heap replacement
 and snapshot installation while the writers are active.
 
+`recover_after_sync_reuse_before_publication` blocks memtable publication
+in a child process. After the queued group reuses a sync, the parent kills
+the child and reopens the database. All three values must be recoverable.
+The OS page cache survives this test, so power loss remains a separate case.
+
 ## When a shared sync fails
 
 The engine blocks further writes before waking the affected writers.

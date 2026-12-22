@@ -13,32 +13,40 @@ if __package__:
 else:
     from check_sustained_benchmark import PHASES, check_latency
 
-LEADER_ONLY = ("sync_heap_lock", "sync_wal_lock", "heap_sync", "wal_sync")
-AFTER_RESERVATION = (
-    "heap_write_lock", "heap_write", "wal_append_lock",
-    "wal_append", "group_join", *LEADER_ONLY, "publish_lock", "publish",
-)
+SYNC_LOCKS = ("sync_heap_lock", "sync_wal_lock")
+SYNC_IO = ("heap_sync", "wal_sync")
+LEADER_ONLY = (*SYNC_LOCKS, "sync_coverage", *SYNC_IO)
+APPEND = ("heap_write_lock", "heap_write", "wal_append_lock", "wal_append", "group_join")
+PUBLISH = ("publish_lock", "publish")
+AFTER_RESERVATION = (*APPEND, *SYNC_LOCKS, *SYNC_IO, *PUBLISH)
 RESERVATION_WINDOWS = ("reserve_lock", "reserve", *AFTER_RESERVATION)
 WINDOWS = {
     2: ("reserve_lock", *AFTER_RESERVATION),
     3: RESERVATION_WINDOWS,
     4: RESERVATION_WINDOWS,
     5: RESERVATION_WINDOWS,
+    6: ("reserve_lock", "reserve", *APPEND, *LEADER_ONLY, *PUBLISH),
 }
+
+
+def last_protected_op(windows):
+    if windows["wal_sync"] is not None:
+        return "wal_sync"
+    return "sync_coverage" if "sync_coverage" in windows else "sync_wal_lock"
 
 
 def check_windows(call, held, version):
     windows = call["windows"]
     expected = WINDOWS[version]
     assert isinstance(windows, dict) and windows.keys() == set(expected), "invalid commit windows"
-    reused = version == 5 and call["group"]["leader"] and windows["heap_sync"] is None
+    reused = version >= 5 and call["group"]["leader"] and windows["heap_sync"] is None
     previous = call["start_ns"]
     for name in expected:
         span = windows[name]
         if name in LEADER_ONLY and not call["group"]["leader"]:
             assert span is None, f"follower executed {name}"
             continue
-        if reused and name in ("heap_sync", "wal_sync"):
+        if reused and name in SYNC_IO:
             assert span is None, "partial sync pair"
             continue
         assert isinstance(span, dict) and span.keys() == {"start_ns", "end_ns"}, name
@@ -52,8 +60,7 @@ def check_windows(call, held, version):
     def record(lock, acquisition, last):
         start = windows[acquisition]["end_ns"]
         end = windows[last]["end_ns"]
-        if end > start:
-            held[lock].append((start, end))
+        held[lock].append((start, end))
 
     if "reserve" in windows:
         record("writer", "reserve_lock", "reserve")
@@ -61,7 +68,7 @@ def check_windows(call, held, version):
     record("wal", "wal_append_lock", "wal_append")
     record("writer", "publish_lock", "publish")
     if call["group"]["leader"]:
-        last = "sync_wal_lock" if reused else "wal_sync"
+        last = last_protected_op(windows)
         record("heap", "sync_heap_lock", last)
         record("wal", "sync_wal_lock", last)
 
@@ -72,7 +79,7 @@ def check_events(calls, leader, previous):
     windows = leader["windows"]
     join = windows["group_join"]
     assert type(opened) is int and join["start_ns"] <= opened <= join["end_ns"], "invalid epoch open"
-    last = windows["wal_sync"] or windows["sync_wal_lock"]
+    last = windows[last_protected_op(windows)]
     assert type(closed) is int and last["end_ns"] <= closed <= windows["publish_lock"]["start_ns"], (
         "invalid epoch close"
     )
@@ -230,10 +237,10 @@ def check(report):
         if version >= 4:
             events = call.get("events")
             fields = {"queued_for", "queued_ns", "opened_ns", "closed_ns"}
-            if version == 5:
+            if version >= 5:
                 fields.update(("wal_end", "durable_end"))
             assert isinstance(events, dict) and events.keys() == fields, "invalid group events"
-            if version == 5:
+            if version >= 5:
                 assert type(events["wal_end"]) is int and events["wal_end"] > 0, "invalid WAL end"
                 if not call["group"]["leader"]:
                     assert events["durable_end"] is None, "follower supplied durable end"
@@ -254,7 +261,7 @@ def check(report):
         previous = None
         for epoch in range(1, n + 1):
             previous = check_sync(groups[epoch], previous, version)
-        if version == 5:
+        if version >= 5:
             check_coverage(report, groups)
     else:
         sync_end = 0

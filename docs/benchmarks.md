@@ -360,7 +360,7 @@ its own schemas and requires all five timings on timed successful writes.
 
 #### Reading the group commit timeline
 
-Group-commit schemas 2 through 5 store `windows` in place of `phases_ns`. Each
+Group-commit schemas 2 through 6 store `windows` in place of `phases_ns`. Each
 window has `start_ns` and `end_ns` offsets from the common monotonic
 start. Rust callers can pass that start to `commit_batch_with_timeline`.
 Use an origin that precedes every call. The checker still accepts schema
@@ -369,31 +369,31 @@ Use an origin that precedes every call. The checker still accepts schema
 | Window | Measured operation |
 | --- | --- |
 | `reserve_lock` | Acquire the writer mutex for sequence and offset reservation |
-| `reserve` (schemas 3–5) | Check conflicts, allocate sequences, reserve heap space and register in-flight writes under the writer mutex |
+| `reserve` (schemas 3–6) | Check conflicts, allocate sequences, reserve heap space and register in-flight writes under the writer mutex |
 | `heap_write_lock`, `heap_write` | Acquire the heap mutex, then write the batch at its reserved offsets |
 | `wal_append_lock`, `wal_append` | Acquire the WAL mutex, then append the batch without syncing |
 | `group_join` | Join a group and, for followers, wait for the leader's result |
 | `sync_heap_lock`, `sync_wal_lock` | Leader acquires the heap mutex, then the WAL mutex |
+| `sync_coverage` (schema 6) | Leader checks whether the durable WAL prefix covers the group while holding both mutexes |
 | `heap_sync`, `wal_sync` | Leader syncs the heap and then the WAL while holding both mutexes. Both are null when reusing a sync |
 | `publish_lock`, `publish` | Reacquire the writer mutex, then publish to the memtable and finish bookkeeping |
 
 The checker rejects overlapping windows within a call, overlapping known
 critical sections on the same mutex and followers that return before
-the leader confirms durability. All four leader-only windows are null
-for followers.
-In schemas 3–5, reservations and publications share the same writer mutex.
-Their protected intervals can touch but cannot overlap. Schema 2 measures
+the leader confirms durability. All leader-only windows are null for
+followers. In schemas 3–6, reservations and publications share the same
+writer mutex. Their protected intervals can touch but cannot overlap. Schema 2 measures
 only the wait for reservation, so the checker can compare publications
 with each other but cannot check them against reservations.
 
-Schemas 4 and 5 record group transitions under the group state mutex. A leader
+Schemas 4–6 record group transitions under the group state mutex. A leader
 opens its epoch during `group_join` and closes it after confirming durability,
 before requesting the publication lock. Only leaders have `opened_ns`
 and `closed_ns`. Every queued writer records `queued_ns` and its target
 epoch in `queued_for`, including a waiter promoted to leader. A writer
 that immediately becomes leader has null queue fields.
 
-Schema 5 records byte offsets under the WAL mutex. Each writer reports
+Schemas 5 and 6 record byte offsets under the WAL mutex. Each writer reports
 `events.wal_end` after appending. The leader reports `events.durable_end`
 after a successful sync or reuse. In this single-segment benchmark the
 checker compares these positions against append order and lock times.
@@ -403,7 +403,13 @@ advances the durable end.
 `sync_pairs` counts physical heap and WAL sync pairs. `reused_groups`
 counts epochs that reused an earlier pair. Their sum is `sync_groups`.
 Divide `verified_after_reopen` by `sync_pairs` for writes per physical
-pair. Earlier report versions have one pair per epoch.
+pair. Schemas 1–4 have one pair per epoch.
+
+For reused groups, schema 6 checks both locks from acquisition through
+the end of `sync_coverage`. Schema 5 can only verify the heap lock through
+WAL lock acquisition and has no duration for the WAL lock on reuse.
+For groups that sync, both intervals extend through `wal_sync`. These
+bounds exclude any time between the last measured operation and unlock.
 
 Registration for epoch N must occur while N−1 is active. A follower
 must stay in `group_join` through the close of N. Timestamps can tie at

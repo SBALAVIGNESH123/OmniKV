@@ -84,6 +84,7 @@ pub struct CommitWindows {
     pub group_join: Option<CommitWindow>,
     pub sync_heap_lock: Option<CommitWindow>,
     pub sync_wal_lock: Option<CommitWindow>,
+    pub sync_coverage: Option<CommitWindow>,
     pub heap_sync: Option<CommitWindow>,
     pub wal_sync: Option<CommitWindow>,
     pub publish_lock: Option<CommitWindow>,
@@ -6200,9 +6201,14 @@ impl OmniKV {
 
         // All members appended before election. The transition guard pins both
         // files, so a fully synced WAL covers every member's earlier heap write.
-        let synced = wal.synced_end();
+        let synced = time_io!(times.sync_coverage, {
+            let end = wal.synced_end();
+            if end.is_some() {
+                self.ensure_writes_not_fenced()?;
+            }
+            end
+        });
         if synced.is_some() {
-            self.ensure_writes_not_fenced()?;
             #[cfg(feature = "commit-timing")]
             {
                 times.durable_end = synced;
@@ -7999,6 +8005,11 @@ mod tests {
             assert_eq!(events.closed_ns.is_some(), group.leader);
             assert_eq!(windows.sync_heap_lock.is_some(), group.leader);
             assert_eq!(windows.sync_wal_lock.is_some(), group.leader);
+            assert_eq!(windows.sync_coverage.is_some(), group.leader);
+            if let Some(check) = windows.sync_coverage {
+                assert!(windows.sync_wal_lock.unwrap().end_ns <= check.start_ns);
+                assert!(check.end_ns <= windows.heap_sync.as_ref().unwrap().start_ns);
+            }
             assert_eq!(windows.heap_sync.is_some(), group.leader);
             assert_eq!(windows.wal_sync.is_some(), group.leader);
             if !group.leader {
@@ -8120,6 +8131,11 @@ mod tests {
             assert_eq!(timeline.events.durable_end, group.leader.then_some(end));
             assert_eq!(timeline.windows.sync_heap_lock.is_some(), group.leader);
             assert_eq!(timeline.windows.sync_wal_lock.is_some(), group.leader);
+            assert_eq!(timeline.windows.sync_coverage.is_some(), group.leader);
+            if let Some(check) = timeline.windows.sync_coverage {
+                assert!(timeline.windows.sync_wal_lock.unwrap().end_ns <= check.start_ns);
+                assert!(check.end_ns <= timeline.events.closed_ns.unwrap());
+            }
             assert!(timeline.windows.heap_sync.is_none() && timeline.windows.wal_sync.is_none());
             assert!(timeline.windows.publish.is_some());
         }
@@ -8140,6 +8156,80 @@ mod tests {
             db.sync_group_commit_files(&mut CommitTrace::default())
                 .is_err()
         );
+    }
+
+    #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
+    #[test]
+    fn recover_after_sync_reuse_before_publication() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        const WORKER_DIR: &str = "OMNIKV_REUSE_CRASH_DIR";
+        const KEYS: [&str; 3] = ["one", "two", "three"];
+        let open = |dir: &std::path::Path| {
+            OmniKV::open(
+                dir.join("manifest").to_str().unwrap(),
+                dir.join("wal").to_str().unwrap(),
+            )
+            .unwrap()
+        };
+        if let Some(path) = std::env::var_os(WORKER_DIR) {
+            let dir = std::path::Path::new(&path);
+            let db = open(dir);
+            let gate = db.group_commit.join_group().unwrap();
+            for key in KEYS {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    let mut batch = WriteBatch::new();
+                    batch.set(key, key.repeat(1024)).unwrap();
+                    crate::failpoints::with_failures(&["heap::sync_data"], || {
+                        db.commit_batch(&batch).unwrap();
+                    });
+                });
+            }
+            wait_for_queued(&db, KEYS.len());
+            // Block publication until the parent kills this process.
+            let _publish = db.write_mutex.lock().unwrap();
+            db.sync_group_commit_files(&mut CommitTrace::default())
+                .unwrap();
+            gate.mark_synced(Ok(()));
+            while db.group_commit.stats().0 < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!db.group_commit.is_poisoned());
+            for key in KEYS {
+                assert_eq!(db.find(key, db.get_seq()).unwrap(), None);
+            }
+            std::fs::write(dir.join("ready"), []).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            panic!("parent did not terminate the worker");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::core::tests::recover_after_sync_reuse_before_publication",
+            ])
+            .env(WORKER_DIR, dir.path())
+            .spawn()
+            .unwrap();
+        let ready = dir.path().join("ready");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        while !ready.exists() && Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("worker exited before sync reuse: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reached = ready.exists();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert!(reached, "timed out before sync reuse");
+        let db = open(dir.path());
+        for key in KEYS {
+            assert_eq!(db.find(key, db.get_seq()).unwrap(), Some(key.repeat(1024)));
+        }
     }
 
     #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
