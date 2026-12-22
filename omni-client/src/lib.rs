@@ -6,7 +6,6 @@
 #![expect(
     clippy::doc_markdown,
     clippy::format_push_string,
-    clippy::map_unwrap_or,
     clippy::missing_const_for_fn,
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
@@ -16,15 +15,19 @@
     reason = "The published client keeps its current API surface while strict clippy groups are introduced; these documented exceptions are staged for follow-up cleanup."
 )]
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// OmniKV REST API client.
+///
+/// Writes do not follow redirects. If a reply is lost or incomplete, the
+/// write may have committed. Reconcile the outcome before trying again.
 #[derive(Clone)]
 pub struct OmniClient {
     base_url: String,
     client: Client,
+    write_client: Client,
     token: Option<String>,
 }
 
@@ -73,6 +76,12 @@ pub struct BatchOp {
 #[derive(Serialize, Debug)]
 struct BatchRequest {
     operations: Vec<BatchOp>,
+}
+
+enum WriteKind {
+    Set,
+    Delete,
+    Batch { empty: bool },
 }
 
 #[derive(Serialize, Debug)]
@@ -142,10 +151,26 @@ impl OmniClient {
         self
     }
 
+    fn key_url(&self, key: &str) -> Result<reqwest::Url, OmniClientError> {
+        // URL normalization would discard these segments or strip characters.
+        if matches!(key, "" | "." | "..") || key.contains(['\t', '\r', '\n']) {
+            return Err(OmniClientError::Api(
+                "Key cannot be represented in a REST path".into(),
+            ));
+        }
+        let invalid_url = || OmniClientError::Api("Invalid REST base URL".into());
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid_url())?;
+        url.path_segments_mut()
+            .map_err(|()| invalid_url())?
+            .pop_if_empty()
+            .push("kv")
+            .push(key);
+        Ok(url)
+    }
+
     /// GET a single key.
     pub async fn get(&self, key: &str) -> Result<Option<String>, OmniClientError> {
-        let url = format!("{}/kv/{}", self.base_url, key);
-        let mut req = self.client.get(&url);
+        let mut req = self.client.get(self.key_url(key)?);
         if let Some(ref t) = self.token {
             req = req.bearer_auth(t);
         }
@@ -161,7 +186,36 @@ impl OmniClient {
         }
     }
 
-    /// SET a key-value pair with optional TTL (seconds).
+    async fn send_write(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        kind: WriteKind,
+    ) -> Result<u64, OmniClientError> {
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
+        let response = req.send().await?;
+        let status = response.status();
+        let body: ApiResponse<WriteResult> = response.json().await?;
+        if let Some(error) = body.error {
+            return Err(OmniClientError::Api(error));
+        }
+        let expected = match kind {
+            WriteKind::Set => StatusCode::CREATED,
+            WriteKind::Delete | WriteKind::Batch { .. } => StatusCode::OK,
+        };
+        let empty_batch = matches!(kind, WriteKind::Batch { empty: true });
+        match body.data {
+            Some(write) if status == expected && body.success && (write.seq > 0 || empty_batch) => {
+                Ok(write.seq)
+            }
+            _ => Err(OmniClientError::Api(format!(
+                "Invalid write acknowledgement (HTTP {status})"
+            ))),
+        }
+    }
+
+    /// SET a key-value pair.
     pub async fn set(&self, key: &str, value: &str) -> Result<u64, OmniClientError> {
         self.set_with_ttl(key, value, None).await
     }
@@ -179,28 +233,18 @@ impl OmniClient {
             value: value.to_string(),
             expiry: ttl,
         };
-        let mut req = self.client.post(&url).json(&body);
-        if let Some(ref t) = self.token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req.send().await?;
-        let body: ApiResponse<WriteResult> = resp.json().await?;
-        if body.success {
-            Ok(body.data.map(|r| r.seq).unwrap_or(0))
-        } else {
-            Err(OmniClientError::Api(body.error.unwrap_or_default()))
-        }
+        self.send_write(self.write_client.post(url).json(&body), WriteKind::Set)
+            .await
     }
 
     /// DELETE a key.
     pub async fn delete(&self, key: &str) -> Result<(), OmniClientError> {
-        let url = format!("{}/kv/{}", self.base_url, key);
-        let mut req = self.client.delete(&url);
-        if let Some(ref t) = self.token {
-            req = req.bearer_auth(t);
-        }
-        req.send().await?;
-        Ok(())
+        self.send_write(
+            self.write_client.delete(self.key_url(key)?),
+            WriteKind::Delete,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// SCAN a key range.
@@ -224,16 +268,15 @@ impl OmniClient {
     }
 
     /// Execute a batch of operations atomically.
+    /// A cluster can return zero for an empty batch without appending a log entry.
     pub async fn batch(&self, ops: Vec<BatchOp>) -> Result<u64, OmniClientError> {
         let url = format!("{}/batch", self.base_url);
         let body = BatchRequest { operations: ops };
-        let mut req = self.client.post(&url).json(&body);
-        if let Some(ref t) = self.token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req.send().await?;
-        let body: ApiResponse<WriteResult> = resp.json().await?;
-        Ok(body.data.map(|r| r.seq).unwrap_or(0))
+        let kind = WriteKind::Batch {
+            empty: body.operations.is_empty(),
+        };
+        self.send_write(self.write_client.post(url).json(&body), kind)
+            .await
     }
 
     /// Check server health.
@@ -276,15 +319,22 @@ impl OmniClientBuilder {
 
     /// Build the configured client.
     pub fn build(self) -> Result<OmniClient, OmniClientError> {
-        let client = Client::builder()
-            .timeout(self.timeout)
-            .pool_max_idle_per_host(10)
-            .danger_accept_invalid_certs(self.accept_invalid_certs)
+        let builder = || {
+            Client::builder()
+                .timeout(self.timeout)
+                .pool_max_idle_per_host(10)
+                .danger_accept_invalid_certs(self.accept_invalid_certs)
+        };
+        let client = builder().build()?;
+        let write_client = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()?;
 
         Ok(OmniClient {
             base_url: self.base_url,
             client,
+            write_client,
             token: self.token,
         })
     }
@@ -293,32 +343,45 @@ impl OmniClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::TcpListener;
 
     async fn spawn_one_response(
-        status: &'static str,
+        status: &str,
         body: &'static str,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind test HTTP server");
-        let addr = listener.local_addr().expect("test HTTP server address");
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        spawn_reply(response).await
+    }
+
+    async fn spawn_reply(response: String) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept test client");
-            let mut request = [0_u8; 1024];
-            let _read = stream
-                .read(&mut request)
-                .await
-                .expect("read client request");
-            let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).await.unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).await.unwrap();
             stream
                 .write_all(response.as_bytes())
                 .await
                 .expect("write test response");
+            request
         });
 
         (format!("http://{addr}"), handle)
@@ -350,6 +413,182 @@ mod tests {
         server.await.expect("server task");
 
         assert_eq!(value, None);
+    }
+
+    #[tokio::test]
+    async fn client_contract_rejects_keys_that_url_parsing_would_change() {
+        let client = OmniClient::new("http://127.0.0.1:1");
+        for key in ["", ".", "..", "a\tb", "a\rb", "a\nb"] {
+            assert!(matches!(
+                client.delete(key).await,
+                Err(OmniClientError::Api(_))
+            ));
+            assert!(matches!(
+                client.get(key).await,
+                Err(OmniClientError::Api(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn client_contract_delete_and_get_address_the_same_literal_key() {
+        let key = "account?old#1/%2F";
+        let path = "/prefix/kv/account%3Fold%231%2F%252F";
+        let (url, server) = spawn_one_response(
+            "200 OK",
+            r#"{"success":true,"data":{"seq":7},"error":null}"#,
+        )
+        .await;
+        OmniClient::new(&format!("{url}/prefix"))
+            .delete(key)
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap(), format!("DELETE {path} HTTP/1.1\r\n"));
+
+        let (url, server) = spawn_one_response("404 Not Found", "").await;
+        assert_eq!(
+            OmniClient::new(&format!("{url}/prefix"))
+                .get(key)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(server.await.unwrap(), format!("GET {path} HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn client_contract_delete_rejects_a_truncated_reply() {
+        let (url, server) =
+            spawn_reply("HTTP/1.1 200 OK\r\ncontent-length: 40\r\n\r\n{".into()).await;
+        let result = OmniClient::new(&url).delete("k").await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(OmniClientError::Http(_))));
+    }
+
+    #[tokio::test]
+    async fn client_contract_write_does_not_follow_redirects() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let status = format!(
+            "307 Temporary Redirect\r\nlocation: http://{}/kv",
+            target.local_addr().unwrap()
+        );
+        let (url, server) = spawn_one_response(
+            &status,
+            r#"{"success":false,"data":null,"error":"redirect"}"#,
+        )
+        .await;
+        let client = OmniClient::new(&url);
+        tokio::select! {
+            result = client.set("k", "old") => assert!(matches!(result, Err(OmniClientError::Api(msg)) if msg == "redirect")),
+            _ = target.accept() => panic!("the client followed a write redirect"),
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_contract_zero_sequence_is_only_valid_for_an_empty_batch() {
+        let zero = r#"{"success":true,"data":{"seq":0},"error":null}"#;
+        let (url, server) = spawn_one_response("200 OK", zero).await;
+        let ops = vec![BatchOp {
+            op: "delete".into(),
+            key: "k".into(),
+            value: None,
+        }];
+        assert!(OmniClient::new(&url).batch(ops).await.is_err());
+        server.await.unwrap();
+
+        let (url, server) = spawn_one_response("200 OK", zero).await;
+        assert!(OmniClient::new(&url).delete("k").await.is_err());
+        server.await.unwrap();
+
+        for (status, body) in [
+            ("503 Service Unavailable", zero),
+            (
+                "200 OK",
+                r#"{"success":false,"data":{"seq":0},"error":null}"#,
+            ),
+            ("200 OK", r#"{"success":true,"data":null,"error":null}"#),
+        ] {
+            let (url, server) = spawn_one_response(status, body).await;
+            assert!(OmniClient::new(&url).batch(vec![]).await.is_err());
+            server.await.unwrap();
+        }
+        let (url, server) = spawn_one_response("200 OK", zero).await;
+        assert_eq!(OmniClient::new(&url).batch(vec![]).await.unwrap(), 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_contract_batch_preserves_leader_error_and_sequence() {
+        let ops = || {
+            vec![BatchOp {
+                op: "delete".into(),
+                key: "k".into(),
+                value: None,
+            }]
+        };
+        let body = r#"{"success":false,"data":null,"error":"NOT_LEADER the leader is node 2"}"#;
+        let (url, server) = spawn_one_response("503 Service Unavailable", body).await;
+        let result = OmniClient::new(&url).batch(ops()).await;
+        server.await.unwrap();
+        assert!(
+            matches!(result, Err(OmniClientError::Api(msg)) if msg == "NOT_LEADER the leader is node 2")
+        );
+        let (url, server) = spawn_one_response(
+            "200 OK",
+            r#"{"success":true,"data":{"seq":9},"error":null}"#,
+        )
+        .await;
+        assert_eq!(OmniClient::new(&url).batch(ops()).await.unwrap(), 9);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_contract_delete_checks_the_reply() {
+        let body = r#"{"success":false,"data":null,"error":"denied"}"#;
+        for status in ["403 Forbidden", "200 OK"] {
+            let (url, server) = spawn_one_response(status, body).await;
+            let result = OmniClient::new(&url).delete("k").await;
+            server.await.unwrap();
+            assert!(matches!(result, Err(OmniClientError::Api(msg)) if msg == "denied"));
+        }
+        let (url, server) = spawn_one_response(
+            "200 OK",
+            r#"{"success":true,"data":{"seq":7},"error":null}"#,
+        )
+        .await;
+        OmniClient::new(&url).delete("k").await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_contract_set_requires_a_valid_acknowledgement() {
+        let ok = r#"{"success":true,"data":{"seq":7},"error":null}"#;
+        for (status, body) in [
+            ("503 Service Unavailable", ok),
+            ("202 Accepted", ok),
+            (
+                "201 Created",
+                r#"{"success":true,"data":null,"error":null}"#,
+            ),
+            (
+                "201 Created",
+                r#"{"success":true,"data":{"seq":0},"error":null}"#,
+            ),
+            (
+                "201 Created",
+                r#"{"success":true,"data":{"seq":7},"error":"failed"}"#,
+            ),
+            ("201 Created", r#"{"success":true,"data":"#),
+        ] {
+            let (url, server) = spawn_one_response(status, body).await;
+            let result = OmniClient::new(&url).set("k", "v").await;
+            server.await.unwrap();
+            assert!(result.is_err(), "{status} {body} returned {result:?}");
+        }
+        let (url, server) = spawn_one_response("201 Created", ok).await;
+        assert_eq!(OmniClient::new(&url).set("k", "v").await.unwrap(), 7);
+        server.await.unwrap();
     }
 
     #[tokio::test]
