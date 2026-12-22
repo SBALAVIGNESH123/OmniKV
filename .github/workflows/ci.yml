@@ -417,7 +417,7 @@ jobs:
       run: cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
-    - name: Test leader isolation and lost Raft replies with one worker
+    - name: Run partition and restart tests with one client runtime worker per server
       env:
         TOKIO_WORKER_THREADS: "1"
       run: |

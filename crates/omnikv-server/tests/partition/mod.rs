@@ -1,11 +1,13 @@
-use super::{Node, Ports, boot_with_routes, retry_until, tcp_cmd, tcp_cmd_role, test_token};
+use super::{
+    Node, Ports, boot_with_routes, retry_until, stderr_excerpt, tcp_cmd, tcp_cmd_role, test_token,
+};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::{Router, routing::post};
 use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_impl::TypeConfig;
-use openraft::raft::AppendEntriesResponse;
+use openraft::raft::{AppendEntriesResponse, VoteRequest};
 use openraft::{Entry, EntryPayload, LogId, Vote};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -14,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::runtime::Runtime;
 use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -26,6 +29,8 @@ enum Fault {
     #[default]
     Healthy,
     Isolate(u64),
+    Paused,
+    ObserveVotes(mpsc::UnboundedSender<VoteRequest<u64>>),
     HoldAppendReplies {
         leader: u64,
         accepted: mpsc::Sender<(u64, LogId<u64>)>,
@@ -80,6 +85,16 @@ async fn forward(
     let source = rpc.vote.leader_id.node_id;
     // Hold the read guard through forwarding so a cut drains earlier RPCs.
     let fault = proxy.links.fault.read().await;
+    if matches!(*fault, Fault::Paused) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if let Fault::ObserveVotes(votes) = &*fault {
+        if uri.path() == "/raft/vote" {
+            let request = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let _ = votes.send(request);
+        }
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if let Fault::Isolate(id) = *fault {
         if source == id {
             if rpc.set_log_id(MINORITY, "orphan").is_some() {
@@ -131,7 +146,7 @@ async fn forward(
     Ok((status, bytes))
 }
 
-fn proxied(ports: &[Ports]) -> (Vec<u16>, (tokio::runtime::Runtime, Arc<Links>)) {
+fn proxied(ports: &[Ports]) -> (Vec<u16>, (Runtime, Arc<Links>)) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -241,9 +256,7 @@ async fn pending_write(port: u16, command: String) -> String {
         .expect("write reply")
 }
 
-#[test]
-fn replicated_write_survives_leader_death_without_a_client_reply() {
-    let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
+fn crash_leader_before_reply(nodes: &mut Vec<Node>, rt: &Runtime, links: &Links) -> LogId<u64> {
     let all: Vec<_> = nodes.iter().collect();
     let leader_id = write(&all, "partition:before", "one").id;
     wait_for_apply(&all, "partition:before", "one");
@@ -259,7 +272,7 @@ fn replicated_write_survives_leader_death_without_a_client_reply() {
         leader: leader_id,
         accepted,
     };
-    let mut client = rt.block_on(async {
+    let (mut client, log_id) = rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             let mut client = start_write(leader.tcp_port(), &format!("SET {UNANSWERED} two")).await;
             let mut log_id = None;
@@ -275,7 +288,7 @@ fn replicated_write_survives_leader_death_without_a_client_reply() {
                     pending.remove(&peer);
                 }
             }
-            client
+            (client, log_id.expect("replicated SET"))
         })
         .await
         .expect("both followers must accept the write and a retry")
@@ -291,6 +304,8 @@ fn replicated_write_survives_leader_death_without_a_client_reply() {
         Err(err) if err.kind() == ErrorKind::WouldBlock => {}
         other => panic!("client should still be waiting, got {other:?}"),
     }
+    // Keep the followers from electing a replacement until the test reconnects them.
+    *links.fault.blocking_write() = Fault::Paused;
     leader.child.kill().expect("kill leader");
     leader.child.wait().expect("reap leader");
     drop(receipts);
@@ -303,6 +318,11 @@ fn replicated_write_survives_leader_death_without_a_client_reply() {
         other => panic!("expected disconnect without a write reply, got {other:?}"),
     }
 
+    log_id
+}
+
+fn verify_survivors(nodes: &[Node]) {
+    let followers: Vec<_> = nodes.iter().collect();
     wait_for_apply(&followers, UNANSWERED, "two");
     write(&followers, "partition:after", "three");
     wait_for_apply(&followers, "partition:after", "three");
@@ -310,6 +330,62 @@ fn replicated_write_survives_leader_death_without_a_client_reply() {
         assert_local(node, "partition:before", "OK: one");
         assert_local(node, UNANSWERED, "OK: two");
     }
+}
+
+#[test]
+fn replicated_write_survives_leader_death_without_a_client_reply() {
+    let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
+    crash_leader_before_reply(&mut nodes, &rt, &links);
+    *links.fault.blocking_write() = Fault::Healthy;
+    verify_survivors(&nodes);
+}
+
+#[test]
+fn unanswered_write_survives_restart_of_both_followers() {
+    let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
+    let log_id = crash_leader_before_reply(&mut nodes, &rt, &links);
+    for node in &mut nodes {
+        node.child.kill().expect("kill follower");
+        node.child.wait().expect("reap follower");
+    }
+
+    let (votes, mut requests) = mpsc::unbounded_channel();
+    *links.fault.blocking_write() = Fault::ObserveVotes(votes);
+    for node in &mut nodes {
+        node.child = node.command.spawn().expect("restart follower");
+    }
+    for node in &mut nodes {
+        node.wait_until_ready().expect("reopen follower storage");
+    }
+    // Each candidate must recover the entry before it can receive data from a peer.
+    let mut pending: BTreeSet<_> = nodes.iter().map(|node| node.id).collect();
+    let observed = rt.block_on(async {
+        timeout(Duration::from_secs(15), async {
+            while !pending.is_empty() {
+                let request = requests.recv().await.expect("vote request");
+                let id = request.vote.leader_id.node_id;
+                assert_eq!(
+                    request.last_log_id,
+                    Some(log_id),
+                    "node {id} recovered log end"
+                );
+                pending.remove(&id);
+            }
+        })
+        .await
+    });
+    if observed.is_err() {
+        for node in &nodes {
+            eprintln!("node {}: {}", node.id, stderr_excerpt(&node.dir));
+        }
+        panic!("no election request after restart from {pending:?}");
+    }
+    for node in &nodes {
+        assert_local(node, "partition:before", "OK: one");
+        assert_local(node, UNANSWERED, "NOT_FOUND");
+    }
+    *links.fault.blocking_write() = Fault::Healthy;
+    verify_survivors(&nodes);
 }
 
 #[test]
