@@ -32,7 +32,32 @@ and snapshot installation while the writers are active.
 `recover_after_sync_reuse_before_publication` blocks memtable publication
 in a child process. After the queued group reuses a sync, the parent kills
 the child and reopens the database. All three values must be recoverable.
-The OS page cache survives this test, so power loss remains a separate case.
+The OS page cache survives this test.
+
+### Simulated power loss after sync reuse
+
+`recover_reused_prefix` records a copy of each file immediately after its
+own sync succeeds. Three queued writers reuse one sync pair and return
+success. A fourth batch overwrites one key, deletes another and inserts
+a compressed value. The child exits during that batch, before publication.
+The parent replaces both files with their last synced copies before opening
+the database.
+
+| Cut during the fourth batch | Recovered state in this model |
+| --- | --- |
+| Before heap sync | All three earlier values |
+| After heap sync, before WAL sync | All three earlier values, even though the new heap payloads survived |
+| After WAL sync, before acknowledgement | All three changes in the fourth batch |
+
+Each case checks the earlier read sequence, the latest state and a new
+commit across a second reopen. The model discards all unsynced bytes.
+Real devices can persist some of those bytes early. This test assumes
+successful syncs persist the corresponding file and leaves the manifest
+and directory entries intact.
+
+```sh
+cargo test --locked -p omnikv-engine --lib --features failpoints,commit-timing -- --exact storage::core::tests::power_loss::recover_reused_prefix
+```
 
 ## When a shared sync fails
 

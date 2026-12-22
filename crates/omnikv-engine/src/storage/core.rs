@@ -7955,6 +7955,9 @@ mod tests {
     use std::io;
     use tempfile::TempDir;
 
+    #[cfg(all(feature = "commit-timing", feature = "failpoints"))]
+    mod power_loss;
+
     #[cfg(feature = "commit-timing")]
     #[test]
     fn timed_writers_report_the_same_covering_sync() {
