@@ -15,6 +15,7 @@ const WAIT: Duration = Duration::from_secs(15);
 struct Faults {
     legacy: AtomicBool,
     block_append: AtomicBool,
+    block_replication_and_vote: AtomicBool,
 }
 
 struct Node {
@@ -69,6 +70,14 @@ impl Node {
                 let tx = tx.clone();
                 async move {
                     let path = req.uri().path();
+                    if control.block_replication_and_vote.load(Ordering::SeqCst)
+                        && matches!(path, "/raft/append" | GUARDED_APPEND | "/raft/vote")
+                    {
+                        if path == "/raft/vote" {
+                            let _ = tx.try_send(());
+                        }
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     if control.legacy.load(Ordering::SeqCst)
                         && matches!(path, GUARDED_CAPABILITY | GUARDED_APPEND)
                     {
@@ -268,6 +277,85 @@ fn failover(committed: bool) {
         );
         assert_eq!(values(&db), (Some("newer".into()), Some("restored".into())));
     }
+}
+
+#[test]
+fn retry_during_election_distinguishes_lag_from_a_consumed_position() {
+    let [leader, candidate, lagging] = cluster();
+    let mut seed = WriteBatch::new();
+    seed.set("other", "original".into()).unwrap();
+    let baseline = leader.db.commit_batch(&seed).unwrap();
+    candidate.wait_applied(baseline);
+    lagging.wait_applied(baseline);
+
+    // Keep capability probes available while the third voter falls behind.
+    lagging.raft.runtime_config().elect(false);
+    let gate = &lagging.faults.block_replication_and_vote;
+    gate.store(true, Ordering::SeqCst);
+    let mut update = WriteBatch::new();
+    update.set("other", "updated".into()).unwrap();
+    let after = leader.db.commit_batch(&update).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "first".into()).unwrap();
+    batch.delete("other").unwrap();
+    let (reply, client) = mpsc::channel();
+    drop(client);
+    let lost = reply
+        .send(leader.db.commit_batch_after_raft_index(&batch, after))
+        .unwrap_err();
+    assert_eq!(lost.0.unwrap(), GuardedWrite::Applied(after + 1));
+    candidate.wait_applied(after + 1);
+    let version = candidate.db.get_seq_for_key("k", u64::MAX);
+    assert!(version > 0);
+    let term = leader.raft.metrics().borrow().current_term;
+    leader.stop();
+
+    lagging.blocked.recv_timeout(WAIT).unwrap();
+    candidate
+        .gateway
+        .consensus_handle
+        .block_on(candidate.raft.wait(Some(WAIT)).metrics(
+            |m| m.current_term > term && m.state == openraft::ServerState::Candidate,
+            "election waiting for the last voter",
+        ))
+        .unwrap();
+    assert_eq!(lagging.gateway.applied_index(), baseline);
+    for _ in 0..3 {
+        let error = lagging
+            .db
+            .commit_batch_after_raft_index(&batch, after)
+            .unwrap_err();
+        assert!(
+            matches!(error, omni_engine::OmniError::IoError(ref msg) if msg == "Raft index not yet applied"),
+            "{error}"
+        );
+        assert_eq!(
+            candidate
+                .db
+                .commit_batch_after_raft_index(&batch, after)
+                .unwrap(),
+            GuardedWrite::Conflict
+        );
+    }
+    assert_eq!(values(&lagging.db), (None, Some("original".into())));
+    assert_eq!(candidate.gateway.applied_index(), after + 1);
+    gate.store(false, Ordering::SeqCst);
+
+    let elected = replacement(&candidate, &lagging, term);
+    assert_eq!(elected.id, candidate.id);
+    for node in [&candidate, &lagging] {
+        node.wait_applied(after + 2);
+        assert_eq!(
+            node.db
+                .commit_batch_after_raft_index(&batch, after)
+                .unwrap(),
+            GuardedWrite::Conflict
+        );
+        assert_eq!(values(&node.db), (Some("first".into()), None));
+    }
+    assert_eq!(candidate.db.get_seq_for_key("k", u64::MAX), version);
+    candidate.stop();
+    lagging.stop();
 }
 
 #[test]
