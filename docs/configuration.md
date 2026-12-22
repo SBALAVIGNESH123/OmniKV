@@ -59,7 +59,14 @@ cargo run -p omnikv-server -- --config /etc/omnikv/omnikv.toml
 | `OMNIKV_TLS_CERT_PATH` | _(none)_ | Path to TLS certificate (PEM) |
 | `OMNIKV_TLS_KEY_PATH` | _(none)_ | Path to TLS private key (PEM) |
 | `OMNIKV_TLS_INSECURE_SKIP` | `false` | Skip TLS checks — prints a warning; not recommended |
-| `OMNIKV_RAFT_AUTH_TOKEN` | dev default | Shared peer RPC credential; production requires a non-default value of at least 32 characters |
+| `OMNIKV_NODE_ID` | _(none)_ | Raft node ID. Set together with `OMNIKV_RAFT_ADDR`. Node 1 bootstraps a fresh cluster. |
+| `OMNIKV_RAFT_ADDR` | _(none)_ | Peer listener bind IP and port |
+| `OMNIKV_RAFT_ADVERTISE_ADDR` | Bind address | Reachable peer address. Required for a wildcard bind. |
+| `OMNIKV_RAFT_PEERS` | Empty | Comma-separated peer addresses. On [initial bootstrap](cluster.md#bootstrap), node 1 assigns peer IDs starting at 2 in list order. |
+| `OMNIKV_RAFT_HEARTBEAT_MS` | `500` | Server heartbeat interval in milliseconds |
+| `OMNIKV_RAFT_ELECTION_MIN_MS` | `1500` | Lower election timeout bound in milliseconds |
+| `OMNIKV_RAFT_ELECTION_MAX_MS` | `3000` | Upper election timeout bound in milliseconds |
+| `OMNIKV_RAFT_AUTH_TOKEN` | dev default | Shared peer RPC credential. Production requires a non-default value of at least 32 bytes. |
 | `OMNIKV_RAFT_TLS` | `false` | TLS 1.3 for consensus; required in production cluster mode |
 | `OMNIKV_RAFT_TLS_CA_PATH` | _(none)_ | PEM CA bundle for mutual peer certificate verification |
 | `OMNIKV_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error` |

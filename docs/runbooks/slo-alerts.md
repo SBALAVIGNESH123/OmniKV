@@ -162,10 +162,10 @@ increase(omnikv_rate_limit_rejections_total[5m]) > 100
 
 ### Raft health
 
-The current code has Raft tests and RPC routes, but production-grade native
-Raft health metrics are still part of the distributed hardening track. Until
-native metrics are added, use synthetic checks and logs. Recommended future
-metrics:
+Query each node's `GET /cluster/status` with a `cluster` or `admin` JWT
+for its view of the leader, term and last applied index. Correlate those
+observations with logs and synthetic writes. The following Prometheus
+metric names are proposals for future instrumentation.
 
 - `omnikv_raft_leader_known`
 - `omnikv_raft_current_term`
@@ -184,11 +184,7 @@ omnikv_raft_leader_known == 0
 omnikv_raft_replication_lag > 1000
 ```
 
-For current releases, validate Raft changes with:
-
-```bash
-cargo test -p omnikv-engine --test raft_cluster -- --test-threads=1
-```
+For current releases, run the [Raft checks used in CI](../distributed-correctness.md#automated-evidence).
 
 ## Dashboard starter panels
 

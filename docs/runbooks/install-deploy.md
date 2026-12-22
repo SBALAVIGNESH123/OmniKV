@@ -16,7 +16,7 @@ Default development settings:
 - PostgreSQL wire: `127.0.0.1:5432`
 - TCP command interface: `127.0.0.1:7072`
 - development JWT secret
-- TLS not required
+- Generated TLS identity when certificate paths are omitted
 
 Development mode is intentionally permissive. Do not use the defaults for an
 internet-facing deployment.
@@ -41,24 +41,27 @@ reference.
 
 ## Health checks
 
-After startup:
+Set `NODE_URL` to the HTTPS address for this deployment. The local
+default is `https://127.0.0.1:7070`. Use a hostname covered by the
+certificate and configure curl to trust its CA.
 
 ```bash
-curl -k https://127.0.0.1:8443/health
-curl -k https://127.0.0.1:8443/ready
+curl -sS "${NODE_URL:?set the HTTPS base URL}/health"
+curl -sS "${NODE_URL}/ready"
 ADMIN_TOKEN="$(
-  curl -sk -X POST https://127.0.0.1:8443/auth/token \
-    -H "x-omni-admin-key: ${OMNIKV_BOOTSTRAP_ADMIN_KEY}" \
+  curl -fsS -X POST "${NODE_URL}/auth/token" \
+    -H "x-omni-admin-key: ${OMNIKV_BOOTSTRAP_ADMIN_KEY:?set the bootstrap key}" \
     -H "content-type: application/json" \
     -d '{"username":"ops-smoke","role":"admin","ttl_seconds":300}' \
-  | jq -r '.data'
+  | jq -er '.data'
 )"
-curl -k -H "Authorization: Bearer ${ADMIN_TOKEN}" https://127.0.0.1:8443/metrics
+curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN:?token request failed}" "${NODE_URL}/metrics"
 ```
 
 `/health` confirms the process is alive and can report storage stats.
-`/ready` is the readiness gate. `/metrics` exposes Prometheus text metrics and
-requires an admin bearer token.
+`/ready` checks local storage. Verify quorum separately with the
+[Raft failover runbook](raft-failover.md#operator-expectations).
+`/metrics` exposes Prometheus text metrics and requires an admin bearer token.
 
 ## Docker image smoke
 
@@ -127,4 +130,6 @@ Rollback if any of these happen after deployment:
 - write stalls increase immediately and do not recover;
 - compaction backlog grows continuously;
 - logs show manifest, WAL, heap, or SSTable decode errors;
-- Raft nodes disagree about leadership or applied index in a multi-node test.
+- Raft voters fail to converge after connectivity returns, leadership
+  stabilizes and writes pause. Brief differences during elections or
+  follower catch-up are expected.

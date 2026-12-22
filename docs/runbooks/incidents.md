@@ -14,15 +14,18 @@ Use this runbook during production-style evaluation incidents.
 
 ## Health or readiness failure
 
-Commands:
+Use the node's HTTPS URL and an admin token for metrics. For a private
+CA, configure curl to trust the deployment's CA bundle.
 
 ```bash
-curl -k https://127.0.0.1:8443/health
-curl -k https://127.0.0.1:8443/ready
-curl -k https://127.0.0.1:8443/metrics
+curl -sS "${NODE_URL:?set the HTTPS base URL}/health"
+curl -sS "${NODE_URL}/ready"
+curl -sS -H "Authorization: Bearer ${ADMIN_TOKEN:?set an admin JWT}" "${NODE_URL}/metrics"
 ```
 
-Actions:
+If writes stall while readiness stays green, check
+[leadership and quorum](raft-failover.md#operator-expectations).
+For local health failures, start with these checks.
 
 - inspect logs around startup;
 - check TLS/JWT config in production mode;

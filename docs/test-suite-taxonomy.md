@@ -22,7 +22,8 @@ These suites are expected to pass before a production-readiness PR is merged:
 | SQL and operations | SQL layer, SQL v3 features, and ops maturity | `cargo test -p omnikv-engine --test sql_layer -- --test-threads=1` |
 | API contracts | REST, PgWire, and Rust client contract tests | `cargo test -p omnikv-server rest_contract -- --test-threads=1` |
 | PgWire compatibility | Real-socket libpq handshake conformance: SSLRequest/GSSENCRequest negotiation, plaintext fallback, protocol-violation rejection, password rejection, and the pre-auth negotiation loop bound | `cargo test -p omnikv-engine --test pgwire_compat -- --test-threads=1` |
-| Raft consensus | Single-process Raft cluster behavior, including partition-style scenarios, membership changes, and snapshot install catch-up | `cargo test -p omnikv-engine --test raft_cluster -- --test-threads=1` |
+| Raft storage and consensus | Single-process partition schedules, membership changes and snapshot catch-up | `cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1` |
+| Multi-process Raft | Leader death, live isolation and lost replies. CI [reruns the partition tests with one server worker](distributed-correctness.md#automated-evidence). | `cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1` |
 | Security audit | Dependency vulnerability gate | `cargo audit --deny warnings` |
 | Docker build | Container image buildability | `docker build --pull --tag omnikv:ci .` |
 
@@ -73,7 +74,7 @@ These checks are valuable before a release announcement, but they are not normal
 - real-data replay against exported JSONL workloads;
 - long soak tests and recovery loops;
 - cargo bench runs with recorded hardware metadata;
-- partition/failover testing for distributed behavior;
+- extended failover drills with repeated faults and network-level packet loss;
 - long-duration fuzz corpus growth beyond the short CI smoke path.
 
 For the current distributed guarantee boundary, see

@@ -23,7 +23,7 @@ For SketchLog, OmniKV is the durable embedded storage foundation: local telemetr
 - Concurrency: lock-free reads through `ArcSwap` and Multi-Version Concurrency Control.
 - Transactions: Serializable Snapshot Isolation with savepoint support.
 - SQL engine: recursive-descent parser, cost-based optimizer, and iterator-based execution work.
-- Consensus (openraft): cluster mode with consensus-gated writes, leader election, failover on leader loss, and a 3-node docker-compose demo. A multi-process kill-the-leader test runs in CI ([cluster docs](docs/cluster.md)).
+- [Raft consensus](docs/cluster.md) with OpenRaft. CI runs three server processes to test leader failure, live isolation and lost replication replies.
 - Operations: health checks, metrics, diagnostics, Docker packaging, and example config.
 - Recovery: portable plain/encrypted backup and restore APIs with restore-time metadata validation.
 - Embedded API: stable directory-based Rust facade and Python/native bridge with namespaces, batch writes, snapshots, scans, backup/restore, SQL execution, and SketchLog-oriented integration docs.
@@ -184,7 +184,7 @@ The engine source is grouped by domain under `storage/`, `query/`, `raft/`, and 
 ## Known limitations
 
 - Distributed transactions are not Jepsen-tested. The 2PC protocol is implemented, but has not been rigorously tested against network partitions or coordinator crashes.
-- Multi-process Raft tests cover leader death and [live leader isolation](docs/distributed-correctness.md#isolating-a-live-leader). The partition test uses development HTTP on loopback. [Production clusters](docs/cluster.md) require mutual TLS. Local reads can be stale during a partition.
+- The [Raft partition tests](docs/distributed-correctness.md#automated-evidence) use development HTTP on loopback. Production clusters require mutual TLS. Local reads can be stale, and a [write without a reply](docs/cluster.md#tcp-write-outcomes) can become visible after failover.
 - SeqScan currently materializes rows before yielding them. True streaming directly from the storage engine is planned.
 - Long-running stability still needs a 24-hour soak test.
 - Fuzz/property testing is now seeded for SQL, API JSON, WAL, backup restore, Raft log operations, and storage visibility. It still needs long-duration corpus growth before fuzzing can be treated as mature assurance.
