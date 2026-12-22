@@ -177,9 +177,11 @@ before acknowledging it. Followers can lag, and an isolated former leader
 can miss writes committed by the new majority. A successful TCP `GET`
 does not confirm that the node still has quorum.
 
-Clustered TCP `SET` and `DELETE` calls can wait for quorum. The server
-marks those waits as blocking work so Tokio can continue servicing
-other sessions. This does not impose a timeout on a pending proposal.
+Each clustered TCP listener admits up to 16 concurrent `SET` and `DELETE`
+commands combined. At capacity it returns `ERROR: BUSY` before submitting
+another write to Raft. Retry with backoff. Admitted writes can still wait
+for quorum without a proposal timeout. Tokio can serve other sessions
+during that wait. Reads and standalone writes use no write slots.
 
 For topology (not data), `GET /cluster/status` requires a `cluster` or `admin`
 JWT and reports `mode`, `node_id`, `leader_id`, `term`, `last_applied_index`,

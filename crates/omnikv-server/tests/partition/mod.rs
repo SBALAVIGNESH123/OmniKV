@@ -1,4 +1,4 @@
-use super::{Node, Ports, boot_with_routes, retry_until, tcp_cmd};
+use super::{Node, Ports, boot_with_routes, retry_until, tcp_cmd, tcp_cmd_role, test_token};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -9,7 +9,10 @@ use openraft::{Entry, EntryPayload, Vote};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::RwLock;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 const MINORITY: &str = "partition:minority";
 
@@ -171,45 +174,100 @@ fn wait_for_apply(nodes: &[&Node], key: &str, value: &str) {
     }
 }
 
+async fn pending_write(port: u16, command: String) -> String {
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect to isolated leader");
+    let request = format!("AUTH {}\n{command}\n", test_token());
+    socket
+        .write_all(request.as_bytes())
+        .await
+        .expect("send write");
+    let mut lines = BufReader::new(socket).lines();
+    let auth = lines
+        .next_line()
+        .await
+        .expect("read auth")
+        .expect("auth reply");
+    assert!(auth.starts_with("OK: authenticated"), "{auth}");
+    lines
+        .next_line()
+        .await
+        .expect("read write result")
+        .expect("write reply")
+}
+
 #[test]
 fn isolated_leader_loses_its_uncommitted_write_and_catches_up() {
-    let (nodes, (_rt, links)) = boot_with_routes((100, 500, 1000), proxied);
+    let (nodes, (rt, links)) = boot_with_routes((100, 500, 1000), proxied);
     let all: Vec<_> = nodes.iter().collect();
     let leader = write(&all, "partition:before", "one");
     wait_for_apply(&all, "partition:before", "one");
     let majority: Vec<_> = all.iter().copied().filter(|n| n.id != leader.id).collect();
 
     *links.isolated.blocking_write() = Some(leader.id);
-    std::thread::scope(|scope| {
-        let proposal =
-            scope.spawn(|| tcp_cmd(leader.tcp_port(), &format!("SET {MINORITY} orphan")));
-        retry_until(Instant::now() + Duration::from_secs(5), || {
-            links.blocked_proposal.load(Ordering::Acquire).then_some(())
-        })
-        .expect("the isolated leader never attempted to replicate the minority write");
+    let mut writes = JoinSet::new();
+    let port = leader.tcp_port();
+    writes.spawn_on(
+        pending_write(port, format!("SET {MINORITY} orphan")),
+        rt.handle(),
+    );
+    retry_until(Instant::now() + Duration::from_secs(5), || {
+        links.blocked_proposal.load(Ordering::Acquire).then_some(())
+    })
+    .expect("the isolated leader never attempted to replicate the minority write");
 
-        let new_leader = write(&majority, "partition:during", "two");
-        assert_ne!(new_leader.id, leader.id);
-        wait_for_apply(&majority, "partition:during", "two");
-        retry_until(Instant::now() + Duration::from_secs(5), || {
-            links.blocked_inbound.load(Ordering::Acquire).then_some(())
-        })
-        .expect("no RPC to isolated peer");
-        for node in &all {
-            assert_local(node, "partition:before", "OK: one");
-            assert_local(node, MINORITY, "NOT_FOUND");
+    // One pending SET plus 16 DELETEs must exceed the shared write budget by one.
+    rt.block_on(async {
+        for _ in 0..16 {
+            writes.spawn(pending_write(port, "DELETE partition:before".into()));
         }
-        assert_local(leader, "partition:during", "NOT_FOUND");
+        let first = timeout(Duration::from_secs(10), writes.join_next())
+            .await
+            .expect("excess write stalled")
+            .expect("missing write")
+            .expect("write task");
+        assert_eq!(first, "ERROR: BUSY");
+    });
+    assert_eq!(
+        tcp_cmd(port, "SET partition:before changed").expect("excess SET reply"),
+        "ERROR: BUSY"
+    );
+    assert_eq!(
+        tcp_cmd_role(port, "read", "DELETE partition:before").expect("read-only client"),
+        "ERR FORBIDDEN insufficient role"
+    );
+    assert_local(leader, "partition:before", "OK: one");
 
-        *links.isolated.blocking_write() = None;
-        let reply = proposal
-            .join()
-            .expect("minority client")
-            .expect("minority write reply");
-        assert!(
-            reply.starts_with("ERROR: NOT_LEADER"),
-            "isolated proposal: {reply}"
-        );
+    let new_leader = write(&majority, "partition:during", "two");
+    assert_ne!(new_leader.id, leader.id);
+    wait_for_apply(&majority, "partition:during", "two");
+    retry_until(Instant::now() + Duration::from_secs(5), || {
+        links.blocked_inbound.load(Ordering::Acquire).then_some(())
+    })
+    .expect("no RPC to isolated peer");
+    for node in &all {
+        assert_local(node, "partition:before", "OK: one");
+        assert_local(node, MINORITY, "NOT_FOUND");
+    }
+    assert_local(leader, "partition:during", "NOT_FOUND");
+
+    if let Some(early) = writes.try_join_next() {
+        panic!("write finished before reconnection: {early:?}");
+    }
+    *links.isolated.blocking_write() = None;
+    rt.block_on(async {
+        timeout(Duration::from_secs(10), async {
+            while let Some(result) = writes.join_next().await {
+                let reply = result.expect("minority client");
+                assert!(
+                    reply.starts_with("ERROR: NOT_LEADER"),
+                    "isolated write: {reply}"
+                );
+            }
+        })
+        .await
+        .expect("pending writes did not finish after reconnect");
     });
 
     write(&all, "partition:after", "three");

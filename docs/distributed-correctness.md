@@ -59,12 +59,14 @@ The partition test advertises a local HTTP proxy for each Raft peer.
 After a write reaches all three nodes, the proxies reject RPCs to and
 from the leader with HTTP 503. Client TCP connections stay open. The
 test observes an attempted replication of the minority write and traffic
-in the opposite direction. The other two nodes elect a leader and commit
+in the opposite direction. With a pending `SET` and 15 pending `DELETE`
+commands, the isolated leader must reject excess writes with `BUSY`
+and still serve local reads. The other two nodes elect a leader and commit
 a different write. The isolated node can still serve its earlier value,
 but cannot see the new majority write or its own pending proposal.
 
-After reconnection, the pending proposal must return `NOT_LEADER`. A
-timeout fails the test. Once all nodes apply a fresh write, each must
+After reconnection, all 16 pending writes must return `NOT_LEADER` within
+10 seconds. Once all nodes apply a fresh write, each must
 contain the earlier acknowledged values and lack the minority key.
 This schedule exercises explicit RPC failures in development mode.
 It leaves silent packet drops, asymmetric links, clock faults and
