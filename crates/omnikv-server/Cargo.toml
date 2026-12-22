@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "OmniKV network server for REST, QUIC, TCP, and PostgreSQL wire protocol endpoints."
 
+[features]
+raft-guarded-writes = ["omni_engine/raft-guarded-writes"]
+
 [dependencies]
 omni_engine = { package = "omnikv-engine", path = "../omnikv-engine" }
 tokio = { version = "1.52.1", features = ["full", "macros"] }

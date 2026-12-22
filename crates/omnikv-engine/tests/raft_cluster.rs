@@ -5198,22 +5198,41 @@ async fn guarded_batch_replay_cannot_replace_later_values() {
         log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
         payload: EntryPayload::Normal(data),
     };
-    let responses = storage
-        .apply_to_state_machine(&[
-            entry(1, guarded.clone()),
-            entry(2, "SET k newer".into()),
-            entry(3, "SET other restored".into()),
-            entry(4, guarded),
-        ])
-        .await
-        .unwrap();
-    assert!(responses[0].parse::<u64>().unwrap() > 0);
-    assert_eq!(responses[3], "INDEX_CONFLICT");
+    let entries = [
+        entry(1, guarded.clone()),
+        entry(2, "SET k updated".into()),
+        entry(3, "SET other restored".into()),
+        entry(4, guarded.clone()),
+        entry(5, "SET k newer".into()),
+        entry(6, guarded),
+    ];
+    let responses = storage.apply_to_state_machine(&entries).await.unwrap();
+    let (single_db, mut single, _single_dir) = create_node("single");
+    for (i, entry) in entries.iter().enumerate() {
+        let individual = single
+            .apply_to_state_machine(std::slice::from_ref(entry))
+            .await
+            .unwrap();
+        for response in [&responses[i], &individual[0]] {
+            if matches!(i, 3 | 5) {
+                assert_eq!(response, "INDEX_CONFLICT");
+            } else {
+                assert!(response.parse::<u64>().unwrap() > 0);
+            }
+        }
+    }
+    for key in ["k", "other"] {
+        assert_eq!(
+            db.find(key, db.get_seq()).unwrap(),
+            single_db.find(key, single_db.get_seq()).unwrap()
+        );
+    }
+    assert_eq!(storage.last_applied_index(), single.last_applied_index());
     drop(storage);
     drop(db);
     let (db, mut storage) = create_node_in_dir(dir.path(), "guarded");
     let (last_applied, _) = storage.last_applied_state().await.unwrap();
-    assert_eq!(last_applied.unwrap().index, 4);
+    assert_eq!(last_applied.unwrap().index, 6);
     assert_eq!(
         db.find("k", db.get_seq()).unwrap().as_deref(),
         Some("newer")

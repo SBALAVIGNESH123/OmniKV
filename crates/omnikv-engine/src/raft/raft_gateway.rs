@@ -93,6 +93,8 @@ impl std::fmt::Display for RaftWriteError {
 /// The server-wide handle for cluster writes. Cheap to clone via `Arc`.
 pub struct ClusterGateway {
     raft: OmniRaft,
+    #[cfg(feature = "raft-guarded-writes")]
+    peer_network: Option<crate::raft_network::OmniNetwork>,
     /// One mutating command in flight: proposal, commit, and local apply
     /// complete before the next proposal starts. This is what makes the
     /// leader's committed view gap-free for the next write's checks.
@@ -146,6 +148,8 @@ impl ClusterGateway {
         let consensus_handle = consensus_rt.handle().clone();
         Self {
             raft,
+            #[cfg(feature = "raft-guarded-writes")]
+            peer_network: None,
             flight: tokio::sync::Mutex::new(()),
             consensus_rt,
             consensus_handle,
@@ -301,6 +305,41 @@ impl ClusterGateway {
         Ok(ack.index)
     }
 
+    /// Use the same authenticated network passed to OpenRaft for capability checks.
+    #[cfg(feature = "raft-guarded-writes")]
+    #[must_use]
+    pub fn with_peer_network(mut self, network: crate::raft_network::OmniNetwork) -> Self {
+        self.peer_network = Some(network);
+        self
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    async fn check_guarded_peers(
+        &self,
+        metrics: &openraft::metrics::RaftMetrics<u64, openraft::BasicNode>,
+    ) -> Result<(), crate::OmniError> {
+        let mut probes = tokio::task::JoinSet::new();
+        for (&id, node) in metrics.membership_config.membership().nodes() {
+            if id == metrics.id {
+                continue;
+            }
+            let network = self.peer_network.clone().ok_or_else(|| {
+                crate::OmniError::IoError("guarded writes require the Raft peer network".into())
+            })?;
+            let node = node.clone();
+            probes.spawn(async move { (id, network.supports_guarded_entries(id, &node).await) });
+        }
+        while let Some(probe) = probes.join_next().await {
+            let (id, supported) = probe.map_err(|e| crate::OmniError::IoError(e.to_string()))?;
+            if !supported {
+                return Err(crate::OmniError::IoError(format!(
+                    "cannot verify guarded write support on Raft node {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "raft-guarded-writes")]
     pub(crate) fn commit_after_index(
         &self,
@@ -315,14 +354,26 @@ impl ClusterGateway {
         cmd.protects_system_keys()
             .map_err(crate::OmniError::IoError)?;
         let entry = cmd.encode_at(target)?;
-        let _flight = self.flight_blocking();
-        let applied = self.applied_index();
-        if applied > after {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.last_applied.is_some_and(|log| log.index > after) {
             return Ok(GuardedWrite::Conflict);
         }
-        if applied < after {
+        if metrics.last_applied.map_or(0, |log| log.index) < after {
             return Err(crate::OmniError::IoError(
                 "Raft index not yet applied".into(),
+            ));
+        }
+        self.block_on_ctx(self.check_guarded_peers(&metrics))?;
+        let _flight = self.flight_blocking();
+        let current = self.raft.metrics().borrow().clone();
+        if current.last_applied.is_some_and(|log| log.index > after) {
+            return Ok(GuardedWrite::Conflict);
+        }
+        if current.membership_config != metrics.membership_config
+            || current.last_applied != metrics.last_applied
+        {
+            return Err(crate::OmniError::IoError(
+                "Raft state changed during guarded write checks".into(),
             ));
         }
         if let Some(conflict) = ssi_history.check_batch_prepared_conflicts(batch) {

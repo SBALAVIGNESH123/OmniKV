@@ -1,0 +1,335 @@
+use super::*;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use omni_engine::WriteBatch;
+use omni_engine::raft_gateway::GuardedWrite;
+use omni_engine::raft_network::{GUARDED_APPEND, GUARDED_CAPABILITY};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct Faults {
+    legacy: AtomicBool,
+    block_append: AtomicBool,
+}
+
+struct Node {
+    id: u64,
+    addr: SocketAddr,
+    db: Arc<OmniKV>,
+    raft: Arc<OmniRaft>,
+    gateway: Arc<ClusterGateway>,
+    server: tokio::task::JoinHandle<()>,
+    faults: Arc<Faults>,
+    blocked: mpsc::Receiver<()>,
+    dir: tempfile::TempDir,
+}
+
+fn open(dir: &tempfile::TempDir) -> Arc<OmniKV> {
+    OmniKV::open(
+        dir.path().join("manifest.json").to_str().unwrap(),
+        dir.path().join("wal.bin").to_str().unwrap(),
+    )
+    .unwrap()
+}
+
+impl Node {
+    fn start(id: u64) -> Self {
+        Self::boot(
+            id,
+            "127.0.0.1:0".parse().unwrap(),
+            tempfile::tempdir().unwrap(),
+        )
+    }
+
+    fn boot(id: u64, addr: SocketAddr, dir: tempfile::TempDir) -> Self {
+        let db = open(&dir);
+        let mut cfg = ServerConfig::default();
+        cfg.raft.node_id = Some(id);
+        cfg.raft.raft_addr = Some(addr.to_string());
+        cfg.raft.heartbeat_interval_ms = Some(75);
+        cfg.raft.election_timeout_min_ms = Some(450);
+        cfg.raft.election_timeout_max_ms = Some(900);
+        let node = boot_cluster_node(&cfg, &db).unwrap().unwrap();
+        let addr = node.raft_listener.local_addr().unwrap();
+        let (tx, blocked) = mpsc::sync_channel(1);
+        let faults = Arc::new(Faults::default());
+        let control = Arc::clone(&faults);
+        let router = build_raft_router(RaftState {
+            raft: Arc::clone(&node.raft),
+            auth_token: node.auth_token,
+        })
+        .layer(middleware::from_fn(
+            move |req: axum::extract::Request, next: Next| {
+                let control = Arc::clone(&control);
+                let tx = tx.clone();
+                async move {
+                    let path = req.uri().path();
+                    if control.legacy.load(Ordering::SeqCst)
+                        && matches!(path, GUARDED_CAPABILITY | GUARDED_APPEND)
+                    {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if path == GUARDED_APPEND && control.block_append.load(Ordering::SeqCst) {
+                        let _ = tx.try_send(());
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+        let server = node.gateway.consensus_handle.spawn(async move {
+            axum::serve(node.raft_listener, router).await.unwrap();
+        });
+        Self {
+            id,
+            addr,
+            db,
+            raft: node.raft,
+            gateway: node.gateway,
+            server,
+            faults,
+            blocked,
+            dir,
+        }
+    }
+
+    fn wait_applied(&self, index: u64) {
+        self.gateway
+            .consensus_handle
+            .block_on(
+                self.raft
+                    .wait(Some(WAIT))
+                    .applied_index_at_least(Some(index), "replicated"),
+            )
+            .unwrap();
+    }
+
+    fn stop(self) -> tempfile::TempDir {
+        self.server.abort();
+        self.gateway.consensus_handle.block_on(async {
+            let _ = self.server.await;
+            self.raft.shutdown().await.unwrap();
+            tokio::time::timeout(WAIT, async {
+                while Arc::strong_count(&self.db) > 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("Raft workers released storage");
+        });
+        self.dir
+    }
+}
+
+fn cluster() -> [Node; 3] {
+    // IDs start at two so the server leaves initialization to the test.
+    let nodes = [Node::start(2), Node::start(3), Node::start(4)];
+    let members: BTreeMap<_, _> = nodes
+        .iter()
+        .map(|n| (n.id, BasicNode::new(n.addr)))
+        .collect();
+    let first = &nodes[0];
+    first.gateway.consensus_handle.block_on(async {
+        first.raft.initialize(members).await.unwrap();
+        first
+            .raft
+            .wait(Some(WAIT))
+            .state(openraft::ServerState::Leader, "initial election")
+            .await
+            .unwrap();
+    });
+    nodes
+}
+
+fn values(db: &OmniKV) -> (Option<String>, Option<String>) {
+    let seq = db.get_seq();
+    (db.find("k", seq).unwrap(), db.find("other", seq).unwrap())
+}
+
+fn replacement<'a>(a: &'a Node, b: &'a Node, old_term: u64) -> &'a Node {
+    let survivors = [a.id, b.id];
+    let elected = a
+        .gateway
+        .consensus_handle
+        .block_on(a.raft.wait(Some(WAIT)).metrics(
+            |m| {
+                m.current_term > old_term
+                    && m.current_leader.is_some_and(|id| survivors.contains(&id))
+            },
+            "replacement leader",
+        ))
+        .unwrap();
+    if elected.current_leader == Some(a.id) {
+        a
+    } else {
+        b
+    }
+}
+
+fn failover(committed: bool) {
+    let [leader, a, b] = cluster();
+    let mut seed = WriteBatch::new();
+    seed.set("other", "original".into()).unwrap();
+    let after = leader.db.commit_batch(&seed).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "first".into()).unwrap();
+    batch.delete("other").unwrap();
+    for node in [&a, &b] {
+        node.wait_applied(after);
+        node.faults.block_append.store(!committed, Ordering::SeqCst);
+    }
+    let old_term = leader.raft.metrics().borrow().current_term;
+    let db = Arc::clone(&leader.db);
+    let batch = Arc::new(batch);
+    let request = Arc::clone(&batch);
+    let (reply, client) = mpsc::channel();
+    drop(client);
+    let pending = std::thread::spawn(move || {
+        let outcome = db.commit_batch_after_raft_index(&request, after);
+        reply.send(outcome).unwrap_err().0
+    });
+    if committed {
+        for node in [&a, &b] {
+            node.wait_applied(after + 1);
+            assert_eq!(values(&node.db), (Some("first".into()), None));
+        }
+    } else {
+        for node in [&a, &b] {
+            node.blocked.recv_timeout(WAIT).unwrap();
+            assert_eq!(values(&node.db), (None, Some("original".into())));
+        }
+        assert!(
+            OmniRaftStorage::new(Arc::clone(&leader.db))
+                .read_log(after + 1)
+                .unwrap()
+                .contains("OMNI_AT_V1")
+        );
+        assert_eq!(leader.gateway.applied_index(), after);
+    }
+    let old_id = leader.id;
+    let old_addr = leader.addr;
+    let old_dir = if committed {
+        assert_eq!(
+            pending.join().unwrap().unwrap(),
+            GuardedWrite::Applied(after + 1)
+        );
+        leader.stop()
+    } else {
+        let dir = leader.stop();
+        assert!(pending.join().unwrap().is_err());
+        dir
+    };
+    let new = replacement(&a, &b, old_term);
+    for node in [&a, &b] {
+        node.wait_applied(after + 1 + u64::from(committed));
+        node.faults.block_append.store(false, Ordering::SeqCst);
+        let expected = if committed {
+            (Some("first".into()), None)
+        } else {
+            (None, Some("original".into()))
+        };
+        assert_eq!(values(&node.db), expected);
+    }
+    assert_eq!(
+        new.db.commit_batch_after_raft_index(&batch, after).unwrap(),
+        GuardedWrite::Conflict
+    );
+    let mut newer = WriteBatch::new();
+    newer.set("k", "newer".into()).unwrap();
+    newer.set("other", "restored".into()).unwrap();
+    let latest = new.db.commit_batch(&newer).unwrap();
+    assert_eq!(
+        new.db.commit_batch_after_raft_index(&batch, after).unwrap(),
+        GuardedWrite::Conflict
+    );
+    assert_eq!(new.gateway.applied_index(), latest);
+    let old = Node::boot(old_id, old_addr, old_dir);
+    for node in [&a, &b, &old] {
+        node.wait_applied(latest);
+        let saved = OmniRaftStorage::new(Arc::clone(&node.db))
+            .read_log(after + 1)
+            .unwrap();
+        assert_eq!(saved.contains("OMNI_AT_V1"), committed);
+        assert_eq!(
+            values(&node.db),
+            (Some("newer".into()), Some("restored".into()))
+        );
+    }
+    for dir in [old.stop(), a.stop(), b.stop()] {
+        let db = open(&dir);
+        assert_eq!(
+            OmniRaftStorage::new(Arc::clone(&db)).last_applied_index(),
+            latest
+        );
+        assert_eq!(values(&db), (Some("newer".into()), Some("restored".into())));
+    }
+}
+
+#[test]
+fn committed_batch_cannot_replay_after_election() {
+    failover(true);
+}
+
+#[test]
+fn election_consumes_uncommitted_batch_position() {
+    failover(false);
+}
+
+#[test]
+fn guarded_writes_require_support_from_voters_and_learners() {
+    let [leader, a, b] = cluster();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    let learner = Node::start(5);
+    leader
+        .gateway
+        .consensus_handle
+        .block_on(
+            leader
+                .raft
+                .add_learner(learner.id, BasicNode::new(learner.addr), true),
+        )
+        .unwrap();
+    let mut seed = WriteBatch::new();
+    seed.set("seed", "v".into()).unwrap();
+    let after = leader.db.commit_batch(&seed).unwrap();
+    for peer in [&b, &learner] {
+        peer.faults.legacy.store(true, Ordering::SeqCst);
+        let err = leader
+            .db
+            .commit_batch_after_raft_index(&batch, after)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("Raft node {}", peer.id)),
+            "{err}"
+        );
+        assert_eq!(leader.gateway.applied_index(), after);
+        assert_eq!(values(&leader.db), (None, None));
+        peer.faults.legacy.store(false, Ordering::SeqCst);
+    }
+    learner.wait_applied(after);
+    learner.faults.block_append.store(true, Ordering::SeqCst);
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, after)
+            .unwrap(),
+        GuardedWrite::Applied(after + 1)
+    );
+    learner.blocked.recv_timeout(WAIT).unwrap();
+    assert_eq!(learner.gateway.applied_index(), after);
+    assert_eq!(values(&learner.db), (None, None));
+    learner.faults.block_append.store(false, Ordering::SeqCst);
+    for peer in [&a, &b, &learner] {
+        peer.wait_applied(after + 1);
+        assert_eq!(values(&peer.db).0.as_deref(), Some("v"));
+    }
+    for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}

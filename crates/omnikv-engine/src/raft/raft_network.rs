@@ -7,7 +7,11 @@ use openraft::raft::{
 
 use crate::raft_impl::{OmniNode, OmniTypeConfig};
 
+pub const GUARDED_APPEND: &str = "/raft/guarded-v1/append";
+pub const GUARDED_CAPABILITY: &str = "/raft/guarded-v1/capability";
+
 /// Consensus transport for openraft RPCs. HTTPS in production, HTTP for dev.
+#[derive(Clone)]
 pub struct OmniNetwork {
     client: reqwest::Client,
     auth_token: String,
@@ -21,6 +25,29 @@ impl Default for OmniNetwork {
 }
 
 impl OmniNetwork {
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) async fn supports_guarded_entries(&self, id: u64, node: &OmniNode) -> bool {
+        let scheme = if self.tls { "https" } else { "http" };
+        let url = format!("{scheme}://{}{GUARDED_CAPABILITY}", node.addr);
+        let Ok(response) = self
+            .client
+            .get(url)
+            .header("x-omnikv-raft-auth", &self.auth_token)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        response.status() == reqwest::StatusCode::NO_CONTENT
+            && response
+                .headers()
+                .get("x-omnikv-guarded-v1")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(id)
+    }
+
     pub fn new(auth_token: impl Into<String>) -> Self {
         Self::build_client(auth_token.into(), false, None, None, false)
             .expect("Failed to build Raft HTTP client")
@@ -117,7 +144,17 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         _option: openraft::network::RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, OmniNode, RaftError<u64>>> {
         let scheme = if self.tls { "https" } else { "http" };
-        let url = format!("{scheme}://{}/raft/append", self.target.addr);
+        // A peer can be replaced after admission. Never send guarded data
+        // to the legacy route, including during follower catch-up.
+        let path = if req.entries.iter().any(|entry| {
+            matches!(&entry.payload, openraft::EntryPayload::Normal(data)
+                if data.starts_with(crate::raft_command::AT_INDEX))
+        }) {
+            GUARDED_APPEND
+        } else {
+            "/raft/append"
+        };
+        let url = format!("{scheme}://{}{path}", self.target.addr);
         let resp = self
             .client
             .post(&url)

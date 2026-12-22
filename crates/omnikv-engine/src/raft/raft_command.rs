@@ -11,7 +11,7 @@
 
 use crate::WriteBatch;
 
-const AT_INDEX: &str = "OMNI_AT_V1 ";
+pub(crate) const AT_INDEX: &str = "OMNI_AT_V1 ";
 pub(crate) const INDEX_CONFLICT: &str = "INDEX_CONFLICT";
 
 /// One set operation inside a replicated command.

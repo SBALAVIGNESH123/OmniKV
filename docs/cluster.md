@@ -168,13 +168,26 @@ a `SET` or `DELETE` blindly could overwrite or remove a newer value.
 The optional `raft-guarded-writes` feature adds
 `OmniKV::commit_batch_after_raft_index(&batch, after)`. It restricts a
 nonempty batch to one position in the cluster log. Ordinary writes and the
-network APIs keep their existing behaviour.
+client-facing network APIs keep their existing behaviour.
 
 **Upgrade all voters and learners before enabling the writer.** All builds
 of this version can apply `OMNI_AT_V1` entries. Older binaries skip them
 and can silently diverge. Keep old nodes out of the cluster and do not
-downgrade or replay these logs with an older binary. There is no automatic
-version negotiation.
+downgrade or replay these logs with an older binary.
+
+In a multi-node deployment, pass a clone of the authenticated `OmniNetwork`
+used by OpenRaft to `ClusterGateway::with_peer_network`. The server does this
+when built with the feature. Before submitting a guarded batch, the gateway
+checks every other voter and learner over the peer connection. Missing,
+unreachable or misidentified peers block new guarded writes. A membership
+change during the checks also invalidates admission.
+
+Allow authenticated `GET /raft/guarded-v1/capability` and
+`POST /raft/guarded-v1/append` on the Raft listener. Replication uses the
+versioned append route for any group containing a guarded entry, including
+catch-up. There is no fallback to the legacy route. These checks do not
+prevent a binary downgrade on disk or enforce membership policy. Mixed
+versions remain unsupported once guarded writes are in use.
 
 1. Obtain the leader's applied index from `ClusterGateway::applied_index()`.
    Persist it with the exact batch before the first attempt. Do not use a
@@ -190,6 +203,10 @@ means that position was consumed. The first attempt, an unrelated write,
 an election or a membership change could have taken it. Reconcile the
 outcome before deciding whether to issue a new operation. A conflict
 does not recover the original acknowledgement.
+
+If the node returns `Raft index not yet applied`, it has not reached the
+saved index. Wait for it to catch up or retry on the current leader with
+the same batch and index. Do not refresh the index to bypass this error.
 
 The leader can reject an already consumed position before proposing.
 Every replica also compares the target with the committed entry's index.

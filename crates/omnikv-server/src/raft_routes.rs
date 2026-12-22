@@ -16,6 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 
 use omni_engine::raft_impl::{OmniRaft, TypeConfig};
+use omni_engine::raft_network::{GUARDED_APPEND, GUARDED_CAPABILITY};
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use std::sync::Arc;
 
@@ -43,10 +44,20 @@ pub fn build_raft_router(state: RaftState) -> axum::Router {
     let auth_token = state.auth_token.clone();
     let router = axum::Router::new()
         .route("/raft/append", axum::routing::post(raft_append_handler))
+        .route(GUARDED_APPEND, axum::routing::post(raft_append_handler))
+        .route(GUARDED_CAPABILITY, axum::routing::get(guarded_capability))
         .route("/raft/vote", axum::routing::post(raft_vote_handler))
         .route("/raft/snapshot", axum::routing::post(raft_snapshot_handler))
         .with_state(state);
     apply_raft_rpc_layers(router, auth_token)
+}
+
+async fn guarded_capability(State(state): State<RaftState>) -> impl IntoResponse {
+    let id = state.raft.metrics().borrow().id;
+    (
+        StatusCode::NO_CONTENT,
+        [("x-omnikv-guarded-v1", id.to_string())],
+    )
 }
 
 async fn authenticate_peer(
