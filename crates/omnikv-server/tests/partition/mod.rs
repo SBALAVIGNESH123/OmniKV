@@ -5,20 +5,36 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::{Router, routing::post};
 use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_impl::TypeConfig;
-use openraft::{Entry, EntryPayload, Vote};
+use openraft::raft::AppendEntriesResponse;
+use openraft::{Entry, EntryPayload, LogId, Vote};
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::RwLock;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const MINORITY: &str = "partition:minority";
+const UNANSWERED: &str = "partition:unanswered";
+
+#[derive(Default)]
+enum Fault {
+    #[default]
+    Healthy,
+    Isolate(u64),
+    HoldAppendReplies {
+        leader: u64,
+        accepted: mpsc::Sender<(u64, LogId<u64>)>,
+    },
+}
 
 #[derive(Default)]
 struct Links {
-    isolated: RwLock<Option<u64>>,
+    fault: RwLock<Fault>,
     blocked_proposal: AtomicBool,
     blocked_inbound: AtomicBool,
 }
@@ -39,6 +55,21 @@ struct Rpc {
     entries: Vec<Entry<TypeConfig>>,
 }
 
+impl Rpc {
+    fn set_log_id(&self, key: &str, value: &str) -> Option<LogId<u64>> {
+        self.entries.iter().find_map(|entry| {
+            let EntryPayload::Normal(data) = &entry.payload else {
+                return None;
+            };
+            RaftCommand::decode(data)?
+                .sets
+                .iter()
+                .any(|op| op.key == key && op.value == value)
+                .then_some(entry.log_id)
+        })
+    }
+}
+
 async fn forward(
     State(proxy): State<Proxy>,
     uri: Uri,
@@ -48,19 +79,11 @@ async fn forward(
     let rpc: Rpc = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let source = rpc.vote.leader_id.node_id;
     // Hold the read guard through forwarding so a cut drains earlier RPCs.
-    let isolated = proxy.links.isolated.read().await;
-    if let Some(id) = *isolated {
+    let fault = proxy.links.fault.read().await;
+    if let Fault::Isolate(id) = *fault {
         if source == id {
-            for entry in rpc.entries {
-                if let EntryPayload::Normal(data) = entry.payload
-                    && let Some(cmd) = RaftCommand::decode(&data)
-                    && cmd
-                        .sets
-                        .iter()
-                        .any(|op| op.key == MINORITY && op.value == "orphan")
-                {
-                    proxy.links.blocked_proposal.store(true, Ordering::Release);
-                }
+            if rpc.set_log_id(MINORITY, "orphan").is_some() {
+                proxy.links.blocked_proposal.store(true, Ordering::Release);
             }
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -86,7 +109,25 @@ async fn forward(
         .bytes()
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    drop(isolated);
+    if let Fault::HoldAppendReplies { leader, accepted } = &*fault
+        && source == *leader
+        && uri.path() == "/raft/append"
+    {
+        let accepted = accepted.clone();
+        drop(fault);
+        if status.is_success()
+            && matches!(
+                serde_json::from_slice::<AppendEntriesResponse<u64>>(&bytes),
+                Ok(AppendEntriesResponse::Success)
+            )
+            && let Some(id) = rpc.set_log_id(UNANSWERED, "two")
+        {
+            let _ = accepted.send((proxy.destination, id)).await;
+        }
+        // Suppress heartbeats and retries too, until the test reaps the leader.
+        accepted.closed().await;
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     Ok((status, bytes))
 }
 
@@ -174,27 +215,101 @@ fn wait_for_apply(nodes: &[&Node], key: &str, value: &str) {
     }
 }
 
-async fn pending_write(port: u16, command: String) -> String {
-    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+async fn start_write(port: u16, command: &str) -> BufReader<TcpStream> {
+    let mut socket = TcpStream::connect(("127.0.0.1", port))
         .await
-        .expect("connect to isolated leader");
+        .expect("connect to leader");
     let request = format!("AUTH {}\n{command}\n", test_token());
     socket
         .write_all(request.as_bytes())
         .await
         .expect("send write");
-    let mut lines = BufReader::new(socket).lines();
-    let auth = lines
-        .next_line()
-        .await
-        .expect("read auth")
-        .expect("auth reply");
+    let mut reader = BufReader::new(socket);
+    let mut auth = String::new();
+    reader.read_line(&mut auth).await.expect("read auth");
     assert!(auth.starts_with("OK: authenticated"), "{auth}");
-    lines
+    reader
+}
+
+async fn pending_write(port: u16, command: String) -> String {
+    start_write(port, &command)
+        .await
+        .lines()
         .next_line()
         .await
         .expect("read write result")
         .expect("write reply")
+}
+
+#[test]
+fn replicated_write_survives_leader_death_without_a_client_reply() {
+    let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
+    let all: Vec<_> = nodes.iter().collect();
+    let leader_id = write(&all, "partition:before", "one").id;
+    wait_for_apply(&all, "partition:before", "one");
+    let index = nodes
+        .iter()
+        .position(|node| node.id == leader_id)
+        .expect("leader");
+    let mut leader = nodes.swap_remove(index);
+    let followers: Vec<_> = nodes.iter().collect();
+
+    let (accepted, mut receipts) = mpsc::channel(16);
+    *links.fault.blocking_write() = Fault::HoldAppendReplies {
+        leader: leader_id,
+        accepted,
+    };
+    let mut client = rt.block_on(async {
+        timeout(Duration::from_secs(10), async {
+            let mut client = start_write(leader.tcp_port(), &format!("SET {UNANSWERED} two")).await;
+            let mut log_id = None;
+            // A retry proves we didn't just kill the leader before a normal reply arrived.
+            for _ in 0..2 {
+                let mut pending: BTreeSet<_> = followers.iter().map(|n| n.id).collect();
+                while !pending.is_empty() {
+                    let (peer, id) = tokio::select! {
+                        reply = client.fill_buf() => panic!("premature client result: {reply:?}"),
+                        receipt = receipts.recv() => receipt.expect("append receipt"),
+                    };
+                    assert_eq!(*log_id.get_or_insert(id), id, "different log entries");
+                    pending.remove(&peer);
+                }
+            }
+            client
+        })
+        .await
+        .expect("both followers must accept the write and a retry")
+    });
+
+    for node in &followers {
+        assert_local(node, UNANSWERED, "NOT_FOUND");
+    }
+    assert_local(&leader, UNANSWERED, "NOT_FOUND");
+    assert!(client.buffer().is_empty(), "buffered a premature reply");
+    let mut byte = [0];
+    match client.get_ref().try_read(&mut byte) {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("client should still be waiting, got {other:?}"),
+    }
+    leader.child.kill().expect("kill leader");
+    leader.child.wait().expect("reap leader");
+    drop(receipts);
+    let result = rt
+        .block_on(async { timeout(Duration::from_secs(10), client.read(&mut byte)).await })
+        .expect("client connection stayed open");
+    match result {
+        Ok(0) => {}
+        Err(err) if err.kind() == ErrorKind::ConnectionReset => {}
+        other => panic!("expected disconnect without a write reply, got {other:?}"),
+    }
+
+    wait_for_apply(&followers, UNANSWERED, "two");
+    write(&followers, "partition:after", "three");
+    wait_for_apply(&followers, "partition:after", "three");
+    for node in followers {
+        assert_local(node, "partition:before", "OK: one");
+        assert_local(node, UNANSWERED, "OK: two");
+    }
 }
 
 #[test]
@@ -205,7 +320,7 @@ fn isolated_leader_loses_its_uncommitted_write_and_catches_up() {
     wait_for_apply(&all, "partition:before", "one");
     let majority: Vec<_> = all.iter().copied().filter(|n| n.id != leader.id).collect();
 
-    *links.isolated.blocking_write() = Some(leader.id);
+    *links.fault.blocking_write() = Fault::Isolate(leader.id);
     let mut writes = JoinSet::new();
     let port = leader.tcp_port();
     writes.spawn_on(
@@ -255,7 +370,7 @@ fn isolated_leader_loses_its_uncommitted_write_and_catches_up() {
     if let Some(early) = writes.try_join_next() {
         panic!("write finished before reconnection: {early:?}");
     }
-    *links.isolated.blocking_write() = None;
+    *links.fault.blocking_write() = Fault::Healthy;
     rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             while let Some(result) = writes.join_next().await {

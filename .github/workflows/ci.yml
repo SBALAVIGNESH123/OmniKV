@@ -417,10 +417,11 @@ jobs:
       run: cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
-    - name: Check TCP responsiveness with one worker during a partition
+    - name: Test leader isolation and lost Raft replies with one worker
       env:
         TOKIO_WORKER_THREADS: "1"
-      run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- partition::isolated_leader_loses_its_uncommitted_write_and_catches_up --exact
+      run: |
+        cargo test -p omnikv-server --test cluster_multiprocess --locked -- partition:: --test-threads=1
 
   clippy:
     name: Clippy Lint (All Targets)
