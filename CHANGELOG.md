@@ -91,8 +91,9 @@
 - REST batches reject invalid operations before committing any changes.
   Supply a string value for every `set`, including an explicit `""` for an
   empty value. The Rust client now returns errors for unconfirmed writes.
-  Configure the final write URL directly and pass raw keys to `get` and
-  `delete` so reserved URL characters stay part of the key.
+  Configure the server's base URL at its final destination. The client
+  appends `/kv` or `/batch`. Pass raw keys to `get` and `delete` so reserved
+  URL characters stay part of the key.
 
 - Group commit now actually coalesces, and fsync failures can no longer be
   acknowledged as durable (issues #139, #166, #145): the engine promoted

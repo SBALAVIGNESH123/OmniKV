@@ -78,6 +78,12 @@ struct BatchRequest {
     operations: Vec<BatchOp>,
 }
 
+enum WriteKind {
+    Set,
+    Delete,
+    Batch { empty: bool },
+}
+
 #[derive(Serialize, Debug)]
 struct SetRequest {
     key: String,
@@ -183,7 +189,7 @@ impl OmniClient {
     async fn send_write(
         &self,
         mut req: reqwest::RequestBuilder,
-        expected: StatusCode,
+        kind: WriteKind,
     ) -> Result<u64, OmniClientError> {
         if let Some(ref token) = self.token {
             req = req.bearer_auth(token);
@@ -194,8 +200,15 @@ impl OmniClient {
         if let Some(error) = body.error {
             return Err(OmniClientError::Api(error));
         }
+        let expected = match kind {
+            WriteKind::Set => StatusCode::CREATED,
+            WriteKind::Delete | WriteKind::Batch { .. } => StatusCode::OK,
+        };
+        let empty_batch = matches!(kind, WriteKind::Batch { empty: true });
         match body.data {
-            Some(write) if status == expected && body.success && write.seq > 0 => Ok(write.seq),
+            Some(write) if status == expected && body.success && (write.seq > 0 || empty_batch) => {
+                Ok(write.seq)
+            }
             _ => Err(OmniClientError::Api(format!(
                 "Invalid write acknowledgement (HTTP {status})"
             ))),
@@ -220,15 +233,18 @@ impl OmniClient {
             value: value.to_string(),
             expiry: ttl,
         };
-        self.send_write(self.write_client.post(url).json(&body), StatusCode::CREATED)
+        self.send_write(self.write_client.post(url).json(&body), WriteKind::Set)
             .await
     }
 
     /// DELETE a key.
     pub async fn delete(&self, key: &str) -> Result<(), OmniClientError> {
-        self.send_write(self.write_client.delete(self.key_url(key)?), StatusCode::OK)
-            .await
-            .map(|_| ())
+        self.send_write(
+            self.write_client.delete(self.key_url(key)?),
+            WriteKind::Delete,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// SCAN a key range.
@@ -252,10 +268,14 @@ impl OmniClient {
     }
 
     /// Execute a batch of operations atomically.
+    /// A cluster can return zero for an empty batch without appending a log entry.
     pub async fn batch(&self, ops: Vec<BatchOp>) -> Result<u64, OmniClientError> {
         let url = format!("{}/batch", self.base_url);
         let body = BatchRequest { operations: ops };
-        self.send_write(self.write_client.post(url).json(&body), StatusCode::OK)
+        let kind = WriteKind::Batch {
+            empty: body.operations.is_empty(),
+        };
+        self.send_write(self.write_client.post(url).json(&body), kind)
             .await
     }
 
@@ -462,6 +482,39 @@ mod tests {
             result = client.set("k", "old") => assert!(matches!(result, Err(OmniClientError::Api(msg)) if msg == "redirect")),
             _ = target.accept() => panic!("the client followed a write redirect"),
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_contract_zero_sequence_is_only_valid_for_an_empty_batch() {
+        let zero = r#"{"success":true,"data":{"seq":0},"error":null}"#;
+        let (url, server) = spawn_one_response("200 OK", zero).await;
+        let ops = vec![BatchOp {
+            op: "delete".into(),
+            key: "k".into(),
+            value: None,
+        }];
+        assert!(OmniClient::new(&url).batch(ops).await.is_err());
+        server.await.unwrap();
+
+        let (url, server) = spawn_one_response("200 OK", zero).await;
+        assert!(OmniClient::new(&url).delete("k").await.is_err());
+        server.await.unwrap();
+
+        for (status, body) in [
+            ("503 Service Unavailable", zero),
+            (
+                "200 OK",
+                r#"{"success":false,"data":{"seq":0},"error":null}"#,
+            ),
+            ("200 OK", r#"{"success":true,"data":null,"error":null}"#),
+        ] {
+            let (url, server) = spawn_one_response(status, body).await;
+            assert!(OmniClient::new(&url).batch(vec![]).await.is_err());
+            server.await.unwrap();
+        }
+        let (url, server) = spawn_one_response("200 OK", zero).await;
+        assert_eq!(OmniClient::new(&url).batch(vec![]).await.unwrap(), 0);
         server.await.unwrap();
     }
 

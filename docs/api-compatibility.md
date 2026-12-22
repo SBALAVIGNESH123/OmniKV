@@ -56,14 +56,17 @@ engine's limit of 10,000 staged operations returns `BATCH_TOO_LARGE`. A
 validation failure leaves every key unchanged.
 
 The Rust client requires `201 Created` for `POST /kv` and `200 OK` for
-`POST /batch` and `DELETE /kv/:key`. Each reply must indicate success, carry
-a positive `data.seq` and contain no error. The client preserves server
-error messages, including `NOT_LEADER`.
+`POST /batch` and `DELETE /kv/:key`. Each reply must indicate success, include
+`data.seq` and contain no error. Mutations require a positive sequence number.
+Only an empty batch can return zero, since Raft skips the log entry when
+there are no operations. The client preserves server errors such as `NOT_LEADER`.
 
-Point the client directly at the write endpoint. It disables HTTP redirects
-and the request retry policy for writes. A lost or malformed reply can still
-mean the write committed. Reconcile the outcome before resubmitting a write.
-A blind retry could overwrite a later update.
+Configure the server's base URL at its final destination, for example
+`https://db.example.com`. The client appends the operation path, such as
+`/kv` or `/batch`, and disables redirects and automatic retries for writes.
+If a reply is lost or malformed, the write may still have committed.
+Reconcile the outcome before resubmitting the write. A blind retry could
+overwrite a later update.
 
 Pass raw keys to Rust `get` and `delete`. The client encodes each key as one
 URL path segment. It rejects empty keys, `.`, `..` and keys containing a tab,
