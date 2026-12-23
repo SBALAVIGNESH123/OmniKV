@@ -4770,12 +4770,8 @@ async fn test_legacy_snapshot_is_rejected_not_history_wiping() {
     println!("✅ Legacy-format snapshot rejected without wiping history");
 }
 
-/// Review fix: a version-2 envelope that is MISSING `ssi_history` is
-/// malformed, not a legacy snapshot — the field is mandatory at this
-/// version. It must be rejected rather than deserialized to an empty
-/// history that then silently wipes the installer's own records.
 #[tokio::test]
-async fn test_v2_snapshot_missing_history_field_is_rejected() {
+async fn test_v3_snapshot_missing_history_field_is_rejected() {
     use omni_engine::transaction::TransactionManager;
     use openraft::storage::RaftSnapshotBuilder;
 
@@ -4804,7 +4800,8 @@ async fn test_v2_snapshot_missing_history_field_is_rejected() {
     let snapshot = builder.build_snapshot().await.unwrap();
     let mut json: serde_json::Value =
         serde_json::from_slice(&snapshot.snapshot.into_inner()).unwrap();
-    assert_eq!(json["version"], 3, "a current snapshot is version 3");
+    assert_eq!(json["version"], 3);
+    assert!(json.get("guarded_protocol").is_none());
     json.as_object_mut()
         .expect("snapshot envelope is a JSON object")
         .remove("ssi_history");
@@ -4817,7 +4814,7 @@ async fn test_v2_snapshot_missing_history_field_is_rejected() {
 
     assert!(
         result.is_err(),
-        "a version-2 envelope missing ssi_history must be rejected"
+        "a version-3 envelope missing ssi_history must be rejected"
     );
 
     // The rejection must not have wiped the node's history.
@@ -4826,8 +4823,6 @@ async fn test_v2_snapshot_missing_history_field_is_rejected() {
         1,
         "a rejected malformed snapshot must not wipe the node's history"
     );
-
-    println!("✅ Malformed v2 snapshot (missing history) rejected");
 }
 
 #[tokio::test]
@@ -5251,6 +5246,33 @@ async fn guarded_batch_protocol_is_bound_to_one_membership() {
 }
 
 #[tokio::test]
+async fn guarded_batch_protocol_restores_v3_snapshot() {
+    use std::io::Cursor;
+
+    let (db, mut target, _dir) = create_node("v3");
+    let bytes = include_bytes!("fixtures/raft_snapshot_v3.json");
+    let v3: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let meta = openraft::SnapshotMeta {
+        last_log_id: serde_json::from_value(v3["last_log_id"].clone()).unwrap(),
+        last_membership: serde_json::from_value(v3["membership"].clone()).unwrap(),
+        snapshot_id: "T1-N1-2".into(),
+    };
+    target
+        .install_snapshot(&meta, Box::new(Cursor::new(bytes.to_vec())))
+        .await
+        .unwrap();
+    assert_eq!(
+        db.find_latest_internal("live").unwrap().as_deref(),
+        Some("saved")
+    );
+    assert_eq!(db.guarded_protocol_record().unwrap(), None);
+    assert_eq!(
+        target.last_applied_state().await.unwrap(),
+        (meta.last_log_id, meta.last_membership)
+    );
+}
+
+#[tokio::test]
 async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
     use std::collections::BTreeSet;
@@ -5280,44 +5302,79 @@ async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
         .unwrap();
     let record = db.guarded_protocol_record().unwrap().unwrap();
     let snapshot = source.build_snapshot().await.unwrap();
-    let mut json: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+    assert_eq!(json["version"], 4, "v3 readers must reject this snapshot");
+    assert_eq!(json["guarded_protocol"], serde_json::json!(record));
     let encode =
         |value: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(value).unwrap()));
-    for (field, bad) in [
-        ("version", serde_json::json!(2)),
-        ("recorded_at", serde_json::json!(id(3))),
-        ("membership_log_id", serde_json::json!(id(0))),
-    ] {
-        let mut invalid = json.clone();
-        invalid["guarded_protocol"][field] = bad;
-        assert!(
-            target
-                .install_snapshot(&snapshot.meta, encode(&invalid))
-                .await
-                .is_err()
-        );
-        assert_eq!(target.last_applied_state().await.unwrap().0, None);
-    }
     target
         .install_snapshot(&snapshot.meta, snapshot.snapshot)
         .await
         .unwrap();
     assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
-    json.as_object_mut().unwrap().remove("guarded_protocol");
-    let mut injected = json.clone();
-    injected["entries"] = serde_json::json!([["__sys__/raft/guarded-protocol", "null"]]);
-    assert!(
-        target
-            .install_snapshot(&snapshot.meta, encode(&injected))
-            .await
-            .is_err()
-    );
-    assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
+    let mut stripped = json.clone();
+    stripped.as_object_mut().unwrap().remove("guarded_protocol");
+    let mut invalid_snapshots = vec![stripped];
+    for (path, bad) in [
+        ("/guarded_protocol/version", serde_json::json!(2)),
+        ("/guarded_protocol/recorded_at", serde_json::json!(id(3))),
+        (
+            "/guarded_protocol/membership_log_id",
+            serde_json::json!(id(0)),
+        ),
+        ("/guarded_protocol", serde_json::Value::Null),
+        ("/version", serde_json::json!(3)),
+        ("/version", serde_json::json!(5)),
+        (
+            "/entries",
+            serde_json::json!([["__sys__/raft/guarded-protocol", "null"]]),
+        ),
+    ] {
+        let mut invalid = json.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        invalid_snapshots.push(invalid);
+    }
+    for invalid in invalid_snapshots {
+        assert!(
+            target
+                .install_snapshot(&snapshot.meta, encode(&invalid))
+                .await
+                .is_err(),
+            "installed malformed snapshot {invalid}"
+        );
+        assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
+        assert_eq!(target.last_applied_state().await.unwrap().0, Some(id(2)));
+    }
+    source
+        .apply_to_state_machine(&[
+            Entry {
+                log_id: id(3),
+                payload: EntryPayload::Membership(Membership::new(
+                    vec![BTreeSet::from([1, 2])],
+                    BTreeSet::new(),
+                )),
+            },
+            Entry {
+                log_id: id(4),
+                payload: EntryPayload::Normal("SET k saved".into()),
+            },
+        ])
+        .await
+        .unwrap();
+    let plain = source.build_snapshot().await.unwrap();
+    let v3: serde_json::Value = serde_json::from_slice(plain.snapshot.get_ref()).unwrap();
+    assert_eq!(v3["version"], 3);
+    assert!(v3.get("guarded_protocol").is_none());
     target
-        .install_snapshot(&snapshot.meta, encode(&json))
+        .install_snapshot(&plain.meta, plain.snapshot)
         .await
         .unwrap();
     assert_eq!(replica.guarded_protocol_record().unwrap(), None);
+    assert_eq!(
+        replica.find_latest_internal("k").unwrap().as_deref(),
+        Some("saved")
+    );
+    assert_eq!(target.last_applied_state().await.unwrap().0, Some(id(4)));
 }
 
 #[tokio::test]

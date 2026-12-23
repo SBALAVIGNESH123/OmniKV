@@ -22,17 +22,15 @@ const OLD_SNAPSHOT_DIR_PREFIX: &str = "old_snapshot_";
 const INSTALL_COMPLETE_MARKER: &str = ".install_complete";
 const ROLLBACK_FAILED_MARKER: &str = ".rollback_failed";
 static NEXT_SNAPSHOT_ROLLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
-/// Bumped to 2 when the SSI committed history (`ssi_history`) joined the
-/// envelope. The version check below REJECTS any mismatch, so a snapshot
-/// written by pre-history code (same version number, no field) must not
-/// slip through: `#[serde(default)]` would turn its absent field into an
-/// EMPTY history, and `install_from` would then wipe the installer's own
-/// history — losing every conflict record for commits the snapshot's data
-/// actually carries. Keeping the version in lockstep with the format means
-/// a legacy snapshot is rejected instead of silently corrupting history.
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_V3: u32 = 3;
+// V3 readers ignore unknown fields, so a protocol record requires a new version.
+const SNAPSHOT_V4: u32 = 4;
 
-/// Versioned snapshot envelope — adding version field now prevents future migration pain.
+#[derive(Deserialize)]
+struct SnapshotHeader {
+    version: u32,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 struct SnapshotEnvelope {
     version: u32,
@@ -44,15 +42,7 @@ struct SnapshotEnvelope {
     /// Critical: global_seq must be set >= this after install to preserve MVCC ordering.
     max_seq: u64,
     entries: Vec<(String, String)>,
-    /// The committed-transaction history at snapshot time, so a node that
-    /// installs this snapshot keeps detecting conflicts against commits
-    /// that arrived IN the snapshot rather than through log apply. Without
-    /// it, a node promoted after installing a snapshot validates against a
-    /// history missing every commit the snapshot carried. No serde default:
-    /// the version gate in install_snapshot rejects anything older before
-    /// this struct is parsed, so an accepted envelope always carries the
-    /// field and a missing one is a malformed snapshot that must fail
-    /// loudly rather than silently install an empty history.
+    /// Required for conflict detection after a follower installs the snapshot.
     ssi_history: Vec<SsiHistoryEntry>,
     /// SSI eviction floor carried with the snapshot history.
     ssi_eviction_floor: u64,
@@ -444,7 +434,11 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
         }
 
         let envelope = SnapshotEnvelope {
-            version: SNAPSHOT_VERSION,
+            version: if guarded_protocol.is_some() {
+                SNAPSHOT_V4
+            } else {
+                SNAPSHOT_V3
+            },
             last_log_id: snap_meta.last_log_id,
             membership: snap_meta.last_membership.clone(),
             guarded_protocol,
@@ -1545,26 +1539,20 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
 
         // ── Deserialize snapshot envelope ──
         let data = snapshot.into_inner();
-        // Check the version BEFORE the full deserialize. A snapshot from
-        // pre-SSI-history code has the same envelope shape MINUS
-        // ssi_history, so the useful error for an operator is the version
-        // mismatch — not a raw "missing field" from the struct parse below,
-        // which is why the field carries no serde default: after this gate
-        // every accepted envelope is version 2 and MUST carry the field, so
-        // anything else is a malformed snapshot that fails loudly here
-        // rather than silently installing an empty history.
-        let version = serde_json::from_slice::<serde_json::Value>(&data)
-            .ok()
-            .and_then(|v| v.get("version").and_then(|f| f.as_u64()))
-            .unwrap_or(u64::MAX);
-        if version != SNAPSHOT_VERSION as u64 {
+        let SnapshotHeader { version } = serde_json::from_slice(&data)
+            .map_err(|e| io_err(&format!("Invalid snapshot version header: {e}")))?;
+        if !matches!(version, SNAPSHOT_V3 | SNAPSHOT_V4) {
             return Err(io_err(&format!(
-                "Snapshot version mismatch: expected {}, got {}",
-                SNAPSHOT_VERSION, version
+                "Snapshot version mismatch: expected {SNAPSHOT_V3} or {SNAPSHOT_V4}, got {version}"
             )));
         }
         let envelope: SnapshotEnvelope = serde_json::from_slice(&data)
             .map_err(|e| io_err(&format!("Snapshot deserialize: {}", e)))?;
+        if (version == SNAPSHOT_V4) != envelope.guarded_protocol.is_some() {
+            return Err(io_err(
+                "Snapshot version disagrees with guarded protocol record",
+            ));
+        }
         if envelope.last_log_id != snap_meta.last_log_id {
             return Err(io_err(&format!(
                 "Snapshot metadata mismatch: envelope last_log_id {:?} != Raft snap_meta last_log_id {:?}",
@@ -3413,7 +3401,7 @@ mod tests {
         let mut dst_storage = OmniRaftStorage::new(dst_db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 10);
         let envelope = SnapshotEnvelope {
-            version: SNAPSHOT_VERSION,
+            version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
             max_seq: 100,
@@ -3469,7 +3457,7 @@ mod tests {
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 12);
         let bad_2pc_json = r#"{"txn_id":[1,9],"node_id":10,"state":"PREPARED","writes":[{"node_id":11,"key":"customer:42","value":"wrong_shard","ttl":0}],"prepare_seq":1,"commit_seq":null}"#;
         let envelope = SnapshotEnvelope {
-            version: SNAPSHOT_VERSION,
+            version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
             max_seq: 100,
@@ -3521,7 +3509,7 @@ mod tests {
                 snapshot_id: format!("reinstall-{index}"),
             };
             let envelope = SnapshotEnvelope {
-                version: SNAPSHOT_VERSION,
+                version: SNAPSHOT_V3,
                 last_log_id: Some(id),
                 membership: StoredMembership::default(),
                 max_seq: 100 * index,
@@ -3588,7 +3576,7 @@ mod tests {
         let mut dst_storage = OmniRaftStorage::new(dst_db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 15);
         let envelope = SnapshotEnvelope {
-            version: SNAPSHOT_VERSION,
+            version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
             max_seq: 100,
@@ -3762,7 +3750,7 @@ mod tests {
         let mut storage = OmniRaftStorage::new(db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 10);
         let envelope = SnapshotEnvelope {
-            version: SNAPSHOT_VERSION,
+            version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
             max_seq: 50,
@@ -3837,7 +3825,7 @@ mod tests {
 
         let env_log = LogId::new(CommittedLeaderId::new(1, 1), 100);
         let envelope = SnapshotEnvelope {
-            version: SNAPSHOT_VERSION,
+            version: SNAPSHOT_V3,
             last_log_id: Some(env_log),
             membership: membership_1.clone(),
             max_seq: 50,

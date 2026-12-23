@@ -8,8 +8,10 @@
   for the current membership. The observation survives restart and snapshot
   transfer. Membership changes clear it. Upgrade every replica before
   recording support. Learners must also support the record format before
-  admission or promotion. Once the log may contain a record, recovery
-  requires a compatible binary even before the first guarded data write.
+  admission or promotion. Snapshots carrying a record use version 4.
+  Snapshots without a record remain compatible with version 3 readers.
+  Once the log may contain a record, recovery requires a compatible
+  binary even before the first guarded data write.
 
 - With `raft-guarded-writes`, the leader can [remove an offline learner](docs/cluster.md#removing-an-offline-learner)
   without changing the voters. Gateways for the same live Raft instance

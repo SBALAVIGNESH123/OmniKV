@@ -220,8 +220,12 @@ observed version, the membership log ID and the log ID of the observation.
 It briefly excludes local writes to read both metadata keys consistently.
 Reserve it for occasional operator checks.
 A follower can lag. Every membership entry clears the observation, even
-if the same node IDs rejoin. Snapshots retain the record when present.
-Installing an older version 3 snapshot without the field clears it.
+if the same node IDs rejoin.
+
+Snapshots with a record use version 4 so version 3 readers reject them.
+Snapshots without a record still use version 3. Installing one clears
+any local observation. The installer rejects a version 4 snapshot without
+a valid record or a version 3 snapshot carrying a record.
 
 The record describes what peers reported at probe time. A node can be
 replaced or go offline later. Guarded writes still check every peer,
@@ -232,8 +236,8 @@ including learners, and do not require a saved record.
 **Recording support rules out an in-place downgrade**, even before the
 first guarded data write. Once the log may contain a protocol record,
 use binaries that understand both formats for restart, log replay and
-snapshot recovery. A binary that only understands guarded writes can
-skip the record during replay or silently drop it from a version 3 snapshot.
+snapshot recovery. A version 3 reader rejects version 4 snapshots, but
+an older binary can still skip a protocol entry during local log replay.
 
 If an older binary applied a membership change, it may have left a stale
 record on disk. Reinstalling the newer binary leaves that record in place.
