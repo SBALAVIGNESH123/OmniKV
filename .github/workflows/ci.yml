@@ -440,6 +440,8 @@ jobs:
     - run: cargo clippy --workspace --all-targets --locked -- -D warnings
     - run: cargo clippy -p omnikv-engine --all-targets --features failpoints --locked -- -D warnings
     - run: cargo clippy -p omnikv-engine --all-targets --features failpoints,commit-timing --locked -- -D warnings
+    - run: cargo clippy -p omnikv-engine --all-targets --features raft-guarded-writes --locked -- -D warnings
+    - run: cargo clippy -p omnikv-server --all-targets --features raft-guarded-writes --locked -- -D warnings
 
   benchmark-smoke:
     name: Benchmark Smoke

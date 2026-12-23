@@ -95,6 +95,8 @@ pub struct ClusterGateway {
     raft: OmniRaft,
     #[cfg(feature = "raft-guarded-writes")]
     peer_network: Option<crate::raft_network::OmniNetwork>,
+    #[cfg(feature = "raft-guarded-writes")]
+    admission: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// One mutating command in flight: proposal, commit, and local apply
     /// complete before the next proposal starts. This is what makes the
     /// leader's committed view gap-free for the next write's checks.
@@ -150,6 +152,8 @@ impl ClusterGateway {
             raft,
             #[cfg(feature = "raft-guarded-writes")]
             peer_network: None,
+            #[cfg(feature = "raft-guarded-writes")]
+            admission: std::sync::Arc::default(),
             flight: tokio::sync::Mutex::new(()),
             consensus_rt,
             consensus_handle,
@@ -316,17 +320,13 @@ impl ClusterGateway {
     #[cfg(feature = "raft-guarded-writes")]
     async fn check_guarded_peers(
         &self,
-        metrics: &openraft::metrics::RaftMetrics<u64, openraft::BasicNode>,
+        peers: impl IntoIterator<Item = (u64, openraft::BasicNode)>,
     ) -> Result<(), crate::OmniError> {
         let mut probes = tokio::task::JoinSet::new();
-        for (&id, node) in metrics.membership_config.membership().nodes() {
-            if id == metrics.id {
-                continue;
-            }
+        for (id, node) in peers {
             let network = self.peer_network.clone().ok_or_else(|| {
                 crate::OmniError::IoError("guarded writes require the Raft peer network".into())
             })?;
-            let node = node.clone();
             probes.spawn(async move { (id, network.supports_guarded_entries(id, &node).await) });
         }
         while let Some(probe) = probes.join_next().await {
@@ -337,6 +337,71 @@ impl ClusterGateway {
                 )));
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) async fn update_membership(
+        &self,
+        change: crate::raft_init::MembershipChange,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::raft_init::MembershipChange;
+        let admission = self
+            .admission
+            .clone()
+            .try_write_owned()
+            .map_err(|_| "guarded write or membership change in progress")?;
+        self.raft.ensure_linearizable().await?;
+        let config = self.raft.metrics().borrow().membership_config.clone();
+        let membership = config.membership();
+        match &change {
+            MembershipChange::Add(id, node) => {
+                if membership
+                    .get_node(id)
+                    .is_some_and(|existing| existing != node)
+                {
+                    return Err("Raft node ID already has a different address".into());
+                }
+                self.check_guarded_peers([(*id, node.clone())]).await?;
+            }
+            MembershipChange::Voters(ids) => {
+                let mut promotions = Vec::new();
+                for id in ids {
+                    let node = membership
+                        .get_node(id)
+                        .ok_or("add the learner before promotion")?;
+                    if !membership
+                        .get_joint_config()
+                        .iter()
+                        .all(|voters| voters.contains(id))
+                    {
+                        promotions.push((*id, node.clone()));
+                    }
+                }
+                self.check_guarded_peers(promotions).await?;
+            }
+        }
+        if self.raft.metrics().borrow().membership_config != config {
+            return Err("Raft membership changed during capability checks".into());
+        }
+        // Cancelling the caller cannot release admission while OpenRaft is still
+        // committing a membership change.
+        let raft = self.raft.clone();
+        self.consensus_handle
+            .spawn(async move {
+                let _admission = admission;
+                let response = match change {
+                    MembershipChange::Add(id, node) => raft.add_learner(id, node, true).await,
+                    MembershipChange::Voters(ids) => raft.change_membership(ids, false).await,
+                }
+                .map_err(|err| err.to_string())?;
+                raft.wait(None)
+                    .applied_index_at_least(Some(response.log_id.index), "membership applied")
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok::<_, String>(())
+            })
+            .await??;
         Ok(())
     }
 
@@ -354,6 +419,10 @@ impl ClusterGateway {
         cmd.protects_system_keys()
             .map_err(crate::OmniError::IoError)?;
         let entry = cmd.encode_at(target)?;
+        let _admission = self
+            .admission
+            .try_read()
+            .map_err(|_| crate::OmniError::IoError("Raft membership change in progress".into()))?;
         let metrics = self.raft.metrics().borrow().clone();
         if metrics.last_applied.is_some_and(|log| log.index > after) {
             return Ok(GuardedWrite::Conflict);
@@ -363,7 +432,13 @@ impl ClusterGateway {
                 "Raft index not yet applied".into(),
             ));
         }
-        self.block_on_ctx(self.check_guarded_peers(&metrics))?;
+        let peers = metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .filter(|(id, _)| **id != metrics.id)
+            .map(|(&id, node)| (id, node.clone()));
+        self.block_on_ctx(self.check_guarded_peers(peers))?;
         let _flight = self.flight_blocking();
         let current = self.raft.metrics().borrow().clone();
         if current.last_applied.is_some_and(|log| log.index > after) {

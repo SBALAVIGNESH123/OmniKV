@@ -185,9 +185,28 @@ change during the checks also invalidates admission.
 Allow authenticated `GET /raft/guarded-v1/capability` and
 `POST /raft/guarded-v1/append` on the Raft listener. Replication uses the
 versioned append route for any group containing a guarded entry, including
-catch-up. There is no fallback to the legacy route. These checks do not
-prevent a binary downgrade on disk or enforce membership policy. Mixed
-versions remain unsupported once guarded writes are in use.
+catch-up. There is no fallback to the legacy route. Mixed versions remain
+unsupported once guarded writes are in use.
+
+### Membership changes
+
+Use one gateway per node. On the leader, pass the gateway installed on
+`OmniKV` to `raft_init::add_learner` and `raft_init::change_membership`
+when building with `raft-guarded-writes`. The default build keeps the
+original Raft handle parameter. The guarded helpers check a new learner's
+identity and capability before adding it and recheck before promotion.
+Membership changes and guarded writes exclude each other on that gateway.
+If either reports an operation in progress, wait for it to finish. A
+cancelled administration request can still commit. Check membership
+before resubmitting it.
+
+Do not use raw OpenRaft membership calls alongside guarded writes. Raw
+handles and other gateway instances bypass this local coordination. If
+external tooling manages membership, stop guarded writes across the cluster,
+drain pending proposals, verify every incoming peer before joining or
+promoting it, and resume only after the new membership has committed.
+
+### Retrying a guarded batch
 
 1. Obtain the leader's applied index from `ClusterGateway::applied_index()`.
    Persist it with the exact batch before the first attempt. Do not use a
@@ -206,7 +225,10 @@ does not recover the original acknowledgement.
 
 If the node returns `Raft index not yet applied`, it has not reached the
 saved index. Wait for it to catch up or retry on the current leader with
-the same batch and index. Do not refresh the index to bypass this error.
+the same batch and index. For `NotLeader`, use the leader hint or wait
+for an election. For `Raft state changed during guarded write checks`,
+retry once the cluster stabilizes. Always reuse the original batch and
+index. A new index authorizes a new operation.
 
 The leader can reject an already consumed position before proposing.
 Every replica also compares the target with the committed entry's index.

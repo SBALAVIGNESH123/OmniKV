@@ -4,6 +4,7 @@ use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use omni_engine::WriteBatch;
 use omni_engine::raft_gateway::GuardedWrite;
+use omni_engine::raft_init::{add_learner, change_membership};
 use omni_engine::raft_network::{GUARDED_APPEND, GUARDED_CAPABILITY};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -14,6 +15,8 @@ const WAIT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Faults {
     legacy: AtomicBool,
+    hold_probe: AtomicBool,
+    resume_probe: tokio::sync::Notify,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
 }
@@ -70,6 +73,10 @@ impl Node {
                 let tx = tx.clone();
                 async move {
                     let path = req.uri().path();
+                    if path == GUARDED_CAPABILITY && control.hold_probe.load(Ordering::SeqCst) {
+                        let _ = tx.try_send(());
+                        control.resume_probe.notified().await;
+                    }
                     if control.block_replication_and_vote.load(Ordering::SeqCst)
                         && matches!(path, "/raft/append" | GUARDED_APPEND | "/raft/vote")
                     {
@@ -369,20 +376,116 @@ fn election_consumes_uncommitted_batch_position() {
 }
 
 #[test]
+fn membership_and_guarded_proposals_exclude_each_other() {
+    let [leader, a, b] = cluster();
+    let learner = Node::start(5);
+    let addr = learner.addr.to_string();
+    let gateway = &leader.gateway;
+    let mut batch = WriteBatch::new();
+    batch.set("k", "initial".into()).unwrap();
+    let after = leader.db.commit_batch(&batch).unwrap();
+    for peer in [&a, &b] {
+        peer.wait_applied(after);
+        peer.faults.block_append.store(true, Ordering::SeqCst);
+    }
+    batch.clear();
+    batch.set("k", "guarded".into()).unwrap();
+    let db = Arc::clone(&leader.db);
+    let write = std::thread::spawn(move || db.commit_batch_after_raft_index(&batch, after));
+    for peer in [&a, &b] {
+        peer.blocked.recv_timeout(WAIT).unwrap();
+    }
+    let busy = gateway.consensus_handle.block_on(async {
+        tokio::time::timeout(WAIT, add_learner(gateway, learner.id, &addr)).await
+    });
+    for peer in [&a, &b] {
+        peer.faults.block_append.store(false, Ordering::SeqCst);
+    }
+    let err = busy.expect("membership check stalled").unwrap_err();
+    assert!(err.to_string().contains("in progress"), "{err}");
+    assert_eq!(
+        write.join().unwrap().unwrap(),
+        GuardedWrite::Applied(after + 1)
+    );
+
+    learner.faults.hold_probe.store(true, Ordering::SeqCst);
+    let join = std::thread::scope(|scope| {
+        let id = learner.id;
+        let pending = scope.spawn(move || {
+            gateway
+                .consensus_handle
+                .block_on(add_learner(gateway, id, &addr))
+                .map_err(|e| e.to_string())
+        });
+        learner.blocked.recv_timeout(WAIT).unwrap();
+        let mut next = WriteBatch::new();
+        next.delete("k").unwrap();
+        let result = leader.db.commit_batch_after_raft_index(&next, after + 1);
+        learner.faults.hold_probe.store(false, Ordering::SeqCst);
+        learner.faults.resume_probe.notify_one();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("membership change in progress")
+        );
+        pending.join().unwrap()
+    });
+    join.unwrap();
+    learner.wait_applied(after + 2);
+    assert_eq!(values(&learner.db).0.as_deref(), Some("guarded"));
+    for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+#[test]
 fn guarded_writes_require_support_from_voters_and_learners() {
     let [leader, a, b] = cluster();
     let mut batch = WriteBatch::new();
     batch.set("k", "v".into()).unwrap();
     let learner = Node::start(5);
-    leader
-        .gateway
+    let gateway = &leader.gateway;
+    let addr = learner.addr.to_string();
+    learner.faults.legacy.store(true, Ordering::SeqCst);
+    let err = gateway
         .consensus_handle
-        .block_on(
-            leader
-                .raft
-                .add_learner(learner.id, BasicNode::new(learner.addr), true),
-        )
+        .block_on(add_learner(gateway, learner.id, &addr))
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    assert!(
+        leader
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .get_node(&learner.id)
+            .is_none()
+    );
+    learner.faults.legacy.store(false, Ordering::SeqCst);
+    gateway
+        .consensus_handle
+        .block_on(add_learner(gateway, learner.id, &addr))
         .unwrap();
+    let voters = vec![leader.id, a.id, b.id, learner.id];
+    learner.faults.legacy.store(true, Ordering::SeqCst);
+    let err = gateway
+        .consensus_handle
+        .block_on(change_membership(gateway, voters.clone()))
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    assert!(
+        leader
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|id| id == learner.id)
+    );
+    learner.faults.legacy.store(false, Ordering::SeqCst);
     let mut seed = WriteBatch::new();
     seed.set("seed", "v".into()).unwrap();
     let after = leader.db.commit_batch(&seed).unwrap();
@@ -417,6 +520,20 @@ fn guarded_writes_require_support_from_voters_and_learners() {
         peer.wait_applied(after + 1);
         assert_eq!(values(&peer.db).0.as_deref(), Some("v"));
     }
+    gateway
+        .consensus_handle
+        .block_on(change_membership(gateway, voters))
+        .unwrap();
+    assert!(
+        leader
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|id| id == learner.id)
+    );
     for node in [leader, a, b, learner] {
         node.stop();
     }

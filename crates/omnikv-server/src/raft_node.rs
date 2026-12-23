@@ -29,7 +29,7 @@ use crate::tls::ServerTls;
 /// consensus runtime hosts every openraft task and the RPC listener
 /// bound here), and the bound consensus listener.
 pub struct ClusterNode {
-    pub raft: Arc<OmniRaft>,
+    raft: Arc<OmniRaft>,
     pub gateway: Arc<ClusterGateway>,
     pub raft_listener: tokio::net::TcpListener,
     pub raft_addr: SocketAddr,

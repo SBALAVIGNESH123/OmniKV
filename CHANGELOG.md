@@ -7,7 +7,9 @@
 - Embedded Raft callers can opt into `commit_batch_after_raft_index` to
   prevent a retry from overwriting a later write. Upgrade every replica
   before using the `raft-guarded-writes` feature. Older binaries skip these
-  entries and can diverge. See [guarded batches](docs/cluster.md#guarded-batches-in-the-embedded-engine).
+  entries and can diverge. With this feature, pass the database's
+  `ClusterGateway` to `raft_init::add_learner` and `raft_init::change_membership`
+  in place of the raw Raft handle. See [guarded batches](docs/cluster.md#guarded-batches-in-the-embedded-engine).
 
 - Cluster mode is real (issue #113): `OMNIKV_NODE_ID` + `OMNIKV_RAFT_ADDR`
   boot an actual openraft node, serve consensus RPCs on a dedicated
