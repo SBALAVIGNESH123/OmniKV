@@ -351,7 +351,7 @@ impl ClusterGateway {
             .clone()
             .try_write_owned()
             .map_err(|_| "guarded write or membership change in progress")?;
-        self.raft.ensure_linearizable().await?;
+        let required = self.raft.ensure_linearizable().await?;
         let config = self.raft.metrics().borrow().membership_config.clone();
         let membership = config.membership();
         match &change {
@@ -379,6 +379,19 @@ impl ClusterGateway {
                     }
                 }
                 self.check_guarded_peers(promotions).await?;
+                // A capability response says nothing about how much of the log was replicated.
+                let metrics = self.raft.metrics();
+                let current = metrics.borrow();
+                for id in membership.learner_ids().filter(|id| ids.contains(id)) {
+                    let matched = current
+                        .replication
+                        .as_ref()
+                        .and_then(|peers| peers.get(&id));
+                    if !matches!((matched, required), (Some(Some(log)), Some(fence)) if log.index >= fence.index)
+                    {
+                        return Err(format!("Raft node {id} must catch up before promotion").into());
+                    }
+                }
             }
         }
         if self.raft.metrics().borrow().membership_config != config {
@@ -391,7 +404,7 @@ impl ClusterGateway {
             .spawn(async move {
                 let _admission = admission;
                 let response = match change {
-                    MembershipChange::Add(id, node) => raft.add_learner(id, node, true).await,
+                    MembershipChange::Add(id, node) => raft.add_learner(id, node, false).await,
                     MembershipChange::Voters(ids) => raft.change_membership(ids, false).await,
                 }
                 .map_err(|err| err.to_string())?;

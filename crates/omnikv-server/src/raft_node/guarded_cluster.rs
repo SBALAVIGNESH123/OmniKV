@@ -15,6 +15,8 @@ const WAIT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Faults {
     legacy: AtomicBool,
+    disconnect_after_probe: AtomicBool,
+    offline: AtomicBool,
     hold_probe: AtomicBool,
     resume_probe: tokio::sync::Notify,
     block_append: AtomicBool,
@@ -73,6 +75,14 @@ impl Node {
                 let tx = tx.clone();
                 async move {
                     let path = req.uri().path();
+                    if control.offline.load(Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if path == GUARDED_CAPABILITY
+                        && control.disconnect_after_probe.swap(false, Ordering::SeqCst)
+                    {
+                        control.offline.store(true, Ordering::SeqCst);
+                    }
                     if path == GUARDED_CAPABILITY && control.hold_probe.load(Ordering::SeqCst) {
                         let _ = tx.try_send(());
                         control.resume_probe.notified().await;
@@ -122,6 +132,19 @@ impl Node {
                     .wait(Some(WAIT))
                     .applied_index_at_least(Some(index), "replicated"),
             )
+            .unwrap();
+    }
+
+    fn wait_matched(&self, peer: u64, index: u64) {
+        self.gateway
+            .consensus_handle
+            .block_on(self.raft.wait(Some(WAIT)).metrics(
+                |m| {
+                    let matched = m.replication.as_ref().and_then(|peers| peers.get(&peer));
+                    matches!(matched, Some(Some(log)) if log.index >= index)
+                },
+                "leader observed learner replication",
+            ))
             .unwrap();
     }
 
@@ -440,6 +463,78 @@ fn membership_and_guarded_proposals_exclude_each_other() {
 }
 
 #[test]
+fn learner_outage_after_probe_does_not_hold_admission() {
+    let [leader, a, b] = cluster();
+    let learner = Node::start(5);
+    let gateway = &leader.gateway;
+    let mut batch = WriteBatch::new();
+    batch.set("k", "initial".into()).unwrap();
+    let before = leader.db.commit_batch(&batch).unwrap();
+    learner
+        .faults
+        .disconnect_after_probe
+        .store(true, Ordering::SeqCst);
+    let registration = gateway.consensus_handle.block_on(async {
+        tokio::time::timeout(
+            WAIT,
+            add_learner(gateway, learner.id, &learner.addr.to_string()),
+        )
+        .await
+    });
+    registration
+        .expect("learner catch-up blocked admission")
+        .unwrap();
+    let after = gateway.applied_index();
+    assert_eq!(after, before + 1);
+    assert!(
+        leader
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|id| id == learner.id)
+    );
+    assert_eq!(learner.gateway.applied_index(), 0);
+
+    batch.clear();
+    batch.set("k", "recovered".into()).unwrap();
+    let write = || leader.db.commit_batch_after_raft_index(&batch, after);
+    let err = write().unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    let voters = vec![leader.id, a.id, b.id, learner.id];
+    learner
+        .faults
+        .block_replication_and_vote
+        .store(true, Ordering::SeqCst);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    let err = gateway
+        .consensus_handle
+        .block_on(change_membership(gateway, voters.clone()))
+        .unwrap_err();
+    assert!(err.to_string().contains("catch up"), "{err}");
+    assert_eq!(gateway.applied_index(), after);
+
+    learner
+        .faults
+        .block_replication_and_vote
+        .store(false, Ordering::SeqCst);
+    learner.wait_applied(after);
+    assert_eq!(write().unwrap(), GuardedWrite::Applied(after + 1));
+    learner.wait_applied(after + 1);
+    assert_eq!(values(&learner.db).0.as_deref(), Some("recovered"));
+    leader.wait_matched(learner.id, after + 1);
+    gateway
+        .consensus_handle
+        .block_on(change_membership(gateway, voters))
+        .unwrap();
+    for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+#[test]
 fn guarded_writes_require_support_from_voters_and_learners() {
     let [leader, a, b] = cluster();
     let mut batch = WriteBatch::new();
@@ -520,6 +615,7 @@ fn guarded_writes_require_support_from_voters_and_learners() {
         peer.wait_applied(after + 1);
         assert_eq!(values(&peer.db).0.as_deref(), Some("v"));
     }
+    leader.wait_matched(learner.id, after + 1);
     gateway
         .consensus_handle
         .block_on(change_membership(gateway, voters))

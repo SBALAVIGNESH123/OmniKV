@@ -45,6 +45,9 @@ fn raft_config_from(
         heartbeat_interval: 500,
         election_timeout_min: 1500,
         election_timeout_max: 3000,
+        // A disconnected learner must exceed the lag threshold even on a tiny test log.
+        #[cfg(all(test, feature = "raft-guarded-writes"))]
+        replication_lag_threshold: 1,
         ..Default::default()
     };
     if let Some(h) = cfg.raft.heartbeat_interval_ms {

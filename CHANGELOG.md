@@ -9,7 +9,9 @@
   before using the `raft-guarded-writes` feature. Older binaries skip these
   entries and can diverge. With this feature, pass the database's
   `ClusterGateway` to `raft_init::add_learner` and `raft_init::change_membership`
-  in place of the raw Raft handle. See [guarded batches](docs/cluster.md#guarded-batches-in-the-embedded-engine).
+  in place of the raw Raft handle. Learner registration returns after local
+  membership application. Promotion checks replication progress separately.
+  See [guarded batches](docs/cluster.md#guarded-batches-in-the-embedded-engine).
 
 - Cluster mode is real (issue #113): `OMNIKV_NODE_ID` + `OMNIKV_RAFT_ADDR`
   boot an actual openraft node, serve consensus RPCs on a dedicated

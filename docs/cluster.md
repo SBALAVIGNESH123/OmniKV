@@ -200,6 +200,16 @@ Use one gateway per node. On the leader, pass the gateway installed on
 when building with `raft-guarded-writes`. The default build keeps the
 original Raft handle parameter. The guarded helpers check a new learner's
 identity and capability before adding it and recheck before promotion.
+
+With guarded writes enabled, `add_learner` returns once the leader has
+applied the membership entry. Replication to the learner continues in the
+background. An offline learner still blocks guarded writes at the peer
+check, but it does not hold the membership lock while catching up.
+Restore connectivity before retrying. To promote a learner, call
+`change_membership` separately. The leader checks that the learner has
+replicated through the committed position observed at the start of that
+request. If the learner is behind, let it catch up and retry promotion.
+
 Membership changes and guarded writes exclude each other on that gateway.
 If either reports an operation in progress, wait for it to finish. A
 cancelled administration request can still commit. Check membership

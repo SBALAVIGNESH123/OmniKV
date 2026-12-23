@@ -33,7 +33,8 @@ pub async fn init_single_node(
 }
 
 /// Add a learner node to the cluster (called on the leader).
-/// With guarded writes, use the same gateway installed on the database.
+/// With guarded writes, use the database's gateway. Success means the leader
+/// applied the membership entry. The learner catches up asynchronously.
 pub async fn add_learner(
     #[cfg(not(feature = "raft-guarded-writes"))] raft: &Raft<TypeConfig>,
     #[cfg(feature = "raft-guarded-writes")] gateway: &crate::raft_gateway::ClusterGateway,
@@ -55,6 +56,7 @@ pub async fn add_learner(
 
 /// Promote learners to full voting members.
 /// With guarded writes, use the same gateway installed on the database.
+/// Retry after replication catches up if the leader reports a lagging learner.
 pub async fn change_membership(
     #[cfg(not(feature = "raft-guarded-writes"))] raft: &Raft<TypeConfig>,
     #[cfg(feature = "raft-guarded-writes")] gateway: &crate::raft_gateway::ClusterGateway,
