@@ -6,8 +6,10 @@
 
 - With `raft-guarded-writes`, the leader can [record guarded write support](docs/cluster.md#recording-guarded-write-support)
   for the current membership. The observation survives restart and snapshot
-  transfer. Membership changes clear it. Upgrade learners to support the
-  record format before adding or promoting them with this feature.
+  transfer. Membership changes clear it. Upgrade every replica before
+  recording support. Learners must also support the record format before
+  admission or promotion. Once the log may contain a record, recovery
+  requires a compatible binary even before the first guarded data write.
 
 - With `raft-guarded-writes`, the leader can [remove an offline learner](docs/cluster.md#removing-an-offline-learner)
   without changing the voters. Gateways for the same live Raft instance

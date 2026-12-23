@@ -175,10 +175,11 @@ reject a batch before proposal if any set or delete key is invalid UTF-8.
 The rejection leaves the saved position available unless another entry
 consumes it.
 
-**Upgrade all voters and learners before enabling the writer.** All builds
-of this version can apply `OMNI_AT_V1` entries. Older binaries skip them
-and can silently diverge. Keep old nodes out of the cluster and do not
-downgrade or replay these logs with an older binary.
+**Upgrade all voters and learners before recording support or issuing
+guarded writes.** All builds of this version can apply both `OMNI_AT_V1`
+and `OMNI_PROTOCOL_V1`. Older binaries may skip entries they do not
+understand and silently diverge. Never replay a log or restore a snapshot
+with a binary that lacks support for either format in use.
 
 In a multi-node deployment, pass a clone of the authenticated `OmniNetwork`
 used by OpenRaft to `ClusterGateway::with_peer_network`. The server does this
@@ -193,7 +194,7 @@ on the Raft listener. Replication uses the protocol route for batches
 containing a protocol record, including batches that also contain guarded
 writes. Other batches with guarded writes use the guarded append route.
 The same rules apply during catch-up. There is no fallback to the legacy
-route. Mixed versions remain unsupported once guarded writes are in use.
+route. Mixed versions are unsupported for both operations.
 
 ### Recording guarded write support
 
@@ -209,8 +210,10 @@ let record = db.guarded_protocol_record()?;
 The leader checks every other voter and learner for its expected node ID
 and support for both guarded writes and protocol records. A successful
 call returns the locally applied index of an `OMNI_PROTOCOL_V1` entry.
-Each call consumes a log position. Reconcile outstanding guarded writes
-before recording support.
+The entry consumes a log position when the leader appends it. Checks that
+fail before submission consume no position. If the reply is lost after
+submission, the entry may still commit. Reconcile outstanding guarded
+writes before recording support.
 
 All builds can apply and read the record. The local read returns the
 observed version, the membership log ID and the log ID of the observation.
@@ -223,6 +226,23 @@ Installing an older version 3 snapshot without the field clears it.
 The record describes what peers reported at probe time. A node can be
 replaced or go offline later. Guarded writes still check every peer,
 including learners, and do not require a saved record.
+
+#### Downgrades and recovery
+
+**Recording support rules out an in-place downgrade**, even before the
+first guarded data write. Once the log may contain a protocol record,
+use binaries that understand both formats for restart, log replay and
+snapshot recovery. A binary that only understands guarded writes can
+skip the record during replay or silently drop it from a version 3 snapshot.
+
+If an older binary applied a membership change, it may have left a stale
+record on disk. Reinstalling the newer binary leaves that record in place.
+Both the local read and snapshot builder reject a record that disagrees
+with the current membership.
+
+After upgrading every replica, the leader can record a fresh observation
+when it has quorum and all peers pass the checks. This cannot reconstruct
+a skipped observation.
 
 ### Membership changes
 
