@@ -197,8 +197,11 @@ unsupported once guarded writes are in use.
 
 Pass the leader's database gateway to the `raft_init` membership helpers
 when building with `raft-guarded-writes`. Gateways built from clones of
-the same OpenRaft handle share the write and membership locks. Reuse
-the installed gateway so the peer transport and credentials also match.
+the same OpenRaft handle share the write and membership locks. These
+locks coordinate one live Raft instance within a process. They do not
+extend across nodes, restarts or independent instances with the same
+node ID. Reuse the installed gateway so the peer transport and credentials
+also match.
 The default build keeps the Raft handle parameter for `add_learner` and
 `change_membership`.
 

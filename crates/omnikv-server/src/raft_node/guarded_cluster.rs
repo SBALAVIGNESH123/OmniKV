@@ -661,6 +661,69 @@ fn check_learner_rejoin(leader: &Node, learner: &Node, version: openraft::LogId<
 }
 
 #[test]
+fn learner_removal_rejects_joint_membership_without_appending() {
+    let [leader, a, b] = cluster();
+    let learner = Node::start(5);
+    let gateway = &leader.gateway;
+    gateway.consensus_handle.block_on(async {
+        add_learner(gateway, learner.id, &learner.addr.to_string())
+            .await
+            .unwrap();
+    });
+    let registered = gateway.applied_index();
+    learner.wait_applied(registered);
+    let voters = vec![leader.id, a.id];
+
+    // Both new voters are required. Interrupt the two-step change after the joint entry is proposed.
+    let blocked = &a.faults.block_replication_and_vote;
+    blocked.store(true, Ordering::SeqCst);
+    gateway.consensus_handle.block_on(async {
+        let wait = leader.raft.wait(Some(WAIT));
+        tokio::select! {
+            result = leader.raft.change_membership(voters.clone(), false) => {
+                panic!("unexpected membership completion: {result:?}");
+            }
+            result = wait.metrics(|m| m.last_log_index == Some(registered + 1), "joint entry proposed") => {
+                assert_eq!(result.unwrap().last_applied.unwrap().index, registered);
+            }
+        }
+    });
+    blocked.store(false, Ordering::SeqCst);
+    leader.wait_applied(registered + 1);
+    let before = gateway.metrics().borrow().clone();
+    let config = &before.membership_config;
+    assert_eq!(config.membership().get_joint_config().len(), 2);
+    assert!(config.membership().learner_ids().any(|id| id == learner.id));
+    let version = config.log_id().unwrap();
+    let err = gateway
+        .consensus_handle
+        .block_on(remove_learner(gateway, learner.id, version))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("joint Raft configuration"),
+        "{err}"
+    );
+    let after = gateway.metrics().borrow().clone();
+    assert_eq!(after.last_log_index, before.last_log_index);
+    assert_eq!(after.last_applied, before.last_applied);
+    assert_eq!(after.membership_config, before.membership_config);
+
+    gateway.consensus_handle.block_on(async {
+        change_membership(gateway, voters).await.unwrap();
+        let uniform = gateway.metrics().borrow().membership_config.clone();
+        assert_eq!(uniform.membership().get_joint_config().len(), 1);
+        remove_learner(gateway, learner.id, uniform.log_id().unwrap())
+            .await
+            .unwrap();
+    });
+    let updated = gateway.metrics().borrow().membership_config.clone();
+    assert!(updated.membership().get_node(&learner.id).is_none());
+    for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+#[test]
 fn learner_removal_rejects_voters_and_unknown_ids() {
     let [leader, a, b] = cluster();
     let gateway = &leader.gateway;
