@@ -4,6 +4,10 @@
 
 ### Added
 
+- With `raft-guarded-writes`, the leader can [remove an offline learner](docs/cluster.md#removing-an-offline-learner)
+  without changing the voters. Gateways for the same live Raft instance
+  now share write serialization and membership admission.
+
 - Embedded Raft callers can opt into `commit_batch_after_raft_index` to
   prevent a retry from overwriting a later write. Upgrade every replica
   before using the `raft-guarded-writes` feature. Older binaries skip these

@@ -3,8 +3,9 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use omni_engine::WriteBatch;
+use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_gateway::GuardedWrite;
-use omni_engine::raft_init::{add_learner, change_membership};
+use omni_engine::raft_init::{add_learner, change_membership, remove_learner};
 use omni_engine::raft_network::{GUARDED_APPEND, GUARDED_CAPABILITY};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -400,10 +401,22 @@ fn election_consumes_uncommitted_batch_position() {
 
 #[test]
 fn membership_and_guarded_proposals_exclude_each_other() {
+    check_membership_exclusion(false);
+}
+
+#[test]
+fn gateways_for_the_same_raft_node_share_admission() {
+    check_membership_exclusion(true);
+}
+
+fn check_membership_exclusion(second_gateway: bool) {
     let [leader, a, b] = cluster();
     let learner = Node::start(5);
     let addr = learner.addr.to_string();
-    let gateway = &leader.gateway;
+    let second = second_gateway.then(|| {
+        ClusterGateway::new((*leader.raft).clone()).with_peer_network(OmniNetwork::default())
+    });
+    let gateway = second.as_ref().unwrap_or(&leader.gateway);
     let mut batch = WriteBatch::new();
     batch.set("k", "initial".into()).unwrap();
     let after = leader.db.commit_batch(&batch).unwrap();
@@ -419,6 +432,12 @@ fn membership_and_guarded_proposals_exclude_each_other() {
         peer.blocked.recv_timeout(WAIT).unwrap();
     }
     let busy = gateway.consensus_handle.block_on(async {
+        let mut proposal = std::pin::pin!(gateway.propose(RaftCommand::default()));
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(proposal.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending, "proposal bypassed the write-flight lock");
         tokio::time::timeout(WAIT, add_learner(gateway, learner.id, &addr)).await
     });
     for peer in [&a, &b] {
@@ -457,7 +476,275 @@ fn membership_and_guarded_proposals_exclude_each_other() {
     join.unwrap();
     learner.wait_applied(after + 2);
     assert_eq!(values(&learner.db).0.as_deref(), Some("guarded"));
+    drop(second);
     for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+#[test]
+fn dropping_an_admin_gateway_keeps_admission_until_membership_applies() {
+    fn admission_busy(err: &omni_engine::OmniError) -> bool {
+        matches!(err, omni_engine::OmniError::IoError(msg) if msg == "Raft membership change in progress")
+    }
+
+    let [leader, a, b] = cluster();
+    let learner = Node::start(5);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "original".into()).unwrap();
+    let after = leader.db.commit_batch(&batch).unwrap();
+    let raft = (*leader.raft).clone();
+    let id = learner.id;
+    let addr = learner.addr.to_string();
+    learner.faults.hold_probe.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(move || {
+            let admin = ClusterGateway::new(raft.clone()).with_peer_network(OmniNetwork::default());
+            admin.consensus_handle.block_on(async {
+                let wait = raft.wait(Some(WAIT));
+                tokio::select! {
+                    result = add_learner(&admin, id, &addr) => panic!("unexpected completion: {result:?}"),
+                    result = wait.metrics(|m| m.last_log_index == Some(after + 1), "registration proposed") => {
+                        assert_eq!(result.unwrap().last_applied.unwrap().index, after);
+                    }
+                }
+            });
+        });
+        learner.blocked.recv_timeout(WAIT).unwrap();
+        for node in [&a, &b] {
+            node.faults
+                .block_replication_and_vote
+                .store(true, Ordering::SeqCst);
+        }
+        learner.faults.hold_probe.store(false, Ordering::SeqCst);
+        learner.faults.resume_probe.notify_one();
+        pending.join().unwrap();
+    });
+    batch.clear();
+    batch.delete("k").unwrap();
+    let result = leader.db.commit_batch_after_raft_index(&batch, after);
+    for node in [&a, &b] {
+        node.faults
+            .block_replication_and_vote
+            .store(false, Ordering::SeqCst);
+    }
+    let err = result.unwrap_err();
+    assert!(admission_busy(&err), "{err}");
+    learner.wait_applied(after + 1);
+    assert_eq!(values(&learner.db).0.as_deref(), Some("original"));
+    let start = std::time::Instant::now();
+    let outcome = loop {
+        match leader.db.commit_batch_after_raft_index(&batch, after) {
+            Err(err) if admission_busy(&err) => {
+                assert!(start.elapsed() < WAIT, "leader never released admission");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => break result.unwrap(),
+        }
+    };
+    assert_eq!(outcome, GuardedWrite::Conflict);
+    for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+#[test]
+fn offline_learner_removal_survives_election_and_rejoin() {
+    let [leader, a, b] = cluster();
+    let learner = Node::start(5);
+    let addr = learner.addr.to_string();
+    let gateway = &leader.gateway;
+    let mut batch = WriteBatch::new();
+    batch.set("k", "initial".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    gateway
+        .consensus_handle
+        .block_on(add_learner(gateway, learner.id, &addr))
+        .unwrap();
+    let before = gateway.applied_index();
+    learner.wait_applied(before);
+    let config = gateway.metrics().borrow().membership_config.clone();
+    let version = config.log_id().unwrap();
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    batch.clear();
+    batch.delete("k").unwrap();
+    let err = leader
+        .db
+        .commit_batch_after_raft_index(&batch, before)
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+
+    gateway.consensus_handle.block_on(async {
+        tokio::time::timeout(WAIT, remove_learner(gateway, learner.id, version))
+            .await
+            .expect("removal waited on the offline learner")
+            .unwrap();
+    });
+    let removed = gateway.applied_index();
+    assert_eq!(removed, before + 1);
+    for node in [&leader, &a, &b] {
+        node.wait_applied(removed);
+        let updated = node.gateway.metrics().borrow().membership_config.clone();
+        assert!(updated.membership().get_node(&learner.id).is_none());
+        assert!(updated.voter_ids().eq(config.voter_ids()));
+    }
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, before)
+            .unwrap(),
+        GuardedWrite::Conflict
+    );
+    assert_eq!(values(&leader.db).0.as_deref(), Some("initial"));
+    batch.clear();
+    batch.set("k", "while offline".into()).unwrap();
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, removed)
+            .unwrap(),
+        GuardedWrite::Applied(removed + 1)
+    );
+    for node in [&a, &b] {
+        node.wait_applied(removed + 1);
+    }
+    let term = leader.raft.metrics().borrow().current_term;
+    let id = leader.id;
+    let old_addr = leader.addr;
+    let dir = leader.stop();
+    let new = replacement(&a, &b, term);
+    let old = Node::boot(id, old_addr, dir);
+    old.wait_applied(removed + 2);
+    for node in [new, &old] {
+        let config = node.gateway.metrics().borrow().membership_config.clone();
+        assert!(config.membership().get_node(&learner.id).is_none());
+    }
+    check_learner_rejoin(new, &learner, version);
+    for node in [old, a, b, learner] {
+        node.stop();
+    }
+}
+
+fn check_learner_rejoin(leader: &Node, learner: &Node, version: openraft::LogId<u64>) {
+    let gateway = &leader.gateway;
+    let addr = learner.addr.to_string();
+    learner.faults.legacy.store(true, Ordering::SeqCst);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    let err = gateway
+        .consensus_handle
+        .block_on(add_learner(gateway, learner.id, &addr))
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    learner.faults.legacy.store(false, Ordering::SeqCst);
+    gateway
+        .consensus_handle
+        .block_on(add_learner(gateway, learner.id, &addr))
+        .unwrap();
+    let rejoined = gateway.applied_index();
+    learner.wait_applied(rejoined);
+    assert_eq!(values(&learner.db).0.as_deref(), Some("while offline"));
+    let err = gateway
+        .consensus_handle
+        .block_on(remove_learner(gateway, learner.id, version))
+        .unwrap_err();
+    assert!(err.to_string().contains("stale"), "{err}");
+    assert_eq!(gateway.applied_index(), rejoined);
+    assert!(
+        gateway
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|id| id == learner.id)
+    );
+}
+
+#[test]
+fn learner_removal_rejects_joint_membership_without_appending() {
+    let [leader, a, b] = cluster();
+    let learner = Node::start(5);
+    let gateway = &leader.gateway;
+    gateway.consensus_handle.block_on(async {
+        add_learner(gateway, learner.id, &learner.addr.to_string())
+            .await
+            .unwrap();
+    });
+    let registered = gateway.applied_index();
+    learner.wait_applied(registered);
+    let voters = vec![leader.id, a.id];
+
+    // Both new voters are required. Interrupt the two-step change after the joint entry is proposed.
+    let blocked = &a.faults.block_replication_and_vote;
+    blocked.store(true, Ordering::SeqCst);
+    gateway.consensus_handle.block_on(async {
+        let wait = leader.raft.wait(Some(WAIT));
+        tokio::select! {
+            result = leader.raft.change_membership(voters.clone(), false) => {
+                panic!("unexpected membership completion: {result:?}");
+            }
+            result = wait.metrics(|m| m.last_log_index == Some(registered + 1), "joint entry proposed") => {
+                assert_eq!(result.unwrap().last_applied.unwrap().index, registered);
+            }
+        }
+    });
+    blocked.store(false, Ordering::SeqCst);
+    leader.wait_applied(registered + 1);
+    let before = gateway.metrics().borrow().clone();
+    let config = &before.membership_config;
+    assert_eq!(config.membership().get_joint_config().len(), 2);
+    assert!(config.membership().learner_ids().any(|id| id == learner.id));
+    let version = config.log_id().unwrap();
+    let err = gateway
+        .consensus_handle
+        .block_on(remove_learner(gateway, learner.id, version))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("joint Raft configuration"),
+        "{err}"
+    );
+    let after = gateway.metrics().borrow().clone();
+    assert_eq!(after.last_log_index, before.last_log_index);
+    assert_eq!(after.last_applied, before.last_applied);
+    assert_eq!(after.membership_config, before.membership_config);
+
+    gateway.consensus_handle.block_on(async {
+        change_membership(gateway, voters).await.unwrap();
+        let uniform = gateway.metrics().borrow().membership_config.clone();
+        assert_eq!(uniform.membership().get_joint_config().len(), 1);
+        remove_learner(gateway, learner.id, uniform.log_id().unwrap())
+            .await
+            .unwrap();
+    });
+    let updated = gateway.metrics().borrow().membership_config.clone();
+    assert!(updated.membership().get_node(&learner.id).is_none());
+    for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+#[test]
+fn learner_removal_rejects_voters_and_unknown_ids() {
+    let [leader, a, b] = cluster();
+    let gateway = &leader.gateway;
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    let before = leader.db.commit_batch(&batch).unwrap();
+    let version = gateway
+        .metrics()
+        .borrow()
+        .membership_config
+        .log_id()
+        .unwrap();
+    for id in [leader.id, a.id, b.id, 99] {
+        let err = gateway
+            .consensus_handle
+            .block_on(remove_learner(gateway, id, version))
+            .unwrap_err();
+        assert!(err.to_string().contains("not a learner"), "{err}");
+    }
+    assert_eq!(gateway.applied_index(), before);
+    for node in [leader, a, b] {
         node.stop();
     }
 }

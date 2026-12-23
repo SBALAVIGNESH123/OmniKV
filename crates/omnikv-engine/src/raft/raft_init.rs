@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[cfg(feature = "raft-guarded-writes")]
 pub(crate) enum MembershipChange {
     Add(u64, BasicNode),
+    RemoveLearner(u64, openraft::LogId<u64>),
     Voters(std::collections::BTreeSet<u64>),
 }
 
@@ -52,6 +53,27 @@ pub async fn add_learner(
     raft.add_learner(node_id, node, true).await?;
     tracing::info!("Added learner node {} at {}", node_id, addr);
     Ok(())
+}
+
+/// Remove a non-voting learner using the membership log ID observed by the caller.
+///
+/// The gateway checks `expected_membership` before submission. OpenRaft applies
+/// removal by node ID alone. Concurrent raw membership calls bypass the gateway
+/// and could cause a re-added learner with the same ID to be removed.
+/// Serialize all membership changes through the leader's gateway.
+/// Reconcile membership after an uncertain result before attempting another removal.
+#[cfg(feature = "raft-guarded-writes")]
+pub async fn remove_learner(
+    gateway: &crate::raft_gateway::ClusterGateway,
+    node_id: u64,
+    expected_membership: openraft::LogId<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    gateway
+        .update_membership(MembershipChange::RemoveLearner(
+            node_id,
+            expected_membership,
+        ))
+        .await
 }
 
 /// Promote learners to full voting members.
