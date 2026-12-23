@@ -455,7 +455,7 @@ fn build_backup_plan(
     // Portable archives always store the WAL canonically as `wal.bin` and never
     // leak a host-specific generation-bound `wal_path` or v2 requirement.
     backup_manifest.wal_path = None;
-    backup_manifest.format_version = crate::MANIFEST_FORMAT_VERSION;
+    backup_manifest.format_version = backup_manifest.required_version();
 
     plan.push((
         resolve_source_path(source_manifest_dir, &source_manifest.heap_path)?,
@@ -1490,6 +1490,7 @@ fn write_rebased_staged_manifest(
     plan: &StagedManifestPlan,
     data_root: &Path,
     wal_path_override: Option<String>,
+    previous: Option<&Manifest>,
 ) -> Result<(), String> {
     let join_utf8 = |rel: &Path| -> Result<String, String> {
         data_root
@@ -1499,6 +1500,9 @@ fn write_rebased_staged_manifest(
             .ok_or_else(|| "Restored storage path is not valid UTF-8".to_string())
     };
     let mut manifest = plan.template.clone();
+    if let Some(previous) = previous {
+        manifest.format_version = manifest.format_version.max(previous.format_version);
+    }
     manifest.heap_path = join_utf8(&plan.heap_rel)?;
     manifest.base_path = join_utf8(&plan.base_rel)?;
     manifest.sstables = plan
@@ -2072,7 +2076,9 @@ fn promote_staged_restore(
         }
     };
     let old_manifest = if overwriting_existing_manifest {
-        Manifest::load(live_manifest_str).ok()
+        Some(Manifest::load(live_manifest_str).map_err(|error| {
+            format!("Cannot determine the target manifest version: {error}. Restore into a fresh directory.")
+        })?)
     } else {
         None
     };
@@ -2137,6 +2143,7 @@ fn promote_staged_restore(
             manifest_plan,
             &gen_dir,
             Some(gen_wal_str),
+            old_manifest.as_ref(),
         )?;
 
         let mut promoted_wal = false;
@@ -2248,6 +2255,7 @@ fn promote_staged_restore(
             manifest_plan,
             restore_root,
             Some(bound_wal_str),
+            None,
         )?;
 
         let mut promoted_guard = NonOverwriteRollbackGuard::new(restore_root.to_path_buf());

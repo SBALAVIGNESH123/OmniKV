@@ -4,6 +4,12 @@
 
 ### Added
 
+- Replicas now persist manifest version 3 before storing a guarded Raft
+  protocol record. Older binaries refuse to open protected storage.
+  Opening an existing database with a saved record or a retained protocol
+  entry also upgrades it. [Review the upgrade requirements](docs/cluster.md#downgrades-and-recovery)
+  before recording support or adding learners.
+
 - With `raft-guarded-writes`, the leader can [record guarded write support](docs/cluster.md#recording-guarded-write-support)
   for the current membership. The observation survives restart and snapshot
   transfer. Membership changes clear it. Upgrade every replica before

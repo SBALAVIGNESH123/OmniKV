@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 
 use omni_engine::raft_impl::{OmniRaft, TypeConfig};
 use omni_engine::raft_network::{
-    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER,
+    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_CAPABILITY, PROTOCOL_HEADER,
 };
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use std::sync::Arc;
@@ -61,7 +61,7 @@ async fn guarded_capability(State(state): State<RaftState>) -> impl IntoResponse
         StatusCode::NO_CONTENT,
         [
             ("x-omnikv-guarded-v1", id.to_string()),
-            (PROTOCOL_HEADER, "1".to_owned()),
+            (PROTOCOL_HEADER, PROTOCOL_CAPABILITY.to_owned()),
         ],
     )
 }

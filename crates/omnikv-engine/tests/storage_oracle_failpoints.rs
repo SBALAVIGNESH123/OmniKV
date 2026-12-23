@@ -24,6 +24,58 @@ use tempfile::TempDir;
 /// process-global.
 static FAILPOINT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn raft_protocol_manifest_failure_prevents_log_append() {
+    use omni_engine::raft_storage::OmniRaftStorage;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftStorage};
+
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (point, fenced, version) in [
+        ("manifest::before_rename", false, 1),
+        ("manifest::sync_dir_after_rename", true, 3),
+        ("wal::sync", true, 3),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let db = open_db(dir.path());
+        let mut storage = OmniRaftStorage::new(db.clone());
+        let id = |i| LogId::new(CommittedLeaderId::new(1, 1), i);
+        let entry = Entry {
+            log_id: id(2),
+            payload: EntryPayload::Normal(format!(
+                "OMNI_PROTOCOL_V1 {}",
+                serde_json::to_string(&id(1)).unwrap()
+            )),
+        };
+        registry.arm(point);
+        let result = rt.block_on(storage.append_to_log(vec![entry.clone()]));
+        registry.reset();
+        assert!(result.is_err(), "{point}");
+        assert_eq!(db.is_write_fenced(), fenced, "{point}");
+        assert!(storage.read_log(2).is_none());
+        drop(storage);
+        drop(db);
+        let reopened = open_db(dir.path());
+        let mut storage = OmniRaftStorage::new(reopened.clone());
+        assert_eq!(
+            reopened.load_roots().manifest.format_version,
+            version,
+            "{point}"
+        );
+        if point != "wal::sync" {
+            assert!(storage.read_log(2).is_none());
+        }
+        rt.block_on(storage.append_to_log(vec![entry])).unwrap();
+        assert!(storage.read_log(2).is_some());
+        assert_eq!(reopened.load_roots().manifest.format_version, 3);
+    }
+}
+
 fn seed_failpoint_state(db: &OmniKV) -> BTreeMap<String, Option<String>> {
     let mut committed = BTreeMap::new();
     let seed_batches = [

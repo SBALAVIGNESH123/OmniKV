@@ -39,6 +39,65 @@ fn verify_keys(db: &OmniKV, prefix: &str, count: usize) {
 }
 
 #[test]
+fn overwrite_restore_requires_a_readable_target_version() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let (db, manifest, wal) = open_db(&src);
+    let archive = src.path().join("backup.tar.gz");
+    create_backup_with_wal(&db, &manifest, &wal, archive.to_str().unwrap()).unwrap();
+    let target = dst.path().join("manifest.json");
+    let unknown = br#"{"base_path":"base","heap_path":"heap","sstables":[],"format_version":4}"#;
+    std::fs::write(&target, unknown).unwrap();
+    let err = restore_backup(archive.to_str().unwrap(), dst.path().to_str().unwrap()).unwrap_err();
+    assert!(err.contains("unsupported manifest version 4"), "{err}");
+    assert_eq!(std::fs::read(target).unwrap(), unknown);
+}
+
+#[test]
+fn raft_protocol_backup_preserves_version_with_and_without_bound_wal() {
+    use omni_engine::Manifest;
+    use omni_engine::raft_storage::OmniRaftStorage;
+
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let archives = tempfile::tempdir().unwrap();
+    let (db, manifest, wal) = open_db(&src);
+    let plain = archives.path().join("plain.tar.gz");
+    create_backup_with_wal(&db, &manifest, &wal, plain.to_str().unwrap()).unwrap();
+    let storage = OmniRaftStorage::new(db.clone());
+    storage.append_log(2, "OMNI_PROTOCOL_V1 pending").unwrap();
+    let archive = archives.path().join("protected.tar.gz");
+    create_backup_with_wal(&db, &manifest, &wal, archive.to_str().unwrap()).unwrap();
+    let destination = dst.path().join("manifest.json");
+    for overwrite in [false, true] {
+        restore_backup(archive.to_str().unwrap(), dst.path().to_str().unwrap()).unwrap();
+        let restored = Manifest::load(destination.to_str().unwrap()).unwrap();
+        assert_eq!(restored.format_version, 3);
+        assert!(restored.wal_path.is_some());
+        let (db, manifest, wal) = open_db(&dst);
+        assert_eq!(
+            OmniRaftStorage::new(db.clone()).read_log(2).as_deref(),
+            Some("OMNI_PROTOCOL_V1 pending")
+        );
+        if overwrite {
+            let copy = archives.path().join("copy.tar.gz");
+            create_backup_with_wal(&db, &manifest, &wal, copy.to_str().unwrap()).unwrap();
+            let fresh = tempfile::tempdir().unwrap();
+            restore_backup(copy.to_str().unwrap(), fresh.path().to_str().unwrap()).unwrap();
+            let copied =
+                Manifest::load(fresh.path().join("manifest.json").to_str().unwrap()).unwrap();
+            assert_eq!(copied.format_version, 3);
+            assert!(copied.wal_path.is_some());
+        }
+    }
+    restore_backup(plain.to_str().unwrap(), dst.path().to_str().unwrap()).unwrap();
+    let restored = Manifest::load(destination.to_str().unwrap()).unwrap();
+    assert_eq!(restored.format_version, 3);
+    let (db, _, _) = open_db(&dst);
+    assert!(OmniRaftStorage::new(db).read_log(2).is_none());
+}
+
+#[test]
 fn plain_backup_restore_roundtrip_uses_public_contract() {
     let source_dir = tempfile::tempdir().expect("source dir");
     let restore_dir = tempfile::tempdir().expect("restore dir");

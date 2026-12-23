@@ -19,6 +19,7 @@ const WAIT: Duration = Duration::from_secs(15);
 struct Faults {
     legacy: AtomicBool,
     writes_only: AtomicBool,
+    unprotected_records: AtomicBool,
     block_protocol: AtomicBool,
     disconnect_after_probe: AtomicBool,
     offline: AtomicBool,
@@ -107,6 +108,15 @@ impl Node {
                         && matches!(path, GUARDED_CAPABILITY | GUARDED_APPEND | PROTOCOL_APPEND)
                     {
                         return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if path == GUARDED_CAPABILITY
+                        && control.unprotected_records.load(Ordering::SeqCst)
+                    {
+                        let mut response = next.run(req).await;
+                        response
+                            .headers_mut()
+                            .insert(PROTOCOL_HEADER, "1".parse().unwrap());
+                        return response;
                     }
                     if control.writes_only.load(Ordering::SeqCst) {
                         if path == GUARDED_CAPABILITY {
@@ -924,6 +934,30 @@ fn protocol_record_during_write_probe_causes_index_conflict() {
     for voter in [&leader, &a, &b] {
         voter.wait_applied(before + 1);
         assert_eq!(values(&voter.db).0, None);
+    }
+    for voter in [leader, a, b] {
+        voter.stop();
+    }
+}
+
+#[test]
+fn protocol_record_requires_downgrade_protection_before_proposal() {
+    let [leader, a, b] = protocol_cluster();
+    let before = leader.gateway.applied_index();
+    a.faults.unprotected_records.store(true, Ordering::SeqCst);
+    let error = leader.gateway.record_guarded_protocol().unwrap_err();
+    assert!(
+        error.to_string().contains("downgrade protection"),
+        "{error}"
+    );
+    assert_eq!(leader.gateway.applied_index(), before);
+    assert_eq!(leader.db.load_roots().manifest.format_version, 1);
+    a.faults.unprotected_records.store(false, Ordering::SeqCst);
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    assert_eq!(index, before + 1);
+    for voter in [&leader, &a, &b] {
+        voter.wait_applied(index);
+        assert_eq!(voter.db.load_roots().manifest.format_version, 3);
     }
     for voter in [leader, a, b] {
         voter.stop();

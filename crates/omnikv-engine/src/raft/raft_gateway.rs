@@ -373,7 +373,7 @@ impl ClusterGateway {
                 let required = match capability {
                     GuardedCapability::Writes => "guarded write support",
                     GuardedCapability::ProtocolRecord => {
-                        "guarded write and protocol record support"
+                        "guarded writes and protocol record downgrade protection"
                     }
                 };
                 return Err(crate::OmniError::IoError(format!(

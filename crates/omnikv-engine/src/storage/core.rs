@@ -1783,6 +1783,8 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 /// the manifest, ensuring older v1-only binaries fail closed instead of opening
 /// a stale fallback `wal.bin`.
 pub const MANIFEST_FORMAT_VERSION_WITH_WAL_PATH: u32 = 2;
+/// Readers must understand guarded Raft protocol records before replaying the WAL.
+pub const MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL: u32 = 3;
 
 fn default_manifest_format_version() -> u32 {
     MANIFEST_FORMAT_VERSION
@@ -1944,10 +1946,7 @@ pub struct Manifest {
     /// stay rejected even after restart.
     #[serde(default)]
     pub read_seq_floor: u64,
-    /// Optional manifest-bound WAL path. When `Some`, `Manifest::save` writes
-    /// [`MANIFEST_FORMAT_VERSION_WITH_WAL_PATH`] (`2`) so older v1-only
-    /// binaries fail closed, and `OmniKV::open` requires this WAL file to
-    /// exist rather than recreating an empty fallback `wal.bin`.
+    /// A bound WAL requires manifest version 2 or later and must exist on open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_path: Option<String>,
     /// Format version. Missing in old manifests → treated as v1.
@@ -1960,10 +1959,10 @@ impl Manifest {
         let content = std::fs::read_to_string(path)?;
         let m: Self =
             serde_json::from_str(&content).map_err(|e| OmniError::IoError(e.to_string()))?;
-        if m.format_version > MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
+        if m.format_version > MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
             return Err(OmniError::UnsupportedVersion {
                 found: m.format_version,
-                supported: MANIFEST_FORMAT_VERSION_WITH_WAL_PATH,
+                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL,
             });
         }
         if m.wal_path.is_some() && m.format_version < MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
@@ -1974,13 +1973,19 @@ impl Manifest {
         }
         Ok(m)
     }
-    fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
-        let mut to_save = self.clone();
-        to_save.format_version = if to_save.wal_path.is_some() {
+    pub(crate) fn required_version(&self) -> u32 {
+        if self.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            self.format_version
+        } else if self.wal_path.is_some() {
             MANIFEST_FORMAT_VERSION_WITH_WAL_PATH
         } else {
             MANIFEST_FORMAT_VERSION
-        };
+        }
+    }
+
+    fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
+        let mut to_save = self.clone();
+        to_save.format_version = self.required_version();
         let content = serde_json::to_string(&to_save).map_err(|e| {
             AtomicReplaceError::BeforeRename(OmniError::IoError(format!(
                 "Manifest serialize: {}",
@@ -3677,6 +3682,7 @@ impl OmniKV {
             sequence_exhausted: AtomicBool::new(sequence_exhausted),
             db_lock,
         });
+        db.protect_existing_raft_protocol()?;
         db.sync_prepared_2pc_reservations()?;
         db.scan_buffer_pool.clear();
         Ok(db)
@@ -3822,6 +3828,32 @@ impl OmniKV {
                     .into()
             });
         Err(OmniError::IoError(reason))
+    }
+
+    pub(crate) fn require_raft_protocol_manifest(&self) -> Result<(), OmniError> {
+        if self.roots.load().manifest.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            return Ok(());
+        }
+        let _transition = self
+            .transition_guard
+            .read()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _write = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("Raft manifest upgrade".into()))?;
+        let current = self.roots.load();
+        if current.manifest.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            return Ok(());
+        }
+        let mut manifest = current.manifest.as_ref().clone();
+        manifest.format_version = MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL;
+        self.publish_manifest_or_fence(&manifest, None)?;
+        self.update_roots(|r| StorageRoots {
+            manifest: Arc::new(manifest),
+            ..r.clone()
+        });
+        Ok(())
     }
 
     fn publish_manifest_or_fence(

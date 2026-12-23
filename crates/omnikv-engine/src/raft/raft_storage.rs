@@ -102,6 +102,31 @@ impl GuardedProtocolRecord {
 }
 
 impl OmniKV {
+    pub(crate) fn protect_existing_raft_protocol(&self) -> Result<(), crate::OmniError> {
+        if self.load_roots().manifest.format_version >= crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+        {
+            // A previous process may have stopped between rename and directory sync.
+            return crate::storage::core::sync_parent_dir(std::path::Path::new(
+                &self.manifest_path,
+            ));
+        }
+        if self
+            .find_latest_internal(PROTOCOL_KEY)?
+            .is_some_and(|value| value != "null")
+        {
+            return self.require_raft_protocol_manifest();
+        }
+        // A replica can have a durable protocol entry before it applies the record.
+        let end = format!("{RAFT_LOG_PREFIX}{:020}", u64::MAX);
+        let mut logs = self.scan_iter_inner(RAFT_LOG_PREFIX, &end, u64::MAX)?;
+        while let Some((key, raw)) = logs.try_next()? {
+            if parse_canonical_raft_log_key(&key).is_some() && stored_protocol_entry(&raw) {
+                return self.require_raft_protocol_manifest();
+            }
+        }
+        Ok(())
+    }
+
     /// Return the local observation, which can lag the leader or be absent after an upgrade.
     pub fn guarded_protocol_record(
         &self,
@@ -192,6 +217,9 @@ impl OmniRaftStorage {
 
     /// Append (or overwrite) a log entry at the given index.
     pub fn append_log(&self, index: u64, entry: &str) -> Result<(), crate::OmniError> {
+        if stored_protocol_entry(entry) {
+            self.db.require_raft_protocol_manifest()?;
+        }
         let key = format!("{}{:020}", RAFT_LOG_PREFIX, index);
         let mut batch = WriteBatch::new();
         batch.set(&key, entry.to_string())?;
@@ -468,6 +496,16 @@ fn storage_write_err(e: impl std::fmt::Display) -> openraft::StorageError<u64> {
         openraft::ErrorVerb::Write,
         std::io::Error::other(e.to_string()),
     )
+}
+
+fn protocol_entry(entry: &Entry<TypeConfig>) -> bool {
+    matches!(&entry.payload, EntryPayload::Normal(data) if data.starts_with(crate::raft_command::PROTOCOL_V1))
+}
+
+fn stored_protocol_entry(raw: &str) -> bool {
+    raw.starts_with(crate::raft_command::PROTOCOL_V1)
+        || (raw.contains(crate::raft_command::PROTOCOL_V1)
+            && serde_json::from_str::<Entry<TypeConfig>>(raw).is_ok_and(|e| protocol_entry(&e)))
 }
 
 fn parse_canonical_raft_log_key(key: &str) -> Option<u64> {
@@ -783,6 +821,11 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let mut batch = WriteBatch::new();
         let mut last_log_id = None;
         for entry in entries {
+            if protocol_entry(&entry) {
+                self.db
+                    .require_raft_protocol_manifest()
+                    .map_err(storage_write_err)?;
+            }
             let key = format!("{}{:020}", RAFT_LOG_PREFIX, entry.log_id.index);
             let val = serde_json::to_string(&entry).map_err(|e| storage_write_err(&e))?;
             batch.set(&key, val).map_err(|e| storage_write_err(&e))?;
@@ -1142,6 +1185,11 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         &mut self,
         entries: &[Entry<TypeConfig>],
     ) -> Result<Vec<String>, StorageError<u64>> {
+        if entries.iter().any(protocol_entry) {
+            self.db
+                .require_raft_protocol_manifest()
+                .map_err(storage_write_err)?;
+        }
         let mut res = Vec::with_capacity(entries.len());
         let mut batch = WriteBatch::new();
         let mut last_applied = None;
@@ -1710,7 +1758,11 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         OmniKV::init_empty_storage_files(&tmp_base_path, &tmp_heap_path)
             .map_err(|e| io_err(&format!("init tmp storage files: {}", e)))?;
         let tmp_manifest = crate::Manifest {
-            format_version: crate::MANIFEST_FORMAT_VERSION,
+            format_version: if envelope.guarded_protocol.is_some() {
+                crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+            } else {
+                self.db.load_roots().manifest.format_version
+            },
             heap_path: tmp_heap_path.clone(),
             base_path: tmp_base_path.clone(),
             sstables: vec![],
