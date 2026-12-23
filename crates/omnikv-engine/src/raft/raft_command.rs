@@ -9,7 +9,10 @@
 //! The legacy wire form `"SET <key> <value>"` (used by the pre-cluster
 //! tests) still applies through the same path.
 
-use crate::WriteBatch;
+use crate::{OmniError, WriteBatch};
+
+pub(crate) const AT_INDEX: &str = "OMNI_AT_V1 ";
+pub(crate) const INDEX_CONFLICT: &str = "INDEX_CONFLICT";
 
 /// One set operation inside a replicated command.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -51,14 +54,69 @@ impl RaftCommand {
         serde_json::from_str(entry).ok()
     }
 
-    /// Builds a command from a staged write batch. Keys must be UTF-8 —
-    /// every write surface in this codebase (REST, SQL, KV grammar,
-    /// TCP) is string-keyed, so this holds for anything a client can
-    /// produce.
-    pub fn from_batch(batch: &WriteBatch) -> Self {
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) fn encode_at(&self, index: u64) -> Result<String, crate::OmniError> {
+        use crate::storage::core::MAX_VALUE_SIZE;
+        use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+
+        let data = format!("{AT_INDEX}{index} {}", self.encode());
+        if data.len() > MAX_VALUE_SIZE {
+            return Err(crate::OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        // The log stores the entire JSON entry, including a second layer
+        // of escaping. Reserve room for the largest possible leader ID.
+        let entry = Entry::<crate::raft_impl::TypeConfig> {
+            log_id: LogId::new(CommittedLeaderId::new(u64::MAX, u64::MAX), u64::MAX),
+            payload: EntryPayload::Normal(data),
+        };
+        let encoded =
+            serde_json::to_vec(&entry).map_err(|e| crate::OmniError::IoError(e.to_string()))?;
+        if encoded.len() > MAX_VALUE_SIZE {
+            return Err(crate::OmniError::ValueTooLarge(MAX_VALUE_SIZE));
+        }
+        let EntryPayload::Normal(data) = entry.payload else {
+            unreachable!()
+        };
+        Ok(data)
+    }
+
+    // Every replica checks the committed position, even when applying a group of entries.
+    pub(crate) fn decode_at(entry: &str, index: u64) -> Result<Option<Self>, &'static str> {
+        let Some(rest) = entry.strip_prefix(AT_INDEX) else {
+            return Ok(Self::decode(entry));
+        };
+        let (target, data) = rest.split_once(' ').ok_or("ERR")?;
+        let target = target.parse::<u64>().map_err(|_| "ERR")?;
+        if target != index {
+            return Err(INDEX_CONFLICT);
+        }
+        let cmd = Self::decode(data).ok_or("ERR")?;
+        if target == 0 || cmd.ssi.is_some() || cmd.protects_system_keys().is_err() {
+            return Err("ERR");
+        }
+        Ok(Some(cmd))
+    }
+
+    /// Raft stores keys as JSON strings. Reject the entire batch if any key is invalid UTF-8.
+    pub fn from_batch(batch: &WriteBatch) -> Result<Self, OmniError> {
+        fn text_key(key: &[u8]) -> Result<String, OmniError> {
+            std::str::from_utf8(key)
+                .map(str::to_owned)
+                .map_err(|_| OmniError::IoError("Raft writes require UTF-8 keys".into()))
+        }
+
         let mut cmd = Self::default();
-        Self::fill_from_batch(&mut cmd, batch);
-        cmd
+        for (key, value, expiry) in &batch.buffered_writes {
+            cmd.sets.push(SetOp {
+                key: text_key(key)?,
+                value: value.clone(),
+                ttl: *expiry,
+            });
+        }
+        for key in &batch.buffered_deletes {
+            cmd.dels.push(text_key(key)?);
+        }
+        Ok(cmd)
     }
 
     /// Builds a transaction-COMMIT command: the batch plus the SSI record
@@ -69,27 +127,10 @@ impl RaftCommand {
     pub fn from_batch_with_ssi(
         batch: &WriteBatch,
         ssi: crate::transaction::SsiCommitRecord,
-    ) -> Self {
-        let mut cmd = Self::default();
-        Self::fill_from_batch(&mut cmd, batch);
+    ) -> Result<Self, OmniError> {
+        let mut cmd = Self::from_batch(batch)?;
         cmd.ssi = Some(ssi);
-        cmd
-    }
-
-    fn fill_from_batch(cmd: &mut Self, batch: &WriteBatch) {
-        // Writes and deletes are disjoint per batch construction (a
-        // later op of the same key replaces the earlier one), so a
-        // single pass preserves the batch's semantics.
-        for (key, value, expiry) in &batch.buffered_writes {
-            cmd.sets.push(SetOp {
-                key: String::from_utf8_lossy(key).into_owned(),
-                value: value.clone(),
-                ttl: *expiry,
-            });
-        }
-        for key in &batch.buffered_deletes {
-            cmd.dels.push(String::from_utf8_lossy(key).into_owned());
-        }
+        Ok(cmd)
     }
 
     /// Whether the command carries any mutation. An SSI record is not
@@ -146,6 +187,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guarded_entries_reject_malformed_or_reserved_commands() {
+        for entry in [
+            "OMNI_AT_V1 1",
+            "OMNI_AT_V1 xyz {}",
+            "OMNI_AT_V1 1 SET k value",
+            r#"OMNI_AT_V1 1 {"dels":["__2PC_PREPARE__/a"]}"#,
+            r#"OMNI_AT_V1 1 {"dels":["__sys__/raft/meta"]}"#,
+        ] {
+            assert_eq!(RaftCommand::decode_at(entry, 1).unwrap_err(), "ERR");
+        }
+        let entry = r#"OMNI_AT_V1 1 {"dels":["k"]}"#;
+        assert!(RaftCommand::decode(entry).is_none());
+        assert_eq!(
+            RaftCommand::decode_at(entry, 2).unwrap_err(),
+            INDEX_CONFLICT
+        );
+    }
+
+    #[test]
     fn command_round_trips_through_log_entry_form() {
         let cmd = RaftCommand {
             sets: vec![SetOp {
@@ -178,7 +238,8 @@ mod tests {
                 read_keys: vec!["r".into()],
                 read_ranges: vec![("a".into(), "z".into())],
             },
-        );
+        )
+        .unwrap();
         let decoded = RaftCommand::decode(&cmd.encode()).expect("decodes");
         let ssi = decoded.ssi.expect("ssi record survived the round trip");
         assert_eq!(ssi.txn_id, 7);

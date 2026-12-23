@@ -4,6 +4,15 @@
 
 ### Added
 
+- Embedded Raft callers can opt into `commit_batch_after_raft_index` to
+  prevent a retry from overwriting a later write. Upgrade every replica
+  before using the `raft-guarded-writes` feature. Older binaries skip these
+  entries and can diverge. With this feature, pass the database's
+  `ClusterGateway` to `raft_init::add_learner` and `raft_init::change_membership`
+  in place of the raw Raft handle. Learner registration returns after local
+  membership application. Promotion checks replication progress separately.
+  See [guarded batches](docs/cluster.md#guarded-batches-in-the-embedded-engine).
+
 - Cluster mode is real (issue #113): `OMNIKV_NODE_ID` + `OMNIKV_RAFT_ADDR`
   boot an actual openraft node, serve consensus RPCs on a dedicated
   plaintext listener, and route EVERY client write (REST, QUIC, TCP,
@@ -87,6 +96,11 @@
   gap, #121.)
 
 ### Fixed
+
+- Raft rejects an entire batch if a set or delete key contains invalid
+  UTF-8. This prevents malformed byte keys from overwriting a different
+  key. Rust callers of `RaftCommand::from_batch` and
+  `RaftCommand::from_batch_with_ssi` must now handle a `Result` in all builds.
 
 - REST batches reject invalid operations before committing any changes.
   Supply a string value for every `set`, including an explicit `""` for an

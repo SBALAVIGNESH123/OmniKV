@@ -7,6 +7,12 @@ use openraft::{BasicNode, Config, Raft};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(feature = "raft-guarded-writes")]
+pub(crate) enum MembershipChange {
+    Add(u64, BasicNode),
+    Voters(std::collections::BTreeSet<u64>),
+}
+
 /// Initialize a new single-node Raft cluster.
 pub async fn init_single_node(
     raft: &Raft<TypeConfig>,
@@ -27,25 +33,41 @@ pub async fn init_single_node(
 }
 
 /// Add a learner node to the cluster (called on the leader).
+/// With guarded writes, use the database's gateway. Success means the leader
+/// applied the membership entry. The learner catches up asynchronously.
 pub async fn add_learner(
-    raft: &Raft<TypeConfig>,
+    #[cfg(not(feature = "raft-guarded-writes"))] raft: &Raft<TypeConfig>,
+    #[cfg(feature = "raft-guarded-writes")] gateway: &crate::raft_gateway::ClusterGateway,
     node_id: u64,
     addr: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let node = BasicNode {
         addr: addr.to_string(),
     };
+    #[cfg(feature = "raft-guarded-writes")]
+    gateway
+        .update_membership(MembershipChange::Add(node_id, node))
+        .await?;
+    #[cfg(not(feature = "raft-guarded-writes"))]
     raft.add_learner(node_id, node, true).await?;
     tracing::info!("Added learner node {} at {}", node_id, addr);
     Ok(())
 }
 
 /// Promote learners to full voting members.
+/// With guarded writes, use the same gateway installed on the database.
+/// Retry after replication catches up if the leader reports a lagging learner.
 pub async fn change_membership(
-    raft: &Raft<TypeConfig>,
+    #[cfg(not(feature = "raft-guarded-writes"))] raft: &Raft<TypeConfig>,
+    #[cfg(feature = "raft-guarded-writes")] gateway: &crate::raft_gateway::ClusterGateway,
     member_ids: Vec<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let members: std::collections::BTreeSet<u64> = member_ids.into_iter().collect();
+    #[cfg(feature = "raft-guarded-writes")]
+    gateway
+        .update_membership(MembershipChange::Voters(members))
+        .await?;
+    #[cfg(not(feature = "raft-guarded-writes"))]
     raft.change_membership(members, false).await?;
     tracing::info!("Membership changed successfully");
     Ok(())

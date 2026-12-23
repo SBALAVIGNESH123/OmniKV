@@ -1553,7 +1553,9 @@ fn build_write_batch(writes: &[DistWrite]) -> Result<WriteBatch, String> {
                 .map_err(|error| error.to_string())?,
         }
     }
-    crate::raft_command::RaftCommand::from_batch(&batch).protects_system_keys()?;
+    crate::raft_command::RaftCommand::from_batch(&batch)
+        .map_err(|e| e.to_string())?
+        .protects_system_keys()?;
     Ok(batch)
 }
 
@@ -1703,7 +1705,7 @@ fn commit_entry_exceeds_storage_limit(
             read_keys: Vec::new(),
             read_ranges: Vec::new(),
         },
-    );
+    )?;
     let raft_entry = openraft::Entry::<crate::raft_impl::TypeConfig> {
         log_id: openraft::LogId::new(
             openraft::CommittedLeaderId::new(u64::MAX, u64::MAX),
@@ -3346,12 +3348,13 @@ mod tests {
                 read_keys: Vec::new(),
                 read_ranges: Vec::new(),
             },
-        );
+        )
+        .unwrap();
         let mut follow_up_batch = WriteBatch::new();
         follow_up_batch
             .set("grouped_follow_up", "after".into())
             .unwrap();
-        let cmd2 = crate::raft_command::RaftCommand::from_batch(&follow_up_batch);
+        let cmd2 = crate::raft_command::RaftCommand::from_batch(&follow_up_batch).unwrap();
 
         let mut raft_storage = crate::raft_storage::OmniRaftStorage::new(db.clone());
         let leader = openraft::CommittedLeaderId::new(1, 1);
@@ -3512,19 +3515,22 @@ mod tests {
             .unwrap();
         let t2_cmd = crate::raft_command::RaftCommand::from_batch(&make_batch(
             2, t2, "PREPARED", "shared_k",
-        ));
+        ))
+        .unwrap();
         let t3_cmd = crate::raft_command::RaftCommand::from_batch(&make_batch(
             2,
             t3,
             "PREPARED",
             "grouped_k",
-        ));
+        ))
+        .unwrap();
         let t4_cmd = crate::raft_command::RaftCommand::from_batch(&make_batch(
             2,
             t4,
             "PREPARED",
             "grouped_k",
-        ));
+        ))
+        .unwrap();
         let entries = [
             openraft::Entry {
                 log_id: openraft::LogId::new(leader, 1),
@@ -3707,7 +3713,7 @@ mod tests {
 
         let mut del_batch = WriteBatch::new();
         del_batch.delete(&participant_prepare_key(2, t1)).unwrap();
-        let del_cmd = crate::raft_command::RaftCommand::from_batch(&del_batch);
+        let del_cmd = crate::raft_command::RaftCommand::from_batch(&del_batch).unwrap();
         let mut raft_storage = crate::raft_storage::OmniRaftStorage::new(db.clone());
         let leader = openraft::CommittedLeaderId::new(1, 1);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -3789,7 +3795,7 @@ mod tests {
                 serde_json::to_string(&presumed_abort).unwrap(),
             )
             .unwrap();
-        let pa_cmd = crate::raft_command::RaftCommand::from_batch(&pa_abort);
+        let pa_cmd = crate::raft_command::RaftCommand::from_batch(&pa_abort).unwrap();
         let pa_resp = rt
             .block_on(openraft::RaftStorage::apply_to_state_machine(
                 &mut raft_storage,
@@ -3884,7 +3890,7 @@ mod tests {
             "invalid participant state must be rejected"
         );
 
-        let bad_cmd = crate::raft_command::RaftCommand::from_batch(&malformed);
+        let bad_cmd = crate::raft_command::RaftCommand::from_batch(&malformed).unwrap();
         let mut raft_storage = crate::raft_storage::OmniRaftStorage::new(db.clone());
         let leader = openraft::CommittedLeaderId::new(1, 1);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -4023,7 +4029,7 @@ mod tests {
 
         let mut rogue_batch = WriteBatch::new();
         rogue_batch.set("reserved_k", "rogue_v".into()).unwrap();
-        let rogue_cmd = crate::raft_command::RaftCommand::from_batch(&rogue_batch);
+        let rogue_cmd = crate::raft_command::RaftCommand::from_batch(&rogue_batch).unwrap();
 
         let mut raft_storage = crate::raft_storage::OmniRaftStorage::new(db.clone());
         let leader = openraft::CommittedLeaderId::new(1, 1);
@@ -4076,7 +4082,7 @@ mod tests {
             db.commit_batch(&local_plain).is_err(),
             "local admission must block tentative prepared key"
         );
-        let committed_cmd = crate::raft_command::RaftCommand::from_batch(&local_plain);
+        let committed_cmd = crate::raft_command::RaftCommand::from_batch(&local_plain).unwrap();
         let apply_res = rt
             .block_on(openraft::RaftStorage::apply_to_state_machine(
                 &mut raft_storage,
@@ -4130,7 +4136,7 @@ mod tests {
                 serde_json::to_string(&abort_entry).unwrap(),
             )
             .unwrap();
-        let cmd = crate::raft_command::RaftCommand::from_batch(&abort_batch);
+        let cmd = crate::raft_command::RaftCommand::from_batch(&abort_batch).unwrap();
         let mut raft_storage = crate::raft_storage::OmniRaftStorage::new(db.clone());
         let leader = openraft::CommittedLeaderId::new(1, 1);
         let rt = tokio::runtime::Builder::new_current_thread()

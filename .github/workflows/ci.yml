@@ -415,6 +415,10 @@ jobs:
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
     - name: Raft cluster
       run: cargo test -p omnikv-engine --test raft_cluster --locked -- --test-threads=1
+    - name: Guarded batch retries
+      run: cargo test -p omnikv-engine --test raft_cluster --locked --features raft-guarded-writes guarded_batch -- --test-threads=1
+    - name: Guarded writes across elections and incompatible peers
+      run: cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked guarded_cluster -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
     - name: Run partition and restart tests with one client runtime worker per server
@@ -436,6 +440,8 @@ jobs:
     - run: cargo clippy --workspace --all-targets --locked -- -D warnings
     - run: cargo clippy -p omnikv-engine --all-targets --features failpoints --locked -- -D warnings
     - run: cargo clippy -p omnikv-engine --all-targets --features failpoints,commit-timing --locked -- -D warnings
+    - run: cargo clippy -p omnikv-engine --all-targets --features raft-guarded-writes --locked -- -D warnings
+    - run: cargo clippy -p omnikv-server --all-targets --features raft-guarded-writes --locked -- -D warnings
 
   benchmark-smoke:
     name: Benchmark Smoke

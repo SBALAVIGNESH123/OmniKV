@@ -1243,7 +1243,18 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                     // legacy "SET <key> <value>" text form still applies,
                     // so pre-cluster log entries and the storage tests
                     // keep their meaning.
-                    if let Some(mut cmd) = crate::raft_command::RaftCommand::decode(req) {
+                    let command = match crate::raft_command::RaftCommand::decode_at(
+                        req,
+                        entry.log_id.index,
+                    ) {
+                        Ok(command) => command,
+                        Err(reason) => {
+                            res.push(reason.to_owned());
+                            last_applied = Some(entry.log_id);
+                            continue;
+                        }
+                    };
+                    if let Some(mut cmd) = command {
                         let system_key = cmd.sets.iter().any(|op| {
                             op.key == "__COMMIT_MARKER__" || op.key.starts_with("__sys__/raft/")
                         }) || cmd
@@ -2464,7 +2475,9 @@ mod tests {
         let mut b1 = WriteBatch::new();
         b1.set("__2PC_PREPARE__/10/1_1", prep_entry.to_string())
             .expect("stage prepare");
-        let cmd1 = crate::raft_command::RaftCommand::from_batch(&b1).encode();
+        let cmd1 = crate::raft_command::RaftCommand::from_batch(&b1)
+            .unwrap()
+            .encode();
         storage
             .apply_to_state_machine(&[Entry {
                 log_id: LogId::new(leader, 1),
@@ -2500,19 +2513,25 @@ mod tests {
                 Entry {
                     log_id: LogId::new(leader, 2),
                     payload: EntryPayload::Normal(
-                        crate::raft_command::RaftCommand::from_batch(&b2).encode(),
+                        crate::raft_command::RaftCommand::from_batch(&b2)
+                            .unwrap()
+                            .encode(),
                     ),
                 },
                 Entry {
                     log_id: LogId::new(leader, 3),
                     payload: EntryPayload::Normal(
-                        crate::raft_command::RaftCommand::from_batch(&b3).encode(),
+                        crate::raft_command::RaftCommand::from_batch(&b3)
+                            .unwrap()
+                            .encode(),
                     ),
                 },
                 Entry {
                     log_id: LogId::new(leader, 4),
                     payload: EntryPayload::Normal(
-                        crate::raft_command::RaftCommand::from_batch(&b4).encode(),
+                        crate::raft_command::RaftCommand::from_batch(&b4)
+                            .unwrap()
+                            .encode(),
                     ),
                 },
             ])

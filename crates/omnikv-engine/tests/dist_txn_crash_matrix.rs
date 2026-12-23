@@ -911,7 +911,8 @@ fn apply_clustered_blind_write_ssi(db: &Arc<OmniKV>, txn_id: u64, key: &str, val
     let cmd = RaftCommand::from_batch_with_ssi(
         &batch,
         SsiCommitRecord::new(txn_id, vec![key.into()], vec![], vec![]),
-    );
+    )
+    .unwrap();
     let mut storage = OmniRaftStorage::new(db.clone());
     let entry: Entry<OmniTypeConfig> = Entry {
         log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),

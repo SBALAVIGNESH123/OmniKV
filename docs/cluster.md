@@ -163,6 +163,95 @@ then [apply it after failover](distributed-correctness.md#losing-replication-rep
 without a client retry. A local `GET` can miss that value. Replaying
 a `SET` or `DELETE` blindly could overwrite or remove a newer value.
 
+## Guarded batches in the embedded engine
+
+The optional `raft-guarded-writes` feature adds
+`OmniKV::commit_batch_after_raft_index(&batch, after)`. It restricts a
+nonempty batch to one position in the cluster log. The client-facing
+network APIs keep their existing behaviour.
+
+Raft encodes keys as JSON strings. Both ordinary and guarded Raft writes
+reject a batch before proposal if any set or delete key is invalid UTF-8.
+The rejection leaves the saved position available unless another entry
+consumes it.
+
+**Upgrade all voters and learners before enabling the writer.** All builds
+of this version can apply `OMNI_AT_V1` entries. Older binaries skip them
+and can silently diverge. Keep old nodes out of the cluster and do not
+downgrade or replay these logs with an older binary.
+
+In a multi-node deployment, pass a clone of the authenticated `OmniNetwork`
+used by OpenRaft to `ClusterGateway::with_peer_network`. The server does this
+when built with the feature. Before submitting a guarded batch, the gateway
+checks every other voter and learner over the peer connection. Missing,
+unreachable or misidentified peers block new guarded writes. A membership
+change during the checks also invalidates admission.
+
+Allow authenticated `GET /raft/guarded-v1/capability` and
+`POST /raft/guarded-v1/append` on the Raft listener. Replication uses the
+versioned append route for any group containing a guarded entry, including
+catch-up. There is no fallback to the legacy route. Mixed versions remain
+unsupported once guarded writes are in use.
+
+### Membership changes
+
+Use one gateway per node. On the leader, pass the gateway installed on
+`OmniKV` to `raft_init::add_learner` and `raft_init::change_membership`
+when building with `raft-guarded-writes`. The default build keeps the
+original Raft handle parameter. The guarded helpers check a new learner's
+identity and capability before adding it and recheck before promotion.
+
+With guarded writes enabled, `add_learner` returns once the leader has
+applied the membership entry. Replication to the learner continues in the
+background. An offline learner still blocks guarded writes at the peer
+check, but it does not hold the membership lock while catching up.
+Restore connectivity before retrying. To promote a learner, call
+`change_membership` separately. The leader checks that the learner has
+replicated through the committed position observed at the start of that
+request. If the learner is behind, let it catch up and retry promotion.
+
+Membership changes and guarded writes exclude each other on that gateway.
+If either reports an operation in progress, wait for it to finish. A
+cancelled administration request can still commit. Check membership
+before resubmitting it.
+
+Do not use raw OpenRaft membership calls alongside guarded writes. Raw
+handles and other gateway instances bypass this local coordination. If
+external tooling manages membership, stop guarded writes across the cluster,
+drain pending proposals, verify every incoming peer before joining or
+promoting it, and resume only after the new membership has committed.
+
+### Retrying a guarded batch
+
+1. Obtain the leader's applied index from `ClusterGateway::applied_index()`.
+   Persist it with the exact batch before the first attempt. Do not use a
+   local storage sequence number as a Raft index.
+2. Call the method with that index. For example, `after = 41` permits the
+   batch to take effect only at log index 42.
+3. If the reply is lost, retry with the **same** batch and index in the same
+   cluster history. Refreshing the index authorizes another write. Discard
+   outstanding retries after restoring or recreating a cluster.
+
+`GuardedWrite::Applied(42)` confirms application. `GuardedWrite::Conflict`
+means that position was consumed. The first attempt, an unrelated write,
+an election or a membership change could have taken it. Reconcile the
+outcome before deciding whether to issue a new operation. A conflict
+does not recover the original acknowledgement.
+
+If the node returns `Raft index not yet applied`, it has not reached the
+saved index. Wait for it to catch up or retry on the current leader with
+the same batch and index. For `NotLeader`, use the leader hint or wait
+for an election. For `Raft state changed during guarded write checks`,
+retry once the cluster stabilizes. Always reuse the original batch and
+index. A new index authorizes a new operation.
+
+The leader can reject an already consumed position before proposing.
+Every replica also compares the target with the committed entry's index.
+A mismatch advances the applied index without changing user data. This
+gives at-most-once application for one saved position without retaining
+per-request records. Competing writes to unrelated keys can cause conflicts,
+so use this guard where the caller can tolerate contention across the log.
+
 ## Read semantics
 
 TCP `GET` and `SCAN` read the node's local applied state. An isolated

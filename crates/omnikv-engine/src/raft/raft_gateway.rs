@@ -17,6 +17,17 @@
 use crate::raft_command::RaftCommand;
 use crate::raft_impl::OmniRaft;
 
+/// Result of a write restricted to one Raft log position.
+#[cfg(feature = "raft-guarded-writes")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum GuardedWrite {
+    /// The batch was applied at this log index.
+    Applied(u64),
+    /// The position was consumed. An earlier attempt may have succeeded.
+    Conflict,
+}
+
 /// What a successful proposal tells the caller.
 #[derive(Debug, Clone, Copy)]
 pub struct WriteAck {
@@ -82,6 +93,10 @@ impl std::fmt::Display for RaftWriteError {
 /// The server-wide handle for cluster writes. Cheap to clone via `Arc`.
 pub struct ClusterGateway {
     raft: OmniRaft,
+    #[cfg(feature = "raft-guarded-writes")]
+    peer_network: Option<crate::raft_network::OmniNetwork>,
+    #[cfg(feature = "raft-guarded-writes")]
+    admission: std::sync::Arc<tokio::sync::RwLock<()>>,
     /// One mutating command in flight: proposal, commit, and local apply
     /// complete before the next proposal starts. This is what makes the
     /// leader's committed view gap-free for the next write's checks.
@@ -135,6 +150,10 @@ impl ClusterGateway {
         let consensus_handle = consensus_rt.handle().clone();
         Self {
             raft,
+            #[cfg(feature = "raft-guarded-writes")]
+            peer_network: None,
+            #[cfg(feature = "raft-guarded-writes")]
+            admission: std::sync::Arc::default(),
             flight: tokio::sync::Mutex::new(()),
             consensus_rt,
             consensus_handle,
@@ -172,9 +191,14 @@ impl ClusterGateway {
                 commit_seq: 0,
             });
         }
+        let (index, data) = self.submit_locked(cmd.encode()).await?;
+        Self::applied_ack(index, &data)
+    }
+
+    async fn submit_locked(&self, entry: String) -> Result<(u64, String), RaftWriteError> {
         let resp = self
             .raft
-            .client_write(cmd.encode())
+            .client_write(entry)
             .await
             .map_err(|e| match e.api_error() {
                 Some(openraft::error::ClientWriteError::ForwardToLeader(fwd)) => {
@@ -192,15 +216,18 @@ impl ClusterGateway {
                     RaftWriteError::other(format!("cluster write applied but await failed: {e}"))
                 })?;
         }
+        Ok((index, resp.data))
+    }
+
+    fn applied_ack(index: u64, data: &str) -> Result<WriteAck, RaftWriteError> {
         // The state machine reports the commit marker it stamped for this
         // entry. Parsing it (rather than reading db.get_seq() now) is what
         // keeps the SSI commit record exact against concurrent bookkeeping
         // commits — see OmniRaftStorage::apply_to_state_machine.
-        let commit_seq = resp.data.parse::<u64>().map_err(|_| {
+        let commit_seq = data.parse::<u64>().map_err(|_| {
             RaftWriteError::other(format!(
-                "apply at index {index} returned no commit marker (got {:?}) — \
-                 the entry was rejected or the response is malformed",
-                resp.data
+                "apply at index {index} returned no commit marker (got {data:?}) — \
+                 the entry was rejected or the response is malformed"
             ))
         })?;
         Ok(WriteAck { index, commit_seq })
@@ -272,7 +299,7 @@ impl ClusterGateway {
     /// under the flight lock.)
     pub fn commit_batch(&self, batch: &crate::WriteBatch) -> Result<u64, crate::OmniError> {
         let _flight = self.flight_blocking();
-        let cmd = RaftCommand::from_batch(batch);
+        let cmd = RaftCommand::from_batch(batch)?;
         if cmd.is_empty() {
             return Ok(0);
         }
@@ -280,6 +307,179 @@ impl ClusterGateway {
             .block_on_ctx(async { self.propose_locked(cmd).await })
             .map_err(RaftWriteError::into_omni_error)?;
         Ok(ack.index)
+    }
+
+    /// Use the same authenticated network passed to OpenRaft for capability checks.
+    #[cfg(feature = "raft-guarded-writes")]
+    #[must_use]
+    pub fn with_peer_network(mut self, network: crate::raft_network::OmniNetwork) -> Self {
+        self.peer_network = Some(network);
+        self
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    async fn check_guarded_peers(
+        &self,
+        peers: impl IntoIterator<Item = (u64, openraft::BasicNode)>,
+    ) -> Result<(), crate::OmniError> {
+        let mut probes = tokio::task::JoinSet::new();
+        for (id, node) in peers {
+            let network = self.peer_network.clone().ok_or_else(|| {
+                crate::OmniError::IoError("guarded writes require the Raft peer network".into())
+            })?;
+            probes.spawn(async move { (id, network.supports_guarded_entries(id, &node).await) });
+        }
+        while let Some(probe) = probes.join_next().await {
+            let (id, supported) = probe.map_err(|e| crate::OmniError::IoError(e.to_string()))?;
+            if !supported {
+                return Err(crate::OmniError::IoError(format!(
+                    "cannot verify guarded write support on Raft node {id}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) async fn update_membership(
+        &self,
+        change: crate::raft_init::MembershipChange,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::raft_init::MembershipChange;
+        let admission = self
+            .admission
+            .clone()
+            .try_write_owned()
+            .map_err(|_| "guarded write or membership change in progress")?;
+        let required = self.raft.ensure_linearizable().await?;
+        let config = self.raft.metrics().borrow().membership_config.clone();
+        let membership = config.membership();
+        match &change {
+            MembershipChange::Add(id, node) => {
+                if membership
+                    .get_node(id)
+                    .is_some_and(|existing| existing != node)
+                {
+                    return Err("Raft node ID already has a different address".into());
+                }
+                self.check_guarded_peers([(*id, node.clone())]).await?;
+            }
+            MembershipChange::Voters(ids) => {
+                let mut promotions = Vec::new();
+                for id in ids {
+                    let node = membership
+                        .get_node(id)
+                        .ok_or("add the learner before promotion")?;
+                    if !membership
+                        .get_joint_config()
+                        .iter()
+                        .all(|voters| voters.contains(id))
+                    {
+                        promotions.push((*id, node.clone()));
+                    }
+                }
+                self.check_guarded_peers(promotions).await?;
+                // A capability response says nothing about how much of the log was replicated.
+                let metrics = self.raft.metrics();
+                let current = metrics.borrow();
+                for id in membership.learner_ids().filter(|id| ids.contains(id)) {
+                    let matched = current
+                        .replication
+                        .as_ref()
+                        .and_then(|peers| peers.get(&id));
+                    if !matches!((matched, required), (Some(Some(log)), Some(fence)) if log.index >= fence.index)
+                    {
+                        return Err(format!("Raft node {id} must catch up before promotion").into());
+                    }
+                }
+            }
+        }
+        if self.raft.metrics().borrow().membership_config != config {
+            return Err("Raft membership changed during capability checks".into());
+        }
+        // Cancelling the caller cannot release admission while OpenRaft is still
+        // committing a membership change.
+        let raft = self.raft.clone();
+        self.consensus_handle
+            .spawn(async move {
+                let _admission = admission;
+                let response = match change {
+                    MembershipChange::Add(id, node) => raft.add_learner(id, node, false).await,
+                    MembershipChange::Voters(ids) => raft.change_membership(ids, false).await,
+                }
+                .map_err(|err| err.to_string())?;
+                raft.wait(None)
+                    .applied_index_at_least(Some(response.log_id.index), "membership applied")
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Ok::<_, String>(())
+            })
+            .await??;
+        Ok(())
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) fn commit_after_index(
+        &self,
+        batch: &crate::WriteBatch,
+        after: u64,
+        ssi_history: &crate::transaction::SsiHistory,
+    ) -> Result<GuardedWrite, crate::OmniError> {
+        let target = after
+            .checked_add(1)
+            .ok_or_else(|| crate::OmniError::IoError("Raft index exhausted".into()))?;
+        let cmd = RaftCommand::from_batch(batch)?;
+        cmd.protects_system_keys()
+            .map_err(crate::OmniError::IoError)?;
+        let entry = cmd.encode_at(target)?;
+        let _admission = self
+            .admission
+            .try_read()
+            .map_err(|_| crate::OmniError::IoError("Raft membership change in progress".into()))?;
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.last_applied.is_some_and(|log| log.index > after) {
+            return Ok(GuardedWrite::Conflict);
+        }
+        if metrics.last_applied.map_or(0, |log| log.index) < after {
+            return Err(crate::OmniError::IoError(
+                "Raft index not yet applied".into(),
+            ));
+        }
+        let peers = metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .filter(|(id, _)| **id != metrics.id)
+            .map(|(&id, node)| (id, node.clone()));
+        self.block_on_ctx(self.check_guarded_peers(peers))?;
+        let _flight = self.flight_blocking();
+        let current = self.raft.metrics().borrow().clone();
+        if current.last_applied.is_some_and(|log| log.index > after) {
+            return Ok(GuardedWrite::Conflict);
+        }
+        if current.membership_config != metrics.membership_config
+            || current.last_applied != metrics.last_applied
+        {
+            return Err(crate::OmniError::IoError(
+                "Raft state changed during guarded write checks".into(),
+            ));
+        }
+        if let Some(conflict) = ssi_history.check_batch_prepared_conflicts(batch) {
+            return Err(crate::OmniError::IoError(conflict));
+        }
+        let (index, data) = self
+            .block_on_ctx(self.submit_locked(entry))
+            .map_err(RaftWriteError::into_omni_error)?;
+        if data == crate::raft_command::INDEX_CONFLICT {
+            return Ok(GuardedWrite::Conflict);
+        }
+        let ack = Self::applied_ack(index, &data).map_err(RaftWriteError::into_omni_error)?;
+        if ack.index != target || ack.commit_seq == 0 {
+            return Err(crate::OmniError::IoError(
+                "invalid guarded write acknowledgement".into(),
+            ));
+        }
+        Ok(GuardedWrite::Applied(index))
     }
 
     pub(crate) fn commit_batch_checked(
@@ -291,7 +491,7 @@ impl ClusterGateway {
         if let Some(conflict) = ssi_history.check_batch_prepared_conflicts(batch) {
             return Err(crate::OmniError::IoError(conflict));
         }
-        let cmd = RaftCommand::from_batch(batch);
+        let cmd = RaftCommand::from_batch(batch)?;
         if cmd.is_empty() {
             return Ok(0);
         }
@@ -307,7 +507,7 @@ impl ClusterGateway {
         batch: &crate::WriteBatch,
     ) -> Result<u64, crate::OmniError> {
         let _flight = self.flight_blocking();
-        let command = RaftCommand::from_batch(batch);
+        let command = RaftCommand::from_batch(batch)?;
         command
             .protects_raft_keys()
             .map_err(crate::OmniError::IoError)?;
@@ -346,7 +546,7 @@ impl ClusterGateway {
             }
             epoch
         };
-        let command = RaftCommand::from_batch(batch);
+        let command = RaftCommand::from_batch(batch).map_err(PrepareCommitError::PreProposal)?;
         command
             .protects_raft_keys()
             .map_err(|e| PrepareCommitError::PreProposal(crate::OmniError::IoError(e)))?;
@@ -400,7 +600,8 @@ impl ClusterGateway {
                 )));
             }
         }
-        let validated_cmd = RaftCommand::from_batch(&validated_batch);
+        let validated_cmd =
+            RaftCommand::from_batch(&validated_batch).map_err(PrepareCommitError::PostProposal)?;
         validated_cmd
             .protects_raft_keys()
             .map_err(|e| PrepareCommitError::PostProposal(crate::OmniError::IoError(e)))?;
@@ -434,7 +635,7 @@ impl ClusterGateway {
         ssi: crate::transaction::SsiCommitRecord,
     ) -> Result<u64, crate::OmniError> {
         let _flight = self.flight_blocking();
-        let command = RaftCommand::from_batch_with_ssi(batch, ssi);
+        let command = RaftCommand::from_batch_with_ssi(batch, ssi)?;
         command
             .protects_raft_keys()
             .map_err(crate::OmniError::IoError)?;
@@ -481,7 +682,7 @@ impl ClusterGateway {
         if batch.is_empty() {
             return Ok(0);
         }
-        let cmd = RaftCommand::from_batch_with_ssi(&batch, ssi);
+        let cmd = RaftCommand::from_batch_with_ssi(&batch, ssi).map_err(|e| e.to_string())?;
         if cmd.is_empty() {
             return Ok(0);
         }

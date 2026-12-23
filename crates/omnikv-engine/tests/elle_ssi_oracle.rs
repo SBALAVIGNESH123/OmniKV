@@ -1325,7 +1325,7 @@ fn elle_raft_applied_plain_and_legacy_writes_abort_conflicting_ssi_txns() {
     plain_batch
         .set("rc:x", "from_raft_plain".into())
         .expect("stage plain");
-    let plain_cmd = RaftCommand::from_batch(&plain_batch);
+    let plain_cmd = RaftCommand::from_batch(&plain_batch).unwrap();
 
     let mut raft_storage = OmniRaftStorage::new(db.clone());
     let leader = CommittedLeaderId::new(1, 1);

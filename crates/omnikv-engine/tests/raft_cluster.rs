@@ -4391,7 +4391,8 @@ async fn test_ssi_commit_history_converges_across_a_failover() {
             read_keys: vec![],
             read_ranges: vec![],
         },
-    );
+    )
+    .unwrap();
     let entry = openraft::Entry {
         log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
         payload: openraft::EntryPayload::Normal(cmd.encode()),
@@ -4956,7 +4957,7 @@ async fn test_grouped_raft_apply_preserves_delete_before_2pc_commit_order() {
 
     let mut del_batch = WriteBatch::new();
     del_batch.delete("k_order").unwrap();
-    let del_cmd = RaftCommand::from_batch(&del_batch);
+    let del_cmd = RaftCommand::from_batch(&del_batch).unwrap();
 
     let prepare_key = "__2PC_PREPARE__/2/1_1";
     let prepare_json = serde_json::json!({
@@ -4970,7 +4971,7 @@ async fn test_grouped_raft_apply_preserves_delete_before_2pc_commit_order() {
     .to_string();
     let mut prep_batch = WriteBatch::new();
     prep_batch.set(prepare_key, prepare_json).unwrap();
-    let prep_cmd = RaftCommand::from_batch(&prep_batch);
+    let prep_cmd = RaftCommand::from_batch(&prep_batch).unwrap();
 
     let commit_json = serde_json::json!({
         "txn_id": [1, 1],
@@ -4984,7 +4985,7 @@ async fn test_grouped_raft_apply_preserves_delete_before_2pc_commit_order() {
     let mut commit_batch = WriteBatch::new();
     commit_batch.set("k_order", "committed_val".into()).unwrap();
     commit_batch.set(prepare_key, commit_json).unwrap();
-    let commit_cmd = RaftCommand::from_batch(&commit_batch);
+    let commit_cmd = RaftCommand::from_batch(&commit_batch).unwrap();
 
     let leader = CommittedLeaderId::new(1, 1);
     let entries = [
@@ -5073,7 +5074,7 @@ fn build_2pc_isolation_raft_entries() -> Vec<openraft::Entry<omni_engine::raft_i
         .enumerate()
         .map(|(i, b)| Entry {
             log_id: LogId::new(leader, (i + 1) as u64),
-            payload: EntryPayload::Normal(RaftCommand::from_batch(&b).encode()),
+            payload: EntryPayload::Normal(RaftCommand::from_batch(&b).unwrap().encode()),
         })
         .collect()
 }
@@ -5182,6 +5183,202 @@ fn boot_single_node_live_raft(name: &str) -> (Arc<OmniKV>, tempfile::TempDir) {
     }
     db.set_cluster_gateway(Arc::new(ClusterGateway::with_runtime(rt, raft)));
     (db, dir)
+}
+
+#[tokio::test]
+async fn guarded_batch_replay_cannot_replace_later_values() {
+    use omni_engine::{WriteBatch, raft_command::RaftCommand};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
+
+    let (db, mut storage, dir) = create_node("guarded");
+    let mut batch = WriteBatch::new();
+    batch.set("k", "first".into()).unwrap();
+    batch.delete("other").unwrap();
+    let guarded = format!(
+        "OMNI_AT_V1 1 {}",
+        RaftCommand::from_batch(&batch).unwrap().encode()
+    );
+    let entry = |index, data| Entry {
+        log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
+        payload: EntryPayload::Normal(data),
+    };
+    let entries = [
+        entry(1, guarded.clone()),
+        entry(2, "SET k updated".into()),
+        entry(3, "SET other restored".into()),
+        entry(4, guarded.clone()),
+        entry(5, "SET k newer".into()),
+        entry(6, guarded),
+    ];
+    let responses = storage.apply_to_state_machine(&entries).await.unwrap();
+    let (single_db, mut single, _single_dir) = create_node("single");
+    for (i, entry) in entries.iter().enumerate() {
+        let individual = single
+            .apply_to_state_machine(std::slice::from_ref(entry))
+            .await
+            .unwrap();
+        for response in [&responses[i], &individual[0]] {
+            if matches!(i, 3 | 5) {
+                assert_eq!(response, "INDEX_CONFLICT");
+            } else {
+                assert!(response.parse::<u64>().unwrap() > 0);
+            }
+        }
+    }
+    for key in ["k", "other"] {
+        assert_eq!(
+            db.find(key, db.get_seq()).unwrap(),
+            single_db.find(key, single_db.get_seq()).unwrap()
+        );
+    }
+    assert_eq!(storage.last_applied_index(), single.last_applied_index());
+    drop(storage);
+    drop(db);
+    let (db, mut storage) = create_node_in_dir(dir.path(), "guarded");
+    let (last_applied, _) = storage.last_applied_state().await.unwrap();
+    assert_eq!(last_applied.unwrap().index, 6);
+    assert_eq!(
+        db.find("k", db.get_seq()).unwrap().as_deref(),
+        Some("newer")
+    );
+    assert_eq!(
+        db.find("other", db.get_seq()).unwrap().as_deref(),
+        Some("restored")
+    );
+}
+
+#[cfg(feature = "raft-guarded-writes")]
+#[test]
+fn guarded_batch_concurrent_retries_share_one_position() {
+    use omni_engine::{WriteBatch, raft_gateway::GuardedWrite};
+    use std::sync::Barrier;
+
+    let (db, _dir) = boot_single_node_live_raft("guarded_live");
+    let gateway = db.cluster_gateway().unwrap();
+    let mut seed = WriteBatch::new();
+    seed.set("other", "before".into()).unwrap();
+    let after = db.commit_batch(&seed).unwrap();
+    let mut request = WriteBatch::new();
+    request.set("k", "first".into()).unwrap();
+    request.delete("other").unwrap();
+    let start = Barrier::new(8);
+    std::thread::scope(|scope| {
+        let attempts: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    db.commit_batch_after_raft_index(&request, after).unwrap()
+                })
+            })
+            .collect();
+        let mut applied = 0;
+        for attempt in attempts {
+            if let GuardedWrite::Applied(index) = attempt.join().unwrap() {
+                assert_eq!(index, after + 1);
+                applied += 1;
+            }
+        }
+        assert_eq!(applied, 1);
+    });
+    assert_eq!(gateway.applied_index(), after + 1);
+    assert_eq!(
+        db.find("k", db.get_seq()).unwrap().as_deref(),
+        Some("first")
+    );
+    assert_eq!(db.find("other", db.get_seq()).unwrap(), None);
+
+    let mut newer = WriteBatch::new();
+    newer.set("k", "newer".into()).unwrap();
+    newer.set("other", "restored".into()).unwrap();
+    let latest = db.commit_batch(&newer).unwrap();
+    assert_eq!(
+        db.commit_batch_after_raft_index(&request, after).unwrap(),
+        GuardedWrite::Conflict
+    );
+    assert_eq!(gateway.applied_index(), latest);
+    assert_eq!(
+        db.find("k", db.get_seq()).unwrap().as_deref(),
+        Some("newer")
+    );
+    assert_eq!(
+        db.find("other", db.get_seq()).unwrap().as_deref(),
+        Some("restored")
+    );
+}
+
+#[test]
+fn guarded_batch_and_plain_writes_reject_non_utf8_keys_before_proposal() {
+    use omni_engine::{WriteBatch, transaction::SsiCommitRecord};
+
+    let (db, _dir) = boot_single_node_live_raft("raw_keys");
+    let gateway = db.cluster_gateway().unwrap();
+    let mut seed = WriteBatch::new();
+    seed.set("\u{fffd}", "original".into()).unwrap();
+    let after = db.commit_batch(&seed).unwrap();
+    let valid = (b"valid".to_vec(), "partial".into(), 0);
+    for batch in [
+        WriteBatch::from_raw_parts(
+            vec![valid.clone(), (vec![0xff], "overwrite".into(), 0)],
+            vec![],
+        ),
+        WriteBatch::from_raw_parts(vec![valid], vec![vec![0xfe]]),
+    ] {
+        for err in [
+            #[cfg(feature = "raft-guarded-writes")]
+            db.commit_batch_after_raft_index(&batch, after).unwrap_err(),
+            db.commit_batch(&batch).unwrap_err(),
+            gateway.commit_batch(&batch).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("UTF-8"), "{err}");
+        }
+        let ssi = SsiCommitRecord {
+            txn_id: 1,
+            write_keys: vec!["valid".into()],
+            read_keys: vec![],
+            read_ranges: vec![],
+        };
+        let err = gateway.commit_ssi_blocking(ssi, || Ok(batch)).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+        assert_eq!(gateway.applied_index(), after);
+        assert_eq!(db.find("valid", db.get_seq()).unwrap(), None);
+        assert_eq!(
+            db.find("\u{fffd}", db.get_seq()).unwrap().as_deref(),
+            Some("original")
+        );
+    }
+    assert_eq!(db.commit_batch(&seed).unwrap(), after + 1);
+}
+
+#[cfg(feature = "raft-guarded-writes")]
+#[test]
+fn guarded_batch_rejects_invalid_requests_before_proposal() {
+    use omni_engine::WriteBatch;
+
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    let (local, _, _dir) = create_node("standalone");
+    assert!(local.commit_batch_after_raft_index(&batch, 0).is_err());
+    assert_eq!(local.find("k", local.get_seq()).unwrap(), None);
+
+    let (db, _cluster_dir) = boot_single_node_live_raft("guarded_invalid");
+    let after = db.commit_batch(&batch).unwrap();
+    assert!(db.commit_batch_after_raft_index(&batch, u64::MAX).is_err());
+    assert!(db.commit_batch_after_raft_index(&batch, after + 1).is_err());
+    assert!(
+        db.commit_batch_after_raft_index(&WriteBatch::new(), after)
+            .is_err()
+    );
+    batch.delete("__sys__/raft/meta").unwrap();
+    assert!(db.commit_batch_after_raft_index(&batch, after).is_err());
+    let mut oversized = WriteBatch::new();
+    oversized
+        .set("large", "\"".repeat(3 * 1024 * 1024))
+        .unwrap();
+    assert!(matches!(
+        db.commit_batch_after_raft_index(&oversized, after),
+        Err(omni_engine::OmniError::ValueTooLarge(_))
+    ));
+    assert_eq!(db.cluster_gateway().unwrap().applied_index(), after);
 }
 
 struct Contending2pcWorkers {

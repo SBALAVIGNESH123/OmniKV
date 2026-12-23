@@ -29,7 +29,7 @@ use crate::tls::ServerTls;
 /// consensus runtime hosts every openraft task and the RPC listener
 /// bound here), and the bound consensus listener.
 pub struct ClusterNode {
-    pub raft: Arc<OmniRaft>,
+    raft: Arc<OmniRaft>,
     pub gateway: Arc<ClusterGateway>,
     pub raft_listener: tokio::net::TcpListener,
     pub raft_addr: SocketAddr,
@@ -45,6 +45,9 @@ fn raft_config_from(
         heartbeat_interval: 500,
         election_timeout_min: 1500,
         election_timeout_max: 3000,
+        // A disconnected learner must exceed the lag threshold even on a tiny test log.
+        #[cfg(all(test, feature = "raft-guarded-writes"))]
+        replication_lag_threshold: 1,
         ..Default::default()
     };
     if let Some(h) = cfg.raft.heartbeat_interval_ms {
@@ -107,6 +110,8 @@ fn boot_rt(
     let storage = OmniRaftStorage::new(db.clone());
     let (log_store, state_machine) = openraft::storage::Adaptor::new(storage);
     let network = raft_network_from(cfg)?;
+    #[cfg(feature = "raft-guarded-writes")]
+    let peer_network = network.clone();
 
     let raft = rt.block_on(async {
         OmniRaft::new(node_id, config, network, log_store, state_machine).await
@@ -157,7 +162,10 @@ fn boot_rt(
     }
 
     // ── Write gateway + engine hooks ──
-    let gateway = Arc::new(ClusterGateway::with_runtime(rt, (*raft).clone()));
+    let gateway = ClusterGateway::with_runtime(rt, (*raft).clone());
+    #[cfg(feature = "raft-guarded-writes")]
+    let gateway = gateway.with_peer_network(peer_network);
+    let gateway = Arc::new(gateway);
     db.set_cluster_gateway(gateway.clone());
 
     Ok(Some(ClusterNode {
@@ -311,3 +319,6 @@ fn raft_server_tls_config(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "raft-guarded-writes"))]
+mod guarded_cluster;
