@@ -860,6 +860,77 @@ fn protocol_cluster() -> [Node; 3] {
 }
 
 #[test]
+fn protocol_record_retry_after_lost_reply_checks_peers_again() {
+    let [leader, a, b] = protocol_cluster();
+    let before = leader.gateway.applied_index();
+    for peer in [&a, &b] {
+        peer.faults.block_protocol.store(true, Ordering::SeqCst);
+    }
+    let (reply, client) = mpsc::channel();
+    let gateway = Arc::clone(&leader.gateway);
+    let pending = std::thread::spawn(move || {
+        let result = gateway.record_guarded_protocol();
+        assert!(reply.send(result).is_err());
+    });
+    for peer in [&a, &b] {
+        peer.blocked.recv_timeout(WAIT).unwrap();
+    }
+    drop(client);
+    for peer in [&a, &b] {
+        peer.faults.block_protocol.store(false, Ordering::SeqCst);
+    }
+    pending.join().unwrap();
+    let first = leader.db.guarded_protocol_record().unwrap().unwrap();
+    assert_eq!(first.recorded_at.index, before + 1);
+    b.wait_applied(before + 1);
+    b.faults.writes_only.store(true, Ordering::SeqCst);
+    let err = leader.gateway.record_guarded_protocol().unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("Raft node {}", b.id)),
+        "{err}"
+    );
+    assert_eq!(leader.gateway.applied_index(), before + 1);
+    assert_eq!(leader.db.guarded_protocol_record().unwrap(), Some(first));
+    b.faults.writes_only.store(false, Ordering::SeqCst);
+    let next = leader.gateway.record_guarded_protocol().unwrap();
+    assert_eq!(next, before + 2);
+    for voter in [&leader, &a, &b] {
+        voter.wait_applied(next);
+        let record = voter.db.guarded_protocol_record().unwrap().unwrap();
+        assert_eq!(record.recorded_at.index, next);
+        assert_eq!(record.membership_log_id, first.membership_log_id);
+    }
+    for voter in [leader, a, b] {
+        voter.stop();
+    }
+}
+
+#[test]
+fn protocol_record_during_write_probe_causes_index_conflict() {
+    let [leader, a, b] = protocol_cluster();
+    let before = leader.gateway.applied_index();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "intended".into()).unwrap();
+    a.faults.hold_probe.store(true, Ordering::SeqCst);
+    let db = Arc::clone(&leader.db);
+    let pending = std::thread::spawn(move || db.commit_batch_after_raft_index(&batch, before));
+    a.blocked.recv_timeout(WAIT).unwrap();
+    a.faults.hold_probe.store(false, Ordering::SeqCst);
+    let recorded = leader.gateway.record_guarded_protocol();
+    a.faults.resume_probe.notify_one();
+    assert_eq!(recorded.unwrap(), before + 1);
+    assert_eq!(pending.join().unwrap().unwrap(), GuardedWrite::Conflict);
+    assert_eq!(leader.gateway.applied_index(), before + 1);
+    for voter in [&leader, &a, &b] {
+        voter.wait_applied(before + 1);
+        assert_eq!(values(&voter.db).0, None);
+    }
+    for voter in [leader, a, b] {
+        voter.stop();
+    }
+}
+
+#[test]
 fn protocol_record_requires_support_from_every_peer() {
     let [leader, a, b] = protocol_cluster();
     let learner = Node::start(5);

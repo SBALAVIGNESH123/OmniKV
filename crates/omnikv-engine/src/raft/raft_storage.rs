@@ -2205,6 +2205,112 @@ mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, EntryPayload, RaftStorage};
 
+    // A legacy replica advances its bookmark without touching the protocol key.
+    fn replay_legacy_metadata(storage: &OmniRaftStorage, entries: &[Entry<TypeConfig>]) {
+        let mut meta = OmniRaftStorage::read_meta(&storage.db);
+        for entry in entries {
+            match &entry.payload {
+                EntryPayload::Normal(data)
+                    if data.starts_with(crate::raft_command::PROTOCOL_V1) => {}
+                EntryPayload::Membership(m) => {
+                    meta.membership = StoredMembership::new(Some(entry.log_id), m.clone());
+                }
+                _ => panic!("unexpected entry in legacy replay"),
+            }
+            meta.last_applied = Some(entry.log_id);
+        }
+        let mut batch = WriteBatch::new();
+        storage.save_meta(&meta, &mut batch);
+        storage.db.commit_batch_local(&batch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn protocol_record_recovery_after_legacy_membership_replay() {
+        use std::collections::BTreeSet;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let wal = dir.path().join("wal.bin");
+        let open = || {
+            let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+            OmniRaftStorage::new(db)
+        };
+        let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+        let membership = |index, nodes: BTreeSet<u64>| Entry {
+            log_id: id(index),
+            payload: EntryPayload::Membership(openraft::Membership::new(
+                vec![BTreeSet::from([1])],
+                nodes,
+            )),
+        };
+        let protocol = |index, config| Entry {
+            log_id: id(index),
+            payload: EntryPayload::Normal(format!(
+                "OMNI_PROTOCOL_V1 {}",
+                serde_json::to_string(&id(config)).unwrap()
+            )),
+        };
+        let entries = vec![
+            membership(1, BTreeSet::new()),
+            Entry {
+                log_id: id(2),
+                payload: EntryPayload::Normal("SET live saved".into()),
+            },
+            protocol(3, 1),
+            protocol(4, 1),
+            membership(5, BTreeSet::from([2])),
+        ];
+        let mut storage = open();
+        storage.append_to_log(entries.clone()).await.unwrap();
+        storage.apply_to_state_machine(&entries[..3]).await.unwrap();
+        let first = storage.db.guarded_protocol_record().unwrap().unwrap();
+        assert_eq!(first.recorded_at, id(3));
+        drop(storage);
+
+        let mut legacy = open();
+        let pending = legacy.try_get_log_entries(4..=5).await.unwrap();
+        replay_legacy_metadata(&legacy, &pending);
+        drop(legacy);
+
+        let mut upgraded = open();
+        let (applied, config) = upgraded.last_applied_state().await.unwrap();
+        assert_eq!(applied, Some(id(5)));
+        assert_eq!(*config.log_id(), Some(id(5)));
+        assert!(config.membership().learner_ids().eq([2]));
+        let err = upgraded.db.guarded_protocol_record().unwrap_err();
+        assert!(
+            err.to_string().contains("disagrees with Raft metadata"),
+            "{err}"
+        );
+        let Err(err) = upgraded.build_snapshot().await else {
+            panic!("snapshot accepted stale protocol record");
+        };
+        assert!(
+            err.to_string()
+                .contains("inconsistent guarded protocol record"),
+            "{err}"
+        );
+
+        let retry = vec![protocol(6, 1), protocol(7, 5)];
+        upgraded.append_to_log(retry.clone()).await.unwrap();
+        let stale = upgraded.apply_to_state_machine(&retry[..1]).await.unwrap();
+        assert_eq!(stale, ["ERR"]);
+        assert!(upgraded.db.guarded_protocol_record().is_err());
+        let fresh = upgraded.apply_to_state_machine(&retry[1..]).await.unwrap();
+        assert_eq!(fresh, [crate::raft_command::PROTOCOL_RECORDED]);
+        drop(upgraded);
+
+        let mut recovered = open();
+        let record = recovered.db.guarded_protocol_record().unwrap().unwrap();
+        assert_eq!(record.membership_log_id, id(5));
+        assert_eq!(record.recorded_at, id(7));
+        let snapshot = recovered.build_snapshot().await.unwrap();
+        let envelope: SnapshotEnvelope =
+            serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+        assert_eq!(envelope.version, SNAPSHOT_V4);
+        assert_eq!(envelope.guarded_protocol, Some(record));
+        assert_eq!(envelope.entries, [("live".to_owned(), "saved".to_owned())]);
+    }
+
     #[tokio::test]
     async fn delete_conflict_logs_since_rejects_corrupt_predecessor_above_purge_floor() {
         let dir = tempfile::tempdir().expect("tempdir");

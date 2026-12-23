@@ -212,8 +212,9 @@ and support for both guarded writes and protocol records. A successful
 call returns the locally applied index of an `OMNI_PROTOCOL_V1` entry.
 The entry consumes a log position when the leader appends it. Checks that
 fail before submission consume no position. If the reply is lost after
-submission, the entry may still commit. Reconcile outstanding guarded
-writes before recording support.
+submission, the entry may still commit. A retry checks peers again and
+can append a second observation. Reconcile outstanding guarded writes
+before recording support.
 
 All builds can apply and read the record. The local read returns the
 observed version, the membership log ID and the log ID of the observation.
@@ -244,9 +245,11 @@ record on disk. Reinstalling the newer binary leaves that record in place.
 Both the local read and snapshot builder reject a record that disagrees
 with the current membership.
 
-After upgrading every replica, the leader can record a fresh observation
-when it has quorum and all peers pass the checks. This cannot reconstruct
-a skipped observation.
+After upgrading every replica, call `record_guarded_protocol()` on the
+leader with quorum and all peers reachable. Wait for each affected replica
+to apply the returned index. Check that `guarded_protocol_record()` matches
+the current membership and that snapshot creation succeeds. A fresh
+observation cannot reconstruct a skipped one.
 
 ### Membership changes
 
