@@ -76,6 +76,51 @@ fn raft_protocol_manifest_failure_prevents_log_append() {
     }
 }
 
+#[test]
+fn raft_protocol_recovery_fails_closed_if_exhausted_manifest_upgrade_fails() {
+    use omni_engine::Manifest;
+    use omni_engine::raft_storage::OmniRaftStorage;
+
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    for (point, version) in [
+        ("manifest::before_rename", 1),
+        ("manifest::sync_dir_after_rename", 3),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let wal = dir.path().join("wal.bin");
+        let path = manifest.to_str().unwrap();
+        let storage = OmniRaftStorage::new(open_db(dir.path()));
+        storage.append_log(2, "OMNI_PROTOCOL_V1 pending").unwrap();
+        drop(storage);
+        let mut legacy = Manifest::load(path).unwrap();
+        legacy.format_version = 1;
+        legacy.max_seq = u64::MAX;
+        legacy.read_seq_floor = u64::MAX;
+        legacy.save(path).unwrap();
+
+        registry.arm(point);
+        let result = OmniKV::open(path, wal.to_str().unwrap());
+        registry.reset();
+        assert!(result.is_err(), "{point}");
+        assert_eq!(
+            Manifest::load(path).unwrap().format_version,
+            version,
+            "{point}"
+        );
+        let reopened = open_db(dir.path());
+        assert!(reopened.is_write_fenced());
+        assert_eq!(Manifest::load(path).unwrap().format_version, 3);
+        assert_eq!(
+            OmniRaftStorage::new(reopened).read_log(2).as_deref(),
+            Some("OMNI_PROTOCOL_V1 pending")
+        );
+    }
+}
+
 fn seed_failpoint_state(db: &OmniKV) -> BTreeMap<String, Option<String>> {
     let mut committed = BTreeMap::new();
     let seed_batches = [

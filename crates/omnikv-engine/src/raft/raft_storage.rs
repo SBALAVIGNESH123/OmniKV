@@ -133,12 +133,11 @@ impl OmniKV {
         {
             return Ok(());
         }
-        let end = format!("{RAFT_LOG_PREFIX}{:020}\0", u64::MAX);
-        let mut logs = self.range_cursor(RAFT_LOG_PREFIX, Some(&end), u64::MAX)?;
-        while let Some((key, raw)) = logs.try_next(self)? {
-            if parse_canonical_raft_log_key(&key).is_some() && stored_protocol_entry(&raw) {
-                return self.require_raft_protocol_manifest();
-            }
+        let end = format!("{RAFT_LOG_PREFIX}{:020}", u64::MAX);
+        if self.any_latest_in_range(RAFT_LOG_PREFIX, &end, |key, raw| {
+            parse_canonical_raft_log_key(key).is_some() && stored_protocol_entry(raw)
+        })? {
+            return self.require_raft_protocol_manifest();
         }
         Ok(())
     }
@@ -526,9 +525,15 @@ fn protocol_entry(entry: &Entry<TypeConfig>) -> bool {
 }
 
 fn stored_protocol_entry(raw: &str) -> bool {
-    raw.starts_with(crate::raft_command::PROTOCOL_V1)
-        || (raw.contains(crate::raft_command::PROTOCOL_V1)
-            && serde_json::from_str::<Entry<TypeConfig>>(raw).is_ok_and(|e| protocol_entry(&e)))
+    use crate::raft_command::PROTOCOL_V1;
+
+    if raw.starts_with(PROTOCOL_V1) {
+        return true;
+    }
+    if !raw.contains('\\') && !raw.contains(PROTOCOL_V1) {
+        return false;
+    }
+    serde_json::from_str::<Entry<TypeConfig>>(raw).is_ok_and(|e| protocol_entry(&e))
 }
 
 fn parse_canonical_raft_log_key(key: &str) -> Option<u64> {
@@ -2283,6 +2288,80 @@ mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, EntryPayload, RaftStorage};
 
+    fn escaped_protocol_entry(index: u64) -> String {
+        let id = |i| LogId::new(CommittedLeaderId::new(1, 1), i);
+        let entry = Entry::<TypeConfig> {
+            log_id: id(index),
+            payload: EntryPayload::Normal(format!(
+                "OMNI_PROTOCOL_V1 {}",
+                serde_json::to_string(&id(1)).unwrap()
+            )),
+        };
+        serde_json::to_string(&entry)
+            .unwrap()
+            .replace("OMNI_PROTOCOL_V1 ", r"\u004fMNI_PROTOCOL_V1\u0020")
+    }
+
+    #[test]
+    fn protocol_check_decodes_escaped_entries_on_raw_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let wal = dir.path().join("wal.bin");
+        let db = OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+        let storage = OmniRaftStorage::new(db);
+        let raw = escaped_protocol_entry(2);
+        assert!(!raw.contains(crate::raft_command::PROTOCOL_V1));
+        let ordinary = escaped_protocol_entry(1).replace(r"\u004fMNI", r"SET k \u004fMNI");
+        storage.append_log(1, &ordinary).unwrap();
+        assert_eq!(storage.db.load_roots().manifest.format_version, 1);
+        storage.append_log(2, &raw).unwrap();
+        assert_eq!(storage.read_log(2).as_deref(), Some(raw.as_str()));
+        assert_eq!(
+            crate::Manifest::load(manifest.to_str().unwrap())
+                .unwrap()
+                .format_version,
+            crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+        );
+    }
+
+    #[test]
+    fn protocol_check_upgrades_exhausted_storage_without_enabling_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let wal = dir.path().join("wal.bin");
+        let path = manifest.to_str().unwrap();
+        let open = || OmniKV::open(path, wal.to_str().unwrap()).unwrap();
+        let db = open();
+        let mut batch = WriteBatch::new();
+        batch.set("keep", "readable".into()).unwrap();
+        batch
+            .set(
+                &format!("{RAFT_LOG_PREFIX}{:020}", 2),
+                "OMNI_PROTOCOL_V1 pending".into(),
+            )
+            .unwrap();
+        db.commit_batch_local(&batch).unwrap();
+        drop(db);
+        let mut legacy = crate::Manifest::load(path).unwrap();
+        legacy.read_seq_floor = u64::MAX;
+        legacy.max_seq = u64::MAX;
+        legacy.save(path).unwrap();
+        for _ in 0..2 {
+            let db = open();
+            assert_eq!(
+                crate::Manifest::load(path).unwrap().format_version,
+                crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+            );
+            assert!(db.is_write_fenced());
+            assert_eq!(
+                db.find_latest_internal("keep").unwrap().as_deref(),
+                Some("readable")
+            );
+            assert!(db.commit_batch_local(&batch).is_err());
+            assert!(db.compact_sstables().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn protocol_check_skips_verified_logs_but_detects_legacy_overwrites() {
         for (flush, legacy_meta) in [(false, false), (true, false), (true, true)] {
@@ -2317,17 +2396,10 @@ mod tests {
 
             // A legacy append either stops before saving metadata or replaces it without the flag.
             let mut batch = WriteBatch::new();
-            let entry = Entry::<TypeConfig> {
-                log_id: id(257),
-                payload: EntryPayload::Normal(format!(
-                    "OMNI_PROTOCOL_V1 {}",
-                    serde_json::to_string(&id(1)).unwrap()
-                )),
-            };
             batch
                 .set(
                     &format!("{RAFT_LOG_PREFIX}{:020}", 257),
-                    serde_json::to_string(&entry).unwrap(),
+                    escaped_protocol_entry(257),
                 )
                 .unwrap();
             if legacy_meta {

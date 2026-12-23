@@ -3687,12 +3687,16 @@ impl OmniKV {
             // Start from a process-unique seed so reopening a database does
             // not immediately reuse the previous instance's token sequence.
             file_seq: std::sync::atomic::AtomicU64::new(rand::random()),
-            write_fenced: AtomicBool::new(initial_write_fence_reason.is_some()),
-            write_fence_reason: Mutex::new(initial_write_fence_reason),
+            write_fenced: AtomicBool::new(false),
+            write_fence_reason: Mutex::new(None),
             sequence_exhausted: AtomicBool::new(sequence_exhausted),
             db_lock,
         });
+        // Manifest publication consumes no MVCC sequence. Fence data writes before exposing the handle.
         db.protect_existing_raft_protocol(recovered.max_raft_log_seq)?;
+        if let Some(reason) = initial_write_fence_reason {
+            db.trip_write_fence(reason);
+        }
         db.sync_prepared_2pc_reservations()?;
         db.scan_buffer_pool.clear();
         Ok(db)
@@ -4870,6 +4874,40 @@ impl OmniKV {
             Ok(results.len() < limit)
         })?;
         Ok(results)
+    }
+
+    pub(crate) fn any_latest_in_range(
+        &self,
+        start: &str,
+        end: &str,
+        mut matches: impl FnMut(&str, &str) -> bool,
+    ) -> Result<bool, OmniError> {
+        let roots = self.roots.load();
+        let mut buffer = self.scan_buffer_pool.acquire();
+        let mut found = false;
+        self.visit_visible(
+            &roots,
+            string_to_key(start),
+            ScanEnd::Inclusive(end.as_bytes()),
+            u64::MAX,
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs(),
+            |candidate| {
+                let value = self.read_from_heap_with_reader_into(
+                    &roots.heap_reader,
+                    roots.heap_generation,
+                    candidate.offset,
+                    candidate.length,
+                    candidate.crc,
+                    buffer.as_mut_vec(),
+                )?;
+                found = matches(&key_to_string(&candidate.key), &value);
+                Ok(!found)
+            },
+        )?;
+        Ok(found)
     }
 
     fn visit_visible(

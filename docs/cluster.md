@@ -268,8 +268,11 @@ log passed the check. Recovery skips reading log values when that metadata
 is newer than every recovered log record. It compares storage sequences
 because a replica can overwrite an existing Raft index. An older writer
 can drop the flag or leave newer log entries after a crash. In either
-case, startup scans the retained log in bounded pages. A read-only
-replica without the flag repeats the scan until Raft writes metadata.
+case, startup streams the retained log once, stopping at the first
+protocol entry. A replica without the flag repeats the scan until Raft
+writes metadata.
+If MVCC sequences are exhausted, startup can still raise the manifest
+version before opening the database for reads only.
 
 If an older binary applied a membership change, it may have left a stale
 record on disk. Reinstalling the newer binary leaves that record in place.
