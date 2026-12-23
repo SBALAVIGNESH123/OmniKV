@@ -16,6 +16,8 @@
 
 use crate::raft_command::RaftCommand;
 use crate::raft_impl::OmniRaft;
+#[cfg(feature = "raft-guarded-writes")]
+use crate::raft_network::GuardedCapability;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Result of a write restricted to one Raft log position.
@@ -349,23 +351,60 @@ impl ClusterGateway {
     async fn check_guarded_peers(
         &self,
         peers: impl IntoIterator<Item = (u64, openraft::BasicNode)>,
+        capability: GuardedCapability,
     ) -> Result<(), crate::OmniError> {
         let mut probes = tokio::task::JoinSet::new();
         for (id, node) in peers {
             let network = self.peer_network.clone().ok_or_else(|| {
                 crate::OmniError::IoError("guarded writes require the Raft peer network".into())
             })?;
-            probes.spawn(async move { (id, network.supports_guarded_entries(id, &node).await) });
+            probes.spawn(async move {
+                (
+                    id,
+                    network
+                        .supports_guarded_entries(id, &node, capability)
+                        .await,
+                )
+            });
         }
         while let Some(probe) = probes.join_next().await {
             let (id, supported) = probe.map_err(|e| crate::OmniError::IoError(e.to_string()))?;
             if !supported {
+                let required = match capability {
+                    GuardedCapability::Writes => "guarded write support",
+                    GuardedCapability::ProtocolRecord => {
+                        "guarded write and protocol record support"
+                    }
+                };
                 return Err(crate::OmniError::IoError(format!(
-                    "cannot verify guarded write support on Raft node {id}"
+                    "cannot verify {required} on Raft node {id}"
                 )));
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    async fn confirm_membership(
+        &self,
+        vote: openraft::Vote<u64>,
+        id: Option<openraft::LogId<u64>>,
+    ) -> Result<tokio::runtime::Handle, crate::OmniError> {
+        self.raft
+            .with_raft_state(move |state| {
+                let membership = &state.membership_state;
+                (state.vote_ref() == &vote
+                    && membership.effective().log_id() == &id
+                    && membership.committed().log_id() == &id)
+                    .then(tokio::runtime::Handle::current)
+            })
+            .await
+            .map_err(|e| crate::OmniError::IoError(e.to_string()))?
+            .ok_or_else(|| {
+                crate::OmniError::IoError(
+                    "Raft leadership or membership changed during admission".into(),
+                )
+            })
     }
 
     #[cfg(feature = "raft-guarded-writes")]
@@ -394,7 +433,8 @@ impl ClusterGateway {
                 {
                     return Err("Raft node ID already has a different address".into());
                 }
-                self.check_guarded_peers([(*id, node.clone())]).await?;
+                self.check_guarded_peers([(*id, node.clone())], GuardedCapability::ProtocolRecord)
+                    .await?;
             }
             MembershipChange::RemoveLearner(id, expected) => {
                 if config.log_id().as_ref() != Some(expected) {
@@ -421,7 +461,8 @@ impl ClusterGateway {
                         promotions.push((*id, node.clone()));
                     }
                 }
-                self.check_guarded_peers(promotions).await?;
+                self.check_guarded_peers(promotions, GuardedCapability::ProtocolRecord)
+                    .await?;
                 // A capability response says nothing about how much of the log was replicated.
                 let metrics = self.raft.metrics();
                 let current = metrics.borrow();
@@ -438,17 +479,7 @@ impl ClusterGateway {
             }
         }
         // A short-lived administration gateway may disappear while the change commits.
-        let runtime = self
-            .raft
-            .with_raft_state(move |state| {
-                let membership = &state.membership_state;
-                (state.vote_ref() == &vote
-                    && membership.effective().log_id() == config.log_id()
-                    && membership.committed().log_id() == config.log_id())
-                .then(tokio::runtime::Handle::current)
-            })
-            .await?
-            .ok_or("Raft leadership or membership changed during admission")?;
+        let runtime = self.confirm_membership(vote, *config.log_id()).await?;
         let raft = self.raft.clone();
         runtime
             .spawn(async move {
@@ -473,6 +504,48 @@ impl ClusterGateway {
             })
             .await??;
         Ok(())
+    }
+
+    /// Record the current membership's guarded V1 support and return the applied log index.
+    /// The observation does not authorize skipping future peer checks.
+    #[cfg(feature = "raft-guarded-writes")]
+    pub fn record_guarded_protocol(&self) -> Result<u64, crate::OmniError> {
+        use crate::OmniError::IoError;
+        let _admission = self
+            .coordination
+            .admission
+            .try_read()
+            .map_err(|_| IoError("Raft membership change in progress".into()))?;
+        self.block_on_ctx(self.probe()).map_err(IoError)?;
+        let metrics = self.raft.metrics().borrow().clone();
+        let config = &metrics.membership_config;
+        let id = config
+            .log_id()
+            .ok_or_else(|| IoError("missing Raft membership".into()))?;
+        let membership = config.membership();
+        if membership.get_joint_config().len() != 1
+            || !membership.voter_ids().any(|v| v == metrics.id)
+        {
+            return Err(IoError(
+                "protocol checks require a stable voter configuration".into(),
+            ));
+        }
+        let peers = membership
+            .nodes()
+            .filter(|(id, _)| **id != metrics.id)
+            .map(|(&id, node)| (id, node.clone()));
+        self.block_on_ctx(self.check_guarded_peers(peers, GuardedCapability::ProtocolRecord))?;
+        let _flight = self.flight_blocking();
+        self.block_on_ctx(self.confirm_membership(metrics.vote, Some(id)))?;
+        let encoded = serde_json::to_string(&id).map_err(|e| IoError(e.to_string()))?;
+        let entry = format!("{}{encoded}", crate::raft_command::PROTOCOL_V1);
+        let (index, ack) = self
+            .block_on_ctx(self.submit_locked(entry))
+            .map_err(RaftWriteError::into_omni_error)?;
+        if ack != crate::raft_command::PROTOCOL_RECORDED {
+            return Err(IoError("Raft protocol record rejected".into()));
+        }
+        Ok(index)
     }
 
     #[cfg(feature = "raft-guarded-writes")]
@@ -508,7 +581,7 @@ impl ClusterGateway {
             .nodes()
             .filter(|(id, _)| **id != metrics.id)
             .map(|(&id, node)| (id, node.clone()));
-        self.block_on_ctx(self.check_guarded_peers(peers))?;
+        self.block_on_ctx(self.check_guarded_peers(peers, GuardedCapability::Writes))?;
         let _flight = self.flight_blocking();
         let current = self.raft.metrics().borrow().clone();
         if current.last_applied.is_some_and(|log| log.index > after) {

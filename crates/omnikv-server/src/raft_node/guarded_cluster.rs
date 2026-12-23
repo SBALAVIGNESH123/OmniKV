@@ -6,7 +6,9 @@ use omni_engine::WriteBatch;
 use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_gateway::GuardedWrite;
 use omni_engine::raft_init::{add_learner, change_membership, remove_learner};
-use omni_engine::raft_network::{GUARDED_APPEND, GUARDED_CAPABILITY};
+use omni_engine::raft_network::{
+    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -16,6 +18,8 @@ const WAIT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Faults {
     legacy: AtomicBool,
+    writes_only: AtomicBool,
+    block_protocol: AtomicBool,
     disconnect_after_probe: AtomicBool,
     offline: AtomicBool,
     hold_probe: AtomicBool,
@@ -89,7 +93,10 @@ impl Node {
                         control.resume_probe.notified().await;
                     }
                     if control.block_replication_and_vote.load(Ordering::SeqCst)
-                        && matches!(path, "/raft/append" | GUARDED_APPEND | "/raft/vote")
+                        && matches!(
+                            path,
+                            "/raft/append" | GUARDED_APPEND | PROTOCOL_APPEND | "/raft/vote"
+                        )
                     {
                         if path == "/raft/vote" {
                             let _ = tx.try_send(());
@@ -97,11 +104,24 @@ impl Node {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                     if control.legacy.load(Ordering::SeqCst)
-                        && matches!(path, GUARDED_CAPABILITY | GUARDED_APPEND)
+                        && matches!(path, GUARDED_CAPABILITY | GUARDED_APPEND | PROTOCOL_APPEND)
                     {
                         return StatusCode::NOT_FOUND.into_response();
                     }
-                    if path == GUARDED_APPEND && control.block_append.load(Ordering::SeqCst) {
+                    if control.writes_only.load(Ordering::SeqCst) {
+                        if path == GUARDED_CAPABILITY {
+                            let mut response = next.run(req).await;
+                            response.headers_mut().remove(PROTOCOL_HEADER);
+                            return response;
+                        }
+                        if path == PROTOCOL_APPEND {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                    }
+                    if (path == GUARDED_APPEND && control.block_append.load(Ordering::SeqCst))
+                        || (path == PROTOCOL_APPEND
+                            && control.block_protocol.load(Ordering::SeqCst))
+                    {
                         let _ = tx.try_send(());
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
@@ -463,8 +483,15 @@ fn check_membership_exclusion(second_gateway: bool) {
         let mut next = WriteBatch::new();
         next.delete("k").unwrap();
         let result = leader.db.commit_batch_after_raft_index(&next, after + 1);
+        let protocol = leader.gateway.record_guarded_protocol();
         learner.faults.hold_probe.store(false, Ordering::SeqCst);
         learner.faults.resume_probe.notify_one();
+        assert!(
+            protocol
+                .unwrap_err()
+                .to_string()
+                .contains("membership change in progress")
+        );
         assert!(
             result
                 .unwrap_err()
@@ -817,6 +844,235 @@ fn learner_outage_after_probe_does_not_hold_admission() {
         .block_on(change_membership(gateway, voters))
         .unwrap();
     for node in [leader, a, b, learner] {
+        node.stop();
+    }
+}
+
+fn protocol_cluster() -> [Node; 3] {
+    let nodes = cluster();
+    let mut batch = WriteBatch::new();
+    batch.set("seed", "ready".into()).unwrap();
+    let index = nodes[0].db.commit_batch(&batch).unwrap();
+    for voter in &nodes {
+        voter.wait_applied(index);
+    }
+    nodes
+}
+
+#[test]
+fn protocol_record_retry_after_lost_reply_checks_peers_again() {
+    let [leader, a, b] = protocol_cluster();
+    let before = leader.gateway.applied_index();
+    for peer in [&a, &b] {
+        peer.faults.block_protocol.store(true, Ordering::SeqCst);
+    }
+    let (reply, client) = mpsc::channel();
+    let gateway = Arc::clone(&leader.gateway);
+    let pending = std::thread::spawn(move || {
+        let result = gateway.record_guarded_protocol();
+        assert!(reply.send(result).is_err());
+    });
+    for peer in [&a, &b] {
+        peer.blocked.recv_timeout(WAIT).unwrap();
+    }
+    drop(client);
+    for peer in [&a, &b] {
+        peer.faults.block_protocol.store(false, Ordering::SeqCst);
+    }
+    pending.join().unwrap();
+    let first = leader.db.guarded_protocol_record().unwrap().unwrap();
+    assert_eq!(first.recorded_at.index, before + 1);
+    b.wait_applied(before + 1);
+    b.faults.writes_only.store(true, Ordering::SeqCst);
+    let err = leader.gateway.record_guarded_protocol().unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("Raft node {}", b.id)),
+        "{err}"
+    );
+    assert_eq!(leader.gateway.applied_index(), before + 1);
+    assert_eq!(leader.db.guarded_protocol_record().unwrap(), Some(first));
+    b.faults.writes_only.store(false, Ordering::SeqCst);
+    let next = leader.gateway.record_guarded_protocol().unwrap();
+    assert_eq!(next, before + 2);
+    for voter in [&leader, &a, &b] {
+        voter.wait_applied(next);
+        let record = voter.db.guarded_protocol_record().unwrap().unwrap();
+        assert_eq!(record.recorded_at.index, next);
+        assert_eq!(record.membership_log_id, first.membership_log_id);
+    }
+    for voter in [leader, a, b] {
+        voter.stop();
+    }
+}
+
+#[test]
+fn protocol_record_during_write_probe_causes_index_conflict() {
+    let [leader, a, b] = protocol_cluster();
+    let before = leader.gateway.applied_index();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "intended".into()).unwrap();
+    a.faults.hold_probe.store(true, Ordering::SeqCst);
+    let db = Arc::clone(&leader.db);
+    let pending = std::thread::spawn(move || db.commit_batch_after_raft_index(&batch, before));
+    a.blocked.recv_timeout(WAIT).unwrap();
+    a.faults.hold_probe.store(false, Ordering::SeqCst);
+    let recorded = leader.gateway.record_guarded_protocol();
+    a.faults.resume_probe.notify_one();
+    assert_eq!(recorded.unwrap(), before + 1);
+    assert_eq!(pending.join().unwrap().unwrap(), GuardedWrite::Conflict);
+    assert_eq!(leader.gateway.applied_index(), before + 1);
+    for voter in [&leader, &a, &b] {
+        voter.wait_applied(before + 1);
+        assert_eq!(values(&voter.db).0, None);
+    }
+    for voter in [leader, a, b] {
+        voter.stop();
+    }
+}
+
+#[test]
+fn protocol_record_requires_support_from_every_peer() {
+    let [leader, a, b] = protocol_cluster();
+    let learner = Node::start(5);
+    let gateway = &leader.gateway;
+    let addr = learner.addr.to_string();
+    let add = || {
+        gateway
+            .consensus_handle
+            .block_on(add_learner(gateway, learner.id, &addr))
+    };
+    learner.faults.writes_only.store(true, Ordering::SeqCst);
+    assert!(add().unwrap_err().to_string().contains("Raft node 5"));
+    learner.faults.writes_only.store(false, Ordering::SeqCst);
+    add().unwrap();
+    let after = gateway.applied_index();
+    leader.wait_matched(learner.id, after);
+    assert!(a.gateway.record_guarded_protocol().is_err());
+    for peer in [&a, &learner] {
+        peer.faults.writes_only.store(true, Ordering::SeqCst);
+        let err = gateway.record_guarded_protocol().unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("Raft node {}", peer.id)),
+            "{err}"
+        );
+        assert_eq!(gateway.applied_index(), after);
+        assert_eq!(leader.db.guarded_protocol_record().unwrap(), None);
+        if peer.id == learner.id {
+            let voters = vec![leader.id, a.id, b.id, learner.id];
+            let err = gateway
+                .consensus_handle
+                .block_on(change_membership(gateway, voters))
+                .unwrap_err();
+            assert!(err.to_string().contains("Raft node 5"), "{err}");
+        }
+        peer.faults.writes_only.store(false, Ordering::SeqCst);
+    }
+    a.faults.writes_only.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, after)
+            .unwrap(),
+        GuardedWrite::Applied(after + 1)
+    );
+    a.wait_applied(after + 1);
+    assert_eq!(values(&a.db).0.as_deref(), Some("v"));
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn protocol_record_survives_election_and_refreshes_after_rejoin() {
+    let [leader, a, b] = protocol_cluster();
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    let first = leader.db.guarded_protocol_record().unwrap().unwrap();
+    for voter in [&a, &b] {
+        voter.wait_applied(index);
+    }
+    let term = leader.raft.metrics().borrow().current_term;
+    let (id, addr) = (leader.id, leader.addr);
+    let dir = leader.stop();
+    let new = replacement(&a, &b, term);
+    for voter in [&a, &b] {
+        voter.wait_applied(index + 1);
+    }
+    let err = new.gateway.record_guarded_protocol().unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("Raft node {id}")),
+        "{err}"
+    );
+    assert_eq!(new.db.guarded_protocol_record().unwrap(), Some(first));
+
+    let old = Node::boot(id, addr, dir);
+    old.wait_applied(index + 1);
+    assert_eq!(old.db.guarded_protocol_record().unwrap(), Some(first));
+    let refreshed = new.gateway.record_guarded_protocol().unwrap();
+    let second = new.db.guarded_protocol_record().unwrap().unwrap();
+    assert_eq!(second.membership_log_id, first.membership_log_id);
+    assert_eq!(second.recorded_at.index, refreshed);
+    assert_eq!(second.recorded_at.leader_id.node_id, new.id);
+    for voter in [&old, &a, &b] {
+        voter.wait_applied(refreshed);
+        assert_eq!(voter.db.guarded_protocol_record().unwrap(), Some(second));
+    }
+    for voter in [old, a, b] {
+        voter.stop();
+    }
+}
+
+#[test]
+fn protocol_record_replicates_without_relaxing_write_checks() {
+    let [leader, a, b] = protocol_cluster();
+    let learner = Node::start(5);
+    let gateway = &leader.gateway;
+    gateway
+        .consensus_handle
+        .block_on(add_learner(gateway, learner.id, &learner.addr.to_string()))
+        .unwrap();
+    learner.wait_applied(gateway.applied_index());
+    learner.faults.block_protocol.store(true, Ordering::SeqCst);
+    let index = gateway.record_guarded_protocol().unwrap();
+    learner.blocked.recv_timeout(WAIT).unwrap();
+    assert_eq!(learner.db.guarded_protocol_record().unwrap(), None);
+    let record = leader.db.guarded_protocol_record().unwrap().unwrap();
+    assert_eq!(record.version, 1);
+    assert_eq!(record.recorded_at.index, index);
+    assert_eq!(
+        Some(record.membership_log_id),
+        *leader.raft.metrics().borrow().membership_config.log_id()
+    );
+    learner.faults.block_protocol.store(false, Ordering::SeqCst);
+    for peer in [&a, &b, &learner] {
+        peer.wait_applied(index);
+        assert_eq!(peer.db.guarded_protocol_record().unwrap(), Some(record));
+    }
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "blocked".into()).unwrap();
+    let err = leader
+        .db
+        .commit_batch_after_raft_index(&batch, index)
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    assert!(gateway.record_guarded_protocol().is_err());
+    assert_eq!(gateway.applied_index(), index);
+    assert_eq!(values(&leader.db).0, None);
+    gateway
+        .consensus_handle
+        .block_on(remove_learner(
+            gateway,
+            learner.id,
+            record.membership_log_id,
+        ))
+        .unwrap();
+    for voter in [&leader, &a, &b] {
+        voter.wait_applied(gateway.applied_index());
+        assert_eq!(voter.db.guarded_protocol_record().unwrap(), None);
+    }
+    for node in [learner, leader, a, b] {
         node.stop();
     }
 }
