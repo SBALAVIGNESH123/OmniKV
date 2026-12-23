@@ -195,31 +195,65 @@ unsupported once guarded writes are in use.
 
 ### Membership changes
 
-Use one gateway per node. On the leader, pass the gateway installed on
-`OmniKV` to `raft_init::add_learner` and `raft_init::change_membership`
-when building with `raft-guarded-writes`. The default build keeps the
-original Raft handle parameter. The guarded helpers check a new learner's
-identity and capability before adding it and recheck before promotion.
+Pass the leader's database gateway to the `raft_init` membership helpers
+when building with `raft-guarded-writes`. Gateways built from clones of
+the same OpenRaft handle share the write and membership locks. Reuse
+the installed gateway so the peer transport and credentials also match.
+The default build keeps the Raft handle parameter for `add_learner` and
+`change_membership`.
 
 With guarded writes enabled, `add_learner` returns once the leader has
 applied the membership entry. Replication to the learner continues in the
 background. An offline learner still blocks guarded writes at the peer
 check, but it does not hold the membership lock while catching up.
-Restore connectivity before retrying. To promote a learner, call
+The gateway checks learner identity and protocol support on admission
+and again before promotion. To promote a learner, call
 `change_membership` separately. The leader checks that the learner has
 replicated through the committed position observed at the start of that
 request. If the learner is behind, let it catch up and retry promotion.
 
-Membership changes and guarded writes exclude each other on that gateway.
+Membership changes and guarded writes exclude each other on the same node.
 If either reports an operation in progress, wait for it to finish. A
 cancelled administration request can still commit. Check membership
 before resubmitting it.
 
 Do not use raw OpenRaft membership calls alongside guarded writes. Raw
-handles and other gateway instances bypass this local coordination. If
+handles bypass this local coordination. If
 external tooling manages membership, stop guarded writes across the cluster,
 drain pending proposals, verify every incoming peer before joining or
 promoting it, and resume only after the new membership has committed.
+
+### Removing an offline learner
+
+For a temporary outage, restore connectivity. If a learner must leave
+the cluster, the embedded leader can remove it explicitly with
+`raft-guarded-writes` enabled. The voters still need a quorum.
+
+1. Inspect the leader's membership and verify the learner ID and address.
+   Keep the log ID from that same membership snapshot.
+2. Call `raft_init::remove_learner` with the inspected ID and version.
+   The gateway rejects voters, unknown IDs, stale membership versions
+   and joint configurations. It waits for local application without
+   requiring a response from the learner.
+3. On a timeout, cancellation or leader change, check the current
+   membership before taking another action. The version check runs at
+   admission. Serialize administrative changes across leaders.
+
+```rust
+let membership = gateway.metrics().borrow().membership_config.clone();
+let version = membership.log_id().ok_or("missing membership log ID")?;
+let node = membership.membership().get_node(&learner_id).ok_or("unknown node")?;
+if node.addr != expected_addr {
+    return Err("learner address changed".into());
+}
+raft_init::remove_learner(gateway, learner_id, version).await?;
+```
+
+Removal consumes a log position. Reconcile outstanding guarded writes
+using their original indexes. All remaining peers still need to pass
+the capability check. Removal leaves the learner's local data intact.
+Keep it out of client routing until it has rejoined via `add_learner`
+and caught up. Never reuse its ID for a different live process.
 
 ### Retrying a guarded batch
 

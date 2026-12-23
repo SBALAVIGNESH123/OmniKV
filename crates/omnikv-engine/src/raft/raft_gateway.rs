@@ -9,13 +9,14 @@
 //! window where a proposal is accepted but not yet visible to the next
 //! transaction's checks. The ack returned to the client therefore means
 //! exactly what it means in single-node mode: the write is durable on a
-//! quorum AND applied everywhere, including here.
+//! quorum and applied locally. Followers can still be catching up.
 //!
 //! Followers do not accept client writes; the proposal error carries the
 //! leader's identity so the client can reconnect there.
 
 use crate::raft_command::RaftCommand;
 use crate::raft_impl::OmniRaft;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Result of a write restricted to one Raft log position.
 #[cfg(feature = "raft-guarded-writes")]
@@ -90,17 +91,46 @@ impl std::fmt::Display for RaftWriteError {
     }
 }
 
+type MetricsReceiver =
+    tokio::sync::watch::Receiver<openraft::metrics::RaftMetrics<u64, openraft::BasicNode>>;
+
+struct Coordination {
+    metrics: MetricsReceiver,
+    #[cfg(feature = "raft-guarded-writes")]
+    admission: Arc<tokio::sync::RwLock<()>>,
+    flight: tokio::sync::Mutex<()>,
+}
+
+impl Coordination {
+    fn for_node(metrics: MetricsReceiver) -> Arc<Self> {
+        // OpenRaft clones share one metrics channel. Node IDs can repeat across clusters or restarts.
+        static NODES: Mutex<Vec<Weak<Coordination>>> = Mutex::new(Vec::new());
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        nodes.retain(|node| node.strong_count() != 0);
+        if let Some(node) = nodes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|node| node.metrics.same_channel(&metrics))
+        {
+            return node;
+        }
+        let node = Arc::new(Self {
+            metrics,
+            #[cfg(feature = "raft-guarded-writes")]
+            admission: Arc::default(),
+            flight: tokio::sync::Mutex::new(()),
+        });
+        nodes.push(Arc::downgrade(&node));
+        node
+    }
+}
+
 /// The server-wide handle for cluster writes. Cheap to clone via `Arc`.
 pub struct ClusterGateway {
     raft: OmniRaft,
     #[cfg(feature = "raft-guarded-writes")]
     peer_network: Option<crate::raft_network::OmniNetwork>,
-    #[cfg(feature = "raft-guarded-writes")]
-    admission: std::sync::Arc<tokio::sync::RwLock<()>>,
-    /// One mutating command in flight: proposal, commit, and local apply
-    /// complete before the next proposal starts. This is what makes the
-    /// leader's committed view gap-free for the next write's checks.
-    flight: tokio::sync::Mutex<()>,
+    coordination: Arc<Coordination>,
     /// The DEDICATED consensus runtime. Every openraft task (heartbeats,
     /// elections, replication, the state-machine apply loop), the raft
     /// RPC listener, and every proposal run here — never on the
@@ -149,12 +179,10 @@ impl ClusterGateway {
     pub fn with_runtime(consensus_rt: tokio::runtime::Runtime, raft: OmniRaft) -> Self {
         let consensus_handle = consensus_rt.handle().clone();
         Self {
+            coordination: Coordination::for_node(raft.metrics()),
             raft,
             #[cfg(feature = "raft-guarded-writes")]
             peer_network: None,
-            #[cfg(feature = "raft-guarded-writes")]
-            admission: std::sync::Arc::default(),
-            flight: tokio::sync::Mutex::new(()),
             consensus_rt,
             consensus_handle,
         }
@@ -169,7 +197,7 @@ impl ClusterGateway {
     /// current leader's id in the message) or when the cluster rejects
     /// the proposal. Async callers (REST/QUIC handlers) use this.
     pub async fn propose(&self, cmd: RaftCommand) -> Result<WriteAck, String> {
-        let _flight = self.flight.lock().await;
+        let _flight = self.coordination.flight.lock().await;
         self.propose_locked(cmd).await.map_err(|e| e.to_string())
     }
 
@@ -346,13 +374,17 @@ impl ClusterGateway {
         change: crate::raft_init::MembershipChange,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::raft_init::MembershipChange;
-        let admission = self
+        let coordination = Arc::clone(&self.coordination);
+        let admission = coordination
             .admission
             .clone()
             .try_write_owned()
             .map_err(|_| "guarded write or membership change in progress")?;
         let required = self.raft.ensure_linearizable().await?;
-        let config = self.raft.metrics().borrow().membership_config.clone();
+        let (config, vote) = {
+            let metrics = self.coordination.metrics.borrow();
+            (metrics.membership_config.clone(), metrics.vote)
+        };
         let membership = config.membership();
         match &change {
             MembershipChange::Add(id, node) => {
@@ -363,6 +395,17 @@ impl ClusterGateway {
                     return Err("Raft node ID already has a different address".into());
                 }
                 self.check_guarded_peers([(*id, node.clone())]).await?;
+            }
+            MembershipChange::RemoveLearner(id, expected) => {
+                if config.log_id().as_ref() != Some(expected) {
+                    return Err("stale Raft membership for learner removal".into());
+                }
+                if membership.get_joint_config().len() != 1 {
+                    return Err("finish the joint Raft configuration before learner removal".into());
+                }
+                if !membership.learner_ids().any(|learner| learner == *id) {
+                    return Err(format!("Raft node {id} is not a learner").into());
+                }
             }
             MembershipChange::Voters(ids) => {
                 let mut promotions = Vec::new();
@@ -394,17 +437,31 @@ impl ClusterGateway {
                 }
             }
         }
-        if self.raft.metrics().borrow().membership_config != config {
-            return Err("Raft membership changed during capability checks".into());
-        }
-        // Cancelling the caller cannot release admission while OpenRaft is still
-        // committing a membership change.
+        // A short-lived administration gateway may disappear while the change commits.
+        let runtime = self
+            .raft
+            .with_raft_state(move |state| {
+                let membership = &state.membership_state;
+                (state.vote_ref() == &vote
+                    && membership.effective().log_id() == config.log_id()
+                    && membership.committed().log_id() == config.log_id())
+                .then(tokio::runtime::Handle::current)
+            })
+            .await?
+            .ok_or("Raft leadership or membership changed during admission")?;
         let raft = self.raft.clone();
-        self.consensus_handle
+        runtime
             .spawn(async move {
-                let _admission = admission;
+                let _admission = (admission, coordination);
                 let response = match change {
                     MembershipChange::Add(id, node) => raft.add_learner(id, node, false).await,
+                    MembershipChange::RemoveLearner(id, _) => {
+                        raft.change_membership(
+                            openraft::ChangeMembers::RemoveNodes([id].into()),
+                            false,
+                        )
+                        .await
+                    }
                     MembershipChange::Voters(ids) => raft.change_membership(ids, false).await,
                 }
                 .map_err(|err| err.to_string())?;
@@ -432,10 +489,10 @@ impl ClusterGateway {
         cmd.protects_system_keys()
             .map_err(crate::OmniError::IoError)?;
         let entry = cmd.encode_at(target)?;
-        let _admission = self
-            .admission
-            .try_read()
-            .map_err(|_| crate::OmniError::IoError("Raft membership change in progress".into()))?;
+        let _admission =
+            self.coordination.admission.try_read().map_err(|_| {
+                crate::OmniError::IoError("Raft membership change in progress".into())
+            })?;
         let metrics = self.raft.metrics().borrow().clone();
         if metrics.last_applied.is_some_and(|log| log.index > after) {
             return Ok(GuardedWrite::Conflict);
@@ -731,6 +788,34 @@ impl ClusterGateway {
     /// produced inside the helper thread and released by the caller
     /// once consensus completes.
     fn flight_blocking(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.block_on_ctx(async { self.flight.lock().await })
+        self.block_on_ctx(async { self.coordination.flight.lock().await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordination_is_scoped_to_a_live_raft_instance() {
+        let channel = || tokio::sync::watch::channel(openraft::RaftMetrics::new_initial(1)).1;
+        let metrics = channel();
+        let first = Coordination::for_node(metrics.clone());
+        let other = Coordination::for_node(channel());
+        let held = first.flight.try_lock().unwrap();
+        assert!(other.flight.try_lock().is_ok());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let handle = Coordination::for_node(metrics.clone());
+                    assert!(Arc::ptr_eq(&first, &handle));
+                    assert!(handle.flight.try_lock().is_err());
+                });
+            }
+        });
+        let weak = Arc::downgrade(&first);
+        drop(held);
+        drop(first);
+        assert!(weak.upgrade().is_none());
     }
 }
