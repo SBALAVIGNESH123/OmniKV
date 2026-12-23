@@ -236,8 +236,13 @@ the cluster, the embedded leader can remove it explicitly with
    and joint configurations. It waits for local application without
    requiring a response from the learner.
 3. On a timeout, cancellation or leader change, check the current
-   membership before taking another action. The version check runs at
-   admission. Serialize administrative changes across leaders.
+   membership before taking another action.
+
+The gateway checks the membership version before submission. OpenRaft
+receives only the node ID for removal. If a raw OpenRaft call removes and
+re-adds that ID between the check and execution, the pending request can
+remove the new learner. Use the gateway for all membership changes and
+serialize administrative operations across leadership changes.
 
 ```rust
 let membership = gateway.metrics().borrow().membership_config.clone();

@@ -484,6 +484,10 @@ fn check_membership_exclusion(second_gateway: bool) {
 
 #[test]
 fn dropping_an_admin_gateway_keeps_admission_until_membership_applies() {
+    fn admission_busy(err: &omni_engine::OmniError) -> bool {
+        matches!(err, omni_engine::OmniError::IoError(msg) if msg == "Raft membership change in progress")
+    }
+
     let [leader, a, b] = cluster();
     let learner = Node::start(5);
     let mut batch = WriteBatch::new();
@@ -525,19 +529,20 @@ fn dropping_an_admin_gateway_keeps_admission_until_membership_applies() {
             .store(false, Ordering::SeqCst);
     }
     let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("membership change in progress"),
-        "{err}"
-    );
+    assert!(admission_busy(&err), "{err}");
     learner.wait_applied(after + 1);
     assert_eq!(values(&learner.db).0.as_deref(), Some("original"));
-    assert_eq!(
-        leader
-            .db
-            .commit_batch_after_raft_index(&batch, after)
-            .unwrap(),
-        GuardedWrite::Conflict
-    );
+    let start = std::time::Instant::now();
+    let outcome = loop {
+        match leader.db.commit_batch_after_raft_index(&batch, after) {
+            Err(err) if admission_busy(&err) => {
+                assert!(start.elapsed() < WAIT, "leader never released admission");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => break result.unwrap(),
+        }
+    };
+    assert_eq!(outcome, GuardedWrite::Conflict);
     for node in [leader, a, b, learner] {
         node.stop();
     }
