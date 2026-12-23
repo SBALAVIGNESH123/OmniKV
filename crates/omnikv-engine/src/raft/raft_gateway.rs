@@ -299,7 +299,7 @@ impl ClusterGateway {
     /// under the flight lock.)
     pub fn commit_batch(&self, batch: &crate::WriteBatch) -> Result<u64, crate::OmniError> {
         let _flight = self.flight_blocking();
-        let cmd = RaftCommand::from_batch(batch);
+        let cmd = RaftCommand::from_batch(batch)?;
         if cmd.is_empty() {
             return Ok(0);
         }
@@ -415,7 +415,7 @@ impl ClusterGateway {
         let target = after
             .checked_add(1)
             .ok_or_else(|| crate::OmniError::IoError("Raft index exhausted".into()))?;
-        let cmd = RaftCommand::from_batch(batch);
+        let cmd = RaftCommand::from_batch(batch)?;
         cmd.protects_system_keys()
             .map_err(crate::OmniError::IoError)?;
         let entry = cmd.encode_at(target)?;
@@ -478,7 +478,7 @@ impl ClusterGateway {
         if let Some(conflict) = ssi_history.check_batch_prepared_conflicts(batch) {
             return Err(crate::OmniError::IoError(conflict));
         }
-        let cmd = RaftCommand::from_batch(batch);
+        let cmd = RaftCommand::from_batch(batch)?;
         if cmd.is_empty() {
             return Ok(0);
         }
@@ -494,7 +494,7 @@ impl ClusterGateway {
         batch: &crate::WriteBatch,
     ) -> Result<u64, crate::OmniError> {
         let _flight = self.flight_blocking();
-        let command = RaftCommand::from_batch(batch);
+        let command = RaftCommand::from_batch(batch)?;
         command
             .protects_raft_keys()
             .map_err(crate::OmniError::IoError)?;
@@ -533,7 +533,7 @@ impl ClusterGateway {
             }
             epoch
         };
-        let command = RaftCommand::from_batch(batch);
+        let command = RaftCommand::from_batch(batch).map_err(PrepareCommitError::PreProposal)?;
         command
             .protects_raft_keys()
             .map_err(|e| PrepareCommitError::PreProposal(crate::OmniError::IoError(e)))?;
@@ -587,7 +587,8 @@ impl ClusterGateway {
                 )));
             }
         }
-        let validated_cmd = RaftCommand::from_batch(&validated_batch);
+        let validated_cmd =
+            RaftCommand::from_batch(&validated_batch).map_err(PrepareCommitError::PostProposal)?;
         validated_cmd
             .protects_raft_keys()
             .map_err(|e| PrepareCommitError::PostProposal(crate::OmniError::IoError(e)))?;
@@ -621,7 +622,7 @@ impl ClusterGateway {
         ssi: crate::transaction::SsiCommitRecord,
     ) -> Result<u64, crate::OmniError> {
         let _flight = self.flight_blocking();
-        let command = RaftCommand::from_batch_with_ssi(batch, ssi);
+        let command = RaftCommand::from_batch_with_ssi(batch, ssi)?;
         command
             .protects_raft_keys()
             .map_err(crate::OmniError::IoError)?;
@@ -668,7 +669,7 @@ impl ClusterGateway {
         if batch.is_empty() {
             return Ok(0);
         }
-        let cmd = RaftCommand::from_batch_with_ssi(&batch, ssi);
+        let cmd = RaftCommand::from_batch_with_ssi(&batch, ssi).map_err(|e| e.to_string())?;
         if cmd.is_empty() {
             return Ok(0);
         }

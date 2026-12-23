@@ -2475,7 +2475,9 @@ mod tests {
         let mut b1 = WriteBatch::new();
         b1.set("__2PC_PREPARE__/10/1_1", prep_entry.to_string())
             .expect("stage prepare");
-        let cmd1 = crate::raft_command::RaftCommand::from_batch(&b1).encode();
+        let cmd1 = crate::raft_command::RaftCommand::from_batch(&b1)
+            .unwrap()
+            .encode();
         storage
             .apply_to_state_machine(&[Entry {
                 log_id: LogId::new(leader, 1),
@@ -2511,19 +2513,25 @@ mod tests {
                 Entry {
                     log_id: LogId::new(leader, 2),
                     payload: EntryPayload::Normal(
-                        crate::raft_command::RaftCommand::from_batch(&b2).encode(),
+                        crate::raft_command::RaftCommand::from_batch(&b2)
+                            .unwrap()
+                            .encode(),
                     ),
                 },
                 Entry {
                     log_id: LogId::new(leader, 3),
                     payload: EntryPayload::Normal(
-                        crate::raft_command::RaftCommand::from_batch(&b3).encode(),
+                        crate::raft_command::RaftCommand::from_batch(&b3)
+                            .unwrap()
+                            .encode(),
                     ),
                 },
                 Entry {
                     log_id: LogId::new(leader, 4),
                     payload: EntryPayload::Normal(
-                        crate::raft_command::RaftCommand::from_batch(&b4).encode(),
+                        crate::raft_command::RaftCommand::from_batch(&b4)
+                            .unwrap()
+                            .encode(),
                     ),
                 },
             ])

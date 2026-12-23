@@ -9,7 +9,7 @@
 //! The legacy wire form `"SET <key> <value>"` (used by the pre-cluster
 //! tests) still applies through the same path.
 
-use crate::WriteBatch;
+use crate::{OmniError, WriteBatch};
 
 pub(crate) const AT_INDEX: &str = "OMNI_AT_V1 ";
 pub(crate) const INDEX_CONFLICT: &str = "INDEX_CONFLICT";
@@ -97,14 +97,26 @@ impl RaftCommand {
         Ok(Some(cmd))
     }
 
-    /// Builds a command from a staged write batch. Keys must be UTF-8 —
-    /// every write surface in this codebase (REST, SQL, KV grammar,
-    /// TCP) is string-keyed, so this holds for anything a client can
-    /// produce.
-    pub fn from_batch(batch: &WriteBatch) -> Self {
+    /// Raft stores keys as JSON strings. Reject the entire batch if any key is invalid UTF-8.
+    pub fn from_batch(batch: &WriteBatch) -> Result<Self, OmniError> {
+        fn text_key(key: &[u8]) -> Result<String, OmniError> {
+            std::str::from_utf8(key)
+                .map(str::to_owned)
+                .map_err(|_| OmniError::IoError("Raft writes require UTF-8 keys".into()))
+        }
+
         let mut cmd = Self::default();
-        Self::fill_from_batch(&mut cmd, batch);
-        cmd
+        for (key, value, expiry) in &batch.buffered_writes {
+            cmd.sets.push(SetOp {
+                key: text_key(key)?,
+                value: value.clone(),
+                ttl: *expiry,
+            });
+        }
+        for key in &batch.buffered_deletes {
+            cmd.dels.push(text_key(key)?);
+        }
+        Ok(cmd)
     }
 
     /// Builds a transaction-COMMIT command: the batch plus the SSI record
@@ -115,27 +127,10 @@ impl RaftCommand {
     pub fn from_batch_with_ssi(
         batch: &WriteBatch,
         ssi: crate::transaction::SsiCommitRecord,
-    ) -> Self {
-        let mut cmd = Self::default();
-        Self::fill_from_batch(&mut cmd, batch);
+    ) -> Result<Self, OmniError> {
+        let mut cmd = Self::from_batch(batch)?;
         cmd.ssi = Some(ssi);
-        cmd
-    }
-
-    fn fill_from_batch(cmd: &mut Self, batch: &WriteBatch) {
-        // Writes and deletes are disjoint per batch construction (a
-        // later op of the same key replaces the earlier one), so a
-        // single pass preserves the batch's semantics.
-        for (key, value, expiry) in &batch.buffered_writes {
-            cmd.sets.push(SetOp {
-                key: String::from_utf8_lossy(key).into_owned(),
-                value: value.clone(),
-                ttl: *expiry,
-            });
-        }
-        for key in &batch.buffered_deletes {
-            cmd.dels.push(String::from_utf8_lossy(key).into_owned());
-        }
+        Ok(cmd)
     }
 
     /// Whether the command carries any mutation. An SSI record is not
@@ -243,7 +238,8 @@ mod tests {
                 read_keys: vec!["r".into()],
                 read_ranges: vec![("a".into(), "z".into())],
             },
-        );
+        )
+        .unwrap();
         let decoded = RaftCommand::decode(&cmd.encode()).expect("decodes");
         let ssi = decoded.ssi.expect("ssi record survived the round trip");
         assert_eq!(ssi.txn_id, 7);

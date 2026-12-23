@@ -167,8 +167,13 @@ a `SET` or `DELETE` blindly could overwrite or remove a newer value.
 
 The optional `raft-guarded-writes` feature adds
 `OmniKV::commit_batch_after_raft_index(&batch, after)`. It restricts a
-nonempty batch to one position in the cluster log. Ordinary writes and the
-client-facing network APIs keep their existing behaviour.
+nonempty batch to one position in the cluster log. The client-facing
+network APIs keep their existing behaviour.
+
+Raft encodes keys as JSON strings. Both ordinary and guarded Raft writes
+reject a batch before proposal if any set or delete key is invalid UTF-8.
+The rejection leaves the saved position available unless another entry
+consumes it.
 
 **Upgrade all voters and learners before enabling the writer.** All builds
 of this version can apply `OMNI_AT_V1` entries. Older binaries skip them

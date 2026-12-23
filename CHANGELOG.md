@@ -95,6 +95,11 @@
 
 ### Fixed
 
+- Raft rejects an entire batch if a set or delete key contains invalid
+  UTF-8. This prevents malformed byte keys from overwriting a different
+  key. Rust callers of `RaftCommand::from_batch` and
+  `RaftCommand::from_batch_with_ssi` must now handle a `Result` in all builds.
+
 - REST batches reject invalid operations before committing any changes.
   Supply a string value for every `set`, including an explicit `""` for an
   empty value. The Rust client now returns errors for unconfirmed writes.

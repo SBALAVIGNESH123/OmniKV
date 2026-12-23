@@ -4391,7 +4391,8 @@ async fn test_ssi_commit_history_converges_across_a_failover() {
             read_keys: vec![],
             read_ranges: vec![],
         },
-    );
+    )
+    .unwrap();
     let entry = openraft::Entry {
         log_id: openraft::LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
         payload: openraft::EntryPayload::Normal(cmd.encode()),
@@ -4956,7 +4957,7 @@ async fn test_grouped_raft_apply_preserves_delete_before_2pc_commit_order() {
 
     let mut del_batch = WriteBatch::new();
     del_batch.delete("k_order").unwrap();
-    let del_cmd = RaftCommand::from_batch(&del_batch);
+    let del_cmd = RaftCommand::from_batch(&del_batch).unwrap();
 
     let prepare_key = "__2PC_PREPARE__/2/1_1";
     let prepare_json = serde_json::json!({
@@ -4970,7 +4971,7 @@ async fn test_grouped_raft_apply_preserves_delete_before_2pc_commit_order() {
     .to_string();
     let mut prep_batch = WriteBatch::new();
     prep_batch.set(prepare_key, prepare_json).unwrap();
-    let prep_cmd = RaftCommand::from_batch(&prep_batch);
+    let prep_cmd = RaftCommand::from_batch(&prep_batch).unwrap();
 
     let commit_json = serde_json::json!({
         "txn_id": [1, 1],
@@ -4984,7 +4985,7 @@ async fn test_grouped_raft_apply_preserves_delete_before_2pc_commit_order() {
     let mut commit_batch = WriteBatch::new();
     commit_batch.set("k_order", "committed_val".into()).unwrap();
     commit_batch.set(prepare_key, commit_json).unwrap();
-    let commit_cmd = RaftCommand::from_batch(&commit_batch);
+    let commit_cmd = RaftCommand::from_batch(&commit_batch).unwrap();
 
     let leader = CommittedLeaderId::new(1, 1);
     let entries = [
@@ -5073,7 +5074,7 @@ fn build_2pc_isolation_raft_entries() -> Vec<openraft::Entry<omni_engine::raft_i
         .enumerate()
         .map(|(i, b)| Entry {
             log_id: LogId::new(leader, (i + 1) as u64),
-            payload: EntryPayload::Normal(RaftCommand::from_batch(&b).encode()),
+            payload: EntryPayload::Normal(RaftCommand::from_batch(&b).unwrap().encode()),
         })
         .collect()
 }
@@ -5193,7 +5194,10 @@ async fn guarded_batch_replay_cannot_replace_later_values() {
     let mut batch = WriteBatch::new();
     batch.set("k", "first".into()).unwrap();
     batch.delete("other").unwrap();
-    let guarded = format!("OMNI_AT_V1 1 {}", RaftCommand::from_batch(&batch).encode());
+    let guarded = format!(
+        "OMNI_AT_V1 1 {}",
+        RaftCommand::from_batch(&batch).unwrap().encode()
+    );
     let entry = |index, data| Entry {
         log_id: LogId::new(CommittedLeaderId::new(1, 1), index),
         payload: EntryPayload::Normal(data),
@@ -5300,6 +5304,49 @@ fn guarded_batch_concurrent_retries_share_one_position() {
         db.find("other", db.get_seq()).unwrap().as_deref(),
         Some("restored")
     );
+}
+
+#[test]
+fn guarded_batch_and_plain_writes_reject_non_utf8_keys_before_proposal() {
+    use omni_engine::{WriteBatch, transaction::SsiCommitRecord};
+
+    let (db, _dir) = boot_single_node_live_raft("raw_keys");
+    let gateway = db.cluster_gateway().unwrap();
+    let mut seed = WriteBatch::new();
+    seed.set("\u{fffd}", "original".into()).unwrap();
+    let after = db.commit_batch(&seed).unwrap();
+    let valid = (b"valid".to_vec(), "partial".into(), 0);
+    for batch in [
+        WriteBatch::from_raw_parts(
+            vec![valid.clone(), (vec![0xff], "overwrite".into(), 0)],
+            vec![],
+        ),
+        WriteBatch::from_raw_parts(vec![valid], vec![vec![0xfe]]),
+    ] {
+        for err in [
+            #[cfg(feature = "raft-guarded-writes")]
+            db.commit_batch_after_raft_index(&batch, after).unwrap_err(),
+            db.commit_batch(&batch).unwrap_err(),
+            gateway.commit_batch(&batch).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("UTF-8"), "{err}");
+        }
+        let ssi = SsiCommitRecord {
+            txn_id: 1,
+            write_keys: vec!["valid".into()],
+            read_keys: vec![],
+            read_ranges: vec![],
+        };
+        let err = gateway.commit_ssi_blocking(ssi, || Ok(batch)).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+        assert_eq!(gateway.applied_index(), after);
+        assert_eq!(db.find("valid", db.get_seq()).unwrap(), None);
+        assert_eq!(
+            db.find("\u{fffd}", db.get_seq()).unwrap().as_deref(),
+            Some("original")
+        );
+    }
+    assert_eq!(db.commit_batch(&seed).unwrap(), after + 1);
 }
 
 #[cfg(feature = "raft-guarded-writes")]
