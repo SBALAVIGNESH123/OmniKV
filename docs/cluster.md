@@ -187,11 +187,42 @@ checks every other voter and learner over the peer connection. Missing,
 unreachable or misidentified peers block new guarded writes. A membership
 change during the checks also invalidates admission.
 
-Allow authenticated `GET /raft/guarded-v1/capability` and
-`POST /raft/guarded-v1/append` on the Raft listener. Replication uses the
-versioned append route for any group containing a guarded entry, including
-catch-up. There is no fallback to the legacy route. Mixed versions remain
-unsupported once guarded writes are in use.
+Allow authenticated `GET /raft/guarded-v1/capability`,
+`POST /raft/guarded-v1/append` and `POST /raft/guarded-v1/protocol/append`
+on the Raft listener. Replication uses the protocol route for batches
+containing a protocol record, including batches that also contain guarded
+writes. Other batches with guarded writes use the guarded append route.
+The same rules apply during catch-up. There is no fallback to the legacy
+route. Mixed versions remain unsupported once guarded writes are in use.
+
+### Recording guarded write support
+
+After upgrading all replicas, an embedded operator can ask the leader
+to record which membership passed the compatibility check. Run this
+with `raft-guarded-writes` enabled and a stable voter configuration.
+
+```rust
+let index = gateway.record_guarded_protocol()?;
+let record = db.guarded_protocol_record()?;
+```
+
+The leader checks every other voter and learner for its expected node ID
+and support for both guarded writes and protocol records. A successful
+call returns the locally applied index of an `OMNI_PROTOCOL_V1` entry.
+Each call consumes a log position. Reconcile outstanding guarded writes
+before recording support.
+
+All builds can apply and read the record. The local read returns the
+observed version, the membership log ID and the log ID of the observation.
+It briefly excludes local writes to read both metadata keys consistently.
+Reserve it for occasional operator checks.
+A follower can lag. Every membership entry clears the observation, even
+if the same node IDs rejoin. Snapshots retain the record when present.
+Installing an older version 3 snapshot without the field clears it.
+
+The record describes what peers reported at probe time. A node can be
+replaced or go offline later. Guarded writes still check every peer,
+including learners, and do not require a saved record.
 
 ### Membership changes
 
@@ -209,8 +240,11 @@ With guarded writes enabled, `add_learner` returns once the leader has
 applied the membership entry. Replication to the learner continues in the
 background. An offline learner still blocks guarded writes at the peer
 check, but it does not hold the membership lock while catching up.
-The gateway checks learner identity and protocol support on admission
-and again before promotion. To promote a learner, call
+The gateway checks learner identity and support for both entry formats on
+admission and again before promotion. A learner that only supports
+`OMNI_AT_V1` cannot replay a log containing protocol records. Upgrade it
+before adding it, even if the current membership has no saved record.
+To promote a learner, call
 `change_membership` separately. The leader checks that the learner has
 replicated through the committed position observed at the start of that
 request. If the learner is behind, let it catch up and retry promotion.

@@ -12,6 +12,8 @@
 use crate::{OmniError, WriteBatch};
 
 pub(crate) const AT_INDEX: &str = "OMNI_AT_V1 ";
+pub(crate) const PROTOCOL_V1: &str = "OMNI_PROTOCOL_V1 ";
+pub(crate) const PROTOCOL_RECORDED: &str = "GUARDED_PROTOCOL_RECORDED";
 pub(crate) const INDEX_CONFLICT: &str = "INDEX_CONFLICT";
 
 /// One set operation inside a replicated command.

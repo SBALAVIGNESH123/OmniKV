@@ -5186,6 +5186,141 @@ fn boot_single_node_live_raft(name: &str) -> (Arc<OmniKV>, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn guarded_batch_protocol_is_bound_to_one_membership() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+
+    let (db, mut storage, dir) = create_node("protocol");
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    let entry = |index, payload| Entry {
+        log_id: id(index),
+        payload,
+    };
+    let voters = BTreeSet::from([1]);
+    let membership =
+        EntryPayload::Membership(Membership::new(vec![voters.clone()], BTreeSet::new()));
+    let protocol = |index, config| {
+        entry(
+            index,
+            EntryPayload::Normal(format!(
+                "OMNI_PROTOCOL_V1 {}",
+                serde_json::to_string(&id(config)).unwrap()
+            )),
+        )
+    };
+    let responses = storage
+        .apply_to_state_machine(&[
+            entry(1, membership.clone()),
+            protocol(2, 1),
+            entry(3, EntryPayload::Normal("SET k value".into())),
+            entry(4, EntryPayload::Normal("OMNI_PROTOCOL_V1 invalid".into())),
+            protocol(5, 3),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(responses[1], "GUARDED_PROTOCOL_RECORDED");
+    assert_eq!(&responses[3..], &["ERR", "ERR"]);
+    let record = db.guarded_protocol_record().unwrap().unwrap();
+    assert_eq!(record.membership_log_id, id(1));
+    assert_eq!(record.recorded_at, id(2));
+    drop(storage);
+    drop(db);
+    let (db, mut storage) = create_node_in_dir(dir.path(), "protocol");
+    assert_eq!(db.guarded_protocol_record().unwrap(), Some(record));
+    assert_eq!(storage.last_applied_state().await.unwrap().0, Some(id(5)));
+    let joint = Membership::new(vec![voters, BTreeSet::from([1, 2])], BTreeSet::new());
+    let responses = storage
+        .apply_to_state_machine(&[
+            protocol(6, 1),
+            entry(7, EntryPayload::Membership(joint)),
+            protocol(8, 7),
+            entry(9, membership),
+            protocol(10, 1),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(responses[0], "GUARDED_PROTOCOL_RECORDED");
+    assert_eq!(responses[2], "ERR");
+    assert_eq!(responses[4], "ERR");
+    assert_eq!(db.guarded_protocol_record().unwrap(), None);
+    assert_eq!(
+        db.find_latest_internal("k").unwrap().as_deref(),
+        Some("value")
+    );
+    assert_eq!(storage.last_applied_state().await.unwrap().0, Some(id(10)));
+}
+
+#[tokio::test]
+async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    let (db, mut source, _dir) = create_node("source");
+    let (replica, mut target, _dst) = create_node("target");
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    source
+        .apply_to_state_machine(&[
+            Entry {
+                log_id: id(1),
+                payload: EntryPayload::Membership(Membership::new(
+                    vec![BTreeSet::from([1])],
+                    BTreeSet::new(),
+                )),
+            },
+            Entry {
+                log_id: id(2),
+                payload: EntryPayload::Normal(format!(
+                    "OMNI_PROTOCOL_V1 {}",
+                    serde_json::to_string(&id(1)).unwrap()
+                )),
+            },
+        ])
+        .await
+        .unwrap();
+    let record = db.guarded_protocol_record().unwrap().unwrap();
+    let snapshot = source.build_snapshot().await.unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+    let encode =
+        |value: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(value).unwrap()));
+    for (field, bad) in [
+        ("version", serde_json::json!(2)),
+        ("recorded_at", serde_json::json!(id(3))),
+        ("membership_log_id", serde_json::json!(id(0))),
+    ] {
+        let mut invalid = json.clone();
+        invalid["guarded_protocol"][field] = bad;
+        assert!(
+            target
+                .install_snapshot(&snapshot.meta, encode(&invalid))
+                .await
+                .is_err()
+        );
+        assert_eq!(target.last_applied_state().await.unwrap().0, None);
+    }
+    target
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
+    json.as_object_mut().unwrap().remove("guarded_protocol");
+    let mut injected = json.clone();
+    injected["entries"] = serde_json::json!([["__sys__/raft/guarded-protocol", "null"]]);
+    assert!(
+        target
+            .install_snapshot(&snapshot.meta, encode(&injected))
+            .await
+            .is_err()
+    );
+    assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
+    target
+        .install_snapshot(&snapshot.meta, encode(&json))
+        .await
+        .unwrap();
+    assert_eq!(replica.guarded_protocol_record().unwrap(), None);
+}
+
+#[tokio::test]
 async fn guarded_batch_replay_cannot_replace_later_values() {
     use omni_engine::{WriteBatch, raft_command::RaftCommand};
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId};

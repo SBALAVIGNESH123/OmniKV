@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 const RAFT_LOG_PREFIX: &str = "__sys__/raft/log/";
 const RAFT_META_KEY: &str = "__sys__/raft/meta";
+const PROTOCOL_KEY: &str = "__sys__/raft/guarded-protocol";
 const LEGACY_OLD_SNAPSHOT_DIR: &str = "old_snapshot";
 const OLD_SNAPSHOT_DIR_PREFIX: &str = "old_snapshot_";
 const INSTALL_COMPLETE_MARKER: &str = ".install_complete";
@@ -37,6 +38,8 @@ struct SnapshotEnvelope {
     version: u32,
     last_log_id: Option<LogId<u64>>,
     membership: StoredMembership<u64, OmniNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guarded_protocol: Option<GuardedProtocolRecord>,
     /// Max storage sequence represented by this snapshot.
     /// Critical: global_seq must be set >= this after install to preserve MVCC ordering.
     max_seq: u64,
@@ -74,6 +77,77 @@ struct RaftStateMeta {
     last_purged_log_id: Option<LogId<u64>>,
     last_applied: Option<LogId<u64>>,
     membership: StoredMembership<u64, OmniNode>,
+}
+
+/// Guarded write support observed when the leader probed this membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardedProtocolRecord {
+    pub version: u16,
+    pub membership_log_id: LogId<u64>,
+    pub recorded_at: LogId<u64>,
+}
+
+impl GuardedProtocolRecord {
+    fn valid_for(
+        &self,
+        config: &StoredMembership<u64, OmniNode>,
+        applied: Option<LogId<u64>>,
+    ) -> bool {
+        self.version == 1
+            && config.log_id() == &Some(self.membership_log_id)
+            && config.membership().get_joint_config().len() == 1
+            && config
+                .membership()
+                .voter_ids()
+                .any(|v| v == self.recorded_at.leader_id.node_id)
+            && self.membership_log_id.index < self.recorded_at.index
+            && self.membership_log_id.leader_id <= self.recorded_at.leader_id
+            && applied.is_some_and(|last| {
+                last == self.recorded_at
+                    || (last.index > self.recorded_at.index
+                        && last.leader_id >= self.recorded_at.leader_id)
+            })
+    }
+}
+
+impl OmniKV {
+    /// Return the local observation, which can lag the leader or be absent after an upgrade.
+    pub fn guarded_protocol_record(
+        &self,
+    ) -> Result<Option<GuardedProtocolRecord>, crate::OmniError> {
+        use crate::OmniError::IoError;
+        // Keep both reads on the same side of apply and snapshot installation.
+        let _guard = self
+            .transition_guard
+            .write()
+            .map_err(|_| crate::OmniError::LockPoisoned("transition_guard".into()))?;
+        let Some(raw) = self.find_latest_internal(PROTOCOL_KEY)? else {
+            return Ok(None);
+        };
+        let Some(record) = serde_json::from_str::<Option<GuardedProtocolRecord>>(&raw)
+            .map_err(|e| IoError(format!("invalid guarded protocol record: {e}")))?
+        else {
+            return Ok(None);
+        };
+        let meta = self
+            .find_latest_internal(RAFT_META_KEY)?
+            .ok_or_else(|| IoError("missing Raft metadata".into()))?;
+        let meta: RaftStateMeta = serde_json::from_str(&meta)
+            .map_err(|e| IoError(format!("invalid Raft metadata: {e}")))?;
+        if !record.valid_for(&meta.membership, meta.last_applied) {
+            return Err(IoError(
+                "guarded protocol record disagrees with Raft metadata".into(),
+            ));
+        }
+        Ok(Some(record))
+    }
+}
+
+#[derive(Default)]
+struct PendingConfig {
+    membership: Option<StoredMembership<u64, OmniNode>>,
+    protocol: Option<GuardedProtocolRecord>,
 }
 
 /// OmniKV-backed Raft storage.
@@ -343,6 +417,7 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             (meta, self.db.get_seq())
         };
 
+        let mut guarded_protocol = None;
         let mut iter = self
             .db
             .scan_all_latest_internal()
@@ -351,6 +426,17 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             .try_next()
             .map_err(|e| storage_read_err(format!("snapshot heap read failed: {e}")))?
         {
+            if k == PROTOCOL_KEY {
+                guarded_protocol = serde_json::from_str::<Option<GuardedProtocolRecord>>(&v)
+                    .map_err(|e| {
+                        storage_read_err(format!("invalid guarded protocol record: {e}"))
+                    })?;
+                if guarded_protocol.is_some_and(|record| {
+                    !record.valid_for(&snap_meta.last_membership, snap_meta.last_log_id)
+                }) {
+                    return Err(storage_read_err("inconsistent guarded protocol record"));
+                }
+            }
             if k.starts_with("__sys__/raft/") {
                 continue;
             }
@@ -361,6 +447,7 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             version: SNAPSHOT_VERSION,
             last_log_id: snap_meta.last_log_id,
             membership: snap_meta.last_membership.clone(),
+            guarded_protocol,
             max_seq,
             entries,
             ssi_history,
@@ -1064,7 +1151,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let mut res = Vec::with_capacity(entries.len());
         let mut batch = WriteBatch::new();
         let mut last_applied = None;
-        let mut new_membership = None;
+        let mut config = PendingConfig::default();
         // openraft applies entries in batches, and a follower catch-up can
         // carry more ops in ONE apply call than a WriteBatch holds, so
         // commits happen in capped chunks. The chunk boundary must never
@@ -1136,9 +1223,9 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                             plain_keys: &mut Vec<Vec<u8>>,
                             res: &mut Vec<String>,
                             pending_applied: &mut Option<LogId<u64>>,
-                            pending_membership: &mut Option<StoredMembership<u64, OmniNode>>|
+                            pending: &mut PendingConfig|
          -> Result<(), crate::OmniError> {
-            if batch.is_empty() && pending_applied.is_none() && pending_membership.is_none() {
+            if batch.is_empty() && pending_applied.is_none() {
                 return Ok(());
             }
             let touches_2pc = batch
@@ -1154,7 +1241,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             // preceding rejected/blank entries up to this point) so a crash or
             // later flush failure can never replay a rejected entry against
             // state committed by a later entry.
-            let next_meta = if pending_applied.is_some() || pending_membership.is_some() {
+            let next_meta = if pending_applied.is_some() {
                 let meta = self
                     .meta
                     .lock()
@@ -1163,7 +1250,12 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                 if let Some(la) = *pending_applied {
                     next.last_applied = Some(la);
                 }
-                if let Some(m) = pending_membership.as_ref() {
+                if pending.membership.is_some() || pending.protocol.is_some() {
+                    let value = serde_json::to_string(&pending.protocol)
+                        .map_err(|e| crate::OmniError::IoError(e.to_string()))?;
+                    batch.set_internal_meta(PROTOCOL_KEY, value)?;
+                }
+                if let Some(m) = pending.membership.as_ref() {
                     next.membership = m.clone();
                 }
                 let json = serde_json::to_string(&next)
@@ -1229,7 +1321,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             plain_keys.clear();
             batch.clear();
             *pending_applied = None;
-            *pending_membership = None;
+            *pending = PendingConfig::default();
             sync_res?;
             Ok(())
         };
@@ -1237,6 +1329,29 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         for entry in entries {
             match &entry.payload {
                 EntryPayload::Blank => res.push("".to_string()),
+                EntryPayload::Normal(req) if req.starts_with(crate::raft_command::PROTOCOL_V1) => {
+                    let raw = &req[crate::raft_command::PROTOCOL_V1.len()..];
+                    let meta = self
+                        .meta
+                        .lock()
+                        .expect("RaftStorage meta lock poisoned: fatal invariant");
+                    let membership = config.membership.as_ref().unwrap_or(&meta.membership);
+                    let record = serde_json::from_str(raw).ok().map(|membership_log_id| {
+                        GuardedProtocolRecord {
+                            version: 1,
+                            membership_log_id,
+                            recorded_at: entry.log_id,
+                        }
+                    });
+                    if let Some(record) =
+                        record.filter(|r| r.valid_for(membership, Some(entry.log_id)))
+                    {
+                        config.protocol = Some(record);
+                        res.push(crate::raft_command::PROTOCOL_RECORDED.to_owned());
+                    } else {
+                        res.push("ERR".to_owned());
+                    }
+                }
                 EntryPayload::Normal(req) => {
                     // Structured commands (the cluster write path): one
                     // entry = one atomic batch of sets and deletes. The
@@ -1297,7 +1412,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                                 &mut staged_plain_keys,
                                 &mut res,
                                 &mut last_applied,
-                                &mut new_membership,
+                                &mut config,
                             )
                             .map_err(io_err)?;
                         }
@@ -1356,7 +1471,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                                     &mut staged_plain_keys,
                                     &mut res,
                                     &mut last_applied,
-                                    &mut new_membership,
+                                    &mut config,
                                 )
                                 .map_err(io_err)?;
                             }
@@ -1376,7 +1491,8 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                     }
                 }
                 EntryPayload::Membership(m) => {
-                    new_membership = Some(StoredMembership::new(Some(entry.log_id), m.clone()));
+                    config.membership = Some(StoredMembership::new(Some(entry.log_id), m.clone()));
+                    config.protocol = None;
                     res.push("".to_string());
                 }
             }
@@ -1393,7 +1509,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             &mut staged_plain_keys,
             &mut res,
             &mut last_applied,
-            &mut new_membership,
+            &mut config,
         )
         .map_err(io_err)?;
         drop(_topology_guard);
@@ -1459,6 +1575,19 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             return Err(io_err(
                 "Snapshot metadata mismatch: envelope membership != Raft snap_meta last_membership",
             ));
+        }
+        if envelope
+            .guarded_protocol
+            .is_some_and(|record| !record.valid_for(&envelope.membership, envelope.last_log_id))
+        {
+            return Err(io_err("inconsistent guarded protocol record in snapshot"));
+        }
+        if envelope
+            .entries
+            .iter()
+            .any(|(key, _)| key.starts_with("__sys__/raft/"))
+        {
+            return Err(io_err("snapshot entries contain reserved Raft metadata"));
         }
 
         // ── Determine paths from current manifest ──
@@ -1653,6 +1782,12 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             batch
                 .set(RAFT_META_KEY, json)
                 .map_err(|e| io_err(&format!("meta set: {}", e)))?;
+            if let Some(record) = envelope.guarded_protocol {
+                let json = serde_json::to_string(&record).map_err(|e| storage_write_err(&e))?;
+                batch
+                    .set_internal_meta(PROTOCOL_KEY, json)
+                    .map_err(|e| io_err(&format!("protocol set: {e}")))?;
+            }
             next
         };
 
@@ -3288,6 +3423,7 @@ mod tests {
             ],
             ssi_history: Vec::new(),
             ssi_eviction_floor: 0,
+            guarded_protocol: None,
         };
         let snap_meta = SnapshotMeta {
             last_log_id: Some(snap_log),
@@ -3343,6 +3479,7 @@ mod tests {
             ],
             ssi_history: Vec::new(),
             ssi_eviction_floor: 0,
+            guarded_protocol: None,
         };
         let snap_meta = SnapshotMeta {
             last_log_id: Some(snap_log),
@@ -3391,6 +3528,7 @@ mod tests {
                 entries: vec![("key".into(), format!("value-{index}"))],
                 ssi_history: Vec::new(),
                 ssi_eviction_floor: 0,
+                guarded_protocol: None,
             };
             let bytes = serde_json::to_vec(&envelope).unwrap();
             storage
@@ -3457,6 +3595,7 @@ mod tests {
             entries: vec![("snap_k".into(), "from_snap".into())],
             ssi_history: Vec::new(),
             ssi_eviction_floor: 0,
+            guarded_protocol: None,
         };
         let snap_meta = SnapshotMeta {
             last_log_id: Some(snap_log),
@@ -3630,6 +3769,7 @@ mod tests {
             entries: vec![("snap_k".into(), "snap_v".into())],
             ssi_history: Vec::new(),
             ssi_eviction_floor: 0,
+            guarded_protocol: None,
         };
         let snap_meta = SnapshotMeta {
             last_log_id: Some(snap_log),
@@ -3704,6 +3844,7 @@ mod tests {
             entries: vec![("snap_k".into(), "from_snap".into())],
             ssi_history: Vec::new(),
             ssi_eviction_floor: 0,
+            guarded_protocol: None,
         };
         let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
 
