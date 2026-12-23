@@ -14,7 +14,7 @@ use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-const RAFT_LOG_PREFIX: &str = "__sys__/raft/log/";
+pub(crate) const RAFT_LOG_PREFIX: &str = "__sys__/raft/log/";
 const RAFT_META_KEY: &str = "__sys__/raft/meta";
 const PROTOCOL_KEY: &str = "__sys__/raft/guarded-protocol";
 const LEGACY_OLD_SNAPSHOT_DIR: &str = "old_snapshot";
@@ -67,6 +67,8 @@ struct RaftStateMeta {
     last_purged_log_id: Option<LogId<u64>>,
     last_applied: Option<LogId<u64>>,
     membership: StoredMembership<u64, OmniNode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    protocol_log_checked: bool,
 }
 
 /// Guarded write support observed when the leader probed this membership.
@@ -102,7 +104,10 @@ impl GuardedProtocolRecord {
 }
 
 impl OmniKV {
-    pub(crate) fn protect_existing_raft_protocol(&self) -> Result<(), crate::OmniError> {
+    pub(crate) fn protect_existing_raft_protocol(
+        &self,
+        max_log_seq: Option<u64>,
+    ) -> Result<(), crate::OmniError> {
         if self.load_roots().manifest.format_version >= crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
         {
             // A previous process may have stopped between rename and directory sync.
@@ -116,10 +121,21 @@ impl OmniKV {
         {
             return self.require_raft_protocol_manifest();
         }
-        // A replica can have a durable protocol entry before it applies the record.
-        let end = format!("{RAFT_LOG_PREFIX}{:020}", u64::MAX);
-        let mut logs = self.scan_iter_inner(RAFT_LOG_PREFIX, &end, u64::MAX)?;
-        while let Some((key, raw)) = logs.try_next()? {
+        let Some(max_log_seq) = max_log_seq else {
+            return Ok(());
+        };
+        // Older writers drop the flag. A crash mid-append can leave newer log
+        // chunks behind an older metadata record, even at the same Raft index.
+        if let Some((seq, raw)) = self.find_version(RAFT_META_KEY, u64::MAX)?
+            && seq > max_log_seq
+            && serde_json::from_str::<RaftStateMeta>(&raw)
+                .is_ok_and(|meta| meta.protocol_log_checked)
+        {
+            return Ok(());
+        }
+        let end = format!("{RAFT_LOG_PREFIX}{:020}\0", u64::MAX);
+        let mut logs = self.range_cursor(RAFT_LOG_PREFIX, Some(&end), u64::MAX)?;
+        while let Some((key, raw)) = logs.try_next(self)? {
             if parse_canonical_raft_log_key(&key).is_some() && stored_protocol_entry(&raw) {
                 return self.require_raft_protocol_manifest();
             }
@@ -198,8 +214,15 @@ impl OmniRaftStorage {
         RaftStateMeta::default()
     }
 
-    fn save_meta(&self, meta: &RaftStateMeta, batch: &mut WriteBatch) {
-        let json = serde_json::to_string(meta)
+    fn encode_meta(&self, meta: &mut RaftStateMeta) -> serde_json::Result<String> {
+        meta.protocol_log_checked = self.db.load_roots().manifest.format_version
+            < crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL;
+        serde_json::to_string(meta)
+    }
+
+    fn save_meta(&self, meta: &mut RaftStateMeta, batch: &mut WriteBatch) {
+        let json = self
+            .encode_meta(meta)
             .expect("RaftStateMeta serialization should not fail for supported fields");
         batch
             .set(RAFT_META_KEY, json)
@@ -262,7 +285,7 @@ impl OmniRaftStorage {
                 .map(|existing| existing.leader_id)
                 .unwrap_or_else(|| openraft::CommittedLeaderId::new(0, 0));
             next.last_applied = Some(LogId::new(leader_id, index));
-            self.save_meta(&next, &mut batch);
+            self.save_meta(&mut next, &mut batch);
             next
         };
         // The meta guard is dropped BEFORE the commit: commit_batch_local
@@ -772,7 +795,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                 .expect("RaftStorage meta lock poisoned: fatal invariant");
             let mut next = meta.clone();
             next.vote = Some(*vote);
-            self.save_meta(&next, &mut batch);
+            self.save_meta(&mut next, &mut batch);
             next
         };
         self.db
@@ -855,7 +878,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                 .expect("RaftStorage meta lock poisoned: fatal invariant");
             let mut next = meta.clone();
             next.last_log_id = last_log_id;
-            self.save_meta(&next, &mut batch);
+            self.save_meta(&mut next, &mut batch);
             Some(next)
         } else {
             None
@@ -990,7 +1013,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                     .expect("RaftStorage meta lock poisoned: fatal invariant");
                 let mut next = meta.clone();
                 next.last_log_id = chunk_last_log_id;
-                self.save_meta(&next, &mut batch);
+                self.save_meta(&mut next, &mut batch);
                 next
             };
             self.db
@@ -1140,7 +1163,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                 if next.last_log_id.is_none_or(|last| last < floor_log_id) {
                     next.last_log_id = Some(floor_log_id);
                 }
-                self.save_meta(&next, &mut batch);
+                self.save_meta(&mut next, &mut batch);
                 next
             };
             self.db
@@ -1300,7 +1323,8 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
                 if let Some(m) = pending.membership.as_ref() {
                     next.membership = m.clone();
                 }
-                let json = serde_json::to_string(&next)
+                let json = self
+                    .encode_meta(&mut next)
                     .map_err(|e| crate::OmniError::IoError(format!("serialize raft meta: {e}")))?;
                 batch.set_internal_meta(RAFT_META_KEY, json)?;
                 Some(next)
@@ -1818,7 +1842,9 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             next.last_log_id = snap_meta.last_log_id;
             next.membership = snap_meta.last_membership.clone();
             next.last_purged_log_id = snap_meta.last_log_id;
-            let json = serde_json::to_string(&next).map_err(|e| storage_write_err(&e))?;
+            let json = self
+                .encode_meta(&mut next)
+                .map_err(|e| storage_write_err(&e))?;
             batch
                 .set(RAFT_META_KEY, json)
                 .map_err(|e| io_err(&format!("meta set: {}", e)))?;
@@ -2257,6 +2283,74 @@ mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, EntryPayload, RaftStorage};
 
+    #[tokio::test]
+    async fn protocol_check_skips_verified_logs_but_detects_legacy_overwrites() {
+        for (flush, legacy_meta) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = dir.path().join("manifest.json");
+            let wal = dir.path().join("wal.bin");
+            let open = || OmniKV::open(manifest.to_str().unwrap(), wal.to_str().unwrap()).unwrap();
+            let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+            let mut storage = OmniRaftStorage::new(open());
+            storage
+                .append_to_log((1..=257).map(|index| Entry {
+                    log_id: id(index),
+                    payload: EntryPayload::Normal(format!("SET startup-probe {index}")),
+                }))
+                .await
+                .unwrap();
+            if flush {
+                storage.db.flush_memtable_to_disk(1).unwrap();
+            }
+            drop(storage);
+
+            let db = open();
+            assert_eq!(db.load_roots().manifest.format_version, 1);
+            assert!(
+                db.block_cache
+                    .iter()
+                    .all(|(_, value)| !value.contains("startup-probe"))
+            );
+            let mut meta = OmniRaftStorage::read_meta(&db);
+            assert!(meta.protocol_log_checked);
+            assert_eq!(meta.last_log_id, Some(id(257)));
+
+            // A legacy append either stops before saving metadata or replaces it without the flag.
+            let mut batch = WriteBatch::new();
+            let entry = Entry::<TypeConfig> {
+                log_id: id(257),
+                payload: EntryPayload::Normal(format!(
+                    "OMNI_PROTOCOL_V1 {}",
+                    serde_json::to_string(&id(1)).unwrap()
+                )),
+            };
+            batch
+                .set(
+                    &format!("{RAFT_LOG_PREFIX}{:020}", 257),
+                    serde_json::to_string(&entry).unwrap(),
+                )
+                .unwrap();
+            if legacy_meta {
+                meta.protocol_log_checked = false;
+                batch
+                    .set(RAFT_META_KEY, serde_json::to_string(&meta).unwrap())
+                    .unwrap();
+            }
+            db.commit_batch_local(&batch).unwrap();
+            if flush {
+                db.flush_memtable_to_disk(2).unwrap();
+            }
+            drop(db);
+
+            let db = open();
+            assert_eq!(
+                db.load_roots().manifest.format_version,
+                crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+            );
+            assert!(db.guarded_protocol_record().unwrap().is_none());
+        }
+    }
+
     // A legacy replica advances its bookmark without touching the protocol key.
     fn replay_legacy_metadata(storage: &OmniRaftStorage, entries: &[Entry<TypeConfig>]) {
         let mut meta = OmniRaftStorage::read_meta(&storage.db);
@@ -2271,8 +2365,11 @@ mod tests {
             }
             meta.last_applied = Some(entry.log_id);
         }
+        meta.protocol_log_checked = false;
         let mut batch = WriteBatch::new();
-        storage.save_meta(&meta, &mut batch);
+        batch
+            .set(RAFT_META_KEY, serde_json::to_string(&meta).unwrap())
+            .unwrap();
         storage.db.commit_batch_local(&batch).unwrap();
     }
 

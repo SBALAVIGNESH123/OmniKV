@@ -2421,6 +2421,7 @@ pub struct SSTableReader {
 pub(crate) struct ValidatedTableSummary {
     pub has_records: bool,
     pub max_seq: u64,
+    pub max_raft_log_seq: Option<u64>,
     pub table_len: u64,
     pub table_sha256: [u8; 32],
 }
@@ -2481,15 +2482,23 @@ impl SSTableReader {
         use sha2::{Digest, Sha256};
 
         let mut max_seq = 0u64;
+        let mut max_raft_log_seq = None;
         let has_records = Self::validate_all_records_with(data, allow_legacy_zero_base, |rec| {
             if rec.seq > max_seq {
                 max_seq = rec.seq;
+            }
+            if rec
+                .key
+                .starts_with(crate::raft_storage::RAFT_LOG_PREFIX.as_bytes())
+            {
+                max_raft_log_seq = max_raft_log_seq.max(Some(rec.seq));
             }
             Ok(())
         })?;
         Ok(ValidatedTableSummary {
             has_records,
             max_seq,
+            max_raft_log_seq,
             table_len: data.len() as u64,
             table_sha256: Sha256::digest(data).into(),
         })
@@ -3025,6 +3034,7 @@ pub struct StorageRoots {
 /// Pure storage recovery result — returned by recover_storage_from_path().
 /// All topology data lives here; no background threads are started.
 pub(crate) struct RecoveredStorage {
+    pub max_raft_log_seq: Option<u64>,
     pub base_mmap: Arc<Mmap>,
     pub base_bloom: Arc<BloomFilter>,
     pub sstables: SharedSstables,
@@ -3682,7 +3692,7 @@ impl OmniKV {
             sequence_exhausted: AtomicBool::new(sequence_exhausted),
             db_lock,
         });
-        db.protect_existing_raft_protocol()?;
+        db.protect_existing_raft_protocol(recovered.max_raft_log_seq)?;
         db.sync_prepared_2pc_reservations()?;
         db.scan_buffer_pool.clear();
         Ok(db)
@@ -4124,6 +4134,7 @@ impl OmniKV {
                 ))
             })?;
         let mut sstable_max_seq = base_summary.max_seq;
+        let mut max_raft_log_seq = base_summary.max_raft_log_seq;
         let base_bloom = match BloomFilter::load(&base_bloom_path) {
             Ok(b)
                 if b.matches_table(
@@ -4167,6 +4178,7 @@ impl OmniKV {
                 ))
             })?;
             sstable_max_seq = sstable_max_seq.max(l0_summary.max_seq);
+            max_raft_log_seq = max_raft_log_seq.max(l0_summary.max_raft_log_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -4214,6 +4226,7 @@ impl OmniKV {
                 ))
             })?;
             sstable_max_seq = sstable_max_seq.max(l1_summary.max_seq);
+            max_raft_log_seq = max_raft_log_seq.max(l1_summary.max_raft_log_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -4268,6 +4281,12 @@ impl OmniKV {
                 if rec.seq <= manifest.wal_checkpoint_seq {
                     continue;
                 }
+                if rec
+                    .key
+                    .starts_with(crate::raft_storage::RAFT_LOG_PREFIX.as_bytes())
+                {
+                    max_raft_log_seq = max_raft_log_seq.max(Some(rec.seq));
+                }
                 let shard = shard_idx(&rec.key);
                 memtable[shard].insert(
                     (rec.key, Reverse(rec.seq)),
@@ -4287,6 +4306,7 @@ impl OmniKV {
         }
 
         Ok(RecoveredStorage {
+            max_raft_log_seq,
             base_mmap,
             base_bloom: Arc::new(base_bloom),
             sstables: Arc::new(loaded_sstables),
@@ -6455,6 +6475,16 @@ impl OmniKV {
     }
 
     pub fn find(&self, target_key: &str, read_seq: u64) -> Result<Option<String>, OmniError> {
+        Ok(self
+            .find_version(target_key, read_seq)?
+            .map(|(_, value)| value))
+    }
+
+    pub(crate) fn find_version(
+        &self,
+        target_key: &str,
+        read_seq: u64,
+    ) -> Result<Option<(u64, String)>, OmniError> {
         let start_time = std::time::Instant::now();
         let target_key = string_to_key(target_key);
         let now = std::time::SystemTime::now()
@@ -6548,7 +6578,7 @@ impl OmniKV {
             }
         }
 
-        if let Some((_, (offset, length, crc, expiry))) = best {
+        if let Some((seq, (offset, length, crc, expiry))) = best {
             if length == 0 {
                 return Ok(None);
             }
@@ -6566,7 +6596,7 @@ impl OmniKV {
                 let _ = lock.record(start_time.elapsed().as_micros() as u64);
             }
             metrics_prometheus::READ_LATENCY.observe(start_time.elapsed().as_secs_f64());
-            return Ok(Some(val));
+            return Ok(Some((seq, val)));
         }
 
         metrics_prometheus::READ_LATENCY.observe(start_time.elapsed().as_secs_f64());

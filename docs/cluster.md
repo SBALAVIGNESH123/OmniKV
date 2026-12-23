@@ -256,9 +256,20 @@ into a fresh directory.
 When opening version 1 or 2 storage, OmniKV checks for a saved observation
 or a retained protocol entry, including one still waiting to be applied.
 If either exists, opening the database upgrades its manifest. Open older
-backups with the upgraded binary first. The check can add startup time
-proportional to the retained Raft log. Snapshot format versions 3 and 4
+backups with the upgraded binary first. Snapshot format versions 3 and 4
 are independent of the storage manifest version.
+
+Before recording support, keep a verified backup if you need a rollback
+point. Restoring it into a fresh directory returns you to that point in
+time. It cannot recover writes that happened after the backup.
+
+On version 1 or 2 storage, the next Raft metadata write records that the
+log passed the check. Recovery skips reading log values when that metadata
+is newer than every recovered log record. It compares storage sequences
+because a replica can overwrite an existing Raft index. An older writer
+can drop the flag or leave newer log entries after a crash. In either
+case, startup scans the retained log in bounded pages. A read-only
+replica without the flag repeats the scan until Raft writes metadata.
 
 If an older binary applied a membership change, it may have left a stale
 record on disk. Reinstalling the newer binary leaves that record in place.
