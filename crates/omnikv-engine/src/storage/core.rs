@@ -1959,12 +1959,7 @@ impl Manifest {
         let content = std::fs::read_to_string(path)?;
         let m: Self =
             serde_json::from_str(&content).map_err(|e| OmniError::IoError(e.to_string()))?;
-        if m.format_version > MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
-            return Err(OmniError::UnsupportedVersion {
-                found: m.format_version,
-                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL,
-            });
-        }
+        m.check_supported_version()?;
         if m.wal_path.is_some() && m.format_version < MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
             return Err(OmniError::IoError(format!(
                 "corrupt manifest: wal_path requires format_version >= {MANIFEST_FORMAT_VERSION_WITH_WAL_PATH}, found {}",
@@ -1973,6 +1968,17 @@ impl Manifest {
         }
         Ok(m)
     }
+
+    fn check_supported_version(&self) -> Result<(), OmniError> {
+        if self.format_version > MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            return Err(OmniError::UnsupportedVersion {
+                found: self.format_version,
+                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn required_version(&self) -> u32 {
         if self.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
             self.format_version
@@ -1984,6 +1990,8 @@ impl Manifest {
     }
 
     fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
+        self.check_supported_version()
+            .map_err(AtomicReplaceError::BeforeRename)?;
         let mut to_save = self.clone();
         to_save.format_version = self.required_version();
         let content = serde_json::to_string(&to_save).map_err(|e| {

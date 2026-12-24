@@ -5391,14 +5391,10 @@ fn malformed_protocol_snapshots(json: &serde_json::Value) -> Vec<serde_json::Val
     invalid_snapshots
 }
 
-#[tokio::test]
-async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
+async fn apply_protocol_record(source: &mut OmniRaftStorage) {
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
     use std::collections::BTreeSet;
-    use std::io::Cursor;
 
-    let (db, mut source, _dir) = create_node("source");
-    let (replica, mut target, _dst) = create_node("target");
     let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
     source
         .apply_to_state_machine(&[
@@ -5419,6 +5415,47 @@ async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
         ])
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn guarded_batch_protocol_upgrades_exhausted_replica_without_retained_logs() {
+    use omni_engine::{MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL, Manifest};
+
+    let (db, mut storage, dir) = create_node("exhausted");
+    apply_protocol_record(&mut storage).await;
+    let record = db.guarded_protocol_record().unwrap().unwrap();
+    drop(storage);
+    drop(db);
+
+    let path = dir.path().join("exhausted_manifest.json");
+    let path = path.to_str().unwrap();
+    let mut legacy = Manifest::load(path).unwrap();
+    legacy.format_version = 1;
+    legacy.read_seq_floor = u64::MAX;
+    legacy.max_seq = u64::MAX;
+    legacy.save(path).unwrap();
+
+    let (db, storage) = create_node_in_dir(dir.path(), "exhausted");
+    assert!(storage.read_log(1).is_none() && storage.read_log(2).is_none());
+    assert_eq!(db.guarded_protocol_record().unwrap(), Some(record));
+    assert_eq!(
+        Manifest::load(path).unwrap().format_version,
+        MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+    );
+    assert!(db.is_write_fenced());
+    assert!(storage.append_log(3, "SET key value").is_err());
+}
+
+#[tokio::test]
+async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    let (db, mut source, _dir) = create_node("source");
+    let (replica, mut target, _dst) = create_node("target");
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    apply_protocol_record(&mut source).await;
     let record = db.guarded_protocol_record().unwrap().unwrap();
     assert_eq!(db.load_roots().manifest.format_version, 3);
     assert_eq!(replica.load_roots().manifest.format_version, 1);

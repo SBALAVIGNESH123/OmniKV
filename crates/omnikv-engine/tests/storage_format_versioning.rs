@@ -81,6 +81,28 @@ fn test_future_manifest_version_rejected() {
 }
 
 #[test]
+fn future_manifest_save_preserves_existing_file() {
+    let dir = TempDir::new().unwrap();
+    let path = manifest_path(&dir);
+    let mut manifest = test_manifest(&dir);
+    manifest.format_version = MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL;
+    manifest.save(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+
+    for version in [MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL + 1, u32::MAX] {
+        manifest.format_version = version;
+        assert!(matches!(
+            manifest.save(&path),
+            Err(OmniError::UnsupportedVersion {
+                found,
+                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+            }) if found == version
+        ));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}
+
+#[test]
 fn test_manifest_wal_path_requires_v2_and_rejects_v1_with_wal_path() {
     let dir = TempDir::new().unwrap();
     let path = manifest_path(&dir);

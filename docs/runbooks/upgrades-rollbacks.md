@@ -4,21 +4,22 @@ Use this runbook when moving OmniKV between versions.
 
 ## Storage format compatibility
 
-The baseline manifest format is `MANIFEST_FORMAT_VERSION = 1`. Manifests that
-bind an explicit `wal_path` (for example after an overwrite restore) are written
-with `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` so older v1-only binaries fail
-closed rather than opening a stale fallback `wal.bin`.
-
-Compatibility behavior:
+Check the manifest on every replica. A bound `wal_path` requires at least
+version 2 and must point to an existing WAL when the database opens.
 
 | Manifest `format_version` | Current behavior |
 | --- | --- |
-| missing | treated as v1 for backward compatibility (`wal_path` must be absent) |
-| `1` | loads normally without `wal_path`; fails closed if `wal_path` is present |
-| `2` | loads normally (supports manifest-bound `wal_path`, which must exist on open) |
-| `> 2` | fails with `UnsupportedVersion` |
+| Missing or `1` | Accepts only a caller-supplied WAL path. |
+| `2` | Supports an optional manifest-bound WAL path. |
+| `3` | Protects guarded Raft protocol records. Older v1 and v2 readers refuse to open it. |
+| `> 3` | Fails with `UnsupportedVersion`. |
 
-See [Storage format reference](../storage-format.md).
+Opening a v1 or v2 database can upgrade it to v3 if a saved observation or
+retained protocol entry exists. A replica can publish v3 before a proposal
+commits, even if the caller sees an error. Upgrade all voters, learners
+and recovery tools before recording protocol support.
+See the [storage format reference](../storage-format.md#version-compatibility)
+and [Raft recovery guide](../cluster.md#downgrades-and-recovery).
 
 ## Upgrade preflight
 
@@ -27,7 +28,8 @@ Before upgrading:
 1. Read the release notes for storage, WAL, manifest, SSTable, backup, SQL, and
    Raft changes.
 2. Confirm whether the release changes on-disk format.
-3. Run a backup and restore drill.
+3. Create a backup with WAL before opening the data with the new release.
+   Test it with the intended rollback binary in a fresh, isolated directory.
 4. Run the Docker Compose smoke against the target image.
 5. Record the current image digest, binary version, Git SHA, and config.
 6. Confirm rollback is possible for the target release.
@@ -60,10 +62,11 @@ On Windows:
 
 ## Rollback
 
-Rollback is safe only if the previous binary can read the files written by the
-new binary.
+For an in-place rollback, verify that the previous binary supports every
+persisted format and Raft command in use. If the storage format changed,
+proceed only when the release notes explicitly support that downgrade.
 
-If the release did not change storage format:
+### In-place rollback on compatible storage
 
 1. Stop the new process.
 2. Start the previous binary with the same data directory.
@@ -71,13 +74,28 @@ If the release did not change storage format:
 4. Run a write smoke check.
 5. Watch `/ready`, latency, and compaction metrics.
 
-If the release changed storage format:
+### Recovery after a v3 upgrade
 
-1. Do not start the older binary against the upgraded data directory unless the
-   release notes explicitly say downgrade is supported.
-2. Restore the pre-upgrade backup into a new directory.
-3. Start the older binary against the restored directory.
-4. Validate reads and writes.
+If any replica uses v3, keep the live data on a v3-compatible build.
+Never edit the manifest to lower its version. Purging the log or clearing
+the observation does not remove protection. Backups of v3 storage retain
+v3, and restoring an older backup over a protected directory preserves v3.
+
+The current restore tool binds the WAL even in a fresh directory, so its
+output requires at least v2. A v1-only reader cannot open that output.
+
+To recover on a binary that supports v2 but cannot read v3, follow these steps.
+
+1. Stop writes and preserve the current data directories. Isolate the
+   restored environment from live Raft peers and clients.
+2. Restore a verified, compatible pre-upgrade backup into a **fresh directory**.
+   Check the restored manifest and WAL against the target binary.
+3. Validate the restored data and account for all acknowledged writes
+   since the backup. The backup alone cannot recover those later writes.
+   If any acknowledged writes are missing, stop here and recover the
+   current cluster with a compatible build.
+4. Verify membership, quorum and application state before resuming traffic.
+   Discard pending guarded retries if the restore created a different history.
 
 ## Storage-format change checklist
 
