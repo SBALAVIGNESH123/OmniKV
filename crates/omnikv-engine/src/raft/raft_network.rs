@@ -21,6 +21,40 @@ pub(crate) enum GuardedCapability {
     ProtocolRecord,
 }
 
+#[cfg(feature = "raft-guarded-writes")]
+pub(crate) enum GuardedProbe {
+    Supported,
+    Unavailable,
+    Rejected,
+}
+
+#[cfg(feature = "raft-guarded-writes")]
+fn peer_unavailable(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+
+    if error.is_timeout() {
+        return true;
+    }
+    // A connection error can also be a failed TLS verification.
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::TimedOut
+            );
+        }
+        cause = err.source();
+    }
+    false
+}
+
 /// Consensus transport for openraft RPCs. HTTPS in production, HTTP for dev.
 #[derive(Clone)]
 pub struct OmniNetwork {
@@ -37,38 +71,54 @@ impl Default for OmniNetwork {
 
 impl OmniNetwork {
     #[cfg(feature = "raft-guarded-writes")]
-    pub(crate) async fn supports_guarded_entries(
+    pub(crate) async fn probe_guarded_entries(
         &self,
         id: u64,
         node: &OmniNode,
         capability: GuardedCapability,
-    ) -> bool {
+    ) -> GuardedProbe {
         let scheme = if self.tls { "https" } else { "http" };
         let url = format!("{scheme}://{}{GUARDED_CAPABILITY}", node.addr);
-        let Ok(response) = self
+        let response = match self
             .client
             .get(url)
             .header("x-omnikv-raft-auth", &self.auth_token)
             .timeout(std::time::Duration::from_secs(2))
             .send()
             .await
-        else {
-            return false;
+        {
+            Ok(response) => response,
+            Err(err) if peer_unavailable(&err) => return GuardedProbe::Unavailable,
+            Err(_) => return GuardedProbe::Rejected,
         };
-        response.status() == reqwest::StatusCode::NO_CONTENT
-            && response
-                .headers()
-                .get("x-omnikv-guarded-v1")
+        let headers = response.headers();
+        let mut identities = headers.get_all("x-omnikv-guarded-v1").iter();
+        let identity = identities.next();
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && identity.is_none()
+            && !headers.contains_key(PROTOCOL_HEADER)
+        {
+            return GuardedProbe::Unavailable;
+        }
+        if response.status() == reqwest::StatusCode::NO_CONTENT
+            && identities.next().is_none()
+            && identity
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok())
                 == Some(id)
             && match capability {
                 GuardedCapability::Writes => true,
-                GuardedCapability::ProtocolRecord => response
-                    .headers()
-                    .get(PROTOCOL_HEADER)
-                    .is_some_and(|v| v == PROTOCOL_CAPABILITY),
+                GuardedCapability::ProtocolRecord => {
+                    let mut versions = headers.get_all(PROTOCOL_HEADER).iter();
+                    versions.next().is_some_and(|v| v == PROTOCOL_CAPABILITY)
+                        && versions.next().is_none()
+                }
             }
+        {
+            GuardedProbe::Supported
+        } else {
+            GuardedProbe::Rejected
+        }
     }
 
     pub fn new(auth_token: impl Into<String>) -> Self {

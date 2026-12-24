@@ -18,6 +18,7 @@ const WAIT: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Faults {
     legacy: AtomicBool,
+    probe_response: std::sync::Mutex<Option<(StatusCode, &'static str)>>,
     writes_only: AtomicBool,
     unprotected_records: AtomicBool,
     block_protocol: AtomicBool,
@@ -92,6 +93,11 @@ impl Node {
                     if path == GUARDED_CAPABILITY && control.hold_probe.load(Ordering::SeqCst) {
                         let _ = tx.try_send(());
                         control.resume_probe.notified().await;
+                    }
+                    if path == GUARDED_CAPABILITY
+                        && let Some((status, id)) = *control.probe_response.lock().unwrap()
+                    {
+                        return (status, [("x-omnikv-guarded-v1", id)]).into_response();
                     }
                     if control.block_replication_and_vote.load(Ordering::SeqCst)
                         && matches!(
@@ -1057,16 +1063,277 @@ fn protocol_record_survives_election_and_refreshes_after_rejoin() {
     }
 }
 
-#[test]
-fn protocol_record_replicates_without_relaxing_write_checks() {
-    let [leader, a, b] = protocol_cluster();
-    let learner = Node::start(5);
+fn attach_learner(leader: &Node, id: u64) -> Node {
+    let learner = Node::start(id);
     let gateway = &leader.gateway;
     gateway
         .consensus_handle
         .block_on(add_learner(gateway, learner.id, &learner.addr.to_string()))
         .unwrap();
     learner.wait_applied(gateway.applied_index());
+    learner
+}
+
+#[test]
+fn offline_learner_after_election_still_requires_live_voters() {
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    for node in [&a, &b, &learner] {
+        node.wait_applied(index);
+    }
+    let learner_addr = learner.addr;
+    let learner_dir = learner.stop();
+    let term = leader.raft.metrics().borrow().current_term;
+    let (id, addr) = (leader.id, leader.addr);
+    let dir = leader.stop();
+    let new = replacement(&a, &b, term);
+    for node in [&a, &b] {
+        node.wait_applied(index + 1);
+    }
+    let after = new.gateway.applied_index();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "new term".into()).unwrap();
+    let err = new
+        .db
+        .commit_batch_after_raft_index(&batch, after)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("Raft node {id}")),
+        "{err}"
+    );
+    assert_eq!(new.gateway.applied_index(), after);
+
+    let old = Node::boot(id, addr, dir);
+    old.wait_applied(after);
+    assert_eq!(
+        new.db.commit_batch_after_raft_index(&batch, after).unwrap(),
+        GuardedWrite::Applied(after + 1)
+    );
+    let learner = Node::boot(5, learner_addr, learner_dir);
+    for node in [&learner, &old, &a, &b] {
+        node.wait_applied(after + 1);
+        assert_eq!(values(&node.db).0.as_deref(), Some("new term"));
+    }
+    for node in [learner, old, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn offline_learner_recovers_guarded_writes_after_log_purge() {
+    check_snapshot_catch_up(false);
+}
+
+#[test]
+fn offline_learner_recovers_after_log_purge_and_leader_restart() {
+    check_snapshot_catch_up(true);
+}
+
+fn restart_purged_leader(leader: Node, voters: [&Node; 2], applied: openraft::LogId<u64>) -> Node {
+    // A different leader could serve the missing write from its log.
+    for voter in voters {
+        voter.raft.runtime_config().elect(false);
+        voter
+            .faults
+            .block_replication_and_vote
+            .store(true, Ordering::SeqCst);
+    }
+    let (id, addr) = (leader.id, leader.addr);
+    let restarted = Node::boot(id, addr, leader.stop());
+    restarted.gateway.consensus_handle.block_on(async {
+        let snapshot = restarted
+            .raft
+            .get_snapshot()
+            .await
+            .unwrap()
+            .expect("snapshot available after startup");
+        assert_eq!(snapshot.meta.last_log_id, Some(applied));
+        let image: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+        assert_eq!(image["version"], 6);
+        let metrics = restarted
+            .raft
+            .wait(Some(WAIT))
+            .metrics(
+                |m| m.last_log_index == Some(applied.index + 1),
+                "probe appended without quorum",
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics.state, openraft::ServerState::Leader);
+        assert_eq!(metrics.last_applied, Some(applied));
+    });
+    for voter in voters {
+        voter
+            .faults
+            .block_replication_and_vote
+            .store(false, Ordering::SeqCst);
+        voter.raft.runtime_config().elect(true);
+    }
+    restarted.wait_applied(applied.index + 1);
+    restarted
+}
+
+fn check_snapshot_catch_up(restart_leader: bool) {
+    use openraft::storage::RaftSnapshotBuilder;
+
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    let record = leader.db.guarded_protocol_record().unwrap().unwrap();
+    learner.wait_applied(index);
+    let addr = learner.addr;
+    let dir = learner.stop();
+    let mut batch = WriteBatch::new();
+    batch.set("k", "in snapshot".into()).unwrap();
+    let deadline = 4_102_444_800_u64;
+    batch
+        .set_with_expiry("lease", "held".into(), deadline)
+        .unwrap();
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, index)
+            .unwrap(),
+        GuardedWrite::Applied(index + 1)
+    );
+    for node in [&leader, &a, &b] {
+        node.wait_applied(index + 1);
+    }
+    let raft = &leader.raft;
+    let applied = raft.metrics().borrow().last_applied.unwrap();
+    leader.gateway.consensus_handle.block_on(async {
+        raft.trigger().snapshot().await.unwrap();
+        raft.wait(Some(WAIT))
+            .snapshot(applied, "snapshot includes guarded write")
+            .await
+            .unwrap();
+        raft.trigger().purge_log(applied.index).await.unwrap();
+        raft.wait(Some(WAIT))
+            .purged(Some(applied), "write no longer in log")
+            .await
+            .unwrap();
+    });
+    let leader = if restart_leader {
+        let restarted = restart_purged_leader(leader, [&a, &b], applied);
+        assert_eq!(
+            restarted
+                .db
+                .commit_batch_after_raft_index(&batch, applied.index)
+                .unwrap(),
+            GuardedWrite::Conflict
+        );
+        restarted
+    } else {
+        leader
+    };
+    assert_eq!(leader.db.guarded_protocol_record().unwrap(), Some(record));
+    let after = leader.gateway.applied_index();
+    let learner = Node::boot(5, addr, dir);
+    learner.wait_applied(after);
+    assert_eq!(leader.raft.metrics().borrow().running_state, Ok(()));
+    assert_eq!(learner.raft.metrics().borrow().snapshot, Some(applied));
+    assert_eq!(
+        learner.raft.metrics().borrow().current_leader,
+        Some(leader.id)
+    );
+    assert_eq!(values(&learner.db).0.as_deref(), Some("in snapshot"));
+    let mut replica = OmniRaftStorage::new(Arc::clone(&learner.db));
+    let rebuilt = learner
+        .gateway
+        .consensus_handle
+        .block_on(replica.build_snapshot())
+        .unwrap();
+    let image: serde_json::Value = serde_json::from_slice(rebuilt.snapshot.get_ref()).unwrap();
+    assert_eq!(image["version"], 6);
+    let lease = image["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[0] == "lease")
+        .unwrap();
+    assert_eq!(lease[2], deadline);
+    drop(replica);
+    assert_eq!(learner.db.guarded_protocol_record().unwrap(), Some(record));
+    let mut next = WriteBatch::new();
+    next.set("k", "after snapshot".into()).unwrap();
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&next, after)
+            .unwrap(),
+        GuardedWrite::Applied(after + 1)
+    );
+    learner.wait_applied(after + 1);
+    assert_eq!(values(&learner.db).0.as_deref(), Some("after snapshot"));
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn offline_learner_requires_current_record_and_no_peer_rejections() {
+    let [leader, a, b] = protocol_cluster();
+    let first = attach_learner(&leader, 5);
+    let second = attach_learner(&leader, 6);
+    let gateway = &leader.gateway;
+    let index = gateway.record_guarded_protocol().unwrap();
+    let record = leader.db.guarded_protocol_record().unwrap().unwrap();
+    first.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "two learners".into()).unwrap();
+    let voters = vec![leader.id, a.id, b.id, first.id];
+    let err = gateway
+        .consensus_handle
+        .block_on(change_membership(gateway, voters))
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    for response in [
+        (StatusCode::UNAUTHORIZED, "6"),
+        (StatusCode::NOT_FOUND, "6"),
+        (StatusCode::NO_CONTENT, "5"),
+        (StatusCode::NO_CONTENT, "invalid"),
+        (StatusCode::SERVICE_UNAVAILABLE, "5"),
+    ] {
+        *second.faults.probe_response.lock().unwrap() = Some(response);
+        let err = leader
+            .db
+            .commit_batch_after_raft_index(&batch, index)
+            .unwrap_err();
+        assert!(err.to_string().contains("Raft node 6"), "{err}");
+        assert_eq!(gateway.applied_index(), index);
+    }
+    *second.faults.probe_response.lock().unwrap() = None;
+    second.faults.offline.store(true, Ordering::SeqCst);
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, index)
+            .unwrap(),
+        GuardedWrite::Applied(index + 1)
+    );
+    gateway
+        .consensus_handle
+        .block_on(remove_learner(gateway, second.id, record.membership_log_id))
+        .unwrap();
+    let after = gateway.applied_index();
+    assert_eq!(leader.db.guarded_protocol_record().unwrap(), None);
+    let err = leader
+        .db
+        .commit_batch_after_raft_index(&batch, after)
+        .unwrap_err();
+    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    assert_eq!(gateway.applied_index(), after);
+    for node in [first, second, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn recorded_membership_allows_offline_learner_to_catch_up() {
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    let gateway = &leader.gateway;
     learner.faults.block_protocol.store(true, Ordering::SeqCst);
     let index = gateway.record_guarded_protocol().unwrap();
     learner.blocked.recv_timeout(WAIT).unwrap();
@@ -1078,22 +1345,45 @@ fn protocol_record_replicates_without_relaxing_write_checks() {
         Some(record.membership_log_id),
         *leader.raft.metrics().borrow().membership_config.log_id()
     );
-    learner.faults.block_protocol.store(false, Ordering::SeqCst);
-    for peer in [&a, &b, &learner] {
+    for peer in [&a, &b] {
         peer.wait_applied(index);
         assert_eq!(peer.db.guarded_protocol_record().unwrap(), Some(record));
     }
-    learner.faults.offline.store(true, Ordering::SeqCst);
+    learner.faults.hold_probe.store(true, Ordering::SeqCst);
     let mut batch = WriteBatch::new();
-    batch.set("k", "blocked".into()).unwrap();
-    let err = leader
-        .db
-        .commit_batch_after_raft_index(&batch, index)
-        .unwrap_err();
-    assert!(err.to_string().contains("Raft node 5"), "{err}");
+    batch.set("k", "while offline".into()).unwrap();
+    batch.delete("seed").unwrap();
     assert!(gateway.record_guarded_protocol().is_err());
     assert_eq!(gateway.applied_index(), index);
-    assert_eq!(values(&leader.db).0, None);
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, index)
+            .unwrap(),
+        GuardedWrite::Applied(index + 1)
+    );
+    assert_eq!(
+        leader
+            .db
+            .commit_batch_after_raft_index(&batch, index)
+            .unwrap(),
+        GuardedWrite::Conflict
+    );
+    for node in [&leader, &a, &b] {
+        node.wait_applied(index + 1);
+        assert_eq!(values(&node.db).0.as_deref(), Some("while offline"));
+        assert!(node.db.find_latest_internal("seed").unwrap().is_none());
+    }
+    assert!(learner.gateway.applied_index() < index);
+    assert_eq!(learner.db.guarded_protocol_record().unwrap(), None);
+    assert_eq!(values(&learner.db).0, None);
+    learner.faults.block_protocol.store(false, Ordering::SeqCst);
+    learner.faults.hold_probe.store(false, Ordering::SeqCst);
+    learner.faults.resume_probe.notify_waiters();
+    learner.wait_applied(index + 1);
+    assert_eq!(learner.db.guarded_protocol_record().unwrap(), Some(record));
+    assert_eq!(values(&learner.db).0.as_deref(), Some("while offline"));
+    assert!(learner.db.find_latest_internal("seed").unwrap().is_none());
     gateway
         .consensus_handle
         .block_on(remove_learner(

@@ -4,6 +4,17 @@
 
 ### Added
 
+- Guarded Raft writes can continue while learners are offline if the
+  leader has [recorded support for the current membership](docs/cluster.md#when-a-learner-is-offline).
+  Every voter must still pass a live check. Membership changes clear the record.
+
+- Raft replicas keep the latest snapshot in memory so a learner can catch
+  up after log purging without the leader failing with `snapshot not found`.
+  A restarted leader with peers and a fully purged log proposes a no-op
+  so catch-up can begin before the next client write.
+  Snapshots containing expiring keys preserve their absolute deadlines.
+  Upgrade all replicas to read [snapshot versions 5 and 6](docs/cluster.md#snapshot-versions-and-key-expiry).
+
 - Replicas now persist manifest version 3 before storing a guarded Raft
   protocol record. Older binaries refuse to open protected storage.
   Opening an existing database with a saved record or a retained protocol
@@ -14,8 +25,8 @@
   for the current membership. The observation survives restart and snapshot
   transfer. Membership changes clear it. Upgrade every replica before
   recording support. Learners must also support the record format before
-  admission or promotion. Snapshots carrying a record use version 4.
-  Snapshots without a record remain compatible with version 3 readers.
+  admission or promotion. Snapshots without expiring keys use version 4
+  with a record and version 3 without one.
   Once the log may contain a record, recovery requires a compatible
   binary even before the first guarded data write.
 

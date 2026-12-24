@@ -3,9 +3,54 @@
 //! Bootstrap a new Raft cluster or join an existing one.
 
 use crate::raft_impl::TypeConfig;
+use crate::raft_network::OmniNetwork;
+use crate::raft_storage::OmniRaftStorage;
+use openraft::storage::{Adaptor, RaftStorage};
 use openraft::{BasicNode, Config, Raft};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub(crate) const REPLICATION_PROBE: &str = "OMNI_REPLICATION_PROBE_V1";
+
+/// Start a Raft node. A restored leader with peers and a fully purged log
+/// can consume one log position to resume replication.
+pub async fn start_node(
+    id: u64,
+    config: Arc<Config>,
+    network: OmniNetwork,
+    mut storage: OmniRaftStorage,
+) -> Result<Raft<TypeConfig>, Box<openraft::error::Fatal<u64>>> {
+    let (log_store, state_machine) = Adaptor::new(storage.clone());
+    let raft = Raft::new(id, config, network, log_store, state_machine).await?;
+    let log = storage
+        .get_log_state()
+        .await
+        .map_err(openraft::error::Fatal::from)?;
+    // A restored leader can send empty heartbeats forever without discovering
+    // a lagging peer. One no-op makes it check the last purged position.
+    if let Some(last) = log.last_purged_log_id
+        && log.last_log_id == Some(last)
+        && raft
+            .with_raft_state(move |state| {
+                state.server_state == openraft::ServerState::Leader
+                    && state.committed == Some(last)
+                    && state
+                        .membership_state
+                        .effective()
+                        .nodes()
+                        .any(|(peer, _)| *peer != id)
+            })
+            .await?
+    {
+        let response = raft.client_write_ff(REPLICATION_PROBE.to_owned()).await?;
+        tokio::spawn(async move {
+            if let Ok(Err(error)) = response.await {
+                tracing::warn!(%error, "Raft restart probe rejected");
+            }
+        });
+    }
+    Ok(raft)
+}
 
 #[cfg(feature = "raft-guarded-writes")]
 pub(crate) enum MembershipChange {
