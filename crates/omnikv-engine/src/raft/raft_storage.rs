@@ -146,6 +146,26 @@ impl OmniKV {
     pub fn guarded_protocol_record(
         &self,
     ) -> Result<Option<GuardedProtocolRecord>, crate::OmniError> {
+        Ok(self.guarded_protocol_state()?.map(|(record, _)| record))
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    pub(crate) fn guarded_protocol_covers(
+        &self,
+        membership: &StoredMembership<u64, OmniNode>,
+        applied: Option<LogId<u64>>,
+    ) -> Result<bool, crate::OmniError> {
+        Ok(self.guarded_protocol_state()?.is_some_and(|(_, meta)| {
+            &meta.membership == membership
+                && meta.last_applied == applied
+                && self.load_roots().manifest.format_version
+                    >= crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+        }))
+    }
+
+    fn guarded_protocol_state(
+        &self,
+    ) -> Result<Option<(GuardedProtocolRecord, RaftStateMeta)>, crate::OmniError> {
         use crate::OmniError::IoError;
         // Keep both reads on the same side of apply and snapshot installation.
         let _guard = self
@@ -170,7 +190,7 @@ impl OmniKV {
                 "guarded protocol record disagrees with Raft metadata".into(),
             ));
         }
-        Ok(Some(record))
+        Ok(Some((record, meta)))
     }
 }
 
@@ -181,18 +201,11 @@ struct PendingConfig {
 }
 
 /// OmniKV-backed Raft storage.
+#[derive(Clone)]
 pub struct OmniRaftStorage {
     db: Arc<OmniKV>,
     meta: Arc<Mutex<RaftStateMeta>>,
-}
-
-impl Clone for OmniRaftStorage {
-    fn clone(&self) -> Self {
-        Self {
-            db: self.db.clone(),
-            meta: Arc::clone(&self.meta),
-        }
-    }
+    current_snapshot: Arc<arc_swap::ArcSwapOption<Snapshot<TypeConfig>>>,
 }
 
 impl OmniRaftStorage {
@@ -201,6 +214,7 @@ impl OmniRaftStorage {
         Self {
             db,
             meta: Arc::new(Mutex::new(meta)),
+            current_snapshot: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
     }
 
@@ -505,10 +519,14 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             ),
         })?;
 
-        Ok(Snapshot {
+        drop(envelope);
+        let snapshot = Arc::new(Snapshot {
             meta: snap_meta,
             snapshot: Box::new(Cursor::new(serialized)),
-        })
+        });
+        self.current_snapshot.store(Some(Arc::clone(&snapshot)));
+        drop(_exclusive);
+        Ok((*snapshot).clone())
     }
 }
 
@@ -2269,6 +2287,10 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             return Err(io_err(&msg));
         }
         let _ = retire_completed_rollback_dir(&old_dir);
+        self.current_snapshot.store(Some(Arc::new(Snapshot {
+            meta: snap_meta.clone(),
+            snapshot: Box::new(Cursor::new(data)),
+        })));
 
         // ── Phase I: Release exclusive lock (writers resume on new topology) ──
         drop(_exclusive);
@@ -2279,7 +2301,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<u64>> {
-        Ok(None)
+        Ok(self.current_snapshot.load_full().as_deref().cloned())
     }
 }
 
@@ -2502,6 +2524,13 @@ mod tests {
             err.to_string().contains("disagrees with Raft metadata"),
             "{err}"
         );
+        #[cfg(feature = "raft-guarded-writes")]
+        assert!(
+            upgraded
+                .db
+                .guarded_protocol_covers(&config, applied)
+                .is_err()
+        );
         let Err(err) = upgraded.build_snapshot().await else {
             panic!("snapshot accepted stale protocol record");
         };
@@ -2524,12 +2553,50 @@ mod tests {
         let record = recovered.db.guarded_protocol_record().unwrap().unwrap();
         assert_eq!(record.membership_log_id, id(5));
         assert_eq!(record.recorded_at, id(7));
-        let snapshot = recovered.build_snapshot().await.unwrap();
+        assert!(recovered.get_current_snapshot().await.unwrap().is_none());
+        let mut builder = recovered.get_snapshot_builder().await;
+        let mut built = builder.build_snapshot().await.unwrap();
+        built.snapshot.get_mut().clear();
+        let snapshot = recovered.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(snapshot.meta, built.meta);
         let envelope: SnapshotEnvelope =
             serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
         assert_eq!(envelope.version, SNAPSHOT_V4);
         assert_eq!(envelope.guarded_protocol, Some(record));
         assert_eq!(envelope.entries, [("live".to_owned(), "saved".to_owned())]);
+
+        #[cfg(feature = "raft-guarded-writes")]
+        {
+            let dest = tempfile::tempdir().unwrap();
+            let db = OmniKV::open(
+                dest.path().join("manifest.json").to_str().unwrap(),
+                dest.path().join("wal.bin").to_str().unwrap(),
+            )
+            .unwrap();
+            let mut replica = OmniRaftStorage::new(db);
+            replica
+                .install_snapshot(&snapshot.meta, snapshot.snapshot.clone())
+                .await
+                .unwrap();
+            let malformed = Box::new(Cursor::new(b"{}".to_vec()));
+            assert!(
+                replica
+                    .install_snapshot(&snapshot.meta, malformed)
+                    .await
+                    .is_err()
+            );
+            let saved = replica.get_current_snapshot().await.unwrap().unwrap();
+            assert_eq!(saved.meta, snapshot.meta);
+            assert_eq!(saved.snapshot, snapshot.snapshot);
+            let db = &replica.db;
+            assert!(db.guarded_protocol_covers(&config, Some(id(7))).unwrap());
+            assert!(!db.guarded_protocol_covers(&config, Some(id(6))).unwrap());
+            let other = StoredMembership::new(
+                Some(id(5)),
+                openraft::Membership::new(vec![BTreeSet::from([1])], BTreeSet::from([3])),
+            );
+            assert!(!db.guarded_protocol_covers(&other, Some(id(7))).unwrap());
+        }
     }
 
     #[tokio::test]

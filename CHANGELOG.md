@@ -4,6 +4,13 @@
 
 ### Added
 
+- Guarded Raft writes can continue while learners are offline if the
+  leader has [recorded support for the current membership](docs/cluster.md#when-a-learner-is-offline).
+  Every voter must still pass a live check. Membership changes clear the record.
+
+- Raft replicas keep the latest snapshot in memory so a learner can catch
+  up after log purging without the leader failing with `snapshot not found`.
+
 - Replicas now persist manifest version 3 before storing a guarded Raft
   protocol record. Older binaries refuse to open protected storage.
   Opening an existing database with a saved record or a retained protocol

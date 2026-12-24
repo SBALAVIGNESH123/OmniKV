@@ -17,7 +17,7 @@
 use crate::raft_command::RaftCommand;
 use crate::raft_impl::OmniRaft;
 #[cfg(feature = "raft-guarded-writes")]
-use crate::raft_network::GuardedCapability;
+use crate::raft_network::{GuardedCapability, GuardedProbe};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Result of a write restricted to one Raft log position.
@@ -348,11 +348,22 @@ impl ClusterGateway {
     }
 
     #[cfg(feature = "raft-guarded-writes")]
+    async fn check_protocol_peers(
+        &self,
+        peers: impl IntoIterator<Item = (u64, openraft::BasicNode)>,
+    ) -> Result<(), crate::OmniError> {
+        self.check_guarded_peers(peers, GuardedCapability::ProtocolRecord, |_| false)
+            .await
+            .map(|_| ())
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
     async fn check_guarded_peers(
         &self,
         peers: impl IntoIterator<Item = (u64, openraft::BasicNode)>,
         capability: GuardedCapability,
-    ) -> Result<(), crate::OmniError> {
+        is_learner: impl Fn(u64) -> bool,
+    ) -> Result<Option<u64>, crate::OmniError> {
         let mut probes = tokio::task::JoinSet::new();
         for (id, node) in peers {
             let network = self.peer_network.clone().ok_or_else(|| {
@@ -361,27 +372,32 @@ impl ClusterGateway {
             probes.spawn(async move {
                 (
                     id,
-                    network
-                        .supports_guarded_entries(id, &node, capability)
-                        .await,
+                    network.probe_guarded_entries(id, &node, capability).await,
                 )
             });
         }
+        let mut offline = None;
         while let Some(probe) = probes.join_next().await {
-            let (id, supported) = probe.map_err(|e| crate::OmniError::IoError(e.to_string()))?;
-            if !supported {
-                let required = match capability {
-                    GuardedCapability::Writes => "guarded write support",
-                    GuardedCapability::ProtocolRecord => {
-                        "guarded writes and protocol record downgrade protection"
-                    }
-                };
-                return Err(crate::OmniError::IoError(format!(
-                    "cannot verify {required} on Raft node {id}"
-                )));
+            let (id, result) = probe.map_err(|e| crate::OmniError::IoError(e.to_string()))?;
+            match result {
+                GuardedProbe::Supported => {}
+                GuardedProbe::Unavailable if is_learner(id) => {
+                    offline.get_or_insert(id);
+                }
+                GuardedProbe::Unavailable | GuardedProbe::Rejected => {
+                    let required = match capability {
+                        GuardedCapability::Writes => "guarded write support",
+                        GuardedCapability::ProtocolRecord => {
+                            "guarded writes and protocol record downgrade protection"
+                        }
+                    };
+                    return Err(crate::OmniError::IoError(format!(
+                        "cannot verify {required} on Raft node {id}"
+                    )));
+                }
             }
         }
-        Ok(())
+        Ok(offline)
     }
 
     #[cfg(feature = "raft-guarded-writes")]
@@ -433,8 +449,7 @@ impl ClusterGateway {
                 {
                     return Err("Raft node ID already has a different address".into());
                 }
-                self.check_guarded_peers([(*id, node.clone())], GuardedCapability::ProtocolRecord)
-                    .await?;
+                self.check_protocol_peers([(*id, node.clone())]).await?;
             }
             MembershipChange::RemoveLearner(id, expected) => {
                 if config.log_id().as_ref() != Some(expected) {
@@ -461,8 +476,7 @@ impl ClusterGateway {
                         promotions.push((*id, node.clone()));
                     }
                 }
-                self.check_guarded_peers(promotions, GuardedCapability::ProtocolRecord)
-                    .await?;
+                self.check_protocol_peers(promotions).await?;
                 // A capability response says nothing about how much of the log was replicated.
                 let metrics = self.raft.metrics();
                 let current = metrics.borrow();
@@ -507,7 +521,7 @@ impl ClusterGateway {
     }
 
     /// Record the current membership's guarded V1 support and return the applied log index.
-    /// The observation does not authorize skipping future peer checks.
+    /// A matching observation lets guarded writes proceed when a learner is unavailable.
     #[cfg(feature = "raft-guarded-writes")]
     pub fn record_guarded_protocol(&self) -> Result<u64, crate::OmniError> {
         use crate::OmniError::IoError;
@@ -534,7 +548,7 @@ impl ClusterGateway {
             .nodes()
             .filter(|(id, _)| **id != metrics.id)
             .map(|(&id, node)| (id, node.clone()));
-        self.block_on_ctx(self.check_guarded_peers(peers, GuardedCapability::ProtocolRecord))?;
+        self.block_on_ctx(self.check_protocol_peers(peers))?;
         let _flight = self.flight_blocking();
         self.block_on_ctx(self.confirm_membership(metrics.vote, Some(id)))?;
         let encoded = serde_json::to_string(&id).map_err(|e| IoError(e.to_string()))?;
@@ -553,7 +567,7 @@ impl ClusterGateway {
         &self,
         batch: &crate::WriteBatch,
         after: u64,
-        ssi_history: &crate::transaction::SsiHistory,
+        db: &crate::OmniKV,
     ) -> Result<GuardedWrite, crate::OmniError> {
         let target = after
             .checked_add(1)
@@ -575,13 +589,16 @@ impl ClusterGateway {
                 "Raft index not yet applied".into(),
             ));
         }
-        let peers = metrics
-            .membership_config
-            .membership()
+        let membership = metrics.membership_config.membership();
+        let peers = membership
             .nodes()
             .filter(|(id, _)| **id != metrics.id)
             .map(|(&id, node)| (id, node.clone()));
-        self.block_on_ctx(self.check_guarded_peers(peers, GuardedCapability::Writes))?;
+        let offline = self.block_on_ctx(self.check_guarded_peers(
+            peers,
+            GuardedCapability::Writes,
+            |id| matches!(membership.get_joint_config().as_slice(), [voters] if !voters.contains(&id)),
+        ))?;
         let _flight = self.flight_blocking();
         let current = self.raft.metrics().borrow().clone();
         if current.last_applied.is_some_and(|log| log.index > after) {
@@ -594,7 +611,20 @@ impl ClusterGateway {
                 "Raft state changed during guarded write checks".into(),
             ));
         }
-        if let Some(conflict) = ssi_history.check_batch_prepared_conflicts(batch) {
+        if let Some(id) = offline {
+            if current.vote != metrics.vote
+                || current.current_leader != Some(current.id)
+                || !db.guarded_protocol_covers(&current.membership_config, current.last_applied)?
+            {
+                return Err(crate::OmniError::IoError(format!(
+                    "cannot verify guarded write support on Raft node {id}"
+                )));
+            }
+            self.block_on_ctx(
+                self.confirm_membership(current.vote, *current.membership_config.log_id()),
+            )?;
+        }
+        if let Some(conflict) = db.ssi_history.check_batch_prepared_conflicts(batch) {
             return Err(crate::OmniError::IoError(conflict));
         }
         let (index, data) = self

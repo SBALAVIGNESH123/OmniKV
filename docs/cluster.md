@@ -184,9 +184,11 @@ as well as servers.
 In a multi-node deployment, pass a clone of the authenticated `OmniNetwork`
 used by OpenRaft to `ClusterGateway::with_peer_network`. The server does this
 when built with the feature. Before submitting a guarded batch, the gateway
-checks every other voter and learner over the peer connection. Missing,
-unreachable or misidentified peers block new guarded writes. A membership
-change during the checks also invalidates admission.
+probes every other voter and learner in parallel. Every voter must respond
+with its expected ID and guarded write support, even when a quorum is
+reachable. An unavailable learner blocks the write unless the leader has
+[recorded support](#recording-guarded-write-support) for this membership.
+A membership change during the checks invalidates admission.
 
 Allow authenticated `GET /raft/guarded-v1/capability`,
 `POST /raft/guarded-v1/append` and `POST /raft/guarded-v1/protocol/append`
@@ -231,9 +233,34 @@ Snapshots without a record still use version 3. Installing one clears
 any local observation. The installer rejects a version 4 snapshot without
 a valid record or a version 3 snapshot carrying a record.
 
-The record describes what peers reported at probe time. A node can be
-replaced or go offline later. Guarded writes still check every peer,
-including learners, and do not require a saved record.
+#### When a learner is offline
+
+Record support while all peers are reachable. If one or more learners
+later become unavailable, the leader can still submit a guarded batch.
+It checks the local record against the applied Raft state and requires
+the same stable membership to be both effective and committed. After an
+election the new leader can use its own applied copy of the record.
+When all peers pass their live checks, no record is required.
+
+Each guarded write can wait up to two seconds for a learner's probe.
+The leader can use the record if a probe times out, the connection is
+refused, reset or aborted, or the network or host is unreachable. It
+also accepts HTTP 503 without capability headers as an outage. Failed
+authentication, a wrong node ID or an unsupported endpoint still blocks
+the write.
+
+The record describes support at probe time. It does not show that the
+learner received the record or any later writes. Keep a returning learner
+out of client routing until it catches up. Recording support again and
+promoting a learner still require live checks.
+
+If the leader has purged entries that a learner needs, it sends a
+snapshot before resuming log replication. In all builds, each replica
+keeps its latest built or installed snapshot in memory. Budget for one
+serialized copy plus a full buffer for each simultaneous transfer.
+Building a replacement also needs space for the new snapshot and its
+working data. After a restart OpenRaft can rebuild the snapshot from
+the applied state if logs have been purged.
 
 #### Downgrades and recovery
 
@@ -299,8 +326,9 @@ The default build keeps the Raft handle parameter for `add_learner` and
 
 With guarded writes enabled, `add_learner` returns once the leader has
 applied the membership entry. Replication to the learner continues in the
-background. An offline learner still blocks guarded writes at the peer
-check, but it does not hold the membership lock while catching up.
+background without holding the membership lock. Adding a learner clears
+the previous observation. Record support for the new membership before
+relying on guarded writes during learner outages.
 The gateway checks learner identity and support for both entry formats
 and downgrade protection on admission and again before promotion.
 Upgrade the learner before adding it, even if the current membership has
@@ -352,8 +380,9 @@ raft_init::remove_learner(gateway, learner_id, version).await?;
 ```
 
 Removal consumes a log position. Reconcile outstanding guarded writes
-using their original indexes. All remaining peers still need to pass
-the capability check. Removal leaves the learner's local data intact.
+using their original indexes. Removal clears the observation, so all
+remaining peers must pass live checks until support is recorded again.
+Removal leaves the learner's local data intact.
 Keep it out of client routing until it has rejoined via `add_learner`
 and caught up. Never reuse its ID for a different live process.
 

@@ -5301,7 +5301,7 @@ impl OmniKV {
             .cluster_gateway
             .get()
             .ok_or_else(|| OmniError::IoError("guarded write requires a Raft cluster".into()))?;
-        gateway.commit_after_index(tx, after, &self.ssi_history)
+        gateway.commit_after_index(tx, after, self)
     }
 
     /// Measure local phases on the calling thread, including partial progress on error.
