@@ -108,14 +108,13 @@ fn boot_rt(
     tracing::info!(%raft_addr, "Raft consensus listener bound");
 
     let storage = OmniRaftStorage::new(db.clone());
-    let (log_store, state_machine) = openraft::storage::Adaptor::new(storage);
     let network = raft_network_from(cfg)?;
     #[cfg(feature = "raft-guarded-writes")]
     let peer_network = network.clone();
 
-    let raft = rt.block_on(async {
-        OmniRaft::new(node_id, config, network, log_store, state_machine).await
-    })?;
+    let raft = rt.block_on(omni_engine::raft_init::start_node(
+        node_id, config, network, storage,
+    ))?;
     let raft = Arc::new(raft);
 
     // ── Membership bootstrap ──

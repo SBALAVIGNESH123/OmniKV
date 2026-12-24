@@ -1441,6 +1441,9 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         for entry in entries {
             match &entry.payload {
                 EntryPayload::Blank => res.push("".to_string()),
+                EntryPayload::Normal(req) if req == crate::raft_init::REPLICATION_PROBE => {
+                    res.push(String::new());
+                }
                 EntryPayload::Normal(req) if req.starts_with(crate::raft_command::PROTOCOL_V1) => {
                     let raw = &req[crate::raft_command::PROTOCOL_V1.len()..];
                     let meta = self
@@ -2415,7 +2418,13 @@ mod tests {
         drop(replica);
         let mut reopened = open(&dst);
         assert_eq!(reopened.db.find_latest_internal("c").unwrap(), None);
-        let rebuilt = reopened.build_snapshot().await.unwrap();
+        let (mut logs, mut state) = openraft::storage::Adaptor::new(reopened.clone());
+        openraft::StorageHelper::new(&mut logs, &mut state)
+            .get_initial_state()
+            .await
+            .unwrap();
+        let rebuilt = reopened.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(rebuilt.meta.last_log_id, snapshot.meta.last_log_id);
         let image: serde_json::Value = serde_json::from_slice(rebuilt.snapshot.get_ref()).unwrap();
         assert_eq!(
             image["entries"],

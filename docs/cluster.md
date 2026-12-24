@@ -258,8 +258,15 @@ snapshot before resuming log replication. In all builds, each replica
 keeps its latest built or installed snapshot in memory. Budget for one
 serialized copy plus a full buffer for each simultaneous transfer.
 Building a replacement also needs space for the new snapshot and its
-working data. After a restart OpenRaft can rebuild the snapshot from
-the applied state if logs have been purged.
+working data. If logs have been purged, OpenRaft rebuilds the snapshot
+from the applied state during startup.
+
+When a leader resumes with peers and no log entries left after the
+purge, the server proposes one no-op. This lets it discover which peers
+need a snapshot even if clients send no writes. The no-op requires a
+quorum and consumes a log position. Retry outstanding guarded writes
+with their original indexes. Embedded callers can use
+`raft_init::start_node` for the same startup behavior.
 
 #### Snapshot versions and key expiry
 

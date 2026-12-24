@@ -1122,11 +1122,65 @@ fn offline_learner_after_election_still_requires_live_voters() {
 
 #[test]
 fn offline_learner_recovers_guarded_writes_after_log_purge() {
+    check_snapshot_catch_up(false);
+}
+
+#[test]
+fn offline_learner_recovers_after_log_purge_and_leader_restart() {
+    check_snapshot_catch_up(true);
+}
+
+fn restart_purged_leader(leader: Node, voters: [&Node; 2], applied: openraft::LogId<u64>) -> Node {
+    // A different leader could serve the missing write from its log.
+    for voter in voters {
+        voter.raft.runtime_config().elect(false);
+        voter
+            .faults
+            .block_replication_and_vote
+            .store(true, Ordering::SeqCst);
+    }
+    let (id, addr) = (leader.id, leader.addr);
+    let restarted = Node::boot(id, addr, leader.stop());
+    restarted.gateway.consensus_handle.block_on(async {
+        let snapshot = restarted
+            .raft
+            .get_snapshot()
+            .await
+            .unwrap()
+            .expect("snapshot available after startup");
+        assert_eq!(snapshot.meta.last_log_id, Some(applied));
+        let image: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+        assert_eq!(image["version"], 6);
+        let metrics = restarted
+            .raft
+            .wait(Some(WAIT))
+            .metrics(
+                |m| m.last_log_index == Some(applied.index + 1),
+                "probe appended without quorum",
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics.state, openraft::ServerState::Leader);
+        assert_eq!(metrics.last_applied, Some(applied));
+    });
+    for voter in voters {
+        voter
+            .faults
+            .block_replication_and_vote
+            .store(false, Ordering::SeqCst);
+        voter.raft.runtime_config().elect(true);
+    }
+    restarted.wait_applied(applied.index + 1);
+    restarted
+}
+
+fn check_snapshot_catch_up(restart_leader: bool) {
     use openraft::storage::RaftSnapshotBuilder;
 
     let [leader, a, b] = protocol_cluster();
     let learner = attach_learner(&leader, 5);
     let index = leader.gateway.record_guarded_protocol().unwrap();
+    let record = leader.db.guarded_protocol_record().unwrap().unwrap();
     learner.wait_applied(index);
     let addr = learner.addr;
     let dir = learner.stop();
@@ -1160,9 +1214,24 @@ fn offline_learner_recovers_guarded_writes_after_log_purge() {
             .await
             .unwrap();
     });
+    let leader = if restart_leader {
+        let restarted = restart_purged_leader(leader, [&a, &b], applied);
+        assert_eq!(
+            restarted
+                .db
+                .commit_batch_after_raft_index(&batch, applied.index)
+                .unwrap(),
+            GuardedWrite::Conflict
+        );
+        restarted
+    } else {
+        leader
+    };
+    assert_eq!(leader.db.guarded_protocol_record().unwrap(), Some(record));
+    let after = leader.gateway.applied_index();
     let learner = Node::boot(5, addr, dir);
-    learner.wait_applied(applied.index);
-    assert_eq!(raft.metrics().borrow().running_state, Ok(()));
+    learner.wait_applied(after);
+    assert_eq!(leader.raft.metrics().borrow().running_state, Ok(()));
     assert_eq!(learner.raft.metrics().borrow().snapshot, Some(applied));
     assert_eq!(
         learner.raft.metrics().borrow().current_leader,
@@ -1185,20 +1254,17 @@ fn offline_learner_recovers_guarded_writes_after_log_purge() {
         .unwrap();
     assert_eq!(lease[2], deadline);
     drop(replica);
-    assert_eq!(
-        learner.db.guarded_protocol_record().unwrap(),
-        leader.db.guarded_protocol_record().unwrap()
-    );
+    assert_eq!(learner.db.guarded_protocol_record().unwrap(), Some(record));
     let mut next = WriteBatch::new();
     next.set("k", "after snapshot".into()).unwrap();
     assert_eq!(
         leader
             .db
-            .commit_batch_after_raft_index(&next, applied.index)
+            .commit_batch_after_raft_index(&next, after)
             .unwrap(),
-        GuardedWrite::Applied(applied.index + 1)
+        GuardedWrite::Applied(after + 1)
     );
-    learner.wait_applied(applied.index + 1);
+    learner.wait_applied(after + 1);
     assert_eq!(values(&learner.db).0.as_deref(), Some("after snapshot"));
     for node in [learner, leader, a, b] {
         node.stop();

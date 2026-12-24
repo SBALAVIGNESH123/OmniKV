@@ -10,6 +10,8 @@
 
 - Raft replicas keep the latest snapshot in memory so a learner can catch
   up after log purging without the leader failing with `snapshot not found`.
+  A restarted leader with peers and a fully purged log proposes a no-op
+  so catch-up can begin before the next client write.
   Snapshots containing expiring keys preserve their absolute deadlines.
   Upgrade all replicas to read [snapshot versions 5 and 6](docs/cluster.md#snapshot-versions-and-key-expiry).
 
