@@ -11,6 +11,8 @@ pub const GUARDED_APPEND: &str = "/raft/guarded-v1/append";
 pub const GUARDED_CAPABILITY: &str = "/raft/guarded-v1/capability";
 pub const PROTOCOL_APPEND: &str = "/raft/guarded-v1/protocol/append";
 pub const PROTOCOL_HEADER: &str = "x-omnikv-protocol-record";
+/// Capability 2 requires a durable manifest upgrade before a protocol log append.
+pub const PROTOCOL_CAPABILITY: &str = "2";
 
 #[cfg(feature = "raft-guarded-writes")]
 #[derive(Clone, Copy)]
@@ -65,7 +67,7 @@ impl OmniNetwork {
                 GuardedCapability::ProtocolRecord => response
                     .headers()
                     .get(PROTOCOL_HEADER)
-                    .is_some_and(|v| v == "1"),
+                    .is_some_and(|v| v == PROTOCOL_CAPABILITY),
             }
     }
 

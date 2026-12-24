@@ -2,11 +2,13 @@
 
 ## Manifest (`manifest.json`)
 
-**Versions:**
-- `MANIFEST_FORMAT_VERSION = 1` (baseline schema; caller-supplied WAL path)
-- `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` (required whenever `wal_path` is explicitly bound in the manifest, e.g. crash-atomic overwrite restores, so older v1-only binaries fail closed instead of opening a stale fallback `wal.bin`)
+The manifest declares the minimum storage format a reader must support.
 
-### Schema (v1 / v2)
+- `MANIFEST_FORMAT_VERSION = 1` uses the caller's WAL path.
+- `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` allows the manifest to bind a WAL path.
+- `MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL = 3` protects guarded Raft protocol records, with or without a bound WAL path.
+
+### Schema (v1 / v2 / v3)
 
 ```json
 {
@@ -32,7 +34,28 @@
 | `wal_checkpoint_seq` | `u64` | Highest sequence checkpointed into SSTables (optional, default `0`) |
 | `read_seq_floor` | `u64` | Minimum readable snapshot floor after snapshot install (optional, default `0`) |
 | `wal_path` | `string` | Manifest-bound WAL path (optional; requires `format_version >= 2`) |
-| `format_version` | `u32` | Missing field treated as `1`; written as `2` whenever `wal_path` is set |
+| `format_version` | `u32` | Defaults to `1`. A bound WAL requires at least `2`. Protected storage retains `3`. |
+
+### Version compatibility
+
+| `format_version` | Behaviour |
+|---|---|
+| Missing or 1 | Uses the caller's WAL path. A bound `wal_path` is invalid. |
+| 2 | A bound `wal_path` must exist on open. |
+| 3 | The same WAL rules apply. Readers supporting only v1 or v2 reject the manifest before WAL replay. |
+| Greater than 3 | Load and save return `OmniError::UnsupportedVersion`. A rejected save leaves the existing manifest intact. |
+
+Each replica publishes v3 before storing its first guarded protocol entry.
+Opening v1 or v2 storage also upgrades it if recovery finds a saved
+observation or a retained protocol entry, even one awaiting application.
+Ordinary writes and guarded data writes alone do not trigger the upgrade.
+
+Backups of v3 storage retain v3. Restore binds the WAL, so the restored
+manifest requires at least v2 even in a fresh directory. Restoring an older
+backup over a protected directory preserves v3 even if the restored state
+has no protocol record.
+Raft snapshot versions are independent of the manifest version.
+See [Downgrades and recovery](cluster.md#downgrades-and-recovery).
 
 ### Supported Platform Durability & Containment Contract
 
@@ -78,15 +101,6 @@ If another live engine already owns the lock, open fails with
 `OmniError::DatabaseAlreadyOpen`. The lock is held for the full lifetime of the
 `OmniKV` handle and is released only after mmap-bearing storage roots and file
 handles are dropped.
-
-### Version compatibility
-
-| `format_version` | Behaviour |
-|---|---|
-| Missing | Treated as v1 (backward compat; `wal_path` must be absent) |
-| 1 | Loads normally when `wal_path` is absent; fails closed if `wal_path` is set |
-| 2 | Loads normally (supports manifest-bound `wal_path`, which must exist on open) |
-| > 2 | Hard failure: `OmniError::UnsupportedVersion` |
 
 ---
 

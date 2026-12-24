@@ -1783,6 +1783,8 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 /// the manifest, ensuring older v1-only binaries fail closed instead of opening
 /// a stale fallback `wal.bin`.
 pub const MANIFEST_FORMAT_VERSION_WITH_WAL_PATH: u32 = 2;
+/// Readers must understand guarded Raft protocol records before replaying the WAL.
+pub const MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL: u32 = 3;
 
 fn default_manifest_format_version() -> u32 {
     MANIFEST_FORMAT_VERSION
@@ -1944,10 +1946,7 @@ pub struct Manifest {
     /// stay rejected even after restart.
     #[serde(default)]
     pub read_seq_floor: u64,
-    /// Optional manifest-bound WAL path. When `Some`, `Manifest::save` writes
-    /// [`MANIFEST_FORMAT_VERSION_WITH_WAL_PATH`] (`2`) so older v1-only
-    /// binaries fail closed, and `OmniKV::open` requires this WAL file to
-    /// exist rather than recreating an empty fallback `wal.bin`.
+    /// A bound WAL requires manifest version 2 or later and must exist on open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_path: Option<String>,
     /// Format version. Missing in old manifests → treated as v1.
@@ -1960,12 +1959,7 @@ impl Manifest {
         let content = std::fs::read_to_string(path)?;
         let m: Self =
             serde_json::from_str(&content).map_err(|e| OmniError::IoError(e.to_string()))?;
-        if m.format_version > MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
-            return Err(OmniError::UnsupportedVersion {
-                found: m.format_version,
-                supported: MANIFEST_FORMAT_VERSION_WITH_WAL_PATH,
-            });
-        }
+        m.check_supported_version()?;
         if m.wal_path.is_some() && m.format_version < MANIFEST_FORMAT_VERSION_WITH_WAL_PATH {
             return Err(OmniError::IoError(format!(
                 "corrupt manifest: wal_path requires format_version >= {MANIFEST_FORMAT_VERSION_WITH_WAL_PATH}, found {}",
@@ -1974,13 +1968,32 @@ impl Manifest {
         }
         Ok(m)
     }
-    fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
-        let mut to_save = self.clone();
-        to_save.format_version = if to_save.wal_path.is_some() {
+
+    fn check_supported_version(&self) -> Result<(), OmniError> {
+        if self.format_version > MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            return Err(OmniError::UnsupportedVersion {
+                found: self.format_version,
+                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn required_version(&self) -> u32 {
+        if self.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            self.format_version
+        } else if self.wal_path.is_some() {
             MANIFEST_FORMAT_VERSION_WITH_WAL_PATH
         } else {
             MANIFEST_FORMAT_VERSION
-        };
+        }
+    }
+
+    fn save_checked(&self, path: &str) -> Result<(), AtomicReplaceError> {
+        self.check_supported_version()
+            .map_err(AtomicReplaceError::BeforeRename)?;
+        let mut to_save = self.clone();
+        to_save.format_version = self.required_version();
         let content = serde_json::to_string(&to_save).map_err(|e| {
             AtomicReplaceError::BeforeRename(OmniError::IoError(format!(
                 "Manifest serialize: {}",
@@ -2416,6 +2429,7 @@ pub struct SSTableReader {
 pub(crate) struct ValidatedTableSummary {
     pub has_records: bool,
     pub max_seq: u64,
+    pub max_raft_log_seq: Option<u64>,
     pub table_len: u64,
     pub table_sha256: [u8; 32],
 }
@@ -2476,15 +2490,23 @@ impl SSTableReader {
         use sha2::{Digest, Sha256};
 
         let mut max_seq = 0u64;
+        let mut max_raft_log_seq = None;
         let has_records = Self::validate_all_records_with(data, allow_legacy_zero_base, |rec| {
             if rec.seq > max_seq {
                 max_seq = rec.seq;
+            }
+            if rec
+                .key
+                .starts_with(crate::raft_storage::RAFT_LOG_PREFIX.as_bytes())
+            {
+                max_raft_log_seq = max_raft_log_seq.max(Some(rec.seq));
             }
             Ok(())
         })?;
         Ok(ValidatedTableSummary {
             has_records,
             max_seq,
+            max_raft_log_seq,
             table_len: data.len() as u64,
             table_sha256: Sha256::digest(data).into(),
         })
@@ -3020,6 +3042,7 @@ pub struct StorageRoots {
 /// Pure storage recovery result — returned by recover_storage_from_path().
 /// All topology data lives here; no background threads are started.
 pub(crate) struct RecoveredStorage {
+    pub max_raft_log_seq: Option<u64>,
     pub base_mmap: Arc<Mmap>,
     pub base_bloom: Arc<BloomFilter>,
     pub sstables: SharedSstables,
@@ -3672,11 +3695,16 @@ impl OmniKV {
             // Start from a process-unique seed so reopening a database does
             // not immediately reuse the previous instance's token sequence.
             file_seq: std::sync::atomic::AtomicU64::new(rand::random()),
-            write_fenced: AtomicBool::new(initial_write_fence_reason.is_some()),
-            write_fence_reason: Mutex::new(initial_write_fence_reason),
+            write_fenced: AtomicBool::new(false),
+            write_fence_reason: Mutex::new(None),
             sequence_exhausted: AtomicBool::new(sequence_exhausted),
             db_lock,
         });
+        // Manifest publication consumes no MVCC sequence. Fence data writes before exposing the handle.
+        db.protect_existing_raft_protocol(recovered.max_raft_log_seq)?;
+        if let Some(reason) = initial_write_fence_reason {
+            db.trip_write_fence(reason);
+        }
         db.sync_prepared_2pc_reservations()?;
         db.scan_buffer_pool.clear();
         Ok(db)
@@ -3822,6 +3850,32 @@ impl OmniKV {
                     .into()
             });
         Err(OmniError::IoError(reason))
+    }
+
+    pub(crate) fn require_raft_protocol_manifest(&self) -> Result<(), OmniError> {
+        if self.roots.load().manifest.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            return Ok(());
+        }
+        let _transition = self
+            .transition_guard
+            .read()
+            .map_err(|_| OmniError::LockPoisoned("transition_guard".into()))?;
+        let _write = self
+            .write_mutex
+            .lock()
+            .map_err(|_| OmniError::LockPoisoned("Raft manifest upgrade".into()))?;
+        let current = self.roots.load();
+        if current.manifest.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+            return Ok(());
+        }
+        let mut manifest = current.manifest.as_ref().clone();
+        manifest.format_version = MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL;
+        self.publish_manifest_or_fence(&manifest, None)?;
+        self.update_roots(|r| StorageRoots {
+            manifest: Arc::new(manifest),
+            ..r.clone()
+        });
+        Ok(())
     }
 
     fn publish_manifest_or_fence(
@@ -4092,6 +4146,7 @@ impl OmniKV {
                 ))
             })?;
         let mut sstable_max_seq = base_summary.max_seq;
+        let mut max_raft_log_seq = base_summary.max_raft_log_seq;
         let base_bloom = match BloomFilter::load(&base_bloom_path) {
             Ok(b)
                 if b.matches_table(
@@ -4135,6 +4190,7 @@ impl OmniKV {
                 ))
             })?;
             sstable_max_seq = sstable_max_seq.max(l0_summary.max_seq);
+            max_raft_log_seq = max_raft_log_seq.max(l0_summary.max_raft_log_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -4182,6 +4238,7 @@ impl OmniKV {
                 ))
             })?;
             sstable_max_seq = sstable_max_seq.max(l1_summary.max_seq);
+            max_raft_log_seq = max_raft_log_seq.max(l1_summary.max_raft_log_seq);
             let reader = SSTableReader::from_mmap(mmap.clone());
             let bloom_path = bloom_path_for_base(sst_path);
             let bloom = match BloomFilter::load(&bloom_path) {
@@ -4236,6 +4293,12 @@ impl OmniKV {
                 if rec.seq <= manifest.wal_checkpoint_seq {
                     continue;
                 }
+                if rec
+                    .key
+                    .starts_with(crate::raft_storage::RAFT_LOG_PREFIX.as_bytes())
+                {
+                    max_raft_log_seq = max_raft_log_seq.max(Some(rec.seq));
+                }
                 let shard = shard_idx(&rec.key);
                 memtable[shard].insert(
                     (rec.key, Reverse(rec.seq)),
@@ -4255,6 +4318,7 @@ impl OmniKV {
         }
 
         Ok(RecoveredStorage {
+            max_raft_log_seq,
             base_mmap,
             base_bloom: Arc::new(base_bloom),
             sstables: Arc::new(loaded_sstables),
@@ -4818,6 +4882,40 @@ impl OmniKV {
             Ok(results.len() < limit)
         })?;
         Ok(results)
+    }
+
+    pub(crate) fn any_latest_in_range(
+        &self,
+        start: &str,
+        end: &str,
+        mut matches: impl FnMut(&str, &str) -> bool,
+    ) -> Result<bool, OmniError> {
+        let roots = self.roots.load();
+        let mut buffer = self.scan_buffer_pool.acquire();
+        let mut found = false;
+        self.visit_visible(
+            &roots,
+            string_to_key(start),
+            ScanEnd::Inclusive(end.as_bytes()),
+            u64::MAX,
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_secs(),
+            |candidate| {
+                let value = self.read_from_heap_with_reader_into(
+                    &roots.heap_reader,
+                    roots.heap_generation,
+                    candidate.offset,
+                    candidate.length,
+                    candidate.crc,
+                    buffer.as_mut_vec(),
+                )?;
+                found = matches(&key_to_string(&candidate.key), &value);
+                Ok(!found)
+            },
+        )?;
+        Ok(found)
     }
 
     fn visit_visible(
@@ -6423,6 +6521,16 @@ impl OmniKV {
     }
 
     pub fn find(&self, target_key: &str, read_seq: u64) -> Result<Option<String>, OmniError> {
+        Ok(self
+            .find_version(target_key, read_seq)?
+            .map(|(_, value)| value))
+    }
+
+    pub(crate) fn find_version(
+        &self,
+        target_key: &str,
+        read_seq: u64,
+    ) -> Result<Option<(u64, String)>, OmniError> {
         let start_time = std::time::Instant::now();
         let target_key = string_to_key(target_key);
         let now = std::time::SystemTime::now()
@@ -6516,7 +6624,7 @@ impl OmniKV {
             }
         }
 
-        if let Some((_, (offset, length, crc, expiry))) = best {
+        if let Some((seq, (offset, length, crc, expiry))) = best {
             if length == 0 {
                 return Ok(None);
             }
@@ -6534,7 +6642,7 @@ impl OmniKV {
                 let _ = lock.record(start_time.elapsed().as_micros() as u64);
             }
             metrics_prometheus::READ_LATENCY.observe(start_time.elapsed().as_secs_f64());
-            return Ok(Some(val));
+            return Ok(Some((seq, val)));
         }
 
         metrics_prometheus::READ_LATENCY.observe(start_time.elapsed().as_secs_f64());

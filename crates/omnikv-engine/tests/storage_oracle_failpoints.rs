@@ -24,6 +24,103 @@ use tempfile::TempDir;
 /// process-global.
 static FAILPOINT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn raft_protocol_manifest_failure_prevents_log_append() {
+    use omni_engine::raft_storage::OmniRaftStorage;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftStorage};
+
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (point, fenced, version) in [
+        ("manifest::before_rename", false, 1),
+        ("manifest::sync_dir_after_rename", true, 3),
+        ("wal::sync", true, 3),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let db = open_db(dir.path());
+        let mut storage = OmniRaftStorage::new(db.clone());
+        let id = |i| LogId::new(CommittedLeaderId::new(1, 1), i);
+        let entry = Entry {
+            log_id: id(2),
+            payload: EntryPayload::Normal(format!(
+                "OMNI_PROTOCOL_V1 {}",
+                serde_json::to_string(&id(1)).unwrap()
+            )),
+        };
+        registry.arm(point);
+        let result = rt.block_on(storage.append_to_log(vec![entry.clone()]));
+        registry.reset();
+        assert!(result.is_err(), "{point}");
+        assert_eq!(db.is_write_fenced(), fenced, "{point}");
+        assert!(storage.read_log(2).is_none());
+        drop(storage);
+        drop(db);
+        let reopened = open_db(dir.path());
+        let mut storage = OmniRaftStorage::new(reopened.clone());
+        assert_eq!(
+            reopened.load_roots().manifest.format_version,
+            version,
+            "{point}"
+        );
+        if point != "wal::sync" {
+            assert!(storage.read_log(2).is_none());
+        }
+        rt.block_on(storage.append_to_log(vec![entry])).unwrap();
+        assert!(storage.read_log(2).is_some());
+        assert_eq!(reopened.load_roots().manifest.format_version, 3);
+    }
+}
+
+#[test]
+fn raft_protocol_recovery_fails_closed_if_exhausted_manifest_upgrade_fails() {
+    use omni_engine::Manifest;
+    use omni_engine::raft_storage::OmniRaftStorage;
+
+    let _serial = FAILPOINT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let registry = FailRegistry::new();
+    for (point, version) in [
+        ("manifest::before_rename", 1),
+        ("manifest::sync_dir_after_rename", 3),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let wal = dir.path().join("wal.bin");
+        let path = manifest.to_str().unwrap();
+        let storage = OmniRaftStorage::new(open_db(dir.path()));
+        storage.append_log(2, "OMNI_PROTOCOL_V1 pending").unwrap();
+        drop(storage);
+        let mut legacy = Manifest::load(path).unwrap();
+        legacy.format_version = 1;
+        legacy.max_seq = u64::MAX;
+        legacy.read_seq_floor = u64::MAX;
+        legacy.save(path).unwrap();
+
+        registry.arm(point);
+        let result = OmniKV::open(path, wal.to_str().unwrap());
+        registry.reset();
+        assert!(result.is_err(), "{point}");
+        assert_eq!(
+            Manifest::load(path).unwrap().format_version,
+            version,
+            "{point}"
+        );
+        let reopened = open_db(dir.path());
+        assert!(reopened.is_write_fenced());
+        assert_eq!(Manifest::load(path).unwrap().format_version, 3);
+        assert_eq!(
+            OmniRaftStorage::new(reopened).read_log(2).as_deref(),
+            Some("OMNI_PROTOCOL_V1 pending")
+        );
+    }
+}
+
 fn seed_failpoint_state(db: &OmniKV) -> BTreeMap<String, Option<String>> {
     let mut committed = BTreeMap::new();
     let seed_batches = [

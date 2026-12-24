@@ -5246,6 +5246,98 @@ async fn guarded_batch_protocol_is_bound_to_one_membership() {
 }
 
 #[tokio::test]
+async fn guarded_batch_protocol_protects_the_log_before_apply() {
+    use omni_engine::{MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL, Manifest};
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+
+    let (db, mut storage, dir) = create_node("format");
+    let path = dir.path().join("format_manifest.json");
+    let manifest = || Manifest::load(path.to_str().unwrap()).unwrap();
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    let initial = vec![
+        Entry {
+            log_id: id(1),
+            payload: EntryPayload::Membership(Membership::new(
+                vec![BTreeSet::from([1])],
+                BTreeSet::new(),
+            )),
+        },
+        Entry {
+            log_id: id(2),
+            payload: EntryPayload::Normal("SET k OMNI_PROTOCOL_V1 ordinary".into()),
+        },
+    ];
+    storage.append_to_log(initial.clone()).await.unwrap();
+    storage.apply_to_state_machine(&initial).await.unwrap();
+    drop(storage);
+    drop(db);
+    let (db, mut storage) = create_node_in_dir(dir.path(), "format");
+    assert_eq!(manifest().format_version, 1);
+    let record = Entry {
+        log_id: id(3),
+        payload: EntryPayload::Normal(format!(
+            "OMNI_PROTOCOL_V1 {}",
+            serde_json::to_string(&id(1)).unwrap()
+        )),
+    };
+    storage.append_to_log(vec![record.clone()]).await.unwrap();
+    assert_eq!(storage.last_applied_index(), 2);
+    assert_eq!(db.guarded_protocol_record().unwrap(), None);
+    assert_eq!(
+        manifest().format_version,
+        MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+    );
+    assert_eq!(db.load_roots().manifest.format_version, 3);
+    drop(storage);
+    drop(db);
+
+    // Simulate a replica whose previous binary persisted the entry before applying it.
+    let mut legacy = manifest();
+    legacy.format_version = 1;
+    legacy.save(path.to_str().unwrap()).unwrap();
+    let (db, mut storage) = create_node_in_dir(dir.path(), "format");
+    assert_eq!(manifest().format_version, 3);
+    assert_eq!(db.guarded_protocol_record().unwrap(), None);
+    storage.apply_to_state_machine(&[record]).await.unwrap();
+    storage.purge_logs_upto(id(3)).await.unwrap();
+    drop(storage);
+    drop(db);
+    // With the log purged, only the applied record identifies the required format.
+    let mut legacy = manifest();
+    legacy.format_version = 1;
+    legacy.save(path.to_str().unwrap()).unwrap();
+    let (db, mut storage) = create_node_in_dir(dir.path(), "format");
+    assert_eq!(manifest().format_version, 3);
+    assert!(storage.read_log(3).is_none());
+    assert_eq!(
+        db.guarded_protocol_record().unwrap().unwrap().recorded_at,
+        id(3)
+    );
+    storage
+        .apply_to_state_machine(&[Entry {
+            log_id: id(4),
+            payload: initial[0].payload.clone(),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(db.guarded_protocol_record().unwrap(), None);
+    db.compact_sstables().unwrap();
+    db.compact_l0_to_l1().unwrap();
+    db.compact_l1_to_l2().unwrap();
+    db.run_garbage_collection().unwrap();
+    assert_eq!(manifest().format_version, 3);
+    drop(storage);
+    drop(db);
+    let (db, _) = create_node_in_dir(dir.path(), "format");
+    assert_eq!(db.load_roots().manifest.format_version, 3);
+    assert_eq!(
+        db.find_latest_internal("k").unwrap().as_deref(),
+        Some("OMNI_PROTOCOL_V1 ordinary")
+    );
+}
+
+#[tokio::test]
 async fn guarded_batch_protocol_restores_v3_snapshot() {
     use std::io::Cursor;
 
@@ -5272,46 +5364,8 @@ async fn guarded_batch_protocol_restores_v3_snapshot() {
     );
 }
 
-#[tokio::test]
-async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
-    use std::collections::BTreeSet;
-    use std::io::Cursor;
-
-    let (db, mut source, _dir) = create_node("source");
-    let (replica, mut target, _dst) = create_node("target");
-    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
-    source
-        .apply_to_state_machine(&[
-            Entry {
-                log_id: id(1),
-                payload: EntryPayload::Membership(Membership::new(
-                    vec![BTreeSet::from([1])],
-                    BTreeSet::new(),
-                )),
-            },
-            Entry {
-                log_id: id(2),
-                payload: EntryPayload::Normal(format!(
-                    "OMNI_PROTOCOL_V1 {}",
-                    serde_json::to_string(&id(1)).unwrap()
-                )),
-            },
-        ])
-        .await
-        .unwrap();
-    let record = db.guarded_protocol_record().unwrap().unwrap();
-    let snapshot = source.build_snapshot().await.unwrap();
-    let json: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
-    assert_eq!(json["version"], 4, "v3 readers must reject this snapshot");
-    assert_eq!(json["guarded_protocol"], serde_json::json!(record));
-    let encode =
-        |value: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(value).unwrap()));
-    target
-        .install_snapshot(&snapshot.meta, snapshot.snapshot)
-        .await
-        .unwrap();
-    assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
+fn malformed_protocol_snapshots(json: &serde_json::Value) -> Vec<serde_json::Value> {
+    let id = |index| openraft::LogId::new(openraft::CommittedLeaderId::new(1_u64, 1_u64), index);
     let mut stripped = json.clone();
     stripped.as_object_mut().unwrap().remove("guarded_protocol");
     let mut invalid_snapshots = vec![stripped];
@@ -5334,7 +5388,90 @@ async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
         *invalid.pointer_mut(path).unwrap() = bad;
         invalid_snapshots.push(invalid);
     }
-    for invalid in invalid_snapshots {
+    invalid_snapshots
+}
+
+async fn apply_protocol_record(source: &mut OmniRaftStorage) {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    source
+        .apply_to_state_machine(&[
+            Entry {
+                log_id: id(1),
+                payload: EntryPayload::Membership(Membership::new(
+                    vec![BTreeSet::from([1])],
+                    BTreeSet::new(),
+                )),
+            },
+            Entry {
+                log_id: id(2),
+                payload: EntryPayload::Normal(format!(
+                    "OMNI_PROTOCOL_V1 {}",
+                    serde_json::to_string(&id(1)).unwrap()
+                )),
+            },
+        ])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn guarded_batch_protocol_upgrades_exhausted_replica_without_retained_logs() {
+    use omni_engine::{MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL, Manifest};
+
+    let (db, mut storage, dir) = create_node("exhausted");
+    apply_protocol_record(&mut storage).await;
+    let record = db.guarded_protocol_record().unwrap().unwrap();
+    drop(storage);
+    drop(db);
+
+    let path = dir.path().join("exhausted_manifest.json");
+    let path = path.to_str().unwrap();
+    let mut legacy = Manifest::load(path).unwrap();
+    legacy.format_version = 1;
+    legacy.read_seq_floor = u64::MAX;
+    legacy.max_seq = u64::MAX;
+    legacy.save(path).unwrap();
+
+    let (db, storage) = create_node_in_dir(dir.path(), "exhausted");
+    assert!(storage.read_log(1).is_none() && storage.read_log(2).is_none());
+    assert_eq!(db.guarded_protocol_record().unwrap(), Some(record));
+    assert_eq!(
+        Manifest::load(path).unwrap().format_version,
+        MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+    );
+    assert!(db.is_write_fenced());
+    assert!(storage.append_log(3, "SET key value").is_err());
+}
+
+#[tokio::test]
+async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+
+    let (db, mut source, _dir) = create_node("source");
+    let (replica, mut target, _dst) = create_node("target");
+    let id = |index| LogId::new(CommittedLeaderId::new(1, 1), index);
+    apply_protocol_record(&mut source).await;
+    let record = db.guarded_protocol_record().unwrap().unwrap();
+    assert_eq!(db.load_roots().manifest.format_version, 3);
+    assert_eq!(replica.load_roots().manifest.format_version, 1);
+    let snapshot = source.build_snapshot().await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+    assert_eq!(json["version"], 4, "v3 readers must reject this snapshot");
+    assert_eq!(json["guarded_protocol"], serde_json::json!(record));
+    let encode =
+        |value: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(value).unwrap()));
+    target
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(replica.guarded_protocol_record().unwrap(), Some(record));
+    assert_eq!(replica.load_roots().manifest.format_version, 3);
+    for invalid in malformed_protocol_snapshots(&json) {
         assert!(
             target
                 .install_snapshot(&snapshot.meta, encode(&invalid))
@@ -5370,6 +5507,7 @@ async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
         .await
         .unwrap();
     assert_eq!(replica.guarded_protocol_record().unwrap(), None);
+    assert_eq!(replica.load_roots().manifest.format_version, 3);
     assert_eq!(
         replica.find_latest_internal("k").unwrap().as_deref(),
         Some("saved")

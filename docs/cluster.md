@@ -178,8 +178,8 @@ consumes it.
 **Upgrade all voters and learners before recording support or issuing
 guarded writes.** All builds of this version can apply both `OMNI_AT_V1`
 and `OMNI_PROTOCOL_V1`. Older binaries may skip entries they do not
-understand and silently diverge. Never replay a log or restore a snapshot
-with a binary that lacks support for either format in use.
+understand and silently diverge. Use a compatible build for recovery tools
+as well as servers.
 
 In a multi-node deployment, pass a clone of the authenticated `OmniNetwork`
 used by OpenRaft to `ClusterGateway::with_peer_network`. The server does this
@@ -208,8 +208,11 @@ let record = db.guarded_protocol_record()?;
 ```
 
 The leader checks every other voter and learner for its expected node ID
-and support for both guarded writes and protocol records. A successful
-call returns the locally applied index of an `OMNI_PROTOCOL_V1` entry.
+and support for both guarded writes and protected protocol records.
+The capability endpoint must return `x-omnikv-protocol-record: 2`.
+Version 1 peers understand the record but lack storage downgrade protection.
+A successful call returns the locally applied index of an
+`OMNI_PROTOCOL_V1` entry.
 The entry consumes a log position when the leader appends it. Checks that
 fail before submission consume no position. If the reply is lost after
 submission, the entry may still commit. A retry checks peers again and
@@ -234,11 +237,42 @@ including learners, and do not require a saved record.
 
 #### Downgrades and recovery
 
-**Recording support rules out an in-place downgrade**, even before the
-first guarded data write. Once the log may contain a protocol record,
-use binaries that understand both formats for restart, log replay and
-snapshot recovery. A version 3 reader rejects version 4 snapshots, but
-an older binary can still skip a protocol entry during local log replay.
+**Recording support rules out an in-place downgrade.** Before storing
+the first protocol entry, each replica publishes storage manifest version
+3. Binaries that support only manifest versions 1 and 2 refuse to open the
+database before WAL replay. A failed or uncommitted proposal can already
+have raised the version. Never lower it by editing the manifest.
+
+This change is local to each replica. A capability response advertises
+support for the upgrade. It does not mean the peer has received a record.
+Ordinary writes and guarded data writes alone do not raise the version.
+Clearing the observation, pruning the log, compacting data or installing
+a snapshot without a record does not lower an existing version 3 manifest.
+Backups of protected databases retain the requirement. Restoring a backup
+over a protected database also preserves the minimum manifest version.
+If the target manifest is unreadable or from a newer release, restore
+into a fresh directory.
+
+When opening version 1 or 2 storage, OmniKV checks for a saved observation
+or a retained protocol entry, including one still waiting to be applied.
+If either exists, opening the database upgrades its manifest. Open older
+backups with the upgraded binary first. Snapshot format versions 3 and 4
+are independent of the storage manifest version.
+
+Before recording support, keep a verified backup if you need a rollback
+point. Restoring it into a fresh directory returns you to that point in
+time. It cannot recover writes that happened after the backup.
+
+On version 1 or 2 storage, the next Raft metadata write records that the
+log passed the check. Recovery skips reading log values when that metadata
+is newer than every recovered log record. It compares storage sequences
+because a replica can overwrite an existing Raft index. An older writer
+can drop the flag or leave newer log entries after a crash. In either
+case, startup streams the retained log once, stopping at the first
+protocol entry. A replica without the flag repeats the scan until Raft
+writes metadata.
+If MVCC sequences are exhausted, startup can still raise the manifest
+version before opening the database for reads only.
 
 If an older binary applied a membership change, it may have left a stale
 record on disk. Reinstalling the newer binary leaves that record in place.
@@ -267,12 +301,11 @@ With guarded writes enabled, `add_learner` returns once the leader has
 applied the membership entry. Replication to the learner continues in the
 background. An offline learner still blocks guarded writes at the peer
 check, but it does not hold the membership lock while catching up.
-The gateway checks learner identity and support for both entry formats on
-admission and again before promotion. A learner that only supports
-`OMNI_AT_V1` cannot replay a log containing protocol records. Upgrade it
-before adding it, even if the current membership has no saved record.
-To promote a learner, call
-`change_membership` separately. The leader checks that the learner has
+The gateway checks learner identity and support for both entry formats
+and downgrade protection on admission and again before promotion.
+Upgrade the learner before adding it, even if the current membership has
+no saved record. To promote a learner, call `change_membership`
+separately. The leader checks that the learner has
 replicated through the committed position observed at the start of that
 request. If the learner is behind, let it catch up and retry promotion.
 
