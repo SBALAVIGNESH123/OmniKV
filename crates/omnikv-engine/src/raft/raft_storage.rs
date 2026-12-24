@@ -25,6 +25,9 @@ static NEXT_SNAPSHOT_ROLLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
 const SNAPSHOT_V3: u32 = 3;
 // V3 readers ignore unknown fields, so a protocol record requires a new version.
 const SNAPSHOT_V4: u32 = 4;
+// V5 and V6 require an absolute expiry on every row. V4 and V6 require a protocol record.
+const SNAPSHOT_V5: u32 = 5;
+const SNAPSHOT_V6: u32 = 6;
 
 #[derive(Deserialize)]
 struct SnapshotHeader {
@@ -32,7 +35,7 @@ struct SnapshotHeader {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-struct SnapshotEnvelope {
+struct SnapshotEnvelope<Row = (String, String)> {
     version: u32,
     last_log_id: Option<LogId<u64>>,
     membership: StoredMembership<u64, OmniNode>,
@@ -41,11 +44,36 @@ struct SnapshotEnvelope {
     /// Max storage sequence represented by this snapshot.
     /// Critical: global_seq must be set >= this after install to preserve MVCC ordering.
     max_seq: u64,
-    entries: Vec<(String, String)>,
+    entries: Vec<Row>,
     /// Required for conflict detection after a follower installs the snapshot.
     ssi_history: Vec<SsiHistoryEntry>,
     /// SSI eviction floor carried with the snapshot history.
     ssi_eviction_floor: u64,
+}
+
+impl SnapshotEnvelope<(String, String, u64)> {
+    fn encode(self) -> serde_json::Result<Vec<u8>> {
+        if matches!(self.version, SNAPSHOT_V3 | SNAPSHOT_V4) {
+            serde_json::to_vec(&self.map_entries(|(key, value, _)| (key, value)))
+        } else {
+            serde_json::to_vec(&self)
+        }
+    }
+}
+
+impl<Row> SnapshotEnvelope<Row> {
+    fn map_entries<T>(self, convert: impl FnMut(Row) -> T) -> SnapshotEnvelope<T> {
+        SnapshotEnvelope {
+            version: self.version,
+            last_log_id: self.last_log_id,
+            membership: self.membership,
+            guarded_protocol: self.guarded_protocol,
+            max_seq: self.max_seq,
+            entries: self.entries.into_iter().map(convert).collect(),
+            ssi_history: self.ssi_history,
+            ssi_eviction_floor: self.ssi_eviction_floor,
+        }
+    }
 }
 
 /// One committed transaction in a snapshot envelope: the SSI record plus
@@ -472,12 +500,13 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
         };
 
         let mut guarded_protocol = None;
+        let mut has_expiry = false;
         let mut iter = self
             .db
             .scan_all_latest_internal()
             .map_err(|e| storage_read_err(format!("snapshot storage scan failed: {e}")))?;
-        while let Some((k, v)) = iter
-            .try_next()
+        while let Some((k, v, expiry)) = iter
+            .try_next_with_expiry()
             .map_err(|e| storage_read_err(format!("snapshot heap read failed: {e}")))?
         {
             if k == PROTOCOL_KEY {
@@ -494,14 +523,16 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             if k.starts_with("__sys__/raft/") {
                 continue;
             }
-            entries.push((k, v));
+            has_expiry |= expiry != 0;
+            entries.push((k, v, expiry));
         }
 
         let envelope = SnapshotEnvelope {
-            version: if guarded_protocol.is_some() {
-                SNAPSHOT_V4
-            } else {
-                SNAPSHOT_V3
+            version: match (has_expiry, guarded_protocol.is_some()) {
+                (false, false) => SNAPSHOT_V3,
+                (false, true) => SNAPSHOT_V4,
+                (true, false) => SNAPSHOT_V5,
+                (true, true) => SNAPSHOT_V6,
             },
             last_log_id: snap_meta.last_log_id,
             membership: snap_meta.last_membership.clone(),
@@ -511,15 +542,7 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             ssi_history,
             ssi_eviction_floor,
         };
-        let serialized = serde_json::to_vec(&envelope).map_err(|e| StorageError::IO {
-            source: StorageIOError::new(
-                openraft::ErrorSubject::Store,
-                openraft::ErrorVerb::Write,
-                AnyError::error(e.to_string()),
-            ),
-        })?;
-
-        drop(envelope);
+        let serialized = envelope.encode().map_err(storage_write_err)?;
         let snapshot = Arc::new(Snapshot {
             meta: snap_meta,
             snapshot: Box::new(Cursor::new(serialized)),
@@ -1636,14 +1659,14 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let data = snapshot.into_inner();
         let SnapshotHeader { version } = serde_json::from_slice(&data)
             .map_err(|e| io_err(&format!("Invalid snapshot version header: {e}")))?;
-        if !matches!(version, SNAPSHOT_V3 | SNAPSHOT_V4) {
-            return Err(io_err(&format!(
-                "Snapshot version mismatch: expected {SNAPSHOT_V3} or {SNAPSHOT_V4}, got {version}"
-            )));
+        let envelope = match version {
+            SNAPSHOT_V3 | SNAPSHOT_V4 => serde_json::from_slice::<SnapshotEnvelope>(&data)
+                .map(|legacy| legacy.map_entries(|(key, value)| (key, value, 0_u64))),
+            SNAPSHOT_V5 | SNAPSHOT_V6 => serde_json::from_slice(&data),
+            _ => return Err(io_err(&format!("Snapshot version mismatch: got {version}"))),
         }
-        let envelope: SnapshotEnvelope = serde_json::from_slice(&data)
-            .map_err(|e| io_err(&format!("Snapshot deserialize: {}", e)))?;
-        if (version == SNAPSHOT_V4) != envelope.guarded_protocol.is_some() {
+        .map_err(|e| io_err(&format!("Snapshot deserialize: {e}")))?;
+        if matches!(version, SNAPSHOT_V4 | SNAPSHOT_V6) != envelope.guarded_protocol.is_some() {
             return Err(io_err(
                 "Snapshot version disagrees with guarded protocol record",
             ));
@@ -1668,7 +1691,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         if envelope
             .entries
             .iter()
-            .any(|(key, _)| key.starts_with("__sys__/raft/"))
+            .any(|(key, _, _)| key.starts_with("__sys__/raft/"))
         {
             return Err(io_err("snapshot entries contain reserved Raft metadata"));
         }
@@ -1827,7 +1850,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             .map_err(|e| io_err(&format!("open tmp db: {}", e)))?;
 
         let mut batch = crate::WriteBatch::new();
-        for (k, v) in &envelope.entries {
+        for (k, v, expiry) in &envelope.entries {
             // The captured dataset can exceed one batch's op cap; stage
             // into a fresh tmp batch per chunk so a large snapshot
             // installs without BatchTooLarge.
@@ -1840,7 +1863,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
             let value = crate::dist_txn::sanitize_2pc_entry_for_snapshot_install(k, v)
                 .unwrap_or_else(|| v.clone());
             batch
-                .set(k, value)
+                .set_with_expiry(k, value, *expiry)
                 .map_err(|e| io_err(&format!("batch set: {}", e)))?;
         }
 
@@ -2309,6 +2332,96 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
 mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, EntryPayload, RaftStorage};
+
+    #[tokio::test]
+    async fn snapshot_preserves_absolute_expiry_across_install_and_restart() {
+        fn open(dir: &tempfile::TempDir) -> OmniRaftStorage {
+            OmniRaftStorage::new(
+                OmniKV::open(
+                    dir.path().join("manifest.json").to_str().unwrap(),
+                    dir.path().join("wal.bin").to_str().unwrap(),
+                )
+                .unwrap(),
+            )
+        }
+
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let mut source = open(&src);
+        let deadline = u64::MAX - 1;
+        let mut batch = WriteBatch::new();
+        batch.set_with_expiry("a", "live".into(), deadline).unwrap();
+        batch.set("b", "permanent".into()).unwrap();
+        batch
+            .set_with_expiry("c", "in transit".into(), deadline)
+            .unwrap();
+        batch.set_with_expiry("d", "expired".into(), 1).unwrap();
+        let command = crate::raft_command::RaftCommand::from_batch(&batch).unwrap();
+        source
+            .apply_to_state_machine(&[Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+                payload: EntryPayload::Normal(command.encode()),
+            }])
+            .await
+            .unwrap();
+        source.db.flush_memtable_to_disk(1).unwrap();
+        let snapshot = source.build_snapshot().await.unwrap();
+        let mut image: serde_json::Value =
+            serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+        assert_eq!(image["version"], SNAPSHOT_V5);
+        assert_eq!(
+            image["entries"],
+            serde_json::json!([
+                ["a", "live", deadline],
+                ["b", "permanent", 0],
+                ["c", "in transit", deadline],
+            ])
+        );
+
+        let mut replica = open(&dst);
+        let bytes =
+            |image: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(image).unwrap()));
+        for version in [SNAPSHOT_V3, SNAPSHOT_V6, 99] {
+            let mut invalid = image.clone();
+            invalid["version"] = version.into();
+            assert!(
+                replica
+                    .install_snapshot(&snapshot.meta, bytes(&invalid))
+                    .await
+                    .is_err()
+            );
+        }
+        for row in [
+            serde_json::json!(["a", "live"]),
+            serde_json::json!(["a", "live", -1]),
+        ] {
+            let mut invalid = image.clone();
+            invalid["entries"][0] = row;
+            assert!(
+                replica
+                    .install_snapshot(&snapshot.meta, bytes(&invalid))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(replica.get_current_snapshot().await.unwrap().is_none());
+        // Simulate a deadline passing in transit without sleeping.
+        image["entries"][2][2] = 1.into();
+        replica
+            .install_snapshot(&snapshot.meta, bytes(&image))
+            .await
+            .unwrap();
+        assert_eq!(replica.db.find_latest_internal("c").unwrap(), None);
+        drop(replica);
+        let mut reopened = open(&dst);
+        assert_eq!(reopened.db.find_latest_internal("c").unwrap(), None);
+        let rebuilt = reopened.build_snapshot().await.unwrap();
+        let image: serde_json::Value = serde_json::from_slice(rebuilt.snapshot.get_ref()).unwrap();
+        assert_eq!(
+            image["entries"],
+            serde_json::json!([["a", "live", deadline], ["b", "permanent", 0],])
+        );
+    }
 
     fn escaped_protocol_entry(index: u64) -> String {
         let id = |i| LogId::new(CommittedLeaderId::new(1, 1), i);
@@ -3794,7 +3907,7 @@ mod tests {
 
         let mut dst_storage = OmniRaftStorage::new(dst_db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 10);
-        let envelope = SnapshotEnvelope {
+        let envelope: SnapshotEnvelope = SnapshotEnvelope {
             version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
@@ -3850,7 +3963,7 @@ mod tests {
         let mut dst_storage = OmniRaftStorage::new(dst_db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 12);
         let bad_2pc_json = r#"{"txn_id":[1,9],"node_id":10,"state":"PREPARED","writes":[{"node_id":11,"key":"customer:42","value":"wrong_shard","ttl":0}],"prepare_seq":1,"commit_seq":null}"#;
-        let envelope = SnapshotEnvelope {
+        let envelope: SnapshotEnvelope = SnapshotEnvelope {
             version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
@@ -3902,7 +4015,7 @@ mod tests {
                 last_membership: StoredMembership::default(),
                 snapshot_id: format!("reinstall-{index}"),
             };
-            let envelope = SnapshotEnvelope {
+            let envelope: SnapshotEnvelope = SnapshotEnvelope {
                 version: SNAPSHOT_V3,
                 last_log_id: Some(id),
                 membership: StoredMembership::default(),
@@ -3969,7 +4082,7 @@ mod tests {
 
         let mut dst_storage = OmniRaftStorage::new(dst_db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 15);
-        let envelope = SnapshotEnvelope {
+        let envelope: SnapshotEnvelope = SnapshotEnvelope {
             version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
@@ -4143,7 +4256,7 @@ mod tests {
 
         let mut storage = OmniRaftStorage::new(db.clone());
         let snap_log = LogId::new(CommittedLeaderId::new(1, 1), 10);
-        let envelope = SnapshotEnvelope {
+        let envelope: SnapshotEnvelope = SnapshotEnvelope {
             version: SNAPSHOT_V3,
             last_log_id: Some(snap_log),
             membership: StoredMembership::default(),
@@ -4218,7 +4331,7 @@ mod tests {
         let meta_before = storage.meta.lock().expect("lock meta before").clone();
 
         let env_log = LogId::new(CommittedLeaderId::new(1, 1), 100);
-        let envelope = SnapshotEnvelope {
+        let envelope: SnapshotEnvelope = SnapshotEnvelope {
             version: SNAPSHOT_V3,
             last_log_id: Some(env_log),
             membership: membership_1.clone(),

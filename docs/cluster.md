@@ -228,10 +228,9 @@ Reserve it for occasional operator checks.
 A follower can lag. Every membership entry clears the observation, even
 if the same node IDs rejoin.
 
-Snapshots with a record use version 4 so version 3 readers reject them.
-Snapshots without a record still use version 3. Installing one clears
-any local observation. The installer rejects a version 4 snapshot without
-a valid record or a version 3 snapshot carrying a record.
+Installing a snapshot without a protocol record clears any local observation.
+The installer rejects a record that disagrees with the snapshot version,
+membership or applied position.
 
 #### When a learner is offline
 
@@ -262,6 +261,23 @@ Building a replacement also needs space for the new snapshot and its
 working data. After a restart OpenRaft can rebuild the snapshot from
 the applied state if logs have been purged.
 
+#### Snapshot versions and key expiry
+
+| Captured keys | Without a protocol record | With a protocol record |
+| --- | --- | --- |
+| No live key has an expiry | 3 | 4 |
+| At least one live key has an expiry | 5 | 6 |
+
+Versions 5 and 6 store the absolute Unix deadline in seconds alongside
+each key and value. Zero means the key never expires. A deadline that
+passes during transfer stays expired on the receiving replica.
+
+Upgrade all replicas before relying on snapshot catch-up with expiring
+keys. Older readers reject versions 5 and 6. Older writers could omit
+deadlines from version 3 and 4 snapshots. An upgrade cannot recover
+missing deadlines. If a replica installed an affected snapshot, verify
+its expiring keys against a known-good source before serving traffic.
+
 #### Downgrades and recovery
 
 **Recording support rules out an in-place downgrade.** Before storing
@@ -283,8 +299,8 @@ into a fresh directory.
 When opening version 1 or 2 storage, OmniKV checks for a saved observation
 or a retained protocol entry, including one still waiting to be applied.
 If either exists, opening the database upgrades its manifest. Open older
-backups with the upgraded binary first. Snapshot format versions 3 and 4
-are independent of the storage manifest version.
+backups with the upgraded binary first. The snapshot format version is
+independent of the storage manifest version.
 
 Before recording support, keep a verified backup if you need a rollback
 point. Restoring it into a fresh directory returns you to that point in

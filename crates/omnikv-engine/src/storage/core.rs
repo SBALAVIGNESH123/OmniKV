@@ -2375,6 +2375,14 @@ pub struct ScanIterator<'a> {
 
 impl ScanIterator<'_> {
     pub(crate) fn try_next(&mut self) -> Result<Option<(String, String)>, OmniError> {
+        Ok(self
+            .try_next_with_expiry()?
+            .map(|(key, value, _)| (key, value)))
+    }
+
+    pub(crate) fn try_next_with_expiry(
+        &mut self,
+    ) -> Result<Option<(String, String, u64)>, OmniError> {
         for candidate in self.candidates.by_ref() {
             if candidate.length == 0 || (candidate.expiry > 0 && candidate.expiry <= self.now) {
                 continue;
@@ -2388,7 +2396,7 @@ impl ScanIterator<'_> {
                 candidate.crc,
                 self.read_buffer.as_mut_vec(),
             )?;
-            return Ok(Some((key, value)));
+            return Ok(Some((key, value, candidate.expiry)));
         }
         Ok(None)
     }

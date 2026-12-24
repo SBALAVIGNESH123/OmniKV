@@ -1122,6 +1122,8 @@ fn offline_learner_after_election_still_requires_live_voters() {
 
 #[test]
 fn offline_learner_recovers_guarded_writes_after_log_purge() {
+    use openraft::storage::RaftSnapshotBuilder;
+
     let [leader, a, b] = protocol_cluster();
     let learner = attach_learner(&leader, 5);
     let index = leader.gateway.record_guarded_protocol().unwrap();
@@ -1130,6 +1132,10 @@ fn offline_learner_recovers_guarded_writes_after_log_purge() {
     let dir = learner.stop();
     let mut batch = WriteBatch::new();
     batch.set("k", "in snapshot".into()).unwrap();
+    let deadline = 4_102_444_800_u64;
+    batch
+        .set_with_expiry("lease", "held".into(), deadline)
+        .unwrap();
     assert_eq!(
         leader
             .db
@@ -1163,6 +1169,22 @@ fn offline_learner_recovers_guarded_writes_after_log_purge() {
         Some(leader.id)
     );
     assert_eq!(values(&learner.db).0.as_deref(), Some("in snapshot"));
+    let mut replica = OmniRaftStorage::new(Arc::clone(&learner.db));
+    let rebuilt = learner
+        .gateway
+        .consensus_handle
+        .block_on(replica.build_snapshot())
+        .unwrap();
+    let image: serde_json::Value = serde_json::from_slice(rebuilt.snapshot.get_ref()).unwrap();
+    assert_eq!(image["version"], 6);
+    let lease = image["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row[0] == "lease")
+        .unwrap();
+    assert_eq!(lease[2], deadline);
+    drop(replica);
     assert_eq!(
         learner.db.guarded_protocol_record().unwrap(),
         leader.db.guarded_protocol_record().unwrap()
