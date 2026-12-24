@@ -1135,6 +1135,9 @@ fn offline_learner_after_election_still_requires_live_voters() {
     }
 }
 
+// Snapshot gauges are process-wide, so only one snapshot cluster can run at a time.
+static SNAPSHOT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn offline_learner_recovers_guarded_writes_after_log_purge() {
     check_snapshot_catch_up(false);
@@ -1207,8 +1210,28 @@ fn snapshot_and_purge(leader: &Node) -> openraft::LogId<u64> {
     applied
 }
 
+fn snapshot_sends() -> (u64, u64) {
+    let metrics = omni_engine::metrics_prometheus::render_metrics();
+    let gauge = |name: &str| {
+        metrics
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(metric, _)| *metric == name)
+            .unwrap()
+            .1
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert!(gauge("omnikv_raft_snapshot_buffer_bytes") > 0);
+    (
+        gauge("omnikv_raft_snapshot_sends_active"),
+        gauge("omnikv_raft_snapshot_sends_waiting"),
+    )
+}
+
 #[test]
 fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
     let learners = [5, 6, 7].map(|id| attach_learner(&leader, id));
     let index = leader.gateway.record_guarded_protocol().unwrap();
@@ -1242,27 +1265,11 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
         assert!(started.insert(rx.recv_timeout(WAIT).unwrap()));
     }
     let until = std::time::Instant::now() + WAIT;
-    loop {
-        let metrics = omni_engine::metrics_prometheus::render_metrics();
-        let gauge = |name: &str| {
-            metrics
-                .lines()
-                .filter_map(|line| line.split_once(' '))
-                .find(|(metric, _)| *metric == name)
-                .unwrap()
-                .1
-                .parse::<u64>()
-                .unwrap()
-        };
-        if gauge("omnikv_raft_snapshot_sends_waiting") >= 1 {
-            assert!(gauge("omnikv_raft_snapshot_sends_active") >= 2);
-            assert!(gauge("omnikv_raft_snapshot_buffer_bytes") > 0);
-            break;
-        }
+    while snapshot_sends() != (2, 1) {
+        assert!(rx.try_recv().is_err(), "third transfer bypassed the queue");
         assert!(std::time::Instant::now() < until, "third send never queued");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(rx.try_recv().is_err());
     write("other", first.index);
     leader.gateway.consensus_handle.block_on(async {
         let last = leader.raft.metrics().borrow().last_applied.unwrap();
@@ -1274,6 +1281,8 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
             .await
             .unwrap();
     });
+    assert_eq!(snapshot_sends(), (2, 1));
+    assert!(rx.try_recv().is_err(), "third transfer bypassed the queue");
     for learner in &learners {
         learner.faults.resume_snapshot.notify_one();
     }
@@ -1295,13 +1304,14 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
 fn check_snapshot_catch_up(restart_leader: bool) {
     use openraft::storage::RaftSnapshotBuilder;
 
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
     let learner = attach_learner(&leader, 5);
     let index = leader.gateway.record_guarded_protocol().unwrap();
     let record = leader.db.guarded_protocol_record().unwrap().unwrap();
     learner.wait_applied(index);
     let addr = learner.addr;
-    let dir = learner.stop();
+    learner.faults.offline.store(true, Ordering::SeqCst);
     let mut batch = WriteBatch::new();
     batch.set("k", "in snapshot".into()).unwrap();
     let deadline = 4_102_444_800_u64;
@@ -1318,6 +1328,8 @@ fn check_snapshot_catch_up(restart_leader: bool) {
     for node in [&leader, &a, &b] {
         node.wait_applied(index + 1);
     }
+    assert_eq!(learner.gateway.applied_index(), index);
+    let dir = learner.stop();
     let applied = snapshot_and_purge(&leader);
     let leader = if restart_leader {
         let restarted = restart_purged_leader(leader, [&a, &b], applied);
