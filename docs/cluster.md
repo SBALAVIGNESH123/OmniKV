@@ -254,12 +254,8 @@ out of client routing until it catches up. Recording support again and
 promoting a learner still require live checks.
 
 If the leader has purged entries that a learner needs, it sends a
-snapshot before resuming log replication. In all builds, each replica
-keeps its latest built or installed snapshot in memory. Budget for one
-serialized copy plus a full buffer for each simultaneous transfer.
-Building a replacement also needs space for the new snapshot and its
-working data. If logs have been purged, OpenRaft rebuilds the snapshot
-from the applied state during startup.
+snapshot before resuming log replication. If logs have been purged,
+OpenRaft rebuilds the snapshot from the applied state during startup.
 
 When a leader resumes with peers and no log entries left after the
 purge, the server proposes one no-op. This lets it discover which peers
@@ -267,6 +263,34 @@ need a snapshot even if clients send no writes. The no-op requires a
 quorum and consumes a log position. Retry outstanding guarded writes
 with their original indexes. Embedded callers can use
 `raft_init::start_node` for the same startup behavior.
+
+#### Snapshot transfers and memory
+
+Each replica keeps its latest built or installed snapshot in memory.
+Senders reading the same snapshot share one serialized buffer. Each
+`OmniNetwork` and its clones share two outbound transfer slots. Additional
+sends wait in arrival order. Slow peers and retries can delay other
+transfers. Votes, log replication and capability probes use no slots.
+
+Budget for a full buffer on the receiving replica, plus working memory
+to build or install a snapshot. A queued or active sender can keep an
+older snapshot alive after the replica builds a new one. Each active
+sender also needs space for chunks and their HTTP request bodies.
+
+The Prometheus gauges below cover the whole process.
+
+| Gauge | What it measures |
+| --- | --- |
+| `omnikv_raft_snapshot_buffer_bytes` | Allocated capacity of live snapshot buffers, counting shared buffers once. Excludes build and install working memory, chunks and HTTP bodies. |
+| `omnikv_raft_snapshot_sends_active` | Outbound transfers holding a slot, including retries within a transfer. |
+| `omnikv_raft_snapshot_sends_waiting` | Outbound transfers waiting for a slot. |
+
+Embedded Rust callers constructing OpenRaft snapshots should use
+`Box::new(omni_engine::raft_impl::SnapshotData::new(bytes))` in place of
+the boxed `Cursor<Vec<u8>>`. Clones have independent positions. Writes
+detach a shared buffer and must start at or before the end of the data.
+Use `get_ref()` to borrow the bytes or `into_inner()` to take a vector,
+which copies the bytes if another reader still holds them.
 
 #### Snapshot versions and key expiry
 

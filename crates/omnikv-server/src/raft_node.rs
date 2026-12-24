@@ -48,6 +48,8 @@ fn raft_config_from(
         // A disconnected learner must exceed the lag threshold even on a tiny test log.
         #[cfg(all(test, feature = "raft-guarded-writes"))]
         replication_lag_threshold: 1,
+        #[cfg(all(test, feature = "raft-guarded-writes"))]
+        install_snapshot_timeout: 5_000,
         ..Default::default()
     };
     if let Some(h) = cfg.raft.heartbeat_interval_ms {

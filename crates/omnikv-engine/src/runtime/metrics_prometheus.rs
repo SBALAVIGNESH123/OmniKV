@@ -18,6 +18,18 @@ fn latency_options(name: &str, help: &str) -> HistogramOpts {
 }
 
 lazy_static! {
+    pub(crate) static ref RAFT_SNAPSHOT_BYTES: IntGauge = register_int_gauge!(
+        "omnikv_raft_snapshot_buffer_bytes",
+        "Allocated capacity of live Raft snapshot buffers, counting shared buffers once"
+    ).expect("register Raft snapshot memory gauge");
+    pub(crate) static ref RAFT_SNAPSHOT_ACTIVE: IntGauge = register_int_gauge!(
+        "omnikv_raft_snapshot_sends_active",
+        "Outbound Raft snapshot transfers holding a send slot"
+    ).expect("register active Raft snapshot gauge");
+    pub(crate) static ref RAFT_SNAPSHOT_WAITING: IntGauge = register_int_gauge!(
+        "omnikv_raft_snapshot_sends_waiting",
+        "Outbound Raft snapshot transfers waiting for a send slot"
+    ).expect("register waiting Raft snapshot gauge");
     pub static ref WRITES_TOTAL: IntCounter =
         register_int_counter!("omnikv_writes_total", "Total number of write operations").expect(
             "OmniKV metric registration failed at startup: duplicate or invalid metric name"
@@ -179,6 +191,9 @@ pub fn render_metrics_for(db: &crate::OmniKV) -> String {
 
 /// Render all metrics in Prometheus text format.
 pub fn render_metrics() -> String {
+    lazy_static::initialize(&RAFT_SNAPSHOT_BYTES);
+    lazy_static::initialize(&RAFT_SNAPSHOT_ACTIVE);
+    lazy_static::initialize(&RAFT_SNAPSHOT_WAITING);
     let encoder = TextEncoder::new();
     let metric_families = prometheus::gather();
     let mut buffer = Vec::new();

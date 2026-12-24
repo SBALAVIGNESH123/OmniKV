@@ -4,7 +4,9 @@
 //! All other raft_* modules import types from here.
 
 use openraft::BasicNode;
-use std::io::Cursor;
+#[path = "snapshot_data.rs"]
+mod snapshot_data;
+pub use snapshot_data::SnapshotData;
 
 // The Raft type configuration for OmniKV.
 openraft::declare_raft_types!(
@@ -12,6 +14,7 @@ openraft::declare_raft_types!(
         D = String,
         R = String,
         Node = BasicNode,
+        SnapshotData = SnapshotData,
 );
 
 // Re-export so all raft modules use consistent names

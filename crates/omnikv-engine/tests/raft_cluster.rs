@@ -3,6 +3,7 @@
 //! Proves: log replication, leader election, crash recovery across 3 nodes.
 
 use omni_engine::OmniKV;
+use omni_engine::raft_impl::SnapshotData;
 use omni_engine::raft_storage::OmniRaftStorage;
 use openraft::storage::{RaftSnapshotBuilder, RaftStorage};
 use std::sync::Arc;
@@ -4746,7 +4747,7 @@ async fn test_legacy_snapshot_is_rejected_not_history_wiping() {
 
     let mut installer = follower.clone();
     let result = installer
-        .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(legacy_bytes)))
+        .install_snapshot(&snapshot.meta, Box::new(SnapshotData::new(legacy_bytes)))
         .await;
 
     assert!(
@@ -4809,7 +4810,7 @@ async fn test_v3_snapshot_missing_history_field_is_rejected() {
 
     let mut installer = follower.clone();
     let result = installer
-        .install_snapshot(&snapshot.meta, Box::new(std::io::Cursor::new(malformed)))
+        .install_snapshot(&snapshot.meta, Box::new(SnapshotData::new(malformed)))
         .await;
 
     assert!(
@@ -5339,8 +5340,6 @@ async fn guarded_batch_protocol_protects_the_log_before_apply() {
 
 #[tokio::test]
 async fn guarded_batch_protocol_restores_v3_snapshot() {
-    use std::io::Cursor;
-
     let (db, mut target, _dir) = create_node("v3");
     let bytes = include_bytes!("fixtures/raft_snapshot_v3.json");
     let v3: serde_json::Value = serde_json::from_slice(bytes).unwrap();
@@ -5350,7 +5349,7 @@ async fn guarded_batch_protocol_restores_v3_snapshot() {
         snapshot_id: "T1-N1-2".into(),
     };
     target
-        .install_snapshot(&meta, Box::new(Cursor::new(bytes.to_vec())))
+        .install_snapshot(&meta, Box::new(SnapshotData::new(bytes.to_vec())))
         .await
         .unwrap();
     assert_eq!(
@@ -5450,7 +5449,6 @@ async fn guarded_batch_protocol_upgrades_exhausted_replica_without_retained_logs
 async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
     use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
     use std::collections::BTreeSet;
-    use std::io::Cursor;
 
     let (db, mut source, _dir) = create_node("source");
     let (replica, mut target, _dst) = create_node("target");
@@ -5464,7 +5462,7 @@ async fn guarded_batch_protocol_snapshot_checks_metadata_before_install() {
     assert_eq!(json["version"], 4, "v3 readers must reject this snapshot");
     assert_eq!(json["guarded_protocol"], serde_json::json!(record));
     let encode =
-        |value: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(value).unwrap()));
+        |value: &serde_json::Value| Box::new(SnapshotData::new(serde_json::to_vec(value).unwrap()));
     target
         .install_snapshot(&snapshot.meta, snapshot.snapshot)
         .await

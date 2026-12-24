@@ -1,5 +1,6 @@
 use crate::OmniKV;
 use crate::WriteBatch;
+use crate::raft_impl::SnapshotData;
 use crate::raft_impl::{OmniNode, TypeConfig};
 use crate::transaction::SsiCommitRecord;
 use openraft::{
@@ -9,7 +10,6 @@ use openraft::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
-use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -545,7 +545,7 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
         let serialized = envelope.encode().map_err(storage_write_err)?;
         let snapshot = Arc::new(Snapshot {
             meta: snap_meta,
-            snapshot: Box::new(Cursor::new(serialized)),
+            snapshot: Box::new(SnapshotData::new(serialized)),
         });
         self.current_snapshot.store(Some(Arc::clone(&snapshot)));
         drop(_exclusive);
@@ -1636,17 +1636,15 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
+    async fn begin_receiving_snapshot(&mut self) -> Result<Box<SnapshotData>, StorageError<u64>> {
         // Return an empty buffer that the Raft runtime will fill.
-        Ok(Box::new(Cursor::new(Vec::new())))
+        Ok(Box::new(SnapshotData::new(Vec::new())))
     }
 
     async fn install_snapshot(
         &mut self,
         snap_meta: &SnapshotMeta<u64, OmniNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
+        mut snapshot: Box<SnapshotData>,
     ) -> Result<(), StorageError<u64>> {
         use std::fs;
 
@@ -1659,13 +1657,14 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         };
 
         // ── Deserialize snapshot envelope ──
-        let data = snapshot.into_inner();
-        let SnapshotHeader { version } = serde_json::from_slice(&data)
+        snapshot.rewind();
+        let data = snapshot.get_ref();
+        let SnapshotHeader { version } = serde_json::from_slice(data)
             .map_err(|e| io_err(&format!("Invalid snapshot version header: {e}")))?;
         let envelope = match version {
-            SNAPSHOT_V3 | SNAPSHOT_V4 => serde_json::from_slice::<SnapshotEnvelope>(&data)
+            SNAPSHOT_V3 | SNAPSHOT_V4 => serde_json::from_slice::<SnapshotEnvelope>(data)
                 .map(|legacy| legacy.map_entries(|(key, value)| (key, value, 0_u64))),
-            SNAPSHOT_V5 | SNAPSHOT_V6 => serde_json::from_slice(&data),
+            SNAPSHOT_V5 | SNAPSHOT_V6 => serde_json::from_slice(data),
             _ => return Err(io_err(&format!("Snapshot version mismatch: got {version}"))),
         }
         .map_err(|e| io_err(&format!("Snapshot deserialize: {e}")))?;
@@ -2315,7 +2314,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let _ = retire_completed_rollback_dir(&old_dir);
         self.current_snapshot.store(Some(Arc::new(Snapshot {
             meta: snap_meta.clone(),
-            snapshot: Box::new(Cursor::new(data)),
+            snapshot,
         })));
 
         // ── Phase I: Release exclusive lock (writers resume on new topology) ──
@@ -2382,8 +2381,9 @@ mod tests {
         );
 
         let mut replica = open(&dst);
-        let bytes =
-            |image: &serde_json::Value| Box::new(Cursor::new(serde_json::to_vec(image).unwrap()));
+        let bytes = |image: &serde_json::Value| {
+            Box::new(SnapshotData::new(serde_json::to_vec(image).unwrap()))
+        };
         for version in [SNAPSHOT_V3, SNAPSHOT_V6, 99] {
             let mut invalid = image.clone();
             invalid["version"] = version.into();
@@ -2678,7 +2678,14 @@ mod tests {
         assert!(recovered.get_current_snapshot().await.unwrap().is_none());
         let mut builder = recovered.get_snapshot_builder().await;
         let mut built = builder.build_snapshot().await.unwrap();
-        built.snapshot.get_mut().clear();
+        let cached = recovered.get_current_snapshot().await.unwrap().unwrap();
+        assert!(std::ptr::eq(
+            built.snapshot.get_ref(),
+            cached.snapshot.get_ref()
+        ));
+        tokio::io::AsyncWriteExt::write_all(&mut built.snapshot, b"bad")
+            .await
+            .unwrap();
         let snapshot = recovered.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(snapshot.meta, built.meta);
         let envelope: SnapshotEnvelope =
@@ -2700,7 +2707,7 @@ mod tests {
                 .install_snapshot(&snapshot.meta, snapshot.snapshot.clone())
                 .await
                 .unwrap();
-            let malformed = Box::new(Cursor::new(b"{}".to_vec()));
+            let malformed = Box::new(SnapshotData::new(b"{}".to_vec()));
             assert!(
                 replica
                     .install_snapshot(&snapshot.meta, malformed)
@@ -2710,6 +2717,10 @@ mod tests {
             let saved = replica.get_current_snapshot().await.unwrap().unwrap();
             assert_eq!(saved.meta, snapshot.meta);
             assert_eq!(saved.snapshot, snapshot.snapshot);
+            assert!(std::ptr::eq(
+                saved.snapshot.get_ref(),
+                snapshot.snapshot.get_ref()
+            ));
             let db = &replica.db;
             assert!(db.guarded_protocol_covers(&config, Some(id(7))).unwrap());
             assert!(!db.guarded_protocol_covers(&config, Some(id(6))).unwrap());
@@ -3936,7 +3947,7 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
         let err = dst_storage
-            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes)))
+            .install_snapshot(&snap_meta, Box::new(SnapshotData::new(bytes)))
             .await
             .expect_err("install_snapshot must fail closed on malformed 2PC record");
         assert!(
@@ -3992,7 +4003,7 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
         let err = dst_storage
-            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes)))
+            .install_snapshot(&snap_meta, Box::new(SnapshotData::new(bytes)))
             .await
             .expect_err("snapshot with wrong-node DistWrite must fail before live promotion");
         assert!(
@@ -4036,7 +4047,7 @@ mod tests {
             };
             let bytes = serde_json::to_vec(&envelope).unwrap();
             storage
-                .install_snapshot(&meta, Box::new(Cursor::new(bytes)))
+                .install_snapshot(&meta, Box::new(SnapshotData::new(bytes)))
                 .await
                 .unwrap();
             assert_eq!(
@@ -4108,7 +4119,7 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
         dst_storage
-            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes.clone())))
+            .install_snapshot(&snap_meta, Box::new(SnapshotData::new(bytes.clone())))
             .await
             .expect("install snapshot");
         assert_eq!(
@@ -4160,7 +4171,7 @@ mod tests {
         // `install_snapshot` must refuse to promote a new snapshot directory.
         dst_db.trip_write_fence("simulated write fence".into());
         let err = dst_storage
-            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes)))
+            .install_snapshot(&snap_meta, Box::new(SnapshotData::new(bytes)))
             .await
             .expect_err("install_snapshot must fail closed when storage is write-fenced");
         assert!(
@@ -4282,7 +4293,7 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&envelope).expect("encode envelope");
         let err = storage
-            .install_snapshot(&snap_meta, Box::new(Cursor::new(bytes)))
+            .install_snapshot(&snap_meta, Box::new(SnapshotData::new(bytes)))
             .await
             .expect_err("install_snapshot must reject non-UTF-8 canonical data dir");
         assert!(
@@ -4359,7 +4370,7 @@ mod tests {
             snapshot_id: "mismatch-log-id".into(),
         };
         let err_log = storage
-            .install_snapshot(&wrong_log_meta, Box::new(Cursor::new(bytes.clone())))
+            .install_snapshot(&wrong_log_meta, Box::new(SnapshotData::new(bytes.clone())))
             .await
             .expect_err("mismatched last_log_id must be rejected");
         assert!(
@@ -4380,7 +4391,10 @@ mod tests {
             snapshot_id: "mismatch-membership".into(),
         };
         let err_member = storage
-            .install_snapshot(&wrong_member_meta, Box::new(Cursor::new(bytes.clone())))
+            .install_snapshot(
+                &wrong_member_meta,
+                Box::new(SnapshotData::new(bytes.clone())),
+            )
             .await
             .expect_err("mismatched membership must be rejected");
         assert!(
@@ -4424,7 +4438,7 @@ mod tests {
             snapshot_id: "matching-meta".into(),
         };
         storage
-            .install_snapshot(&matching_meta, Box::new(Cursor::new(bytes)))
+            .install_snapshot(&matching_meta, Box::new(SnapshotData::new(bytes)))
             .await
             .expect("matching snapshot metadata must install cleanly");
         assert_eq!(
