@@ -13,6 +13,8 @@ use std::io::Write;
 
 #[cfg(feature = "failpoints")]
 use omni_engine::failpoints::FailRegistry;
+#[cfg(feature = "failpoints")]
+use omni_engine::raft_impl::SnapshotData;
 use omni_engine::{OmniKV, WriteBatch};
 use tempfile::TempDir;
 
@@ -683,10 +685,7 @@ fn snapshot_promotion_rollback_on_rename_and_directory_sync_failures() {
                 registry.reset();
                 registry.arm(fp);
                 let err = dst_storage
-                    .install_snapshot(
-                        &snap_meta,
-                        Box::new(std::io::Cursor::new(snap_bytes.clone())),
-                    )
+                    .install_snapshot(&snap_meta, Box::new(SnapshotData::new(snap_bytes.clone())))
                     .await
                     .expect_err("armed failpoint must fail install_snapshot");
                 registry.reset();
@@ -782,7 +781,7 @@ fn snapshot_promotion_fails_closed_when_rollback_sync_or_marker_fails() {
             let err = storage1
                 .install_snapshot(
                     &snap_meta,
-                    Box::new(std::io::Cursor::new(snap_bytes.clone())),
+                    Box::new(SnapshotData::new(snap_bytes.clone())),
                 )
                 .await;
             registry.reset();
@@ -805,7 +804,7 @@ fn snapshot_promotion_fails_closed_when_rollback_sync_or_marker_fails() {
             let mut storage2 = OmniRaftStorage::new(db2.clone());
             registry.arm("snapshot::write_install_complete_after_create");
             let err = storage2
-                .install_snapshot(&snap_meta, Box::new(std::io::Cursor::new(snap_bytes)))
+                .install_snapshot(&snap_meta, Box::new(SnapshotData::new(snap_bytes)))
                 .await
                 .expect_err("Phase H marker write failure must surface error");
             registry.reset();

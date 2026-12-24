@@ -5,7 +5,27 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 
+use crate::metrics_prometheus::{RAFT_SNAPSHOT_ACTIVE, RAFT_SNAPSHOT_WAITING};
 use crate::raft_impl::{OmniNode, OmniTypeConfig};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+
+const SNAPSHOT_SEND_LIMIT: usize = 2;
+
+struct GaugeGuard(&'static prometheus::IntGauge);
+
+impl GaugeGuard {
+    fn enter(gauge: &'static prometheus::IntGauge) -> Self {
+        gauge.inc();
+        Self(gauge)
+    }
+}
+
+impl Drop for GaugeGuard {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
+}
 
 pub const GUARDED_APPEND: &str = "/raft/guarded-v1/append";
 pub const GUARDED_CAPABILITY: &str = "/raft/guarded-v1/capability";
@@ -22,6 +42,7 @@ pub(crate) enum GuardedCapability {
 }
 
 #[cfg(feature = "raft-guarded-writes")]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GuardedProbe {
     Supported,
     Unavailable,
@@ -30,14 +51,14 @@ pub(crate) enum GuardedProbe {
 
 #[cfg(feature = "raft-guarded-writes")]
 fn peer_unavailable(error: &reqwest::Error) -> bool {
-    use std::error::Error;
-    use std::io::ErrorKind;
+    error.is_timeout() || transport_outage(error)
+}
 
-    if error.is_timeout() {
-        return true;
-    }
+#[cfg(feature = "raft-guarded-writes")]
+fn transport_outage(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
     // A connection error can also be a failed TLS verification.
-    let mut cause = error.source();
+    let mut cause = Some(error);
     while let Some(err) = cause {
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
             return matches!(
@@ -59,6 +80,7 @@ fn peer_unavailable(error: &reqwest::Error) -> bool {
 #[derive(Clone)]
 pub struct OmniNetwork {
     client: reqwest::Client,
+    snapshot_slots: Arc<Semaphore>,
     auth_token: String,
     tls: bool,
 }
@@ -180,6 +202,7 @@ impl OmniNetwork {
             .map_err(|error| format!("failed to build Raft HTTP client: {error}"))?;
         Ok(Self {
             client,
+            snapshot_slots: Arc::new(Semaphore::new(SNAPSHOT_SEND_LIMIT)),
             auth_token,
             tls,
         })
@@ -188,6 +211,7 @@ impl OmniNetwork {
 
 pub struct OmniNetworkConnection {
     client: reqwest::Client,
+    snapshot_slots: Arc<Semaphore>,
     target: OmniNode,
     auth_token: String,
     tls: bool,
@@ -203,6 +227,7 @@ impl RaftNetworkFactory<OmniTypeConfig> for OmniNetwork {
     async fn new_client(&mut self, _target: u64, node: &OmniNode) -> Self::Network {
         OmniNetworkConnection {
             client: self.client.clone(),
+            snapshot_slots: Arc::clone(&self.snapshot_slots),
             target: node.clone(),
             auth_token: self.auth_token.clone(),
             tls: self.tls,
@@ -247,6 +272,38 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
             .await
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         Ok(res)
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: openraft::Vote<u64>,
+        snapshot: openraft::Snapshot<OmniTypeConfig>,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed>
+        + openraft::OptionalSend
+        + 'static,
+        option: openraft::network::RPCOption,
+    ) -> Result<
+        openraft::raft::SnapshotResponse<u64>,
+        openraft::error::StreamingError<OmniTypeConfig, openraft::error::Fatal<u64>>,
+    > {
+        use openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
+
+        let slots = Arc::clone(&self.snapshot_slots);
+        let transfer = async {
+            let waiting = GaugeGuard::enter(&RAFT_SNAPSHOT_WAITING);
+            let _slot = slots
+                .acquire()
+                .await
+                .expect("snapshot semaphore stays open");
+            drop(waiting);
+            let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
+            Chunked::send_snapshot(self, vote, snapshot, std::future::pending(), option).await
+        };
+        tokio::select! {
+            biased;
+            closed = cancel => Err(closed.into()),
+            result = transfer => result,
+        }
     }
 
     async fn install_snapshot(
@@ -298,5 +355,144 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
             .await
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::error::{ReplicationClosed, StreamingError};
+    use openraft::network::RPCOption;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_snapshot_does_not_take_a_send_slot() {
+        let network = OmniNetwork::default();
+        let mut peer = network.clone().new_client(2, &OmniNode::default()).await;
+        assert!(Arc::ptr_eq(&network.snapshot_slots, &peer.snapshot_slots));
+        let slots = network.snapshot_slots.clone();
+        let occupied = slots
+            .acquire_many(u32::try_from(SNAPSHOT_SEND_LIMIT).unwrap())
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let send = peer.full_snapshot(
+            openraft::Vote::new_committed(1, 1),
+            openraft::Snapshot {
+                meta: openraft::SnapshotMeta::default(),
+                snapshot: Box::new(crate::raft_impl::SnapshotData::new(vec![0; 8])),
+            },
+            async move { rx.await.unwrap() },
+            RPCOption::new(Duration::from_secs(1)),
+        );
+        tokio::pin!(send);
+        tokio::select! {
+            biased;
+            result = &mut send => panic!("send bypassed the queue: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(RAFT_SNAPSHOT_WAITING.get(), 1);
+        tx.send(ReplicationClosed::new("term ended")).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(StreamingError::Closed(_))));
+        assert_eq!(RAFT_SNAPSHOT_WAITING.get(), 0);
+        drop(occupied);
+        assert_eq!(slots.available_permits(), SNAPSHOT_SEND_LIMIT);
+    }
+
+    #[cfg(feature = "raft-guarded-writes")]
+    mod probes {
+        use super::*;
+        use std::io::{Error, ErrorKind};
+        use tokio::net::TcpListener;
+
+        #[test]
+        fn only_known_transport_outages_qualify() {
+            for kind in [
+                ErrorKind::TimedOut,
+                ErrorKind::ConnectionRefused,
+                ErrorKind::ConnectionReset,
+                ErrorKind::ConnectionAborted,
+                ErrorKind::NetworkUnreachable,
+                ErrorKind::HostUnreachable,
+            ] {
+                assert!(transport_outage(&Error::from(kind)), "{kind:?}");
+            }
+            for kind in [
+                ErrorKind::Other,
+                ErrorKind::InvalidData,
+                ErrorKind::PermissionDenied,
+                ErrorKind::UnexpectedEof,
+            ] {
+                assert!(!transport_outage(&Error::from(kind)), "{kind:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn refused_connection_and_silent_peer_are_unavailable() {
+            let net = OmniNetwork::default();
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let node = OmniNode::new(socket.local_addr().unwrap());
+            assert_eq!(
+                net.probe_guarded_entries(2, &node, GuardedCapability::Writes)
+                    .await,
+                GuardedProbe::Unavailable
+            );
+            let _silent = socket.listen(1).unwrap();
+            assert_eq!(
+                net.probe_guarded_entries(2, &node, GuardedCapability::Writes)
+                    .await,
+                GuardedProbe::Unavailable
+            );
+        }
+
+        #[tokio::test]
+        async fn certificate_with_wrong_peer_name_is_rejected() {
+            use rustls::pki_types::PrivatePkcs8KeyDer;
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["other.invalid".to_owned()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let net =
+                OmniNetwork::new_tls("test", Some(cert.pem().as_bytes()), None, false).unwrap();
+            let conf = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                )
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = OmniNode::new(listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = stream.into_std().unwrap();
+                tokio::task::spawn_blocking(move || {
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(4)))
+                        .unwrap();
+                    let mut tls = rustls::ServerConnection::new(Arc::new(conf)).unwrap();
+                    tls.complete_io(&mut socket)
+                        .expect_err("client accepted the wrong certificate");
+                })
+                .await
+                .unwrap();
+            });
+            assert_eq!(
+                net.probe_guarded_entries(2, &peer, GuardedCapability::Writes)
+                    .await,
+                GuardedProbe::Rejected
+            );
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }

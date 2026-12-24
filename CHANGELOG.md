@@ -4,6 +4,12 @@
 
 ### Added
 
+- Raft now shares serialized snapshots across readers and limits each
+  network to two concurrent outbound transfers. [Snapshot gauges](docs/cluster.md#snapshot-transfers-and-memory)
+  report buffer capacity, active sends and queued sends. Embedded Rust
+  callers that construct snapshots must replace `Cursor<Vec<u8>>` with
+  `omni_engine::raft_impl::SnapshotData`. The wire format is unchanged.
+
 - Guarded Raft writes can continue while learners are offline if the
   leader has [recorded support for the current membership](docs/cluster.md#when-a-learner-is-offline).
   Every voter must still pass a live check. Membership changes clear the record.

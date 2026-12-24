@@ -26,8 +26,26 @@ struct Faults {
     offline: AtomicBool,
     hold_probe: AtomicBool,
     resume_probe: tokio::sync::Notify,
+    snapshot_started: std::sync::Mutex<Option<mpsc::Sender<u64>>>,
+    resume_snapshot: tokio::sync::Notify,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
+}
+
+impl Faults {
+    async fn pause_request(&self, path: &str, id: u64, tx: &mpsc::SyncSender<()>) {
+        if path == "/raft/snapshot" {
+            let started = self.snapshot_started.lock().unwrap().take();
+            if let Some(started) = started {
+                started.send(id).unwrap();
+                self.resume_snapshot.notified().await;
+            }
+        }
+        if path == GUARDED_CAPABILITY && self.hold_probe.load(Ordering::SeqCst) {
+            let _ = tx.try_send(());
+            self.resume_probe.notified().await;
+        }
+    }
 }
 
 struct Node {
@@ -90,10 +108,7 @@ impl Node {
                     {
                         control.offline.store(true, Ordering::SeqCst);
                     }
-                    if path == GUARDED_CAPABILITY && control.hold_probe.load(Ordering::SeqCst) {
-                        let _ = tx.try_send(());
-                        control.resume_probe.notified().await;
-                    }
+                    control.pause_request(path, id, &tx).await;
                     if path == GUARDED_CAPABILITY
                         && let Some((status, id)) = *control.probe_response.lock().unwrap()
                     {
@@ -1120,6 +1135,9 @@ fn offline_learner_after_election_still_requires_live_voters() {
     }
 }
 
+// Snapshot gauges are process-wide, so only one snapshot cluster can run at a time.
+static SNAPSHOT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn offline_learner_recovers_guarded_writes_after_log_purge() {
     check_snapshot_catch_up(false);
@@ -1174,16 +1192,126 @@ fn restart_purged_leader(leader: Node, voters: [&Node; 2], applied: openraft::Lo
     restarted
 }
 
+fn snapshot_and_purge(leader: &Node) -> openraft::LogId<u64> {
+    let raft = &leader.raft;
+    let applied = raft.metrics().borrow().last_applied.unwrap();
+    leader.gateway.consensus_handle.block_on(async {
+        raft.trigger().snapshot().await.unwrap();
+        raft.wait(Some(WAIT))
+            .snapshot(applied, "snapshot includes guarded write")
+            .await
+            .unwrap();
+        raft.trigger().purge_log(applied.index).await.unwrap();
+        raft.wait(Some(WAIT))
+            .purged(Some(applied), "write no longer in log")
+            .await
+            .unwrap();
+    });
+    applied
+}
+
+fn snapshot_sends() -> (u64, u64) {
+    let metrics = omni_engine::metrics_prometheus::render_metrics();
+    let gauge = |name: &str| {
+        metrics
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(metric, _)| *metric == name)
+            .unwrap()
+            .1
+            .parse::<u64>()
+            .unwrap()
+    };
+    assert!(gauge("omnikv_raft_snapshot_buffer_bytes") > 0);
+    (
+        gauge("omnikv_raft_snapshot_sends_active"),
+        gauge("omnikv_raft_snapshot_sends_waiting"),
+    )
+}
+
+#[test]
+fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let learners = [5, 6, 7].map(|id| attach_learner(&leader, id));
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    let (tx, rx) = mpsc::channel();
+    for learner in &learners {
+        learner.wait_applied(index);
+        *learner.faults.snapshot_started.lock().unwrap() = Some(tx.clone());
+        learner.faults.offline.store(true, Ordering::SeqCst);
+    }
+    let write = |key: &str, after| {
+        let mut batch = WriteBatch::new();
+        batch.set(key, key.to_owned()).unwrap();
+        assert_eq!(
+            leader
+                .db
+                .commit_batch_after_raft_index(&batch, after)
+                .unwrap(),
+            GuardedWrite::Applied(after + 1)
+        );
+        for node in [&leader, &a, &b] {
+            node.wait_applied(after + 1);
+        }
+    };
+    write("k", index);
+    let first = snapshot_and_purge(&leader);
+    for learner in &learners {
+        learner.faults.offline.store(false, Ordering::SeqCst);
+    }
+    let mut started = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        assert!(started.insert(rx.recv_timeout(WAIT).unwrap()));
+    }
+    let until = std::time::Instant::now() + WAIT;
+    while snapshot_sends() != (2, 1) {
+        assert!(rx.try_recv().is_err(), "third transfer bypassed the queue");
+        assert!(std::time::Instant::now() < until, "third send never queued");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    write("other", first.index);
+    leader.gateway.consensus_handle.block_on(async {
+        let last = leader.raft.metrics().borrow().last_applied.unwrap();
+        leader.raft.trigger().snapshot().await.unwrap();
+        leader
+            .raft
+            .wait(Some(WAIT))
+            .snapshot(last, "new snapshot")
+            .await
+            .unwrap();
+    });
+    assert_eq!(snapshot_sends(), (2, 1));
+    assert!(rx.try_recv().is_err(), "third transfer bypassed the queue");
+    for learner in &learners {
+        learner.faults.resume_snapshot.notify_one();
+    }
+    assert!(started.insert(rx.recv_timeout(WAIT).unwrap()));
+    for learner in learners {
+        learner.wait_applied(first.index + 1);
+        assert_eq!(
+            values(&learner.db),
+            (Some("k".into()), Some("other".into()))
+        );
+        assert_eq!(learner.raft.metrics().borrow().snapshot, Some(first));
+        learner.stop();
+    }
+    for node in [leader, a, b] {
+        node.stop();
+    }
+}
+
 fn check_snapshot_catch_up(restart_leader: bool) {
     use openraft::storage::RaftSnapshotBuilder;
 
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
     let learner = attach_learner(&leader, 5);
     let index = leader.gateway.record_guarded_protocol().unwrap();
     let record = leader.db.guarded_protocol_record().unwrap().unwrap();
     learner.wait_applied(index);
     let addr = learner.addr;
-    let dir = learner.stop();
+    learner.faults.offline.store(true, Ordering::SeqCst);
     let mut batch = WriteBatch::new();
     batch.set("k", "in snapshot".into()).unwrap();
     let deadline = 4_102_444_800_u64;
@@ -1200,20 +1328,9 @@ fn check_snapshot_catch_up(restart_leader: bool) {
     for node in [&leader, &a, &b] {
         node.wait_applied(index + 1);
     }
-    let raft = &leader.raft;
-    let applied = raft.metrics().borrow().last_applied.unwrap();
-    leader.gateway.consensus_handle.block_on(async {
-        raft.trigger().snapshot().await.unwrap();
-        raft.wait(Some(WAIT))
-            .snapshot(applied, "snapshot includes guarded write")
-            .await
-            .unwrap();
-        raft.trigger().purge_log(applied.index).await.unwrap();
-        raft.wait(Some(WAIT))
-            .purged(Some(applied), "write no longer in log")
-            .await
-            .unwrap();
-    });
+    assert_eq!(learner.gateway.applied_index(), index);
+    let dir = learner.stop();
+    let applied = snapshot_and_purge(&leader);
     let leader = if restart_leader {
         let restarted = restart_purged_leader(leader, [&a, &b], applied);
         assert_eq!(
