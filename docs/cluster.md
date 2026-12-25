@@ -275,8 +275,13 @@ transfers. Votes, log replication and capability probes use no slots.
 The server and `raft_init::build_raft_config()` send chunks of up to
 256 KiB with a five-second deadline per chunk. The final request also
 has to cover installation. A timeout can restart the transfer. On
-high-latency links, smaller chunks cost more round trips. Embedded
-callers supplying their own OpenRaft configuration keep their settings.
+high-latency links, smaller chunks cost more round trips.
+
+Embedded callers can supply their own OpenRaft configuration.
+`OmniNetwork` also enforces a 10-second timeout per HTTP request,
+including a five-second limit on establishing the connection. Raising
+`install_snapshot_timeout` above 10,000 ms does not extend the HTTP
+timeout.
 
 The first chunk uses JSON on `POST /raft/snapshot`. A receiver can opt
 in to raw continuation chunks with one `x-omnikv-snapshot: raw-v1`
