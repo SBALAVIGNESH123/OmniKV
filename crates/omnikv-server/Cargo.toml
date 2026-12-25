@@ -9,6 +9,7 @@ description = "OmniKV network server for REST, QUIC, TCP, and PostgreSQL wire pr
 
 [features]
 raft-guarded-writes = ["omni_engine/raft-guarded-writes"]
+snapshot-install-tests = ["raft-guarded-writes", "omni_engine/failpoints"]
 
 [dependencies]
 omni_engine = { package = "omnikv-engine", path = "../omnikv-engine" }

@@ -314,7 +314,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
     async fn install_snapshot(
         &mut self,
         req: InstallSnapshotRequest<OmniTypeConfig>,
-        _option: openraft::network::RPCOption,
+        option: openraft::network::RPCOption,
     ) -> Result<
         InstallSnapshotResponse<u64>,
         RPCError<u64, OmniNode, RaftError<u64, InstallSnapshotError>>,
@@ -336,6 +336,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         let request = self
             .client
             .post(&url)
+            .timeout(option.hard_ttl())
             .header("x-omnikv-raft-auth", &self.auth_token);
         let negotiate = first && !req.done;
         let id = negotiate.then(|| req.meta.snapshot_id.clone());

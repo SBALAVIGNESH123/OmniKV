@@ -85,6 +85,7 @@ async fn snapshot_chunk_fits_slow_legacy_peer_budget() {
     use openraft::raft::{InstallSnapshotRequest, InstallSnapshotResponse};
 
     let config = raft_config_from(&ServerConfig::default()).unwrap();
+    assert_eq!(config.install_snapshot_timeout(), Duration::from_secs(5));
     let size = usize::try_from(config.snapshot_max_chunk_size).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = BasicNode::new(listener.local_addr().unwrap());

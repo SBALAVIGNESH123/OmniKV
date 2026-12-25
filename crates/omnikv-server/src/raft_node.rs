@@ -49,6 +49,9 @@ fn raft_config_from(
     if let Some(h) = cfg.raft.heartbeat_interval_ms {
         c.heartbeat_interval = h;
     }
+    if let Some(ms) = cfg.raft.install_snapshot_timeout_ms {
+        c.install_snapshot_timeout = u64::from(ms.get());
+    }
     if let Some(min) = cfg.raft.election_timeout_min_ms {
         c.election_timeout_min = min;
     }

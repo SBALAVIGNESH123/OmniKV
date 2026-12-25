@@ -423,6 +423,8 @@ jobs:
       run: cargo test -p omnikv-server --bin omnikv-server --locked snapshot_ -- --test-threads=1
     - name: Guarded writes across elections and incompatible peers
       run: cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked guarded_cluster -- --test-threads=1
+    - name: Slow snapshot installation and timeout recovery
+      run: cargo test -p omnikv-server --bin omnikv-server --features snapshot-install-tests --locked snapshot_slow_install -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
     - name: Run partition and restart tests with one client runtime worker per server
