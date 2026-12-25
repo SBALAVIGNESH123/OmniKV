@@ -4,11 +4,16 @@
 
 ### Added
 
+- Raft snapshot transfers default to 256 KiB chunks and a five-second
+  deadline per chunk. Upgraded peers can send raw bytes after the
+  first JSON chunk. Allow [both snapshot routes](docs/cluster.md#snapshot-transfers-and-memory)
+  through peer proxies before upgrading.
+
 - Raft now shares serialized snapshots across readers and limits each
   network to two concurrent outbound transfers. [Snapshot gauges](docs/cluster.md#snapshot-transfers-and-memory)
   report buffer capacity, active sends and queued sends. Embedded Rust
   callers that construct snapshots must replace `Cursor<Vec<u8>>` with
-  `omni_engine::raft_impl::SnapshotData`. The wire format is unchanged.
+  `omni_engine::raft_impl::SnapshotData`. The stored snapshot format is unchanged.
 
 - Guarded Raft writes can continue while learners are offline if the
   leader has [recorded support for the current membership](docs/cluster.md#when-a-learner-is-offline).

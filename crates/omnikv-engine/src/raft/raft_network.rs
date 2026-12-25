@@ -10,6 +10,9 @@ use crate::raft_impl::{OmniNode, OmniTypeConfig};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+#[path = "snapshot_wire.rs"]
+pub mod snapshot_wire;
+
 const SNAPSHOT_SEND_LIMIT: usize = 2;
 
 struct GaugeGuard(&'static prometheus::IntGauge);
@@ -212,6 +215,7 @@ impl OmniNetwork {
 pub struct OmniNetworkConnection {
     client: reqwest::Client,
     snapshot_slots: Arc<Semaphore>,
+    raw_snapshot_id: Option<String>,
     target: OmniNode,
     auth_token: String,
     tls: bool,
@@ -228,6 +232,7 @@ impl RaftNetworkFactory<OmniTypeConfig> for OmniNetwork {
         OmniNetworkConnection {
             client: self.client.clone(),
             snapshot_slots: Arc::clone(&self.snapshot_slots),
+            raw_snapshot_id: None,
             target: node.clone(),
             auth_token: self.auth_token.clone(),
             tls: self.tls,
@@ -315,21 +320,53 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         RPCError<u64, OmniNode, RaftError<u64, InstallSnapshotError>>,
     > {
         let scheme = if self.tls { "https" } else { "http" };
-        let url = format!("{scheme}://{}/raft/snapshot", self.target.addr);
-        let resp = self
+        // Negotiate anew on offset zero, even if the peer was replaced at the same address.
+        let first = req.offset == 0;
+        if first {
+            self.raw_snapshot_id = None;
+        }
+        let raw = self.raw_snapshot_id.as_ref() == Some(&req.meta.snapshot_id)
+            && (1..=snapshot_wire::CHUNK_BYTES).contains(&req.data.len());
+        let path = if raw {
+            snapshot_wire::PATH
+        } else {
+            "/raft/snapshot"
+        };
+        let url = format!("{scheme}://{}{path}", self.target.addr);
+        let request = self
             .client
             .post(&url)
-            .header("x-omnikv-raft-auth", &self.auth_token)
-            .json(&req)
+            .header("x-omnikv-raft-auth", &self.auth_token);
+        let negotiate = first && !req.done;
+        let id = negotiate.then(|| req.meta.snapshot_id.clone());
+        let done = req.done;
+        let request = if raw {
+            let body =
+                snapshot_wire::encode(req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+            request
+                .header("content-type", "application/octet-stream")
+                .body(body)
+        } else {
+            request.json(&req)
+        };
+        let resp = request
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
 
+        let mut versions = resp.headers().get_all(snapshot_wire::HEADER).iter();
+        let supported = versions.next().is_some_and(|v| v == snapshot_wire::VERSION)
+            && versions.next().is_none();
         let res = resp
             .json()
             .await
             .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        if done {
+            self.raw_snapshot_id = None;
+        } else if negotiate && supported {
+            self.raw_snapshot_id = id;
+        }
         Ok(res)
     }
 

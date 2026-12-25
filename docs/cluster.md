@@ -272,6 +272,25 @@ Senders reading the same snapshot share one serialized buffer. Each
 sends wait in arrival order. Slow peers and retries can delay other
 transfers. Votes, log replication and capability probes use no slots.
 
+The server and `raft_init::build_raft_config()` send chunks of up to
+256 KiB with a five-second deadline per chunk. The final request also
+has to cover installation. A timeout can restart the transfer. On
+high-latency links, smaller chunks cost more round trips. Embedded
+callers supplying their own OpenRaft configuration keep their settings.
+
+The first chunk uses JSON on `POST /raft/snapshot`. A receiver can opt
+in to raw continuation chunks with one `x-omnikv-snapshot: raw-v1`
+response header. Each continuation on `POST /raft/snapshot/v1` carries
+a JSON header line with the vote, metadata, offset, completion flag and
+byte count, followed by the raw bytes. Chunks larger than 256 KiB use
+JSON. Both routes require the same peer authentication.
+
+Allow both paths through any peer proxy before upgrading. Older peers
+keep using JSON. A failed raw request follows the usual Raft retry
+policy. Negotiation starts over at offset zero. The sending node
+controls the chunk size and timeout, so an old leader retains its
+previous limits until upgraded.
+
 Budget for a full buffer on the receiving replica, plus working memory
 to build or install a snapshot. A queued or active sender can keep an
 older snapshot alive after the replica builds a new one. Each active

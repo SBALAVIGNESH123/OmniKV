@@ -4,6 +4,7 @@
 //! - POST /raft/append  — AppendEntries RPC
 //! - POST /raft/vote    — RequestVote RPC
 //! - POST /raft/snapshot — InstallSnapshot RPC
+//! - POST /raft/snapshot/v1 — raw continuation chunks
 //!
 //! Each handler deserializes the request, forwards it to the local Raft node,
 //! and returns the serialized response.
@@ -18,6 +19,7 @@ use axum::response::IntoResponse;
 use omni_engine::raft_impl::{OmniRaft, TypeConfig};
 use omni_engine::raft_network::{
     GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_CAPABILITY, PROTOCOL_HEADER,
+    snapshot_wire,
 };
 use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
 use std::sync::Arc;
@@ -51,6 +53,10 @@ pub fn build_raft_router(state: RaftState) -> axum::Router {
         .route(GUARDED_CAPABILITY, axum::routing::get(guarded_capability))
         .route("/raft/vote", axum::routing::post(raft_vote_handler))
         .route("/raft/snapshot", axum::routing::post(raft_snapshot_handler))
+        .route(
+            snapshot_wire::PATH,
+            axum::routing::post(raft_raw_snapshot_handler),
+        )
         .with_state(state);
     apply_raft_rpc_layers(router, auth_token)
 }
@@ -105,12 +111,28 @@ async fn raft_vote_handler(
     }
 }
 
+async fn raft_raw_snapshot_handler(
+    state: State<RaftState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    let Some(req) = snapshot_wire::decode(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    raft_snapshot_handler(state, Json(req))
+        .await
+        .into_response()
+}
+
 async fn raft_snapshot_handler(
     State(state): State<RaftState>,
     Json(req): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> impl IntoResponse {
     match state.raft.install_snapshot(req).await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(resp) => (
+            [(snapshot_wire::HEADER, snapshot_wire::VERSION)],
+            Json(resp),
+        )
+            .into_response(),
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             format!("install_snapshot error: {}", e),

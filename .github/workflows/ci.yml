@@ -419,6 +419,8 @@ jobs:
       run: cargo test -p omnikv-engine --test raft_cluster --locked --features raft-guarded-writes guarded_batch -- --test-threads=1
     - name: Raft snapshot buffers and peer transport
       run: cargo test -p omnikv-engine --lib --locked --features raft-guarded-writes raft_ -- --test-threads=1
+    - name: Snapshot transfer with default server settings
+      run: cargo test -p omnikv-server --bin omnikv-server --locked snapshot_ -- --test-threads=1
     - name: Guarded writes across elections and incompatible peers
       run: cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked guarded_cluster -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation

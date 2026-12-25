@@ -7,7 +7,7 @@ use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_gateway::GuardedWrite;
 use omni_engine::raft_init::{add_learner, change_membership, remove_learner};
 use omni_engine::raft_network::{
-    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER,
+    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER, snapshot_wire,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -28,11 +28,23 @@ struct Faults {
     resume_probe: tokio::sync::Notify,
     snapshot_started: std::sync::Mutex<Option<mpsc::Sender<u64>>>,
     resume_snapshot: tokio::sync::Notify,
+    lose_raw_reply: AtomicBool,
+    raw_replies: std::sync::atomic::AtomicUsize,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
 }
 
 impl Faults {
+    fn raw_reply(&self, response: axum::response::Response) -> axum::response::Response {
+        if response.status().is_success() {
+            self.raw_replies.fetch_add(1, Ordering::SeqCst);
+            if self.lose_raw_reply.swap(false, Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        response
+    }
+
     async fn pause_request(&self, path: &str, id: u64, tx: &mpsc::SyncSender<()>) {
         if path == "/raft/snapshot" {
             let started = self.snapshot_started.lock().unwrap().take();
@@ -77,14 +89,19 @@ impl Node {
         )
     }
 
-    fn boot(id: u64, addr: SocketAddr, dir: tempfile::TempDir) -> Self {
-        let db = open(&dir);
+    fn config(id: u64, addr: SocketAddr) -> ServerConfig {
         let mut cfg = ServerConfig::default();
         cfg.raft.node_id = Some(id);
         cfg.raft.raft_addr = Some(addr.to_string());
         cfg.raft.heartbeat_interval_ms = Some(75);
         cfg.raft.election_timeout_min_ms = Some(450);
         cfg.raft.election_timeout_max_ms = Some(900);
+        cfg
+    }
+
+    fn boot(id: u64, addr: SocketAddr, dir: tempfile::TempDir) -> Self {
+        let db = open(&dir);
+        let cfg = Self::config(id, addr);
         let node = boot_cluster_node(&cfg, &db).unwrap().unwrap();
         let addr = node.raft_listener.local_addr().unwrap();
         let (tx, blocked) = mpsc::sync_channel(1);
@@ -109,6 +126,9 @@ impl Node {
                         control.offline.store(true, Ordering::SeqCst);
                     }
                     control.pause_request(path, id, &tx).await;
+                    if path == snapshot_wire::PATH {
+                        return control.raw_reply(next.run(req).await);
+                    }
                     if path == GUARDED_CAPABILITY
                         && let Some((status, id)) = *control.probe_response.lock().unwrap()
                     {
@@ -1210,6 +1230,88 @@ fn snapshot_and_purge(leader: &Node) -> openraft::LogId<u64> {
     applied
 }
 
+#[test]
+fn raw_snapshot_route_checks_credentials_before_decoding() {
+    let node = Node::start(5);
+    node.gateway.consensus_handle.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{}{}", node.addr, snapshot_wire::PATH);
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("wrong"), StatusCode::FORBIDDEN),
+            (
+                Some(omni_engine::config::DEV_RAFT_AUTH_TOKEN),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut request = client.post(&url).body("invalid chunk");
+            if let Some(token) = token {
+                request = request.header("x-omnikv-raft-auth", token);
+            }
+            assert_eq!(request.send().await.unwrap().status(), status);
+        }
+    });
+    node.stop();
+}
+
+#[test]
+fn snapshot_retries_a_raw_chunk_after_the_learner_received_it() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    learner.wait_applied(index);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    learner.faults.lose_raw_reply.store(true, Ordering::SeqCst);
+    let value = "x".repeat(32 * 1024);
+    for n in 0..17 {
+        let mut batch = WriteBatch::new();
+        batch.set(&format!("bulk-{n}"), value.clone()).unwrap();
+        leader.db.commit_batch(&batch).unwrap();
+    }
+    let applied = snapshot_and_purge(&leader);
+    let snapshot = leader
+        .gateway
+        .consensus_handle
+        .block_on(leader.raft.get_snapshot())
+        .unwrap()
+        .unwrap();
+    let chunks = snapshot
+        .snapshot
+        .get_ref()
+        .len()
+        .div_ceil(snapshot_wire::CHUNK_BYTES);
+    assert!(chunks >= 3);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    learner.wait_applied(applied.index);
+    leader.wait_matched(learner.id, applied.index);
+    assert_eq!(learner.raft.metrics().borrow().snapshot, Some(applied));
+    // The first chunk used JSON, so this count includes at least one raw retry.
+    assert!(learner.faults.raw_replies.load(Ordering::SeqCst) >= chunks);
+    let installed = learner
+        .gateway
+        .consensus_handle
+        .block_on(learner.raft.get_snapshot())
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed.meta, snapshot.meta);
+    assert_eq!(installed.snapshot, snapshot.snapshot);
+    for n in 0..17 {
+        let key = format!("bulk-{n}");
+        assert_eq!(
+            learner.db.find_latest_internal(&key).unwrap().as_ref(),
+            Some(&value)
+        );
+    }
+    assert_eq!(
+        learner.db.guarded_protocol_record().unwrap(),
+        leader.db.guarded_protocol_record().unwrap()
+    );
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
 fn snapshot_sends() -> (u64, u64) {
     let metrics = omni_engine::metrics_prometheus::render_metrics();
     let gauge = |name: &str| {
@@ -1227,6 +1329,50 @@ fn snapshot_sends() -> (u64, u64) {
         gauge("omnikv_raft_snapshot_sends_active"),
         gauge("omnikv_raft_snapshot_sends_waiting"),
     )
+}
+
+#[test]
+fn removing_a_learner_cancels_its_active_snapshot_send() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    let gateway = &leader.gateway;
+    let version = gateway
+        .metrics()
+        .borrow()
+        .membership_config
+        .log_id()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    *learner.faults.snapshot_started.lock().unwrap() = Some(tx);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    snapshot_and_purge(&leader);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), learner.id);
+    assert_eq!(snapshot_sends(), (1, 0));
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    gateway
+        .consensus_handle
+        .block_on(remove_learner(gateway, learner.id, version))
+        .unwrap();
+    loop {
+        let sends = snapshot_sends();
+        assert!(
+            std::time::Instant::now() < until,
+            "removed learner still holds a send slot"
+        );
+        if sends == (0, 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    learner.faults.resume_snapshot.notify_one();
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
 }
 
 #[test]

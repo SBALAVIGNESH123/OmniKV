@@ -1,0 +1,96 @@
+//! One JSON header line followed by exactly `len` unencoded snapshot bytes.
+
+use crate::raft_impl::{OmniNode, TypeConfig};
+use openraft::raft::InstallSnapshotRequest;
+use serde::{Deserialize, Serialize};
+
+pub const PATH: &str = "/raft/snapshot/v1";
+pub const HEADER: &str = "x-omnikv-snapshot";
+pub const VERSION: &str = "raw-v1";
+pub const CHUNK_BYTES: usize = 256 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    vote: openraft::Vote<u64>,
+    meta: openraft::SnapshotMeta<u64, OmniNode>,
+    offset: u64,
+    done: bool,
+    len: usize,
+}
+
+pub(super) fn encode(req: InstallSnapshotRequest<TypeConfig>) -> serde_json::Result<Vec<u8>> {
+    let header = Header {
+        vote: req.vote,
+        meta: req.meta,
+        offset: req.offset,
+        done: req.done,
+        len: req.data.len(),
+    };
+    let mut body = Vec::with_capacity(req.data.len() + 512);
+    serde_json::to_writer(&mut body, &header)?;
+    body.push(b'\n');
+    body.extend_from_slice(&req.data);
+    Ok(body)
+}
+
+pub fn decode(body: &[u8]) -> Option<InstallSnapshotRequest<TypeConfig>> {
+    let end = body.iter().position(|byte| *byte == b'\n')?;
+    let header: Header = serde_json::from_slice(&body[..end]).ok()?;
+    let data = &body[end + 1..];
+    if data.len() != header.len || !(1..=CHUNK_BYTES).contains(&header.len) || header.offset == 0 {
+        return None;
+    }
+    header.offset.checked_add(header.len as u64)?;
+    Some(InstallSnapshotRequest {
+        vote: header.vote,
+        meta: header.meta,
+        offset: header.offset,
+        done: header.done,
+        data: data.to_vec(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(len: usize) -> InstallSnapshotRequest<TypeConfig> {
+        InstallSnapshotRequest {
+            vote: openraft::Vote::new_committed(4, 2),
+            meta: openraft::SnapshotMeta {
+                snapshot_id: "id\nwith newline".into(),
+                ..Default::default()
+            },
+            offset: CHUNK_BYTES as u64,
+            done: true,
+            data: (0..=255).cycle().take(len).collect(),
+        }
+    }
+
+    #[test]
+    fn raw_frame_preserves_metadata_and_arbitrary_bytes() {
+        let request = chunk(CHUNK_BYTES);
+        let frame = encode(request.clone()).unwrap();
+        assert!(frame.len() < request.data.len() + 512);
+        assert_eq!(decode(&frame), Some(request));
+    }
+
+    #[test]
+    fn malformed_continuations_are_rejected_before_installation() {
+        let mut frame = encode(chunk(10)).unwrap();
+        assert!(decode(&frame[..frame.len() - 1]).is_none());
+        frame.push(0);
+        assert!(decode(&frame).is_none());
+        assert!(decode(b"no delimiter").is_none());
+        assert!(decode(b"{}\nx").is_none());
+        for len in [0, CHUNK_BYTES + 1] {
+            assert!(decode(&encode(chunk(len)).unwrap()).is_none());
+        }
+        for offset in [0, u64::MAX] {
+            let mut invalid = chunk(2);
+            invalid.offset = offset;
+            assert!(decode(&encode(invalid).unwrap()).is_none());
+        }
+    }
+}
