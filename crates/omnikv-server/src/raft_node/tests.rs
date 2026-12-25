@@ -76,7 +76,57 @@ async fn snapshot_negotiation_is_per_transfer() {
         assert_eq!(received.try_recv().unwrap(), raw);
         assert!(received.try_recv().is_err());
     }
+    for offset in [0, 1] {
+        let req = InstallSnapshotRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            meta: openraft::SnapshotMeta {
+                snapshot_id: "x".repeat(snapshot_wire::MAX_HEADER_BYTES),
+                ..Default::default()
+            },
+            offset,
+            data: vec![1],
+            done: offset != 0,
+        };
+        peer.install_snapshot(req, RPCOption::new(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert!(
+            !received.try_recv().unwrap(),
+            "oversized metadata needs JSON"
+        );
+    }
     server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_http_timeout_reports_the_rpc_budget_and_peer() {
+    use omni_engine::raft_impl::TypeConfig;
+    use openraft::error::RPCError;
+    use openraft::raft::InstallSnapshotRequest;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = BasicNode::new(listener.local_addr().unwrap());
+    let router = Router::new().route("/raft/snapshot", post(std::future::pending::<()>));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut peer = OmniNetwork::default().new_client(9, &target).await;
+    let option = RPCOption::new(Duration::from_secs(1));
+    let soft = option.soft_ttl();
+    let req = InstallSnapshotRequest::<TypeConfig> {
+        vote: openraft::Vote::new_committed(1, 2),
+        meta: openraft::SnapshotMeta::default(),
+        offset: 0,
+        data: vec![42],
+        done: true,
+    };
+    let result = tokio::time::timeout(option.hard_ttl(), peer.install_snapshot(req, option))
+        .await
+        .expect("HTTP timed out after Raft cancellation");
+    server.abort();
+    let Err(RPCError::Timeout(err)) = result else {
+        panic!("expected timeout, got {result:?}")
+    };
+    assert_eq!(err.action, openraft::RPCTypes::InstallSnapshot);
+    assert_eq!((err.id, err.target, err.timeout), (2, 9, soft));
 }
 
 #[tokio::test]

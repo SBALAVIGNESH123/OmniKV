@@ -31,6 +31,7 @@ struct Faults {
     lose_raw_reply: AtomicBool,
     lose_final_reply: AtomicBool,
     snapshot_requests: AtomicUsize,
+    snapshot_starts: AtomicUsize,
     raw_replies: AtomicUsize,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
@@ -160,6 +161,9 @@ impl Node {
                     }
                     if path == snapshot_wire::PATH {
                         return control.raw_request(req, next).await;
+                    }
+                    if path == "/raft/snapshot" {
+                        control.snapshot_starts.fetch_add(1, Ordering::SeqCst);
                     }
                     if path == GUARDED_CAPABILITY
                         && let Some((status, id)) = *control.probe_response.lock().unwrap()
@@ -1290,6 +1294,25 @@ fn raw_snapshot_route_checks_credentials_before_decoding() {
             }
             assert_eq!(request.send().await.unwrap().status(), status);
         }
+        for (len, status) in [
+            (snapshot_wire::MAX_FRAME_BYTES, StatusCode::BAD_REQUEST),
+            (
+                snapshot_wire::MAX_FRAME_BYTES + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let response = client
+                .post(&url)
+                .header(
+                    "x-omnikv-raft-auth",
+                    omni_engine::config::DEV_RAFT_AUTH_TOKEN,
+                )
+                .body(vec![0; len])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
     });
     node.stop();
 }
@@ -1302,6 +1325,68 @@ fn snapshot_retries_a_raw_chunk_after_the_learner_received_it() {
 #[test]
 fn snapshot_recovers_after_losing_the_final_acknowledgement() {
     check_snapshot_transfer(TransferFault::FinalReply, 1_000);
+}
+
+#[test]
+fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
+    use openraft::raft::InstallSnapshotRequest;
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    for n in 0..9 {
+        let mut chunk = WriteBatch::new();
+        chunk
+            .set(&format!("to-install-{n}"), "v".repeat(32 * 1024))
+            .unwrap();
+        leader.db.commit_batch(&chunk).unwrap();
+    }
+    let applied = snapshot_and_purge(&leader);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    learner.wait_applied(applied.index);
+    leader.wait_matched(learner.id, applied.index);
+    learner.gateway.consensus_handle.block_on(async {
+        let image = learner.raft.get_snapshot().await.unwrap().unwrap();
+        let bytes = image.snapshot.get_ref();
+        let offset = snapshot_wire::CHUNK_BYTES;
+        assert!((offset + 1..=2 * offset).contains(&bytes.len()));
+        let last = InstallSnapshotRequest::<omni_engine::raft_impl::TypeConfig> {
+            vote: learner
+                .raft
+                .with_raft_state(|s| *s.vote_ref())
+                .await
+                .unwrap(),
+            meta: image.meta,
+            offset: offset as u64,
+            data: bytes[offset..].to_vec(),
+            done: true,
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |chunk| {
+            client
+                .post(format!("http://{}/raft/snapshot", learner.addr))
+                .header(
+                    "x-omnikv-raft-auth",
+                    omni_engine::config::DEV_RAFT_AUTH_TOKEN,
+                )
+                .json(&chunk)
+                .send()
+        };
+        let mut wrong = vec![last.clone(); 6];
+        wrong[0].data[0] ^= 1;
+        wrong[1].offset += 1;
+        wrong[2].meta.snapshot_id.push('x');
+        wrong[3].done = false;
+        wrong[4].vote.leader_id.term += 1;
+        wrong[5].meta.last_log_id = None;
+        for chunk in wrong {
+            assert!(!send(chunk).await.unwrap().status().is_success());
+        }
+        assert!(send(last).await.unwrap().status().is_success());
+    });
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
 }
 
 #[cfg(feature = "snapshot-install-tests")]
@@ -1328,23 +1413,36 @@ enum TransferFault {
 struct InstallDelay {
     registry: omni_engine::failpoints::FailRegistry,
     started: mpsc::Receiver<()>,
+    replies_before_marker: mpsc::Receiver<usize>,
 }
 
 #[cfg(feature = "snapshot-install-tests")]
 impl InstallDelay {
     const POINT: &str = "snapshot::write_install_complete";
 
-    fn new(delay: Duration) -> Self {
+    fn new(delay: Duration, faults: Arc<Faults>) -> Self {
         let registry = omni_engine::failpoints::FailRegistry::new();
         let (tx, started) = mpsc::channel();
+        let (sample, replies_before_marker) = mpsc::channel();
         let first = AtomicBool::new(true);
         registry.set_hook(Self::POINT, move || {
             let _ = tx.send(());
             if first.swap(false, Ordering::SeqCst) {
                 std::thread::sleep(delay);
+                let _ = sample.send(faults.raw_replies.load(Ordering::SeqCst));
             }
         });
-        Self { registry, started }
+        Self {
+            registry,
+            started,
+            replies_before_marker,
+        }
+    }
+
+    fn check_installation(&self, chunks: usize) {
+        assert!(self.started.try_recv().is_err(), "duplicate install");
+        // The first request is JSON and the last cannot succeed before the marker.
+        assert_eq!(self.replies_before_marker.try_recv().unwrap(), chunks - 2);
     }
 }
 
@@ -1391,9 +1489,12 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
         TransferFault::MiddleReply => faults.lose_raw_reply.store(true, Ordering::SeqCst),
         TransferFault::FinalReply => faults.lose_final_reply.store(true, Ordering::SeqCst),
         #[cfg(feature = "snapshot-install-tests")]
-        TransferFault::SlowInstall(duration) => delay = Some(InstallDelay::new(duration)),
+        TransferFault::SlowInstall(duration) => {
+            delay = Some(InstallDelay::new(duration, Arc::clone(faults)));
+        }
     }
     faults.snapshot_requests.store(0, Ordering::SeqCst);
+    faults.snapshot_starts.store(0, Ordering::SeqCst);
     learner.faults.offline.store(false, Ordering::SeqCst);
     #[cfg(feature = "snapshot-install-tests")]
     let latest = if let Some(delay) = &delay {
@@ -1424,14 +1525,13 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
         }
         TransferFault::FinalReply => {
             assert!(!faults.lose_final_reply.load(Ordering::SeqCst));
-            assert!(requests > chunks, "sender missed the lost reply");
+            assert_eq!(faults.snapshot_starts.load(Ordering::SeqCst), 1);
+            assert_eq!(requests, chunks + 1, "only the final chunk should repeat");
+            assert_eq!(faults.raw_replies.load(Ordering::SeqCst), chunks);
         }
         #[cfg(feature = "snapshot-install-tests")]
         TransferFault::SlowInstall(duration) => {
-            assert!(
-                delay.as_ref().unwrap().started.try_recv().is_err(),
-                "duplicate install"
-            );
+            delay.as_ref().unwrap().check_installation(chunks);
             if duration > Duration::from_millis(u64::from(timeout_ms)) {
                 assert!(requests > chunks, "expected a retry after timeout");
             } else {

@@ -66,7 +66,7 @@ cargo run -p omnikv-server -- --config /etc/omnikv/omnikv.toml
 | `OMNIKV_RAFT_HEARTBEAT_MS` | `500` | Server heartbeat interval in milliseconds |
 | `OMNIKV_RAFT_ELECTION_MIN_MS` | `1500` | Lower election timeout bound in milliseconds |
 | `OMNIKV_RAFT_ELECTION_MAX_MS` | `3000` | Upper election timeout bound in milliseconds |
-| `OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS` | `5000` | Raft and HTTP timeout per snapshot chunk in milliseconds (1–4,294,967,295). The final chunk includes storage installation. |
+| `OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS` | `5000` | Hard Raft deadline per chunk in milliseconds (1–4,294,967,295). HTTP uses the [soft deadline](cluster.md#snapshot-transfers-and-memory), 3,750 ms by default, including installation on the final chunk. |
 | `OMNIKV_RAFT_AUTH_TOKEN` | dev default | Shared peer RPC credential. Production requires a non-default value of at least 32 bytes. |
 | `OMNIKV_RAFT_TLS` | `false` | TLS 1.3 for consensus; required in production cluster mode |
 | `OMNIKV_RAFT_TLS_CA_PATH` | _(none)_ | PEM CA bundle for mutual peer certificate verification |

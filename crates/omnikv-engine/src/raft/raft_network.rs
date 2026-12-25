@@ -213,6 +213,7 @@ impl OmniNetwork {
 }
 
 pub struct OmniNetworkConnection {
+    target_id: u64,
     client: reqwest::Client,
     snapshot_slots: Arc<Semaphore>,
     raw_snapshot_id: Option<String>,
@@ -228,8 +229,9 @@ pub struct OmniNetworkConnection {
 impl RaftNetworkFactory<OmniTypeConfig> for OmniNetwork {
     type Network = OmniNetworkConnection;
 
-    async fn new_client(&mut self, _target: u64, node: &OmniNode) -> Self::Network {
+    async fn new_client(&mut self, target: u64, node: &OmniNode) -> Self::Network {
         OmniNetworkConnection {
+            target_id: target,
             client: self.client.clone(),
             snapshot_slots: Arc::clone(&self.snapshot_slots),
             raw_snapshot_id: None,
@@ -325,25 +327,39 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         if first {
             self.raw_snapshot_id = None;
         }
-        let raw = self.raw_snapshot_id.as_ref() == Some(&req.meta.snapshot_id)
-            && (1..=snapshot_wire::CHUNK_BYTES).contains(&req.data.len());
-        let path = if raw {
+        let raw = if self.raw_snapshot_id.as_ref() == Some(&req.meta.snapshot_id) {
+            snapshot_wire::encode(&req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?
+        } else {
+            None
+        };
+        let path = if raw.is_some() {
             snapshot_wire::PATH
         } else {
             "/raft/snapshot"
         };
         let url = format!("{scheme}://{}{path}", self.target.addr);
+        let timeout = option.soft_ttl();
+        let transport_error = |error: reqwest::Error| {
+            if error.is_timeout() {
+                RPCError::Timeout(openraft::error::Timeout {
+                    action: openraft::RPCTypes::InstallSnapshot,
+                    id: req.vote.leader_id.node_id,
+                    target: self.target_id,
+                    timeout,
+                })
+            } else {
+                RPCError::Network(NetworkError::new(&error))
+            }
+        };
         let request = self
             .client
             .post(&url)
-            .timeout(option.hard_ttl())
+            .timeout(timeout)
             .header("x-omnikv-raft-auth", &self.auth_token);
         let negotiate = first && !req.done;
         let id = negotiate.then(|| req.meta.snapshot_id.clone());
         let done = req.done;
-        let request = if raw {
-            let body =
-                snapshot_wire::encode(req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let request = if let Some(body) = raw {
             request
                 .header("content-type", "application/octet-stream")
                 .body(body)
@@ -354,15 +370,12 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+            .map_err(transport_error)?;
 
         let mut versions = resp.headers().get_all(snapshot_wire::HEADER).iter();
         let supported = versions.next().is_some_and(|v| v == snapshot_wire::VERSION)
             && versions.next().is_none();
-        let res = resp
-            .json()
-            .await
-            .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let res = resp.json().await.map_err(transport_error)?;
         if done {
             self.raw_snapshot_id = None;
         } else if negotiate && supported {

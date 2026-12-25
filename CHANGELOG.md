@@ -5,7 +5,11 @@
 ### Added
 
 - Raft snapshot transfers default to 256 KiB chunks and a five-second
-  deadline per chunk. Upgraded peers can send raw bytes after the
+  Raft deadline per attempt. HTTP uses OpenRaft's soft deadline
+  (3.75 seconds by default). Set `OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS`
+  to allow for slower installation. Rust callers listing every field of
+  `RaftConfig` need to add `install_snapshot_timeout_ms: None` to retain
+  the default. Upgraded peers can send raw bytes after the
   first JSON chunk. Allow [both snapshot routes](docs/cluster.md#snapshot-transfers-and-memory)
   through peer proxies before upgrading.
 

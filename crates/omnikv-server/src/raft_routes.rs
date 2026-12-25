@@ -21,7 +21,10 @@ use omni_engine::raft_network::{
     GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_CAPABILITY, PROTOCOL_HEADER,
     snapshot_wire,
 };
-use openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
+use openraft::error::{InstallSnapshotError, RaftError};
+use openraft::raft::{
+    AppendEntriesRequest, InstallSnapshotRequest, InstallSnapshotResponse, VoteRequest,
+};
 use std::sync::Arc;
 
 /// Shared state for Raft RPC routes.
@@ -55,7 +58,9 @@ pub fn build_raft_router(state: RaftState) -> axum::Router {
         .route("/raft/snapshot", axum::routing::post(raft_snapshot_handler))
         .route(
             snapshot_wire::PATH,
-            axum::routing::post(raft_raw_snapshot_handler),
+            axum::routing::post(raft_raw_snapshot_handler).layer(
+                axum::extract::DefaultBodyLimit::max(snapshot_wire::MAX_FRAME_BYTES),
+            ),
         )
         .with_state(state);
     apply_raft_rpc_layers(router, auth_token)
@@ -127,7 +132,20 @@ async fn raft_snapshot_handler(
     State(state): State<RaftState>,
     Json(req): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> impl IntoResponse {
-    match state.raft.install_snapshot(req).await {
+    let retry =
+        (req.done && req.offset != 0 && (1..=snapshot_wire::CHUNK_BYTES).contains(&req.data.len()))
+            .then(|| req.clone());
+    let result = state.raft.install_snapshot(req).await;
+    let result = match result {
+        Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(_)))
+            if let Some(last) = retry.as_ref()
+                && installed_tail_matches(&state.raft, last).await =>
+        {
+            Ok(InstallSnapshotResponse { vote: last.vote })
+        }
+        other => other,
+    };
+    match result {
         Ok(resp) => (
             [(snapshot_wire::HEADER, snapshot_wire::VERSION)],
             Json(resp),
@@ -139,6 +157,35 @@ async fn raft_snapshot_handler(
         )
             .into_response(),
     }
+}
+
+// OpenRaft discards the stream before installation. Only the state machine
+// can confirm that a missing stream belongs to an already installed snapshot.
+async fn installed_tail_matches(
+    raft: &OmniRaft,
+    last: &InstallSnapshotRequest<TypeConfig>,
+) -> bool {
+    let Ok(offset) = usize::try_from(last.offset) else {
+        return false;
+    };
+    let Ok(Some(installed)) = raft.get_snapshot().await else {
+        return false;
+    };
+    if installed.meta != last.meta
+        || installed.snapshot.get_ref().get(offset..) != Some(last.data.as_slice())
+    {
+        return false;
+    }
+    let vote = last.vote;
+    let meta = installed.meta;
+    raft.with_raft_state(move |state| {
+        state.vote_ref() == &vote
+            && state.snapshot_meta == meta
+            && meta.last_log_id.is_some()
+            && state.committed >= meta.last_log_id
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[expect(
