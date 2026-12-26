@@ -143,7 +143,9 @@
 ### Fixed
 
 - Upgrade OpenRaft to 0.9.26 for fixes to quorum tracking and membership
-  recovery during snapshot installation. See the [upstream release notes](https://github.com/databendlabs/openraft/releases/tag/v0.9.25).
+  recovery during snapshot installation. [Preserve each replica before
+  upgrading](docs/cluster.md#upgrading-from-openraft-0924). See the
+  [upstream release notes](https://github.com/databendlabs/openraft/releases/tag/v0.9.25).
 
 - Raft rejects an entire batch if a set or delete key contains invalid
   UTF-8. This prevents malformed byte keys from overwriting a different

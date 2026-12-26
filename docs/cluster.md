@@ -16,19 +16,33 @@ CI exercises two setups.
 
 ## Upgrading from OpenRaft 0.9.24
 
-Upgrade every voter and learner. OpenRaft 0.9.26 includes the
+OpenRaft 0.9.26 includes the
 [quorum and snapshot fixes from 0.9.25](https://github.com/databendlabs/openraft/releases/tag/v0.9.25).
 An older leader could commit an entry before a quorum had accepted it.
 An older follower could keep using a membership change after
 a snapshot removed the log entry that contained it.
 
-The upgrade cannot repair earlier divergence. After replication catches
-up, compare each replica's applied state with the expected membership
-and acknowledged writes. `GET /cluster/status` shows node IDs and
-addresses, but two different voter configurations can list the same
-nodes. Matching applied indexes alone cannot establish that the data
-agrees. If replicas disagree, pause writes and preserve their data
-directories before attempting recovery.
+The upgrade cannot repair earlier divergence. Snapshot catch-up can
+overwrite the only copy of an acknowledged write. A successful install
+can also remove the rollback directory.
+
+1. **Pause client writes and stop replication.** Keep disconnected
+   replicas offline. Before upgrading, restarting or reconnecting any
+   replica, preserve every voter and learner separately. Copy each
+   stopped replica's data directory and WAL, or take a
+   [verified backup with the WAL](runbooks/backup-restore.md) of each
+   replica. Label each copy with its node ID and keep it outside the
+   live data directories.
+2. Upgrade all voters and learners. Allow replication to catch up while
+   client writes remain paused.
+3. Before resuming writes, check each replica against the expected voter
+   configuration and the application's record of acknowledged writes.
+   If a write is missing or replicas disagree, keep writes paused and
+   investigate using the preserved pre-upgrade copies.
+
+`GET /cluster/status` lists node IDs and addresses. Different voter
+configurations can list the same nodes, and matching applied indexes
+alone cannot establish that the data agrees.
 
 ## Enabling cluster mode
 
