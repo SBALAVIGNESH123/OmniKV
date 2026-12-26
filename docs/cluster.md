@@ -14,6 +14,22 @@ CI exercises two setups.
   to check replication and failover after killing the leader container.
   The separate `docker-compose.yml` includes Prometheus and Grafana.
 
+## Upgrading from OpenRaft 0.9.24
+
+Upgrade every voter and learner. OpenRaft 0.9.26 includes the
+[quorum and snapshot fixes from 0.9.25](https://github.com/databendlabs/openraft/releases/tag/v0.9.25).
+An older leader could commit an entry before a quorum had accepted it.
+An older follower could keep using a membership change after
+a snapshot removed the log entry that contained it.
+
+The upgrade cannot repair earlier divergence. After replication catches
+up, compare each replica's applied state with the expected membership
+and acknowledged writes. `GET /cluster/status` shows node IDs and
+addresses, but two different voter configurations can list the same
+nodes. Matching applied indexes alone cannot establish that the data
+agrees. If replicas disagree, pause writes and preserve their data
+directories before attempting recovery.
+
 ## Enabling cluster mode
 
 Set `OMNIKV_NODE_ID` and `OMNIKV_RAFT_ADDR` together to enable Raft.

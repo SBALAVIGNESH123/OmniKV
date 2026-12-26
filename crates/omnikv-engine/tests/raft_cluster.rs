@@ -517,6 +517,77 @@ fn test_snapshot_and_compaction() {
 //   - Data converges after the partition heals
 // ═══════════════════════════════════════════════════════════════════════════
 
+#[tokio::test]
+async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
+    use omni_engine::raft_init::{build_raft_config, start_node};
+    use omni_engine::raft_network::OmniNetwork;
+    use openraft::raft::AppendEntriesRequest;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership, Vote};
+    use std::collections::BTreeSet;
+
+    let entry = |term, leader, index, payload| Entry {
+        log_id: LogId::new(CommittedLeaderId::new(term, leader), index),
+        payload,
+    };
+    let voters = BTreeSet::from([1, 2, 3, 4, 5]);
+    let initial = Membership::new(vec![voters.clone()], BTreeSet::new());
+    let bootstrap = entry(0, 0, 0, EntryPayload::Membership(initial.clone()));
+    let committed = entry(1, 1, 1, EntryPayload::Blank);
+    let joint = Membership::new(vec![voters, BTreeSet::from([1, 2, 3, 4])], BTreeSet::new());
+    let pending = entry(1, 1, 2, EntryPayload::Membership(joint.clone()));
+
+    let (db, follower, dir) = create_node("follower");
+    let mut config = build_raft_config();
+    Arc::make_mut(&mut config).enable_tick = false;
+    let raft = start_node(2, config, OmniNetwork::new("test"), follower)
+        .await
+        .unwrap();
+    let response = raft
+        .append_entries(AppendEntriesRequest {
+            vote: Vote::new_committed(1, 1),
+            prev_log_id: None,
+            leader_commit: Some(committed.log_id),
+            entries: vec![bootstrap.clone(), committed.clone(), pending],
+        })
+        .await
+        .unwrap();
+    assert!(response.is_success());
+    let membership =
+        || raft.with_raft_state(|state| state.membership_state.effective().membership().clone());
+    assert_eq!(membership().await.unwrap(), joint);
+
+    // Only nodes 1 and 2 saw the removal. Nodes 3, 4 and 5 can still elect node 3.
+    let (_db, mut leader, _dir) = create_node("leader");
+    leader
+        .apply_to_state_machine(&[
+            bootstrap,
+            committed,
+            entry(2, 3, 2, EntryPayload::Blank),
+            entry(2, 3, 3, EntryPayload::Blank),
+        ])
+        .await
+        .unwrap();
+    let snapshot = leader.build_snapshot().await.unwrap();
+    let expected = (
+        snapshot.meta.last_log_id,
+        snapshot.meta.last_membership.clone(),
+    );
+    raft.install_full_snapshot(Vote::new_committed(2, 3), snapshot)
+        .await
+        .unwrap();
+    assert_eq!(membership().await.unwrap(), initial);
+    raft.shutdown().await.unwrap();
+    drop(raft);
+    drop(db);
+
+    let (_reopened, mut storage) = create_node_in_dir(dir.path(), "follower");
+    assert_eq!(storage.last_applied_state().await.unwrap(), expected);
+    assert_eq!(
+        storage.get_log_state().await.unwrap().last_purged_log_id,
+        expected.0
+    );
+}
+
 /// Gap #4b: Real snapshot install across partition catch-up and restart.
 ///
 /// A lagging node receives entries 1-40, is isolated while the majority commits
