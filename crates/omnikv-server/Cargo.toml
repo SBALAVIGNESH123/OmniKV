@@ -33,7 +33,7 @@ jsonwebtoken = { version = "10.4.0", default-features = false, features = ["aws_
 base64 = "0.22.1"
 hmac = "0.13.0"
 sha2 = "0.11.0"
-openraft = { version = "0.9.24", features = ["serde"] }
+openraft = { version = "0.9.26", features = ["serde"] }
 
 [dev-dependencies]
 omni-client = { path = "../../omni-client" }

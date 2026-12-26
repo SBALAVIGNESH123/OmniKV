@@ -289,7 +289,7 @@ Longer timeouts can tie up transfer slots when a peer stops responding.
 Embedded callers can set OpenRaft's `install_snapshot_timeout` in
 milliseconds. This is the hard limit per attempt. Both snapshot routes
 use OpenRaft's earlier soft deadline for HTTP so the sender can report
-a timeout and retry the same chunk. In OpenRaft 0.9.24 the default
+a timeout and retry the same chunk. In OpenRaft 0.9.26 the default
 five-second budget gives HTTP 3.75 seconds. A 20-second budget gives
 HTTP 15 seconds. The connection limit is still five seconds within
 that budget. Check peer proxy timeouts when raising the deadline.
