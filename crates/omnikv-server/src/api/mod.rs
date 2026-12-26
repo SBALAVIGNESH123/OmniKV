@@ -567,7 +567,7 @@ async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-/// Cluster topology snapshot (admin-only, no user data).
+/// Local topology for the cluster and admin roles.
 #[derive(Serialize)]
 struct ClusterStatus {
     mode: &'static str,
@@ -576,6 +576,28 @@ struct ClusterStatus {
     term: u64,
     last_applied_index: u64,
     members: Vec<(u64, String)>,
+    effective_voter_sets: Vec<std::collections::BTreeSet<u64>>,
+}
+
+impl ClusterStatus {
+    fn from_metrics(
+        node_id: Option<u64>,
+        metrics: &openraft::RaftMetrics<u64, openraft::BasicNode>,
+    ) -> Self {
+        let membership = metrics.membership_config.membership();
+        Self {
+            mode: "raft-cluster",
+            node_id,
+            leader_id: metrics.current_leader,
+            term: metrics.current_term,
+            last_applied_index: metrics.last_applied.map_or(0, |l| l.index),
+            members: membership
+                .nodes()
+                .map(|(id, node)| (*id, node.addr.clone()))
+                .collect(),
+            effective_voter_sets: membership.get_joint_config().clone(),
+        }
+    }
 }
 
 async fn cluster_status_handler(
@@ -599,26 +621,14 @@ async fn cluster_status_handler(
                 term: 0,
                 last_applied_index: 0,
                 members: Vec::new(),
+                effective_voter_sets: Vec::new(),
             }),
         );
     };
     let metrics = gateway.metrics().borrow().clone();
-    let members: Vec<(u64, String)> = metrics
-        .membership_config
-        .membership()
-        .nodes()
-        .map(|(id, node)| (*id, node.addr.clone()))
-        .collect();
     (
         StatusCode::OK,
-        ApiResponse::ok(ClusterStatus {
-            mode: "raft-cluster",
-            node_id: state.cluster_node_id,
-            leader_id: metrics.current_leader,
-            term: metrics.current_term,
-            last_applied_index: metrics.last_applied.map_or(0, |l| l.index),
-            members,
-        }),
+        ApiResponse::ok(ClusterStatus::from_metrics(state.cluster_node_id, &metrics)),
     )
 }
 
@@ -1372,6 +1382,47 @@ mod tests {
             .await
             .expect("response body bytes");
         serde_json::from_slice(&bytes).expect("json response body")
+    }
+
+    #[test]
+    fn rest_contract_cluster_status_distinguishes_joint_votes_from_learners() {
+        use std::collections::BTreeSet;
+
+        let status = |sets| {
+            let mut metrics = openraft::RaftMetrics::new_initial(1);
+            let membership = openraft::Membership::new(sets, BTreeSet::from([4, 5]));
+            metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
+            serde_json::to_value(ClusterStatus::from_metrics(Some(1), &metrics)).unwrap()
+        };
+        let voters = BTreeSet::from([1, 2, 3]);
+        let stable = status(vec![voters.clone()]);
+        let joint = status(vec![voters, BTreeSet::from([1, 2, 4])]);
+        assert_eq!(stable["members"], joint["members"]);
+        assert_eq!(stable["members"].as_array().unwrap().len(), 5);
+        assert_eq!(stable["effective_voter_sets"], json!([[1, 2, 3]]));
+        assert_eq!(joint["effective_voter_sets"], json!([[1, 2, 3], [1, 2, 4]]));
+    }
+
+    #[tokio::test]
+    async fn rest_contract_single_node_cluster_status_has_no_voter_sets() {
+        let (router, _dir, secret) = test_router();
+        for role in ["cluster", "admin"] {
+            let token = crate::auth::generate_token("operator", role, &secret, 60).unwrap();
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get("/cluster/status")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let data = &response_json(response).await["data"];
+            assert_eq!(data["mode"], "single-node");
+            assert_eq!(data["effective_voter_sets"], json!([]));
+        }
     }
 
     #[tokio::test]

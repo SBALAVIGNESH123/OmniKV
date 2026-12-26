@@ -28,21 +28,23 @@ can also remove the rollback directory.
 
 1. **Pause client writes and stop replication.** Keep disconnected
    replicas offline. Before upgrading, restarting or reconnecting any
-   replica, preserve every voter and learner separately. Copy each
-   stopped replica's data directory and WAL, or take a
+   replica, preserve every voter and learner separately. For filesystem
+   copies, shut down every replica process cleanly before copying any
+   data directory and WAL. Alternatively, take a
    [verified backup with the WAL](runbooks/backup-restore.md) of each
-   replica. Label each copy with its node ID and keep it outside the
+   replica. Label each copy with its node ID and store it outside the
    live data directories.
 2. Upgrade all voters and learners. Allow replication to catch up while
    client writes remain paused.
-3. Before resuming writes, check each replica against the expected voter
-   configuration and the application's record of acknowledged writes.
-   If a write is missing or replicas disagree, keep writes paused and
-   investigate using the preserved pre-upgrade copies.
-
-`GET /cluster/status` lists node IDs and addresses. Different voter
-configurations can list the same nodes, and matching applied indexes
-alone cannot establish that the data agrees.
+3. Query `GET /cluster/status` directly on every replica with a `cluster`
+   or `admin` token. Compare `data.effective_voter_sets` with the intended
+   configuration. For a stable three-voter cluster, expect `[[1,2,3]]`
+   if the voter IDs are 1, 2 and 3. A missing field, an empty list or
+   an unexpected joint configuration requires investigation.
+4. Check each replica's data against the application's record of
+   acknowledged writes. Matching voter sets and applied indexes alone
+   cannot establish that the data agrees. Keep writes paused until all
+   checks pass. Investigate discrepancies using the pre-upgrade copies.
 
 ## Enabling cluster mode
 
@@ -551,8 +553,14 @@ itself leader. A successful read does not confirm quorum.
 
 `GET /cluster/status` requires a `cluster` or `admin` JWT. The response's
 `data` object contains `mode`, `node_id`, `leader_id`, `term`,
-`last_applied_index` and `members`. It reflects the responding node's
-view. The public `/health` endpoint reports process health and `/ready`
+`last_applied_index`, `members` and `effective_voter_sets`. The member list
+includes learners. The voter sets exclude learners and preserve each
+side of a joint configuration, for example `[[1,2,3],[1,2,4]]`.
+Single-node mode reports `[]`. A Raft node can also report `[]` before
+it knows its membership. This is the responding node's local view and
+can include an uncommitted membership change. It does not confirm quorum.
+
+The public `/health` endpoint reports process health and `/ready`
 checks local storage readiness. Neither verifies leadership or quorum.
 
 ## Failover

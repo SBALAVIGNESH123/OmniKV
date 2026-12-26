@@ -519,11 +519,31 @@ fn test_snapshot_and_compaction() {
 
 #[tokio::test]
 async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
+    use omni_engine::raft_impl::OmniRaft;
     use omni_engine::raft_init::{build_raft_config, start_node};
     use omni_engine::raft_network::OmniNetwork;
     use openraft::raft::AppendEntriesRequest;
-    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership, Vote};
+    use openraft::{
+        BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership, StoredMembership,
+        Vote,
+    };
     use std::collections::BTreeSet;
+
+    async fn check_state(
+        raft: &OmniRaft,
+        last: LogId<u64>,
+        expected: &StoredMembership<u64, BasicNode>,
+    ) {
+        let (committed, membership) = raft
+            .with_raft_state(|state| (state.committed, state.membership_state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(committed, Some(last));
+        for config in [membership.committed(), membership.effective()] {
+            assert_eq!(config.log_id(), expected.log_id());
+            assert_eq!(config.membership(), expected.membership());
+        }
+    }
 
     let entry = |term, leader, index, payload| Entry {
         log_id: LogId::new(CommittedLeaderId::new(term, leader), index),
@@ -539,7 +559,7 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
     let (db, follower, dir) = create_node("follower");
     let mut config = build_raft_config();
     Arc::make_mut(&mut config).enable_tick = false;
-    let raft = start_node(2, config, OmniNetwork::new("test"), follower)
+    let raft = start_node(2, Arc::clone(&config), OmniNetwork::new("test"), follower)
         .await
         .unwrap();
     let response = raft
@@ -552,40 +572,51 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
         .await
         .unwrap();
     assert!(response.is_success());
-    let membership =
-        || raft.with_raft_state(|state| state.membership_state.effective().membership().clone());
-    assert_eq!(membership().await.unwrap(), joint);
+    let effective = raft
+        .with_raft_state(|state| state.membership_state.effective().membership().clone())
+        .await
+        .unwrap();
+    assert_eq!(effective, joint);
 
     // Only nodes 1 and 2 saw the removal. Nodes 3, 4 and 5 can still elect node 3.
     let (_db, mut leader, _dir) = create_node("leader");
+    let expected = StoredMembership::new(Some(bootstrap.log_id), initial);
+    let last = entry(2, 3, 3, EntryPayload::Blank);
+    let last_id = last.log_id;
     leader
         .apply_to_state_machine(&[
             bootstrap,
             committed,
             entry(2, 3, 2, EntryPayload::Blank),
-            entry(2, 3, 3, EntryPayload::Blank),
+            last,
         ])
         .await
         .unwrap();
     let snapshot = leader.build_snapshot().await.unwrap();
-    let expected = (
-        snapshot.meta.last_log_id,
-        snapshot.meta.last_membership.clone(),
-    );
+    assert_eq!(snapshot.meta.last_log_id, Some(last_id));
+    assert_eq!(snapshot.meta.last_membership, expected);
     raft.install_full_snapshot(Vote::new_committed(2, 3), snapshot)
         .await
         .unwrap();
-    assert_eq!(membership().await.unwrap(), initial);
+    check_state(&raft, last_id, &expected).await;
     raft.shutdown().await.unwrap();
     drop(raft);
     drop(db);
 
     let (_reopened, mut storage) = create_node_in_dir(dir.path(), "follower");
-    assert_eq!(storage.last_applied_state().await.unwrap(), expected);
+    assert_eq!(
+        storage.last_applied_state().await.unwrap(),
+        (Some(last_id), expected.clone())
+    );
     assert_eq!(
         storage.get_log_state().await.unwrap().last_purged_log_id,
-        expected.0
+        Some(last_id)
     );
+    let restarted = start_node(2, config, OmniNetwork::new("test"), storage)
+        .await
+        .unwrap();
+    check_state(&restarted, last_id, &expected).await;
+    restarted.shutdown().await.unwrap();
 }
 
 /// Gap #4b: Real snapshot install across partition catch-up and restart.

@@ -4,6 +4,10 @@
 
 ### Added
 
+- `GET /cluster/status` now returns `data.effective_voter_sets` so
+  operators can compare voting configurations across replicas. Each
+  side of a joint configuration appears separately.
+
 - Raft snapshot transfers default to 256 KiB chunks and a five-second
   Raft deadline per attempt. HTTP uses OpenRaft's soft deadline
   (3.75 seconds by default). Set `OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS`
@@ -69,19 +73,16 @@
   conflict validation under that lock against the live committed
   history, and the commit record uses a storage sequence number so
   conflict checks stay in one number space. Writes on followers fail
-  with the current leader's identity in the error. Followers serve
-  local (eventually-consistent) reads; the leader's reads are current
-  because applies complete before acks. Evidence in CI: a multi-process
+  with the current leader's identity in the error. TCP reads use local
+  state and can be stale on an isolated former leader. A multi-process
   test (`cluster_multiprocess`) spawns three real server processes,
   elects a leader, replicates a write to all three nodes, hard-kills
   the leader, and asserts a new leader is elected with zero data loss;
   `scripts/cluster-compose-smoke.sh` does the same with containers.
-  `docker-compose.yml` now wires a real 3-node Raft cluster, a public
-  `/cluster/status` endpoint reports topology (node
-  id, leader, term, applied index, members), the startup banner is
-  honest (Single-node vs Raft cluster (node N); consensus credit names
-  openraft), the dead pre-cluster forwarding module is removed, and
-  cluster TTL writes replicate as absolute expiries (no per-hop drift).
+  `docker-compose.yml` starts a three-node Raft cluster. The `cluster`
+  and `admin` roles can inspect topology at `/cluster/status`. The startup
+  banner reports the operating mode and node ID in cluster mode.
+  Cluster TTL writes replicate as absolute expiries (no per-hop drift).
   Operating documentation: `docs/cluster.md` (bootstrap, write path,
   read semantics, failover, known limitations — leader-local SSI
   history, plaintext peer port, one write in flight, follower read
