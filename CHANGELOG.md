@@ -73,9 +73,10 @@
   conflict validation under that lock against the live committed
   history, and the commit record uses a storage sequence number so
   conflict checks stay in one number space. Writes on followers fail
-  with the current leader's identity in the error. TCP reads use local
-  state and can be stale on an isolated former leader. A multi-process
-  test (`cluster_multiprocess`) spawns three real server processes,
+  with the current leader's identity in the error. TCP and REST key
+  reads and scans use local state and can return stale data, including
+  on an isolated former leader. The `cluster_multiprocess` test
+  starts three server processes,
   elects a leader, replicates a write to all three nodes, hard-kills
   the leader, and asserts a new leader is elected with zero data loss;
   `scripts/cluster-compose-smoke.sh` does the same with containers.

@@ -34,8 +34,11 @@ can also remove the rollback directory.
    [verified backup with the WAL](runbooks/backup-restore.md) of each
    replica. Label each copy with its node ID and store it outside the
    live data directories.
-2. Upgrade all voters and learners. Allow replication to catch up while
-   client writes remain paused.
+2. Keep Raft peer traffic blocked throughout the upgrade. Do not use a
+   rolling restart that lets patched and unpatched replicas communicate.
+   Verify that every voter and learner is running the patched build
+   before restoring peer connectivity. Then let replication catch up
+   with client writes still paused.
 3. Query `GET /cluster/status` directly on every replica with a `cluster`
    or `admin` token. Compare `data.effective_voter_sets` with the intended
    configuration. For a stable three-voter cluster, expect `[[1,2,3]]`
@@ -547,9 +550,11 @@ so use this guard where the caller can tolerate contention across the log.
 
 ## Read semantics
 
-TCP `GET` and `SCAN` read the node's local applied state. An isolated
-former leader can return stale data even while it still considers
-itself leader. A successful read does not confirm quorum.
+TCP `GET` and `SCAN` read the responding node's local applied state.
+The REST endpoints `GET /kv/:key` and `GET /scan` do the same. These reads
+are not linearizable. A lagging follower or an isolated former leader
+can return stale data. A successful read neither confirms quorum nor
+guarantees the latest committed value.
 
 `GET /cluster/status` requires a `cluster` or `admin` JWT. The response's
 `data` object contains `mode`, `node_id`, `leader_id`, `term`,

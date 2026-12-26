@@ -532,14 +532,18 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
     async fn check_state(
         raft: &OmniRaft,
         last: LogId<u64>,
-        expected: &StoredMembership<u64, BasicNode>,
+        committed_config: &StoredMembership<u64, BasicNode>,
+        effective_config: &StoredMembership<u64, BasicNode>,
     ) {
         let (committed, membership) = raft
             .with_raft_state(|state| (state.committed, state.membership_state.clone()))
             .await
             .unwrap();
         assert_eq!(committed, Some(last));
-        for config in [membership.committed(), membership.effective()] {
+        for (config, expected) in [
+            (membership.committed(), committed_config),
+            (membership.effective(), effective_config),
+        ] {
             assert_eq!(config.log_id(), expected.log_id());
             assert_eq!(config.membership(), expected.membership());
         }
@@ -555,6 +559,8 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
     let committed = entry(1, 1, 1, EntryPayload::Blank);
     let joint = Membership::new(vec![voters, BTreeSet::from([1, 2, 3, 4])], BTreeSet::new());
     let pending = entry(1, 1, 2, EntryPayload::Membership(joint.clone()));
+    let original = StoredMembership::new(Some(bootstrap.log_id), initial);
+    let proposed = StoredMembership::new(Some(pending.log_id), joint);
 
     let (db, follower, dir) = create_node("follower");
     let mut config = build_raft_config();
@@ -572,15 +578,10 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
         .await
         .unwrap();
     assert!(response.is_success());
-    let effective = raft
-        .with_raft_state(|state| state.membership_state.effective().membership().clone())
-        .await
-        .unwrap();
-    assert_eq!(effective, joint);
+    check_state(&raft, committed.log_id, &original, &proposed).await;
 
     // Only nodes 1 and 2 saw the removal. Nodes 3, 4 and 5 can still elect node 3.
     let (_db, mut leader, _dir) = create_node("leader");
-    let expected = StoredMembership::new(Some(bootstrap.log_id), initial);
     let last = entry(2, 3, 3, EntryPayload::Blank);
     let last_id = last.log_id;
     leader
@@ -594,11 +595,11 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
         .unwrap();
     let snapshot = leader.build_snapshot().await.unwrap();
     assert_eq!(snapshot.meta.last_log_id, Some(last_id));
-    assert_eq!(snapshot.meta.last_membership, expected);
+    assert_eq!(snapshot.meta.last_membership, original);
     raft.install_full_snapshot(Vote::new_committed(2, 3), snapshot)
         .await
         .unwrap();
-    check_state(&raft, last_id, &expected).await;
+    check_state(&raft, last_id, &original, &original).await;
     raft.shutdown().await.unwrap();
     drop(raft);
     drop(db);
@@ -606,7 +607,7 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
     let (_reopened, mut storage) = create_node_in_dir(dir.path(), "follower");
     assert_eq!(
         storage.last_applied_state().await.unwrap(),
-        (Some(last_id), expected.clone())
+        (Some(last_id), original.clone())
     );
     assert_eq!(
         storage.get_log_state().await.unwrap().last_purged_log_id,
@@ -615,7 +616,7 @@ async fn snapshot_replaces_an_uncommitted_membership_in_the_purged_log() {
     let restarted = start_node(2, config, OmniNetwork::new("test"), storage)
         .await
         .unwrap();
-    check_state(&restarted, last_id, &expected).await;
+    check_state(&restarted, last_id, &original, &original).await;
     restarted.shutdown().await.unwrap();
 }
 
