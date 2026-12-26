@@ -31,7 +31,8 @@ struct Faults {
     lose_raw_reply: AtomicBool,
     lose_final_reply: AtomicBool,
     snapshot_requests: AtomicUsize,
-    snapshot_starts: AtomicUsize,
+    json_chunks: AtomicUsize,
+    hide_raw_route: AtomicBool,
     raw_replies: AtomicUsize,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
@@ -43,6 +44,9 @@ impl Faults {
         req: axum::extract::Request,
         next: Next,
     ) -> axum::response::Response {
+        if self.hide_raw_route.load(Ordering::SeqCst) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         let (req, done) = if self.lose_raw_reply.load(Ordering::SeqCst)
             || self.lose_final_reply.load(Ordering::SeqCst)
         {
@@ -163,7 +167,7 @@ impl Node {
                         return control.raw_request(req, next).await;
                     }
                     if path == "/raft/snapshot" {
-                        control.snapshot_starts.fetch_add(1, Ordering::SeqCst);
+                        control.json_chunks.fetch_add(1, Ordering::SeqCst);
                     }
                     if path == GUARDED_CAPABILITY
                         && let Some((status, id)) = *control.probe_response.lock().unwrap()
@@ -1318,6 +1322,11 @@ fn raw_snapshot_route_checks_credentials_before_decoding() {
 }
 
 #[test]
+fn snapshot_recovers_through_a_json_only_proxy() {
+    check_snapshot_transfer(TransferFault::MissingRawRoute, 5_000);
+}
+
+#[test]
 fn snapshot_retries_a_raw_chunk_after_the_learner_received_it() {
     check_snapshot_transfer(TransferFault::MiddleReply, 5_000);
 }
@@ -1403,6 +1412,7 @@ fn snapshot_slow_install_recovers_after_timeout() {
 
 #[derive(Clone, Copy)]
 enum TransferFault {
+    MissingRawRoute,
     MiddleReply,
     FinalReply,
     #[cfg(feature = "snapshot-install-tests")]
@@ -1453,6 +1463,14 @@ impl Drop for InstallDelay {
     }
 }
 
+fn write_snapshot_rows(leader: &Node, value: &str) {
+    for n in 0..17 {
+        let mut batch = WriteBatch::new();
+        batch.set(&format!("bulk-{n}"), value.to_owned()).unwrap();
+        leader.db.commit_batch(&batch).unwrap();
+    }
+}
+
 fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let mut cfg = Node::config(2, "127.0.0.1:0".parse().unwrap());
@@ -1464,11 +1482,7 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
     learner.wait_applied(index);
     learner.faults.offline.store(true, Ordering::SeqCst);
     let value = "x".repeat(32 * 1024);
-    for n in 0..17 {
-        let mut batch = WriteBatch::new();
-        batch.set(&format!("bulk-{n}"), value.clone()).unwrap();
-        leader.db.commit_batch(&batch).unwrap();
-    }
+    write_snapshot_rows(&leader, &value);
     let applied = snapshot_and_purge(&leader);
     let snapshot = leader
         .gateway
@@ -1486,6 +1500,7 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
     #[cfg(feature = "snapshot-install-tests")]
     let mut delay = None;
     match fault {
+        TransferFault::MissingRawRoute => faults.hide_raw_route.store(true, Ordering::SeqCst),
         TransferFault::MiddleReply => faults.lose_raw_reply.store(true, Ordering::SeqCst),
         TransferFault::FinalReply => faults.lose_final_reply.store(true, Ordering::SeqCst),
         #[cfg(feature = "snapshot-install-tests")]
@@ -1494,7 +1509,7 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
         }
     }
     faults.snapshot_requests.store(0, Ordering::SeqCst);
-    faults.snapshot_starts.store(0, Ordering::SeqCst);
+    faults.json_chunks.store(0, Ordering::SeqCst);
     learner.faults.offline.store(false, Ordering::SeqCst);
     #[cfg(feature = "snapshot-install-tests")]
     let latest = if let Some(delay) = &delay {
@@ -1519,13 +1534,17 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
     assert_eq!(learner.raft.metrics().borrow().snapshot, Some(applied));
     let requests = faults.snapshot_requests.load(Ordering::SeqCst);
     match fault {
+        TransferFault::MissingRawRoute => {
+            assert_eq!(faults.json_chunks.load(Ordering::SeqCst), chunks);
+            assert_eq!(requests, chunks + 1, "only one raw request should fail");
+        }
         TransferFault::MiddleReply => {
             assert!(!faults.lose_raw_reply.load(Ordering::SeqCst));
             assert!(faults.raw_replies.load(Ordering::SeqCst) >= chunks);
         }
         TransferFault::FinalReply => {
             assert!(!faults.lose_final_reply.load(Ordering::SeqCst));
-            assert_eq!(faults.snapshot_starts.load(Ordering::SeqCst), 1);
+            assert_eq!(faults.json_chunks.load(Ordering::SeqCst), 1);
             assert_eq!(requests, chunks + 1, "only the final chunk should repeat");
             assert_eq!(faults.raw_replies.load(Ordering::SeqCst), chunks);
         }

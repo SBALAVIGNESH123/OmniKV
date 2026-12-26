@@ -70,6 +70,25 @@ pub fn decode(body: &[u8]) -> Option<InstallSnapshotRequest<TypeConfig>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn valid_frames_round_trip_and_reject_extra_bytes(
+            id in ".{0,80}", data in prop::collection::vec(any::<u8>(), 1..4096),
+            offset in 1..=u64::MAX - 4096, done in any::<bool>(), extra in any::<u8>(),
+        ) {
+            let mut request = chunk(1);
+            request.meta.snapshot_id = id;
+            request.data = data;
+            request.offset = offset;
+            request.done = done;
+            let mut frame = encode(&request).unwrap().unwrap();
+            prop_assert_eq!(decode(&frame), Some(request));
+            frame.push(extra);
+            prop_assert!(decode(&frame).is_none());
+        }
+    }
 
     fn chunk(len: usize) -> InstallSnapshotRequest<TypeConfig> {
         InstallSnapshotRequest {

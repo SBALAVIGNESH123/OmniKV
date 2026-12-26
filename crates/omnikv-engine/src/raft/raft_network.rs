@@ -332,45 +332,64 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         } else {
             None
         };
-        let path = if raw.is_some() {
-            snapshot_wire::PATH
-        } else {
-            "/raft/snapshot"
-        };
-        let url = format!("{scheme}://{}{path}", self.target.addr);
         let timeout = option.soft_ttl();
+        let timed_out = || {
+            RPCError::Timeout(openraft::error::Timeout {
+                action: openraft::RPCTypes::InstallSnapshot,
+                id: req.vote.leader_id.node_id,
+                target: self.target_id,
+                timeout,
+            })
+        };
         let transport_error = |error: reqwest::Error| {
             if error.is_timeout() {
-                RPCError::Timeout(openraft::error::Timeout {
-                    action: openraft::RPCTypes::InstallSnapshot,
-                    id: req.vote.leader_id.node_id,
-                    target: self.target_id,
-                    timeout,
-                })
+                timed_out()
             } else {
                 RPCError::Network(NetworkError::new(&error))
             }
         };
-        let request = self
-            .client
-            .post(&url)
-            .timeout(timeout)
-            .header("x-omnikv-raft-auth", &self.auth_token);
+        let post = |path: &str| {
+            self.client
+                .post(format!("{scheme}://{}{path}", self.target.addr))
+                .header("x-omnikv-raft-auth", &self.auth_token)
+        };
         let negotiate = first && !req.done;
         let id = negotiate.then(|| req.meta.snapshot_id.clone());
         let done = req.done;
-        let request = if let Some(body) = raw {
-            request
+        let started = tokio::time::Instant::now();
+        let mut response = None;
+        if let Some(body) = raw {
+            let resp = post(snapshot_wire::PATH)
+                .timeout(timeout)
                 .header("content-type", "application/octet-stream")
                 .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            if matches!(
+                resp.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                self.raw_snapshot_id = None;
+            } else {
+                response = Some(resp);
+            }
+        }
+        let resp = if let Some(resp) = response {
+            resp
         } else {
-            request.json(&req)
-        };
-        let resp = request
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(transport_error)?;
+            let request = post("/raft/snapshot").json(&req);
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(timed_out)?;
+            request
+                .timeout(remaining)
+                .send()
+                .await
+                .map_err(transport_error)?
+        }
+        .error_for_status()
+        .map_err(transport_error)?;
 
         let mut versions = resp.headers().get_all(snapshot_wire::HEADER).iter();
         let supported = versions.next().is_some_and(|v| v == snapshot_wire::VERSION)

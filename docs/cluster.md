@@ -313,9 +313,11 @@ from the requested offset to the end of the installed snapshot.
 If the snapshot is no longer available, recovery can require a fresh
 transfer.
 
-Allow both paths through any peer proxy before upgrading. Older peers
-keep using JSON. A failed raw request follows the usual Raft retry
-policy. Negotiation starts over at offset zero. The sending node
+Allow both paths through peer proxies. If the raw route returns HTTP
+404 or 405, the sender retries the same chunk as JSON within the remaining
+request budget and stays on JSON for that transfer. Other errors follow
+the normal Raft retry policy. Older peers keep using JSON.
+Negotiation starts over at offset zero. The sending node
 controls the chunk size and timeout, so an old leader retains its
 previous limits until upgraded.
 
