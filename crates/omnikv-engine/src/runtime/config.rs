@@ -130,6 +130,20 @@ pub struct RaftConfig {
     pub election_timeout_max_ms: Option<u64>,
     /// Per-chunk RPC budget, including storage installation on the final chunk.
     pub install_snapshot_timeout_ms: Option<std::num::NonZeroU32>,
+    /// Size of each outbound OpenRaft snapshot chunk, in KiB.
+    pub snapshot_chunk_size_kib: Option<u32>,
+}
+
+impl RaftConfig {
+    pub fn snapshot_chunk_bytes(&self) -> Result<Option<u64>, ConfigError> {
+        match self.snapshot_chunk_size_kib {
+            Some(kib @ 64..=4096) => Ok(Some(u64::from(kib) * 1024)),
+            Some(_) => Err(ConfigError(
+                "raft.snapshot_chunk_size_kib must be between 64 and 4096".into(),
+            )),
+            None => Ok(None),
+        }
+    }
 }
 
 fn default_raft_auth_token() -> String {
@@ -150,6 +164,7 @@ impl Default for RaftConfig {
             election_timeout_min_ms: None,
             election_timeout_max_ms: None,
             install_snapshot_timeout_ms: None,
+            snapshot_chunk_size_kib: None,
         }
     }
 }
@@ -489,6 +504,10 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("OMNIKV_RAFT_TLS_CA_PATH") {
             self.raft.tls_ca_path = if v.is_empty() { None } else { Some(v) };
         }
+        if let Ok(v) = std::env::var("OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB") {
+            self.raft.snapshot_chunk_size_kib =
+                Some(parse_env_value("OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB", &v)?);
+        }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS") {
             self.raft.install_snapshot_timeout_ms = Some(parse_env_value(
                 "OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS",
@@ -584,6 +603,7 @@ impl ServerConfig {
     }
 
     fn validate_cluster(&self, production_mode: bool) -> Result<(), ConfigError> {
+        self.raft.snapshot_chunk_bytes()?;
         if self.raft.node_id.is_some() != self.raft.raft_addr.is_some() {
             return Err(ConfigError(
                 "raft.node_id and raft.raft_addr must be set together (OMNIKV_NODE_ID / OMNIKV_RAFT_ADDR)".into(),

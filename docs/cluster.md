@@ -76,6 +76,7 @@ export OMNIKV_RAFT_HEARTBEAT_MS=500
 export OMNIKV_RAFT_ELECTION_MIN_MS=1500
 export OMNIKV_RAFT_ELECTION_MAX_MS=3000
 export OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS=5000
+export OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB=256
 ```
 
 Every cluster member must use the same `OMNIKV_RAFT_AUTH_TOKEN`. The peer
@@ -329,20 +330,34 @@ five-second budget gives HTTP 3.75 seconds. A 20-second budget gives
 HTTP 15 seconds. The connection limit is still five seconds within
 that budget. Check peer proxy timeouts when raising the deadline.
 
-Rust callers listing every field of `omni_engine::config::RaftConfig`
-should add `install_snapshot_timeout_ms: None` to keep the default.
+Set `snapshot_chunk_size_kib` under `[raft]` or override it with
+`OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB` (64 to 4096 KiB). The default is
+256 KiB. Larger chunks reduce the number of round trips and increase
+per-request memory, serialization time and transfer time. Allow for
+JSON expansion when testing a mixed-version cluster. The leader's
+setting controls the OpenRaft chunk size. Receivers accept raw payloads
+up to their own setting or 256 KiB, whichever is larger.
 
-The first chunk uses JSON on `POST /raft/snapshot`. A receiver can opt
+Rust callers listing every field of `omni_engine::config::RaftConfig`
+should add `install_snapshot_timeout_ms: None` and
+`snapshot_chunk_size_kib: None` to keep the defaults.
+
+The first request uses JSON on `POST /raft/snapshot`. If the first
+OpenRaft chunk exceeds 256 KiB, the sender sends its first 256 KiB
+as JSON and the remainder as a continuation. These requests share
+one timeout budget. A receiver can opt
 in to raw continuation chunks with one `x-omnikv-snapshot: raw-v1`
 response header. Each continuation on `POST /raft/snapshot/v1` carries
 a JSON header line with the vote, metadata, offset, completion flag and
-byte count, followed by the raw bytes. The raw route accepts up to
-64 KiB of header, one newline and 256 KiB of data. The sender uses JSON
-if either limit would be exceeded. Both routes require the same peer
-authentication.
+byte count, followed by the raw bytes. The raw route allows a 64 KiB
+header, one newline and a bounded payload. Larger payloads require
+one valid `x-omnikv-snapshot-max-bytes` response header. Absent,
+ambiguous or invalid limits leave the 256 KiB raw limit in effect.
+The sender uses JSON for chunks exceeding either limit. Both routes
+require the same peer authentication.
 
 If the final reply is lost, a receiver that has closed the stream can
-acknowledge a retried continuation of up to 256 KiB. It checks the
+acknowledge a retried continuation within its raw payload limit. It checks the
 current vote, committed position, snapshot metadata and exact bytes
 from the requested offset to the end of the installed snapshot.
 If the snapshot is no longer available, recovery can require a fresh

@@ -1147,7 +1147,10 @@ fn protocol_record_survives_election_and_refreshes_after_rejoin() {
 }
 
 fn attach_learner(leader: &Node, id: u64) -> Node {
-    let learner = Node::start(id);
+    join_learner(leader, Node::start(id))
+}
+
+fn join_learner(leader: &Node, learner: Node) -> Node {
     let gateway = &leader.gateway;
     gateway
         .consensus_handle
@@ -1319,6 +1322,63 @@ fn raw_snapshot_route_checks_credentials_before_decoding() {
         }
     });
     node.stop();
+}
+
+#[test]
+fn snapshot_chunk_size_respects_each_learners_limit() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let sized = |id| {
+        let mut cfg = Node::config(id, "127.0.0.1:0".parse().unwrap());
+        cfg.raft.snapshot_chunk_size_kib = Some(512);
+        Node::boot_config(&cfg, tempfile::tempdir().unwrap())
+    };
+    let [leader, a, b] = protocol_cluster_with_leader(sized(2));
+    let small = attach_learner(&leader, 5);
+    let large = join_learner(&leader, sized(6));
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    for peer in [&small, &large] {
+        peer.wait_applied(index);
+        peer.faults.offline.store(true, Ordering::SeqCst);
+    }
+    for n in 0..33 {
+        let mut batch = WriteBatch::new();
+        batch
+            .set(&format!("sized-{n}"), "x".repeat(32 * 1024))
+            .unwrap();
+        leader.db.commit_batch(&batch).unwrap();
+    }
+    let applied = snapshot_and_purge(&leader);
+    let image = leader
+        .gateway
+        .consensus_handle
+        .block_on(leader.raft.get_snapshot())
+        .unwrap()
+        .unwrap();
+    assert_eq!(image.snapshot.get_ref().len().div_ceil(512 * 1024), 3);
+    for peer in [&small, &large] {
+        peer.faults.offline.store(false, Ordering::SeqCst);
+    }
+    for (peer, json, raw) in [(&small, 2, 2), (&large, 1, 3)] {
+        peer.wait_applied(applied.index);
+        leader.wait_matched(peer.id, applied.index);
+        let installed = peer
+            .gateway
+            .consensus_handle
+            .block_on(peer.raft.get_snapshot())
+            .unwrap()
+            .unwrap();
+        assert_eq!(installed.meta, image.meta);
+        assert_eq!(installed.snapshot, image.snapshot);
+        assert_eq!(peer.faults.json_chunks.load(Ordering::SeqCst), json);
+        assert_eq!(peer.faults.raw_replies.load(Ordering::SeqCst), raw);
+        assert_eq!(
+            peer.faults.snapshot_requests.load(Ordering::SeqCst),
+            json + raw
+        );
+    }
+    for node in [small, large, leader, a, b] {
+        node.stop();
+    }
 }
 
 #[test]

@@ -52,6 +52,9 @@ fn raft_config_from(
     if let Some(ms) = cfg.raft.install_snapshot_timeout_ms {
         c.install_snapshot_timeout = u64::from(ms.get());
     }
+    if let Some(bytes) = cfg.raft.snapshot_chunk_bytes()? {
+        c.snapshot_max_chunk_size = bytes;
+    }
     if let Some(min) = cfg.raft.election_timeout_min_ms {
         c.election_timeout_min = min;
     }

@@ -64,6 +64,7 @@ cargo run -p omnikv-server -- --config /etc/omnikv/omnikv.toml
 | `OMNIKV_RAFT_ADVERTISE_ADDR` | Bind address | Reachable peer address. Required for a wildcard bind. |
 | `OMNIKV_RAFT_PEERS` | Empty | Comma-separated peer addresses. On [initial bootstrap](cluster.md#bootstrap), node 1 assigns peer IDs starting at 2 in list order. |
 | `OMNIKV_RAFT_HEARTBEAT_MS` | `500` | Server heartbeat interval in milliseconds |
+| `OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB` | `256` | Outbound snapshot chunk size in KiB (64–4096). Values above 256 also raise this node's advertised raw receive limit. |
 | `OMNIKV_RAFT_ELECTION_MIN_MS` | `1500` | Lower election timeout bound in milliseconds |
 | `OMNIKV_RAFT_ELECTION_MAX_MS` | `3000` | Upper election timeout bound in milliseconds |
 | `OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS` | `5000` | Hard Raft deadline per chunk in milliseconds (1–4,294,967,295). HTTP uses the [soft deadline](cluster.md#snapshot-transfers-and-memory), 3,750 ms by default, including installation on the final chunk. |
