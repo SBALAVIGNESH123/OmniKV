@@ -40,20 +40,17 @@ pub struct ClusterNode {
 fn raft_config_from(
     cfg: &ServerConfig,
 ) -> Result<Arc<openraft::Config>, Box<dyn std::error::Error>> {
-    let mut c = openraft::Config {
-        // Defaults that suit tests and LANs; env/config overrides below.
-        heartbeat_interval: 500,
-        election_timeout_min: 1500,
-        election_timeout_max: 3000,
+    let mut c = Arc::unwrap_or_clone(omni_engine::raft_init::build_raft_config());
+    #[cfg(all(test, feature = "raft-guarded-writes"))]
+    {
         // A disconnected learner must exceed the lag threshold even on a tiny test log.
-        #[cfg(all(test, feature = "raft-guarded-writes"))]
-        replication_lag_threshold: 1,
-        #[cfg(all(test, feature = "raft-guarded-writes"))]
-        install_snapshot_timeout: 5_000,
-        ..Default::default()
-    };
+        c.replication_lag_threshold = 1;
+    }
     if let Some(h) = cfg.raft.heartbeat_interval_ms {
         c.heartbeat_interval = h;
+    }
+    if let Some(ms) = cfg.raft.install_snapshot_timeout_ms {
+        c.install_snapshot_timeout = u64::from(ms.get());
     }
     if let Some(min) = cfg.raft.election_timeout_min_ms {
         c.election_timeout_min = min;

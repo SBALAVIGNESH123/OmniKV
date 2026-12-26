@@ -146,6 +146,9 @@ pub fn build_raft_config() -> Arc<Config> {
         heartbeat_interval: 500,
         election_timeout_min: 1500,
         election_timeout_max: 3000,
+        // The first chunk is a JSON byte array and can expand fourfold.
+        snapshot_max_chunk_size: crate::raft_network::snapshot_wire::CHUNK_BYTES as u64,
+        install_snapshot_timeout: 5_000,
         ..Default::default()
     };
     Arc::new(config.validate().expect("Invalid Raft config"))

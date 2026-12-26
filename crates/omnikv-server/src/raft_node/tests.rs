@@ -4,6 +4,251 @@ use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{VoteRequest, VoteResponse};
 use std::time::Duration;
 
+#[tokio::test]
+async fn snapshot_negotiation_is_per_transfer() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use omni_engine::raft_impl::TypeConfig;
+    use omni_engine::raft_network::snapshot_wire;
+    use openraft::raft::{InstallSnapshotRequest, InstallSnapshotResponse};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = BasicNode::new(listener.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let plain = sent.clone();
+    let router = Router::new()
+        .route(
+            "/raft/snapshot",
+            post(move |Json(req): Json<InstallSnapshotRequest<TypeConfig>>| {
+                let tx = plain.clone();
+                async move {
+                    tx.send(false).unwrap();
+                    let mut response =
+                        Json(InstallSnapshotResponse { vote: req.vote }).into_response();
+                    for _ in 0..req.data[0] {
+                        response.headers_mut().append(
+                            snapshot_wire::HEADER,
+                            snapshot_wire::VERSION.parse().unwrap(),
+                        );
+                    }
+                    response
+                }
+            }),
+        )
+        .route(
+            snapshot_wire::PATH,
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let tx = sent.clone();
+                async move {
+                    assert_eq!(headers["x-omnikv-raft-auth"], "test");
+                    let req = snapshot_wire::decode(&body).unwrap();
+                    tx.send(true).unwrap();
+                    if req.data[0] == 3 {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    Json(InstallSnapshotResponse { vote: req.vote }).into_response()
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut peer = OmniNetwork::new("test").new_client(2, &target).await;
+    // The first byte selects how many capability headers the JSON handler returns.
+    for (offset, byte, raw) in [
+        (0, 1, false),
+        (1, 3, true),
+        (1, 0, true),
+        (0, 0, false),
+        (1, 0, false),
+        (0, 2, false),
+        (1, 0, false),
+    ] {
+        let req = InstallSnapshotRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            meta: openraft::SnapshotMeta::default(),
+            offset,
+            data: vec![byte],
+            done: false,
+        };
+        let result = peer
+            .install_snapshot(req, RPCOption::new(Duration::from_secs(2)))
+            .await;
+        assert_eq!(result.is_err(), byte == 3);
+        assert_eq!(received.try_recv().unwrap(), raw);
+        assert!(received.try_recv().is_err());
+    }
+    for offset in [0, 1] {
+        let req = InstallSnapshotRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            meta: openraft::SnapshotMeta {
+                snapshot_id: "x".repeat(snapshot_wire::MAX_HEADER_BYTES),
+                ..Default::default()
+            },
+            offset,
+            data: vec![1],
+            done: offset != 0,
+        };
+        peer.install_snapshot(req, RPCOption::new(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        assert!(
+            !received.try_recv().unwrap(),
+            "oversized metadata needs JSON"
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_falls_back_only_for_missing_raw_routes() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use omni_engine::raft_impl::TypeConfig;
+    use omni_engine::raft_network::snapshot_wire;
+    use openraft::raft::{InstallSnapshotRequest, InstallSnapshotResponse};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = BasicNode::new(listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let json_tx = tx.clone();
+    let router = Router::new()
+        .route(
+            "/raft/snapshot",
+            post(
+                move |headers: HeaderMap, Json(req): Json<InstallSnapshotRequest<TypeConfig>>| {
+                    let tx = json_tx.clone();
+                    async move {
+                        assert_eq!(headers["x-omnikv-raft-auth"], "peer");
+                        let vote = req.vote;
+                        tx.send((false, req)).unwrap();
+                        (
+                            [(snapshot_wire::HEADER, snapshot_wire::VERSION)],
+                            Json(InstallSnapshotResponse { vote }),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            snapshot_wire::PATH,
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    assert_eq!(headers["x-omnikv-raft-auth"], "peer");
+                    let req = snapshot_wire::decode(&body).unwrap();
+                    let code = u16::from_be_bytes(req.data[..2].try_into().unwrap());
+                    let vote = req.vote;
+                    tx.send((true, req)).unwrap();
+                    if code == 200 {
+                        Json(InstallSnapshotResponse { vote }).into_response()
+                    } else {
+                        StatusCode::from_u16(code).unwrap().into_response()
+                    }
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut peer = OmniNetwork::new("peer").new_client(2, &target).await;
+    for status in [404_u16, 405, 401, 403, 413, 500, 503] {
+        let fallback = matches!(status, 404 | 405);
+        for (offset, code) in [(0, 200), (2, status), (4, 200)] {
+            let req = InstallSnapshotRequest {
+                vote: openraft::Vote::new_committed(4, 1),
+                meta: openraft::SnapshotMeta::default(),
+                offset,
+                data: code.to_be_bytes().to_vec(),
+                done: offset == 4,
+            };
+            let result = peer
+                .install_snapshot(req.clone(), RPCOption::new(Duration::from_secs(2)))
+                .await;
+            assert_eq!(result.is_ok(), code == 200 || fallback);
+            let raw = offset == 2 || (offset == 4 && !fallback);
+            assert_eq!(rx.try_recv().unwrap(), (raw, req.clone()));
+            if fallback && offset == 2 {
+                assert_eq!(rx.try_recv().unwrap(), (false, req));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn snapshot_http_timeout_reports_the_rpc_budget_and_peer() {
+    use omni_engine::raft_impl::TypeConfig;
+    use openraft::error::RPCError;
+    use openraft::raft::InstallSnapshotRequest;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = BasicNode::new(listener.local_addr().unwrap());
+    let router = Router::new().route("/raft/snapshot", post(std::future::pending::<()>));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut peer = OmniNetwork::default().new_client(9, &target).await;
+    let option = RPCOption::new(Duration::from_secs(1));
+    let soft = option.soft_ttl();
+    let req = InstallSnapshotRequest::<TypeConfig> {
+        vote: openraft::Vote::new_committed(1, 2),
+        meta: openraft::SnapshotMeta::default(),
+        offset: 0,
+        data: vec![42],
+        done: true,
+    };
+    let result = tokio::time::timeout(option.hard_ttl(), peer.install_snapshot(req, option))
+        .await
+        .expect("HTTP timed out after Raft cancellation");
+    server.abort();
+    let Err(RPCError::Timeout(err)) = result else {
+        panic!("expected timeout, got {result:?}")
+    };
+    assert_eq!(err.action, openraft::RPCTypes::InstallSnapshot);
+    assert_eq!((err.id, err.target, err.timeout), (2, 9, soft));
+}
+
+#[tokio::test]
+async fn snapshot_chunk_fits_slow_legacy_peer_budget() {
+    use omni_engine::raft_impl::TypeConfig;
+    use openraft::raft::{InstallSnapshotRequest, InstallSnapshotResponse};
+
+    let config = raft_config_from(&ServerConfig::default()).unwrap();
+    assert_eq!(config.install_snapshot_timeout(), Duration::from_secs(5));
+    let size = usize::try_from(config.snapshot_max_chunk_size).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = BasicNode::new(listener.local_addr().unwrap());
+    let router = Router::new()
+        .route(
+            "/raft/snapshot",
+            post(move |body: axum::body::Bytes| async move {
+                // Charge the encoded body for 10 Mbit/s plus 100 ms round trip.
+                let micros = u64::try_from(body.len()).unwrap() * 8 / 10;
+                tokio::time::sleep(Duration::from_micros(micros + 100_000)).await;
+                let chunk: InstallSnapshotRequest<TypeConfig> =
+                    serde_json::from_slice(&body).unwrap();
+                assert_eq!(chunk.data.len(), size);
+                Json(InstallSnapshotResponse { vote: chunk.vote })
+            }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES,
+        ));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut peer = OmniNetwork::default().new_client(2, &target).await;
+    for offset in [0, config.snapshot_max_chunk_size] {
+        let chunk = InstallSnapshotRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            meta: openraft::SnapshotMeta::default(),
+            offset,
+            data: vec![b'x'; size],
+            done: offset != 0,
+        };
+        let option = RPCOption::new(config.install_snapshot_timeout());
+        tokio::time::timeout(option.hard_ttl(), peer.install_snapshot(chunk, option))
+            .await
+            .expect("snapshot chunk exceeded the default RPC deadline")
+            .unwrap();
+    }
+    server.abort();
+}
+
 struct TestCa {
     params: rcgen::CertificateParams,
     key: rcgen::KeyPair,

@@ -60,6 +60,28 @@ fn with_env_removed<F: FnOnce()>(vars: &[(&str, &str)], removed: &[&str], f: F) 
 }
 
 #[test]
+fn snapshot_timeout_config_and_env_override() {
+    const KEY: &str = "OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS";
+    let config = |ms: &str| {
+        toml::from_str::<ServerConfig>(&format!(
+            "[raft]\npeers = []\ninstall_snapshot_timeout_ms = {ms}"
+        ))
+    };
+    let mut cfg = config("15000").unwrap();
+    assert_eq!(cfg.raft.install_snapshot_timeout_ms.unwrap().get(), 15_000);
+    with_env(&[(KEY, "20000")], || {
+        cfg.apply_env().unwrap();
+        assert_eq!(cfg.raft.install_snapshot_timeout_ms.unwrap().get(), 20_000);
+    });
+    for invalid in ["0", "-1", "4294967296", "invalid"] {
+        assert!(config(invalid).is_err());
+        with_env(&[(KEY, invalid)], || {
+            assert!(cfg.apply_env().unwrap_err().to_string().contains(KEY));
+        });
+    }
+}
+
+#[test]
 fn test_defaults_http_addr() {
     let cfg = ServerConfig::default();
     assert_eq!(cfg.http_addr, "127.0.0.1:7070");

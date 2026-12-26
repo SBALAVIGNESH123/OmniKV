@@ -7,9 +7,9 @@ use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_gateway::GuardedWrite;
 use omni_engine::raft_init::{add_learner, change_membership, remove_learner};
 use omni_engine::raft_network::{
-    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER,
+    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER, snapshot_wire,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -28,11 +28,53 @@ struct Faults {
     resume_probe: tokio::sync::Notify,
     snapshot_started: std::sync::Mutex<Option<mpsc::Sender<u64>>>,
     resume_snapshot: tokio::sync::Notify,
+    lose_raw_reply: AtomicBool,
+    lose_final_reply: AtomicBool,
+    snapshot_requests: AtomicUsize,
+    json_chunks: AtomicUsize,
+    hide_raw_route: AtomicBool,
+    raw_replies: AtomicUsize,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
 }
 
 impl Faults {
+    async fn raw_request(
+        &self,
+        req: axum::extract::Request,
+        next: Next,
+    ) -> axum::response::Response {
+        if self.hide_raw_route.load(Ordering::SeqCst) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let (req, done) = if self.lose_raw_reply.load(Ordering::SeqCst)
+            || self.lose_final_reply.load(Ordering::SeqCst)
+        {
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES)
+                .await
+                .unwrap();
+            let done = snapshot_wire::decode(&bytes).unwrap().done;
+            (
+                axum::extract::Request::from_parts(parts, bytes.into()),
+                done,
+            )
+        } else {
+            (req, false)
+        };
+        let response = next.run(req).await;
+        if response.status().is_success() {
+            self.raw_replies.fetch_add(1, Ordering::SeqCst);
+            if done && self.lose_final_reply.swap(false, Ordering::SeqCst) {
+                return std::future::pending().await;
+            }
+            if !done && self.lose_raw_reply.swap(false, Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        response
+    }
+
     async fn pause_request(&self, path: &str, id: u64, tx: &mpsc::SyncSender<()>) {
         if path == "/raft/snapshot" {
             let started = self.snapshot_started.lock().unwrap().take();
@@ -77,15 +119,24 @@ impl Node {
         )
     }
 
-    fn boot(id: u64, addr: SocketAddr, dir: tempfile::TempDir) -> Self {
-        let db = open(&dir);
+    fn config(id: u64, addr: SocketAddr) -> ServerConfig {
         let mut cfg = ServerConfig::default();
         cfg.raft.node_id = Some(id);
         cfg.raft.raft_addr = Some(addr.to_string());
         cfg.raft.heartbeat_interval_ms = Some(75);
         cfg.raft.election_timeout_min_ms = Some(450);
         cfg.raft.election_timeout_max_ms = Some(900);
-        let node = boot_cluster_node(&cfg, &db).unwrap().unwrap();
+        cfg
+    }
+
+    fn boot(id: u64, addr: SocketAddr, dir: tempfile::TempDir) -> Self {
+        Self::boot_config(&Self::config(id, addr), dir)
+    }
+
+    fn boot_config(cfg: &ServerConfig, dir: tempfile::TempDir) -> Self {
+        let id = cfg.raft.node_id.unwrap();
+        let db = open(&dir);
+        let node = boot_cluster_node(cfg, &db).unwrap().unwrap();
         let addr = node.raft_listener.local_addr().unwrap();
         let (tx, blocked) = mpsc::sync_channel(1);
         let faults = Arc::new(Faults::default());
@@ -109,6 +160,15 @@ impl Node {
                         control.offline.store(true, Ordering::SeqCst);
                     }
                     control.pause_request(path, id, &tx).await;
+                    if matches!(path, "/raft/snapshot" | snapshot_wire::PATH) {
+                        control.snapshot_requests.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if path == snapshot_wire::PATH {
+                        return control.raw_request(req, next).await;
+                    }
+                    if path == "/raft/snapshot" {
+                        control.json_chunks.fetch_add(1, Ordering::SeqCst);
+                    }
                     if path == GUARDED_CAPABILITY
                         && let Some((status, id)) = *control.probe_response.lock().unwrap()
                     {
@@ -218,8 +278,12 @@ impl Node {
 }
 
 fn cluster() -> [Node; 3] {
+    cluster_with_leader(Node::start(2))
+}
+
+fn cluster_with_leader(leader: Node) -> [Node; 3] {
     // IDs start at two so the server leaves initialization to the test.
-    let nodes = [Node::start(2), Node::start(3), Node::start(4)];
+    let nodes = [leader, Node::start(3), Node::start(4)];
     let members: BTreeMap<_, _> = nodes
         .iter()
         .map(|n| (n.id, BasicNode::new(n.addr)))
@@ -880,7 +944,11 @@ fn learner_outage_after_probe_does_not_hold_admission() {
 }
 
 fn protocol_cluster() -> [Node; 3] {
-    let nodes = cluster();
+    protocol_cluster_with_leader(Node::start(2))
+}
+
+fn protocol_cluster_with_leader(leader: Node) -> [Node; 3] {
+    let nodes = cluster_with_leader(leader);
     let mut batch = WriteBatch::new();
     batch.set("seed", "ready".into()).unwrap();
     let index = nodes[0].db.commit_batch(&batch).unwrap();
@@ -1210,6 +1278,343 @@ fn snapshot_and_purge(leader: &Node) -> openraft::LogId<u64> {
     applied
 }
 
+#[test]
+fn raw_snapshot_route_checks_credentials_before_decoding() {
+    let node = Node::start(5);
+    node.gateway.consensus_handle.block_on(async {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{}{}", node.addr, snapshot_wire::PATH);
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("wrong"), StatusCode::FORBIDDEN),
+            (
+                Some(omni_engine::config::DEV_RAFT_AUTH_TOKEN),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut request = client.post(&url).body("invalid chunk");
+            if let Some(token) = token {
+                request = request.header("x-omnikv-raft-auth", token);
+            }
+            assert_eq!(request.send().await.unwrap().status(), status);
+        }
+        for (len, status) in [
+            (snapshot_wire::MAX_FRAME_BYTES, StatusCode::BAD_REQUEST),
+            (
+                snapshot_wire::MAX_FRAME_BYTES + 1,
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let response = client
+                .post(&url)
+                .header(
+                    "x-omnikv-raft-auth",
+                    omni_engine::config::DEV_RAFT_AUTH_TOKEN,
+                )
+                .body(vec![0; len])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+    });
+    node.stop();
+}
+
+#[test]
+fn snapshot_recovers_through_a_json_only_proxy() {
+    check_snapshot_transfer(TransferFault::MissingRawRoute, 5_000);
+}
+
+#[test]
+fn snapshot_retries_a_raw_chunk_after_the_learner_received_it() {
+    check_snapshot_transfer(TransferFault::MiddleReply, 5_000);
+}
+
+#[test]
+fn snapshot_recovers_after_losing_the_final_acknowledgement() {
+    check_snapshot_transfer(TransferFault::FinalReply, 1_000);
+}
+
+#[test]
+fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
+    use openraft::raft::InstallSnapshotRequest;
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    for n in 0..9 {
+        let mut chunk = WriteBatch::new();
+        chunk
+            .set(&format!("to-install-{n}"), "v".repeat(32 * 1024))
+            .unwrap();
+        leader.db.commit_batch(&chunk).unwrap();
+    }
+    let applied = snapshot_and_purge(&leader);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    learner.wait_applied(applied.index);
+    leader.wait_matched(learner.id, applied.index);
+    learner.gateway.consensus_handle.block_on(async {
+        let image = learner.raft.get_snapshot().await.unwrap().unwrap();
+        let bytes = image.snapshot.get_ref();
+        let offset = snapshot_wire::CHUNK_BYTES;
+        assert!((offset + 1..=2 * offset).contains(&bytes.len()));
+        let last = InstallSnapshotRequest::<omni_engine::raft_impl::TypeConfig> {
+            vote: learner
+                .raft
+                .with_raft_state(|s| *s.vote_ref())
+                .await
+                .unwrap(),
+            meta: image.meta,
+            offset: offset as u64,
+            data: bytes[offset..].to_vec(),
+            done: true,
+        };
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let send = |chunk| {
+            client
+                .post(format!("http://{}/raft/snapshot", learner.addr))
+                .header(
+                    "x-omnikv-raft-auth",
+                    omni_engine::config::DEV_RAFT_AUTH_TOKEN,
+                )
+                .json(&chunk)
+                .send()
+        };
+        let mut wrong = vec![last.clone(); 6];
+        wrong[0].data[0] ^= 1;
+        wrong[1].offset += 1;
+        wrong[2].meta.snapshot_id.push('x');
+        wrong[3].done = false;
+        wrong[4].vote.leader_id.term += 1;
+        wrong[5].meta.last_log_id = None;
+        for chunk in wrong {
+            assert!(!send(chunk).await.unwrap().status().is_success());
+        }
+        assert!(send(last).await.unwrap().status().is_success());
+    });
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[cfg(feature = "snapshot-install-tests")]
+#[test]
+fn snapshot_slow_install_can_exceed_the_http_client_default() {
+    check_snapshot_transfer(TransferFault::SlowInstall(Duration::from_secs(11)), 20_000);
+}
+
+#[cfg(feature = "snapshot-install-tests")]
+#[test]
+fn snapshot_slow_install_recovers_after_timeout() {
+    check_snapshot_transfer(TransferFault::SlowInstall(Duration::from_secs(2)), 1_000);
+}
+
+#[derive(Clone, Copy)]
+enum TransferFault {
+    MissingRawRoute,
+    MiddleReply,
+    FinalReply,
+    #[cfg(feature = "snapshot-install-tests")]
+    SlowInstall(Duration),
+}
+
+#[cfg(feature = "snapshot-install-tests")]
+struct InstallDelay {
+    registry: omni_engine::failpoints::FailRegistry,
+    started: mpsc::Receiver<()>,
+    replies_before_marker: mpsc::Receiver<usize>,
+}
+
+#[cfg(feature = "snapshot-install-tests")]
+impl InstallDelay {
+    const POINT: &str = "snapshot::write_install_complete";
+
+    fn new(delay: Duration, faults: Arc<Faults>) -> Self {
+        let registry = omni_engine::failpoints::FailRegistry::new();
+        let (tx, started) = mpsc::channel();
+        let (sample, replies_before_marker) = mpsc::channel();
+        let first = AtomicBool::new(true);
+        registry.set_hook(Self::POINT, move || {
+            let _ = tx.send(());
+            if first.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(delay);
+                let _ = sample.send(faults.raw_replies.load(Ordering::SeqCst));
+            }
+        });
+        Self {
+            registry,
+            started,
+            replies_before_marker,
+        }
+    }
+
+    fn check_installation(&self, chunks: usize) {
+        assert!(self.started.try_recv().is_err(), "duplicate install");
+        // The first request is JSON and the last cannot succeed before the marker.
+        assert_eq!(self.replies_before_marker.try_recv().unwrap(), chunks - 2);
+    }
+}
+
+#[cfg(feature = "snapshot-install-tests")]
+impl Drop for InstallDelay {
+    fn drop(&mut self) {
+        self.registry.clear_hook(Self::POINT);
+    }
+}
+
+fn write_snapshot_rows(leader: &Node, value: &str) {
+    for n in 0..17 {
+        let mut batch = WriteBatch::new();
+        batch.set(&format!("bulk-{n}"), value.to_owned()).unwrap();
+        leader.db.commit_batch(&batch).unwrap();
+    }
+}
+
+fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let mut cfg = Node::config(2, "127.0.0.1:0".parse().unwrap());
+    cfg.raft.install_snapshot_timeout_ms = std::num::NonZeroU32::new(timeout_ms);
+    let leader = Node::boot_config(&cfg, tempfile::tempdir().unwrap());
+    let [leader, a, b] = protocol_cluster_with_leader(leader);
+    let learner = attach_learner(&leader, 5);
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    learner.wait_applied(index);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let value = "x".repeat(32 * 1024);
+    write_snapshot_rows(&leader, &value);
+    let applied = snapshot_and_purge(&leader);
+    let snapshot = leader
+        .gateway
+        .consensus_handle
+        .block_on(leader.raft.get_snapshot())
+        .unwrap()
+        .unwrap();
+    let chunks = snapshot
+        .snapshot
+        .get_ref()
+        .len()
+        .div_ceil(snapshot_wire::CHUNK_BYTES);
+    assert!(chunks >= 3);
+    let faults = &learner.faults;
+    #[cfg(feature = "snapshot-install-tests")]
+    let mut delay = None;
+    match fault {
+        TransferFault::MissingRawRoute => faults.hide_raw_route.store(true, Ordering::SeqCst),
+        TransferFault::MiddleReply => faults.lose_raw_reply.store(true, Ordering::SeqCst),
+        TransferFault::FinalReply => faults.lose_final_reply.store(true, Ordering::SeqCst),
+        #[cfg(feature = "snapshot-install-tests")]
+        TransferFault::SlowInstall(duration) => {
+            delay = Some(InstallDelay::new(duration, Arc::clone(faults)));
+        }
+    }
+    faults.snapshot_requests.store(0, Ordering::SeqCst);
+    faults.json_chunks.store(0, Ordering::SeqCst);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    #[cfg(feature = "snapshot-install-tests")]
+    let latest = if let Some(delay) = &delay {
+        delay
+            .started
+            .recv_timeout(WAIT)
+            .expect("installer reached completion marker");
+        let mut batch = WriteBatch::new();
+        batch.set("during", "install".into()).unwrap();
+        let committed = leader.db.commit_batch(&batch).unwrap();
+        assert_eq!(committed, applied.index + 1);
+        assert!(learner.gateway.applied_index() < applied.index);
+        committed
+    } else {
+        applied.index
+    };
+    #[cfg(not(feature = "snapshot-install-tests"))]
+    let latest = applied.index;
+    learner.wait_applied(latest);
+    leader.wait_matched(learner.id, latest);
+    assert_eq!(snapshot_sends(), (0, 0));
+    assert_eq!(learner.raft.metrics().borrow().snapshot, Some(applied));
+    let requests = faults.snapshot_requests.load(Ordering::SeqCst);
+    match fault {
+        TransferFault::MissingRawRoute => {
+            assert_eq!(faults.json_chunks.load(Ordering::SeqCst), chunks);
+            assert_eq!(requests, chunks + 1, "only one raw request should fail");
+        }
+        TransferFault::MiddleReply => {
+            assert!(!faults.lose_raw_reply.load(Ordering::SeqCst));
+            assert!(faults.raw_replies.load(Ordering::SeqCst) >= chunks);
+        }
+        TransferFault::FinalReply => {
+            assert!(!faults.lose_final_reply.load(Ordering::SeqCst));
+            assert_eq!(faults.json_chunks.load(Ordering::SeqCst), 1);
+            assert_eq!(requests, chunks + 1, "only the final chunk should repeat");
+            assert_eq!(faults.raw_replies.load(Ordering::SeqCst), chunks);
+        }
+        #[cfg(feature = "snapshot-install-tests")]
+        TransferFault::SlowInstall(duration) => {
+            delay.as_ref().unwrap().check_installation(chunks);
+            if duration > Duration::from_millis(u64::from(timeout_ms)) {
+                assert!(requests > chunks, "expected a retry after timeout");
+            } else {
+                assert_eq!(requests, chunks, "unexpected retry within the deadline");
+            }
+        }
+    }
+    let installed = learner
+        .gateway
+        .consensus_handle
+        .block_on(learner.raft.get_snapshot())
+        .unwrap()
+        .unwrap();
+    assert_eq!(installed.meta, snapshot.meta);
+    assert_eq!(installed.snapshot, snapshot.snapshot);
+    check_learner_restart(&leader, learner, &value, applied.index, latest);
+    for node in [leader, a, b] {
+        node.stop();
+    }
+}
+
+fn check_learner_restart(
+    leader: &Node,
+    learner: Node,
+    value: &str,
+    snapshot_index: u64,
+    latest: u64,
+) {
+    let (id, addr) = (learner.id, learner.addr);
+    let dir = learner.stop();
+    let recovered = open(&dir);
+    check_recovered_data(leader, &recovered, value, latest > snapshot_index);
+    drop(recovered);
+    let learner = Node::boot(id, addr, dir);
+    learner.wait_applied(latest);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "after recovery".into()).unwrap();
+    let next = leader.db.commit_batch(&batch).unwrap();
+    learner.wait_applied(next);
+    leader.wait_matched(learner.id, next);
+    assert_eq!(values(&learner.db).0.as_deref(), Some("after recovery"));
+    learner.stop();
+}
+
+fn check_recovered_data(leader: &Node, recovered: &OmniKV, value: &str, concurrent_write: bool) {
+    if concurrent_write {
+        assert_eq!(
+            recovered.find_latest_internal("during").unwrap().as_deref(),
+            Some("install")
+        );
+    }
+    for n in 0..17 {
+        let key = format!("bulk-{n}");
+        assert_eq!(
+            recovered.find_latest_internal(&key).unwrap().as_deref(),
+            Some(value)
+        );
+    }
+    assert_eq!(
+        recovered.guarded_protocol_record().unwrap(),
+        leader.db.guarded_protocol_record().unwrap()
+    );
+}
+
 fn snapshot_sends() -> (u64, u64) {
     let metrics = omni_engine::metrics_prometheus::render_metrics();
     let gauge = |name: &str| {
@@ -1227,6 +1632,50 @@ fn snapshot_sends() -> (u64, u64) {
         gauge("omnikv_raft_snapshot_sends_active"),
         gauge("omnikv_raft_snapshot_sends_waiting"),
     )
+}
+
+#[test]
+fn removing_a_learner_cancels_its_active_snapshot_send() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let learner = attach_learner(&leader, 5);
+    let gateway = &leader.gateway;
+    let version = gateway
+        .metrics()
+        .borrow()
+        .membership_config
+        .log_id()
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    *learner.faults.snapshot_started.lock().unwrap() = Some(tx);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    snapshot_and_purge(&leader);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), learner.id);
+    assert_eq!(snapshot_sends(), (1, 0));
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    gateway
+        .consensus_handle
+        .block_on(remove_learner(gateway, learner.id, version))
+        .unwrap();
+    loop {
+        let sends = snapshot_sends();
+        assert!(
+            std::time::Instant::now() < until,
+            "removed learner still holds a send slot"
+        );
+        if sends == (0, 0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    learner.faults.resume_snapshot.notify_one();
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
 }
 
 #[test]

@@ -40,6 +40,7 @@ The server uses these defaults in milliseconds.
 export OMNIKV_RAFT_HEARTBEAT_MS=500
 export OMNIKV_RAFT_ELECTION_MIN_MS=1500
 export OMNIKV_RAFT_ELECTION_MAX_MS=3000
+export OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS=5000
 ```
 
 Every cluster member must use the same `OMNIKV_RAFT_AUTH_TOKEN`. The peer
@@ -271,6 +272,54 @@ Senders reading the same snapshot share one serialized buffer. Each
 `OmniNetwork` and its clones share two outbound transfer slots. Additional
 sends wait in arrival order. Slow peers and retries can delay other
 transfers. Votes, log replication and capability probes use no slots.
+
+The server and `raft_init::build_raft_config()` default to 256 KiB chunks
+and five seconds per chunk. The final request includes installation of
+the entire snapshot on the receiver. A timeout can restart the transfer
+even if the receiver finished installing it. On high-latency links,
+smaller chunks cost more round trips.
+
+Set `install_snapshot_timeout_ms` under `[raft]` or override it with
+`OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS` on every potential leader.
+Older servers reject unknown TOML fields. Upgrade them before adding the
+key to a shared file. The valid range is 1 to 4,294,967,295 milliseconds.
+Allow time for a round trip and a full install under peak disk load.
+Longer timeouts can tie up transfer slots when a peer stops responding.
+
+Embedded callers can set OpenRaft's `install_snapshot_timeout` in
+milliseconds. This is the hard limit per attempt. Both snapshot routes
+use OpenRaft's earlier soft deadline for HTTP so the sender can report
+a timeout and retry the same chunk. In OpenRaft 0.9.24 the default
+five-second budget gives HTTP 3.75 seconds. A 20-second budget gives
+HTTP 15 seconds. The connection limit is still five seconds within
+that budget. Check peer proxy timeouts when raising the deadline.
+
+Rust callers listing every field of `omni_engine::config::RaftConfig`
+should add `install_snapshot_timeout_ms: None` to keep the default.
+
+The first chunk uses JSON on `POST /raft/snapshot`. A receiver can opt
+in to raw continuation chunks with one `x-omnikv-snapshot: raw-v1`
+response header. Each continuation on `POST /raft/snapshot/v1` carries
+a JSON header line with the vote, metadata, offset, completion flag and
+byte count, followed by the raw bytes. The raw route accepts up to
+64 KiB of header, one newline and 256 KiB of data. The sender uses JSON
+if either limit would be exceeded. Both routes require the same peer
+authentication.
+
+If the final reply is lost, a receiver that has closed the stream can
+acknowledge a retried continuation of up to 256 KiB. It checks the
+current vote, committed position, snapshot metadata and exact bytes
+from the requested offset to the end of the installed snapshot.
+If the snapshot is no longer available, recovery can require a fresh
+transfer.
+
+Allow both paths through peer proxies. If the raw route returns HTTP
+404 or 405, the sender retries the same chunk as JSON within the remaining
+request budget and stays on JSON for that transfer. Other errors follow
+the normal Raft retry policy. Older peers keep using JSON.
+Negotiation starts over at offset zero. The sending node
+controls the chunk size and timeout, so an old leader retains its
+previous limits until upgraded.
 
 Budget for a full buffer on the receiving replica, plus working memory
 to build or install a snapshot. A queued or active sender can keep an

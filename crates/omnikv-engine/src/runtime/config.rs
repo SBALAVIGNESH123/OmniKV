@@ -128,6 +128,8 @@ pub struct RaftConfig {
     pub heartbeat_interval_ms: Option<u64>,
     pub election_timeout_min_ms: Option<u64>,
     pub election_timeout_max_ms: Option<u64>,
+    /// Per-chunk RPC budget, including storage installation on the final chunk.
+    pub install_snapshot_timeout_ms: Option<std::num::NonZeroU32>,
 }
 
 fn default_raft_auth_token() -> String {
@@ -147,6 +149,7 @@ impl Default for RaftConfig {
             heartbeat_interval_ms: None,
             election_timeout_min_ms: None,
             election_timeout_max_ms: None,
+            install_snapshot_timeout_ms: None,
         }
     }
 }
@@ -485,6 +488,12 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_TLS_CA_PATH") {
             self.raft.tls_ca_path = if v.is_empty() { None } else { Some(v) };
+        }
+        if let Ok(v) = std::env::var("OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS") {
+            self.raft.install_snapshot_timeout_ms = Some(parse_env_value(
+                "OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS",
+                &v,
+            )?);
         }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_HEARTBEAT_MS") {
             self.raft.heartbeat_interval_ms = Some(
