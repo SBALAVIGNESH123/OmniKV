@@ -421,6 +421,8 @@ jobs:
       run: cargo test -p omnikv-engine --lib --locked --features raft-guarded-writes raft_ -- --test-threads=1
     - name: Snapshot transfer with default server settings
       run: cargo test -p omnikv-server --bin omnikv-server --locked snapshot_ -- --test-threads=1
+    - name: Check snapshot transport framing
+      run: cargo run --locked -p omnikv-server --example snapshot_transport -- 2 1024 0 1000
     - name: Guarded writes across elections and incompatible peers
       run: cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked guarded_cluster -- --test-threads=1
     - name: Slow snapshot installation and timeout recovery

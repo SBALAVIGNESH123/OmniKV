@@ -133,6 +133,20 @@ mod tests {
     }
 
     #[test]
+    fn maximum_payload_checks_the_exclusive_end_offset() {
+        let mut req = chunk(MAX_CHUNK_BYTES);
+        req.offset = u64::MAX - MAX_CHUNK_BYTES as u64;
+        let frame = encode_with_limit(&req, MAX_CHUNK_BYTES).unwrap().unwrap();
+        assert_eq!(
+            decode_with_limit(&frame, MAX_CHUNK_BYTES).as_ref(),
+            Some(&req)
+        );
+        req.offset += 1;
+        let overflow = encode_with_limit(&req, MAX_CHUNK_BYTES).unwrap().unwrap();
+        assert!(decode_with_limit(&overflow, MAX_CHUNK_BYTES).is_none());
+    }
+
+    #[test]
     fn raw_frame_preserves_metadata_and_arbitrary_bytes() {
         let request = chunk(CHUNK_BYTES);
         let frame = encode(&request).unwrap().unwrap();

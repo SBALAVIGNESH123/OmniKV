@@ -214,12 +214,11 @@ impl OmniNetwork {
 
 pub struct OmniNetworkConnection {
     target_id: u64,
-    client: reqwest::Client,
-    snapshot_slots: Arc<Semaphore>,
+    network: OmniNetwork,
     raw_snapshot: Option<(String, usize)>,
+    // OpenRaft retries a whole chunk even if the peer accepted some of its frames.
+    confirmed_offset: Option<u64>,
     target: OmniNode,
-    auth_token: String,
-    tls: bool,
 }
 
 #[expect(
@@ -232,12 +231,10 @@ impl RaftNetworkFactory<OmniTypeConfig> for OmniNetwork {
     async fn new_client(&mut self, target: u64, node: &OmniNode) -> Self::Network {
         OmniNetworkConnection {
             target_id: target,
-            client: self.client.clone(),
-            snapshot_slots: Arc::clone(&self.snapshot_slots),
+            network: self.clone(),
             raw_snapshot: None,
+            confirmed_offset: None,
             target: node.clone(),
-            auth_token: self.auth_token.clone(),
-            tls: self.tls,
         }
     }
 }
@@ -260,29 +257,30 @@ fn snapshot_limit(headers: &reqwest::header::HeaderMap) -> usize {
 }
 
 impl OmniNetworkConnection {
+    fn raw_limit(&self, id: &str) -> Option<usize> {
+        self.raw_snapshot
+            .as_ref()
+            .filter(|(current, _)| current == id)
+            .map(|(_, limit)| *limit)
+    }
+
     #[expect(
         clippy::result_large_err,
         reason = "Forward OpenRaft's InstallSnapshot RPC error unchanged without boxing it for one call."
     )]
     async fn send_snapshot_chunk(
         &mut self,
-        req: InstallSnapshotRequest<OmniTypeConfig>,
+        req: &InstallSnapshotRequest<OmniTypeConfig>,
         started: tokio::time::Instant,
         timeout: std::time::Duration,
     ) -> Result<
-        InstallSnapshotResponse<u64>,
+        Option<InstallSnapshotResponse<u64>>,
         RPCError<u64, OmniNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        let scheme = if self.tls { "https" } else { "http" };
-        // Negotiate anew on offset zero, even if the peer was replaced at the same address.
+        let scheme = if self.network.tls { "https" } else { "http" };
         let first = req.offset == 0;
-        if first {
-            self.raw_snapshot = None;
-        }
-        let raw = if let Some((id, limit)) = &self.raw_snapshot
-            && id == &req.meta.snapshot_id
-        {
-            snapshot_wire::encode_with_limit(&req, *limit)
+        let raw = if let Some(limit) = self.raw_limit(&req.meta.snapshot_id) {
+            snapshot_wire::encode_with_limit(req, limit)
                 .map_err(|e| RPCError::Network(NetworkError::new(&e)))?
         } else {
             None
@@ -303,14 +301,19 @@ impl OmniNetworkConnection {
             }
         };
         let post = |path: &str| {
-            self.client
+            self.network
+                .client
                 .post(format!("{scheme}://{}{path}", self.target.addr))
-                .header("x-omnikv-raft-auth", &self.auth_token)
+                .header("x-omnikv-raft-auth", &self.network.auth_token)
         };
         let negotiate = first && !req.done;
         let id = negotiate.then(|| req.meta.snapshot_id.clone());
         let done = req.done;
-        let remaining = || timeout.checked_sub(started.elapsed());
+        let remaining = || {
+            timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+        };
         let mut response = None;
         if let Some(body) = raw {
             let resp = post(snapshot_wire::PATH)
@@ -332,7 +335,12 @@ impl OmniNetworkConnection {
         let resp = if let Some(resp) = response {
             resp
         } else {
-            let request = post("/raft/snapshot").json(&req);
+            // A missing raw route or oversized header must not expand a large frame into JSON.
+            if req.data.len() > snapshot_wire::CHUNK_BYTES {
+                self.raw_snapshot = None;
+                return Ok(None);
+            }
+            let request = post("/raft/snapshot").json(req);
             request
                 .timeout(remaining().ok_or_else(timed_out)?)
                 .send()
@@ -352,7 +360,7 @@ impl OmniNetworkConnection {
         } else if negotiate && supported {
             self.raw_snapshot = id.map(|id| (id, limit));
         }
-        Ok(res)
+        Ok(Some(res))
     }
 }
 
@@ -362,7 +370,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         req: AppendEntriesRequest<OmniTypeConfig>,
         _option: openraft::network::RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, OmniNode, RaftError<u64>>> {
-        let scheme = if self.tls { "https" } else { "http" };
+        let scheme = if self.network.tls { "https" } else { "http" };
         // A peer can be replaced after admission. Never send guarded data
         // to the legacy route, including during follower catch-up.
         let mut path = "/raft/append";
@@ -379,9 +387,10 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         }
         let url = format!("{scheme}://{}{path}", self.target.addr);
         let resp = self
+            .network
             .client
             .post(&url)
-            .header("x-omnikv-raft-auth", &self.auth_token)
+            .header("x-omnikv-raft-auth", &self.network.auth_token)
             .json(&req)
             .send()
             .await
@@ -409,7 +418,9 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
     > {
         use openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
 
-        let slots = Arc::clone(&self.snapshot_slots);
+        let mut sender = self.network.new_client(self.target_id, &self.target).await;
+        sender.confirmed_offset = Some(0);
+        let slots = &self.network.snapshot_slots;
         let transfer = async {
             let waiting = GaugeGuard::enter(&RAFT_SNAPSHOT_WAITING);
             let _slot = slots
@@ -418,7 +429,8 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 .expect("snapshot semaphore stays open");
             drop(waiting);
             let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
-            Chunked::send_snapshot(self, vote, snapshot, std::future::pending(), option).await
+            Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
+                .await
         };
         tokio::select! {
             biased;
@@ -429,7 +441,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
 
     async fn install_snapshot(
         &mut self,
-        mut req: InstallSnapshotRequest<OmniTypeConfig>,
+        req: InstallSnapshotRequest<OmniTypeConfig>,
         option: openraft::network::RPCOption,
     ) -> Result<
         InstallSnapshotResponse<u64>,
@@ -437,22 +449,51 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
     > {
         let started = tokio::time::Instant::now();
         let timeout = option.soft_ttl();
-        // Keep negotiation small even if the sender uses larger chunks.
-        if req.offset == 0 && req.data.len() > snapshot_wire::CHUNK_BYTES {
-            let first = InstallSnapshotRequest {
-                vote: req.vote,
-                meta: req.meta.clone(),
-                offset: 0,
-                done: false,
-                data: req.data.drain(..snapshot_wire::CHUNK_BYTES).collect(),
+        let end = req
+            .offset
+            .checked_add(req.data.len() as u64)
+            .ok_or_else(|| {
+                RPCError::Network(NetworkError::new(&std::io::Error::other(
+                    "snapshot offset overflow",
+                )))
+            })?;
+        let mut next = self
+            .confirmed_offset
+            .filter(|n| (req.offset..end).contains(n))
+            .unwrap_or(req.offset);
+        if next == 0 {
+            self.raw_snapshot = None;
+        }
+        loop {
+            let limit = self
+                .raw_limit(&req.meta.snapshot_id)
+                .unwrap_or(snapshot_wire::CHUNK_BYTES);
+            let at = (next - req.offset) as usize;
+            let len = (req.data.len() - at).min(limit);
+            let fragment;
+            let frame = if len == req.data.len() {
+                &req
+            } else {
+                fragment = InstallSnapshotRequest {
+                    vote: req.vote,
+                    meta: req.meta.clone(),
+                    offset: next,
+                    done: req.done && at + len == req.data.len(),
+                    data: req.data[at..at + len].to_vec(),
+                };
+                &fragment
             };
-            let response = self.send_snapshot_chunk(first, started, timeout).await?;
-            if response.vote > req.vote {
+            let Some(response) = self.send_snapshot_chunk(frame, started, timeout).await? else {
+                continue;
+            };
+            next += len as u64;
+            if response.vote > req.vote || next == end {
                 return Ok(response);
             }
-            req.offset = snapshot_wire::CHUNK_BYTES as u64;
+            if let Some(confirmed) = &mut self.confirmed_offset {
+                *confirmed = next;
+            }
         }
-        self.send_snapshot_chunk(req, started, timeout).await
     }
 
     async fn vote(
@@ -460,12 +501,13 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         req: VoteRequest<u64>,
         _option: openraft::network::RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, OmniNode, RaftError<u64>>> {
-        let scheme = if self.tls { "https" } else { "http" };
+        let scheme = if self.network.tls { "https" } else { "http" };
         let url = format!("{scheme}://{}/raft/vote", self.target.addr);
         let resp = self
+            .network
             .client
             .post(&url)
-            .header("x-omnikv-raft-auth", &self.auth_token)
+            .header("x-omnikv-raft-auth", &self.network.auth_token)
             .json(&req)
             .send()
             .await
@@ -513,7 +555,10 @@ mod tests {
     async fn cancelled_snapshot_does_not_take_a_send_slot() {
         let network = OmniNetwork::default();
         let mut peer = network.clone().new_client(2, &OmniNode::default()).await;
-        assert!(Arc::ptr_eq(&network.snapshot_slots, &peer.snapshot_slots));
+        assert!(Arc::ptr_eq(
+            &network.snapshot_slots,
+            &peer.network.snapshot_slots
+        ));
         let slots = network.snapshot_slots.clone();
         let occupied = slots
             .acquire_many(u32::try_from(SNAPSHOT_SEND_LIMIT).unwrap())

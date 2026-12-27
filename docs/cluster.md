@@ -333,8 +333,7 @@ that budget. Check peer proxy timeouts when raising the deadline.
 Set `snapshot_chunk_size_kib` under `[raft]` or override it with
 `OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB` (64 to 4096 KiB). The default is
 256 KiB. Larger chunks reduce the number of round trips and increase
-per-request memory, serialization time and transfer time. Allow for
-JSON expansion when testing a mixed-version cluster. The leader's
+per-request memory, serialization time and transfer time. The leader's
 setting controls the OpenRaft chunk size. Receivers accept raw payloads
 up to their own setting or 256 KiB, whichever is larger.
 
@@ -342,19 +341,23 @@ Rust callers listing every field of `omni_engine::config::RaftConfig`
 should add `install_snapshot_timeout_ms: None` and
 `snapshot_chunk_size_kib: None` to keep the defaults.
 
-The first request uses JSON on `POST /raft/snapshot`. If the first
-OpenRaft chunk exceeds 256 KiB, the sender sends its first 256 KiB
-as JSON and the remainder as a continuation. These requests share
-one timeout budget. A receiver can opt
-in to raw continuation chunks with one `x-omnikv-snapshot: raw-v1`
+The first request uses JSON on `POST /raft/snapshot`. Each JSON
+request carries at most 256 KiB of snapshot data before encoding.
+A receiver can opt in to raw continuations with one `x-omnikv-snapshot: raw-v1`
 response header. Each continuation on `POST /raft/snapshot/v1` carries
 a JSON header line with the vote, metadata, offset, completion flag and
 byte count, followed by the raw bytes. The raw route allows a 64 KiB
 header, one newline and a bounded payload. Larger payloads require
 one valid `x-omnikv-snapshot-max-bytes` response header. Absent,
 ambiguous or invalid limits leave the 256 KiB raw limit in effect.
-The sender uses JSON for chunks exceeding either limit. Both routes
-require the same peer authentication.
+The sender splits each OpenRaft chunk to fit the peer's limit. If the
+header is too large it uses JSON. Both routes require peer authentication.
+
+All requests for one OpenRaft chunk share a single attempt deadline.
+For example, a 1 MiB chunk needs four requests to a 256 KiB peer.
+Budget for all four round trips and the final install. On slow links,
+reduce the chunk size or increase the deadline. Within a transfer,
+retries resume at the first unacknowledged frame.
 
 If the final reply is lost, a receiver that has closed the stream can
 acknowledge a retried continuation within its raw payload limit. It checks the
@@ -364,8 +367,8 @@ If the snapshot is no longer available, recovery can require a fresh
 transfer.
 
 Allow both paths through peer proxies. If the raw route returns HTTP
-404 or 405, the sender retries the same chunk as JSON within the remaining
-request budget and stays on JSON for that transfer. Other errors follow
+404 or 405, the sender retries from the same offset in bounded JSON
+requests and stays on JSON for that transfer. Other errors follow
 the normal Raft retry policy. Older peers keep using JSON.
 Negotiation starts over at offset zero. The sending node
 controls the chunk size and timeout, so an old leader retains its

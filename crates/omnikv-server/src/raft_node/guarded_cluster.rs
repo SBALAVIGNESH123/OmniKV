@@ -54,7 +54,9 @@ impl Faults {
             let bytes = axum::body::to_bytes(body, crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES)
                 .await
                 .unwrap();
-            let done = snapshot_wire::decode(&bytes).unwrap().done;
+            let done = snapshot_wire::decode_with_limit(&bytes, snapshot_wire::MAX_CHUNK_BYTES)
+                .unwrap()
+                .done;
             (
                 axum::extract::Request::from_parts(parts, bytes.into()),
                 done,
@@ -1324,17 +1326,20 @@ fn raw_snapshot_route_checks_credentials_before_decoding() {
     node.stop();
 }
 
+fn snapshot_node(id: u64, kib: Option<u32>, timeout_ms: Option<u32>) -> Node {
+    let mut cfg = Node::config(id, "127.0.0.1:0".parse().unwrap());
+    cfg.raft.snapshot_chunk_size_kib = kib;
+    cfg.raft.install_snapshot_timeout_ms =
+        timeout_ms.map(|ms| std::num::NonZeroU32::new(ms).unwrap());
+    Node::boot_config(&cfg, tempfile::tempdir().unwrap())
+}
+
 #[test]
 fn snapshot_chunk_size_respects_each_learners_limit() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
-    let sized = |id| {
-        let mut cfg = Node::config(id, "127.0.0.1:0".parse().unwrap());
-        cfg.raft.snapshot_chunk_size_kib = Some(512);
-        Node::boot_config(&cfg, tempfile::tempdir().unwrap())
-    };
-    let [leader, a, b] = protocol_cluster_with_leader(sized(2));
+    let [leader, a, b] = protocol_cluster_with_leader(snapshot_node(2, Some(512), None));
     let small = attach_learner(&leader, 5);
-    let large = join_learner(&leader, sized(6));
+    let large = join_learner(&leader, snapshot_node(6, Some(512), None));
     let index = leader.gateway.record_guarded_protocol().unwrap();
     for peer in [&small, &large] {
         peer.wait_applied(index);
@@ -1358,7 +1363,7 @@ fn snapshot_chunk_size_respects_each_learners_limit() {
     for peer in [&small, &large] {
         peer.faults.offline.store(false, Ordering::SeqCst);
     }
-    for (peer, json, raw) in [(&small, 2, 2), (&large, 1, 3)] {
+    for (peer, json, raw) in [(&small, 1, 4), (&large, 1, 3)] {
         peer.wait_applied(applied.index);
         leader.wait_matched(peer.id, applied.index);
         let installed = peer
@@ -1383,7 +1388,12 @@ fn snapshot_chunk_size_respects_each_learners_limit() {
 
 #[test]
 fn snapshot_recovers_through_a_json_only_proxy() {
-    check_snapshot_transfer(TransferFault::MissingRawRoute, 5_000);
+    check_snapshot_transfer_with_sizes(
+        TransferFault::MissingRawRoute,
+        5_000,
+        Some(1024),
+        Some(1024),
+    );
 }
 
 #[test]
@@ -1394,6 +1404,16 @@ fn snapshot_retries_a_raw_chunk_after_the_learner_received_it() {
 #[test]
 fn snapshot_recovers_after_losing_the_final_acknowledgement() {
     check_snapshot_transfer(TransferFault::FinalReply, 1_000);
+}
+
+#[test]
+fn snapshot_retries_only_the_unacknowledged_frame_of_a_split_chunk() {
+    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 2_000, Some(1024), None);
+}
+
+#[test]
+fn snapshot_recognizes_a_retried_tail_larger_than_the_default_limit() {
+    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 2_000, Some(1024), Some(1024));
 }
 
 #[test]
@@ -1414,7 +1434,7 @@ fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
     learner.faults.offline.store(false, Ordering::SeqCst);
     learner.wait_applied(applied.index);
     leader.wait_matched(learner.id, applied.index);
-    learner.gateway.consensus_handle.block_on(async {
+    let (image, last) = learner.gateway.consensus_handle.block_on(async {
         let image = learner.raft.get_snapshot().await.unwrap().unwrap();
         let bytes = image.snapshot.get_ref();
         let offset = snapshot_wire::CHUNK_BYTES;
@@ -1425,7 +1445,7 @@ fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
                 .with_raft_state(|s| *s.vote_ref())
                 .await
                 .unwrap(),
-            meta: image.meta,
+            meta: image.meta.clone(),
             offset: offset as u64,
             data: bytes[offset..].to_vec(),
             done: true,
@@ -1451,7 +1471,38 @@ fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
         for chunk in wrong {
             assert!(!send(chunk).await.unwrap().status().is_success());
         }
-        assert!(send(last).await.unwrap().status().is_success());
+        assert!(send(last.clone()).await.unwrap().status().is_success());
+        (image, last)
+    });
+
+    // Replace the snapshot between reading its tail and checking the Raft state.
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("next", "snapshot".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    let newer = snapshot_and_purge(&leader);
+    assert!(newer.index > applied.index);
+    let replacement = leader
+        .gateway
+        .consensus_handle
+        .block_on(leader.raft.get_snapshot())
+        .unwrap()
+        .unwrap();
+    learner.gateway.consensus_handle.block_on(async {
+        learner
+            .raft
+            .install_full_snapshot(last.vote, replacement)
+            .await
+            .unwrap();
+        let (vote, meta, committed) = learner
+            .raft
+            .with_raft_state(|s| (*s.vote_ref(), s.snapshot_meta.clone(), s.committed))
+            .await
+            .unwrap();
+        assert_eq!(vote, last.vote);
+        assert_eq!(meta.last_log_id, Some(newer));
+        assert!(committed >= Some(applied));
+        assert!(!crate::raft_routes::confirm_installed_tail(&learner.raft, &last, image).await);
     });
     for node in [learner, leader, a, b] {
         node.stop();
@@ -1532,12 +1583,19 @@ fn write_snapshot_rows(leader: &Node, value: &str) {
 }
 
 fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
+    check_snapshot_transfer_with_sizes(fault, timeout_ms, None, None);
+}
+
+fn check_snapshot_transfer_with_sizes(
+    fault: TransferFault,
+    timeout_ms: u32,
+    sender_kib: Option<u32>,
+    receiver_kib: Option<u32>,
+) {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
-    let mut cfg = Node::config(2, "127.0.0.1:0".parse().unwrap());
-    cfg.raft.install_snapshot_timeout_ms = std::num::NonZeroU32::new(timeout_ms);
-    let leader = Node::boot_config(&cfg, tempfile::tempdir().unwrap());
+    let leader = snapshot_node(2, sender_kib, Some(timeout_ms));
     let [leader, a, b] = protocol_cluster_with_leader(leader);
-    let learner = attach_learner(&leader, 5);
+    let learner = join_learner(&leader, snapshot_node(5, receiver_kib, None));
     let index = leader.gateway.record_guarded_protocol().unwrap();
     learner.wait_applied(index);
     learner.faults.offline.store(true, Ordering::SeqCst);
@@ -1550,12 +1608,14 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
         .block_on(leader.raft.get_snapshot())
         .unwrap()
         .unwrap();
-    let chunks = snapshot
-        .snapshot
-        .get_ref()
-        .len()
-        .div_ceil(snapshot_wire::CHUNK_BYTES);
-    assert!(chunks >= 3);
+    let size = snapshot.snapshot.get_ref().len();
+    assert!(size > 2 * snapshot_wire::CHUNK_BYTES);
+    let chunks = if receiver_kib.is_some() && matches!(fault, TransferFault::FinalReply) {
+        assert!(size <= 1024 * 1024);
+        2 // JSON prefix and a single large raw tail.
+    } else {
+        size.div_ceil(snapshot_wire::CHUNK_BYTES)
+    };
     let faults = &learner.faults;
     #[cfg(feature = "snapshot-install-tests")]
     let mut delay = None;

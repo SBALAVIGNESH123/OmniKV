@@ -182,10 +182,18 @@ async fn installed_tail_matches(
     raft: &OmniRaft,
     last: &InstallSnapshotRequest<TypeConfig>,
 ) -> bool {
-    let Ok(offset) = usize::try_from(last.offset) else {
+    let Ok(Some(installed)) = raft.get_snapshot().await else {
         return false;
     };
-    let Ok(Some(installed)) = raft.get_snapshot().await else {
+    confirm_installed_tail(raft, last, installed).await
+}
+
+pub async fn confirm_installed_tail(
+    raft: &OmniRaft,
+    last: &InstallSnapshotRequest<TypeConfig>,
+    installed: openraft::Snapshot<TypeConfig>,
+) -> bool {
+    let Ok(offset) = usize::try_from(last.offset) else {
         return false;
     };
     if installed.meta != last.meta
