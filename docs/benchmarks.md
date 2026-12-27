@@ -481,6 +481,12 @@ done
 | `OMNIKV_RECOVERY_DELAY_MS` | 20 | Delay before handling each snapshot request (0–1000 ms) |
 | `OMNIKV_RECOVERY_RATE` | 25 | Scheduled batches per second (1–10000) |
 | `OMNIKV_RECOVERY_WRITES` | 100 | Foreground batches (2–100000) |
+| `OMNIKV_RECOVERY_TIMEOUT_SECS` | 15 | Seconds to wait for learners after the writer finishes (1–86400) |
+
+For large snapshots or slow links, increase `OMNIKV_RECOVERY_TIMEOUT_SECS`.
+Allow for the delay on each request, time to install the snapshot and
+queueing when more than two learners recover. The report records this
+limit in `workload.timeout_secs`. Raft RPC deadlines stay unchanged.
 
 One writer issues batches in order and keeps the original schedule when
 it falls behind. Each batch creates a key and overwrites another. The
@@ -492,6 +498,8 @@ Use a dataset large enough for raw continuations. The test requires a
 whole commit between the first and last snapshot request arrivals on
 each recovering learner and no snapshot requests on healthy learners.
 Increase the write count or delay if the transfer window is too short.
+If a queued learner starts after the last write, increase the write
+count to keep the writer active. A longer timeout alone cannot add overlap.
 
 Times are relative to the start of reconnection. `call_ns` measures
 commit duration. `scheduled_to_finish_ns` includes backlog. Both use

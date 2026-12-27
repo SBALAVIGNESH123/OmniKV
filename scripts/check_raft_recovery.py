@@ -60,8 +60,12 @@ def check(report, learners):
     for i, (peer, progress) in enumerate(zip(peers, samples["progress"])):
         recovering = i < learners
         require(peer["recovering"] is recovering, "wrong recovery target")
-        index = progress["caught_up_index"]
+        index = progress.get("caught_up_index")
+        require(index is not None, "missing catch-up index")
+        require(type(index) is int, "invalid catch-up index")
         require(base < index <= base + len(writes), "bad catch-up index")
+        for field in ("first_write_ns", "caught_up_ns", "last_write_ns"):
+            require(type(progress.get(field)) is int, f"missing or invalid {field}")
         require(writes[0]["start_ns"] <= progress["first_write_ns"]
                 <= progress["caught_up_ns"] <= progress["last_write_ns"],
                 "invalid progress times")

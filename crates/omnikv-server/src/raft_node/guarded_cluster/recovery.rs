@@ -12,6 +12,7 @@ struct Workload {
     seed_rows: u32,
     chunk_kib: u32,
     delay_ms: u32,
+    timeout_secs: u32,
 }
 
 fn setting(name: &str, default: u32, range: std::ops::RangeInclusive<u32>) -> u32 {
@@ -223,7 +224,7 @@ fn measure(
         }
         writer.join().unwrap()
     });
-    let until = Instant::now() + WAIT;
+    let until = Instant::now() + Duration::from_secs(u64::from(load.timeout_secs));
     loop {
         samples.observe(leader, learners, start, base, last);
         if samples
@@ -233,7 +234,11 @@ fn measure(
         {
             break;
         }
-        assert!(Instant::now() < until, "learner did not catch up");
+        assert!(
+            Instant::now() < until,
+            "learner did not catch up within {}s after the writer finished (OMNIKV_RECOVERY_TIMEOUT_SECS)",
+            load.timeout_secs
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     (writes, samples)
@@ -320,6 +325,7 @@ fn recovery_under_load() {
         seed_rows: setting("ROWS", 64, 1..=1024),
         chunk_kib: setting("CHUNK_KIB", 256, 64..=4096),
         delay_ms: setting("DELAY_MS", 20, 0..=1000),
+        timeout_secs: setting("TIMEOUT_SECS", 15, 1..=86_400),
     };
     let node = |id| snapshot_node(id, Some(load.chunk_kib), None);
     let [leader, a, b] = protocol_cluster_with_leader(node(2));
