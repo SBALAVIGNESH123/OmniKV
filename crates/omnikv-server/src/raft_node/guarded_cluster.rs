@@ -30,9 +30,11 @@ struct Faults {
     resume_snapshot: tokio::sync::Notify,
     lose_raw_reply: AtomicBool,
     lose_final_reply: AtomicBool,
+    replace_stream: std::sync::Mutex<Option<std::sync::Weak<OmniRaft>>>,
     snapshot_requests: AtomicUsize,
     json_chunks: AtomicUsize,
     hide_raw_route: AtomicBool,
+    limit_raw_body: AtomicBool,
     raw_replies: AtomicUsize,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
@@ -47,14 +49,37 @@ impl Faults {
         if self.hide_raw_route.load(Ordering::SeqCst) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let (req, done) = if self.lose_raw_reply.load(Ordering::SeqCst)
+        let limited = self.limit_raw_body.load(Ordering::SeqCst);
+        let replace = self.replace_stream.lock().unwrap().take();
+        let (req, done) = if replace.is_some()
+            || limited
+            || self.lose_raw_reply.load(Ordering::SeqCst)
             || self.lose_final_reply.load(Ordering::SeqCst)
         {
             let (parts, body) = req.into_parts();
             let bytes = axum::body::to_bytes(body, crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES)
                 .await
                 .unwrap();
-            let done = snapshot_wire::decode(&bytes).unwrap().done;
+            if limited && bytes.len() > snapshot_wire::MAX_FRAME_BYTES {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+            let mut frame =
+                snapshot_wire::decode_with_limit(&bytes, snapshot_wire::MAX_CHUNK_BYTES).unwrap();
+            let done = frame.done;
+            if let Some(receiver) = replace {
+                assert_eq!(frame.offset, snapshot_wire::CHUNK_BYTES as u64);
+                // A new stream evicts the acknowledged prefix before this frame arrives.
+                frame.meta.snapshot_id.push_str("-replacement");
+                frame.offset = 0;
+                frame.done = false;
+                frame.data.truncate(1);
+                receiver
+                    .upgrade()
+                    .unwrap()
+                    .install_snapshot(frame)
+                    .await
+                    .unwrap();
+            }
             (
                 axum::extract::Request::from_parts(parts, bytes.into()),
                 done,
@@ -234,6 +259,14 @@ impl Node {
             blocked,
             dir,
         }
+    }
+
+    fn snapshot(&self) -> openraft::Snapshot<omni_engine::raft_impl::TypeConfig> {
+        self.gateway
+            .consensus_handle
+            .block_on(self.raft.get_snapshot())
+            .unwrap()
+            .unwrap()
     }
 
     fn wait_applied(&self, index: u64) {
@@ -1147,7 +1180,10 @@ fn protocol_record_survives_election_and_refreshes_after_rejoin() {
 }
 
 fn attach_learner(leader: &Node, id: u64) -> Node {
-    let learner = Node::start(id);
+    join_learner(leader, Node::start(id))
+}
+
+fn join_learner(leader: &Node, learner: Node) -> Node {
     let gateway = &leader.gateway;
     gateway
         .consensus_handle
@@ -1321,9 +1357,66 @@ fn raw_snapshot_route_checks_credentials_before_decoding() {
     node.stop();
 }
 
+fn snapshot_node(id: u64, kib: Option<u32>, timeout_ms: Option<u32>) -> Node {
+    let mut cfg = Node::config(id, "127.0.0.1:0".parse().unwrap());
+    cfg.raft.snapshot_chunk_size_kib = kib;
+    cfg.raft.install_snapshot_timeout_ms =
+        timeout_ms.map(|ms| std::num::NonZeroU32::new(ms).unwrap());
+    Node::boot_config(&cfg, tempfile::tempdir().unwrap())
+}
+
+#[test]
+fn snapshot_chunk_size_respects_each_learners_limit() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster_with_leader(snapshot_node(2, Some(512), None));
+    let small = attach_learner(&leader, 5);
+    let large = join_learner(&leader, snapshot_node(6, Some(512), None));
+    let proxied = join_learner(&leader, snapshot_node(7, Some(512), None));
+    proxied.faults.limit_raw_body.store(true, Ordering::SeqCst);
+    let index = leader.gateway.record_guarded_protocol().unwrap();
+    for peer in [&small, &large, &proxied] {
+        peer.wait_applied(index);
+        peer.faults.offline.store(true, Ordering::SeqCst);
+    }
+    for n in 0..49 {
+        let mut batch = WriteBatch::new();
+        batch
+            .set(&format!("sized-{n}"), "x".repeat(32 * 1024))
+            .unwrap();
+        leader.db.commit_batch(&batch).unwrap();
+    }
+    let applied = snapshot_and_purge(&leader);
+    let image = leader.snapshot();
+    assert_eq!(image.snapshot.get_ref().len().div_ceil(512 * 1024), 4);
+    for peer in [&small, &large, &proxied] {
+        peer.faults.offline.store(false, Ordering::SeqCst);
+    }
+    for (peer, raw, rejected) in [(&small, 6, 0), (&large, 4, 0), (&proxied, 6, 1)] {
+        peer.wait_applied(applied.index);
+        leader.wait_matched(peer.id, applied.index);
+        let installed = peer.snapshot();
+        assert_eq!(installed.meta, image.meta);
+        assert_eq!(installed.snapshot, image.snapshot);
+        assert_eq!(peer.faults.json_chunks.load(Ordering::SeqCst), 1);
+        assert_eq!(peer.faults.raw_replies.load(Ordering::SeqCst), raw);
+        assert_eq!(
+            peer.faults.snapshot_requests.load(Ordering::SeqCst),
+            1 + raw + rejected
+        );
+    }
+    for node in [small, large, proxied, leader, a, b] {
+        node.stop();
+    }
+}
+
 #[test]
 fn snapshot_recovers_through_a_json_only_proxy() {
-    check_snapshot_transfer(TransferFault::MissingRawRoute, 5_000);
+    check_snapshot_transfer_with_sizes(
+        TransferFault::MissingRawRoute,
+        5_000,
+        Some(1024),
+        Some(1024),
+    );
 }
 
 #[test]
@@ -1332,8 +1425,28 @@ fn snapshot_retries_a_raw_chunk_after_the_learner_received_it() {
 }
 
 #[test]
+fn snapshot_restarts_a_split_chunk_after_the_learner_loses_its_stream() {
+    check_snapshot_transfer_with_sizes(TransferFault::StreamLost, 5_000, Some(1024), None);
+}
+
+#[test]
+fn snapshot_restarts_when_the_final_frame_has_no_stream_or_installed_tail() {
+    check_snapshot_transfer_with_sizes(TransferFault::StreamLost, 5_000, Some(1024), Some(1024));
+}
+
+#[test]
 fn snapshot_recovers_after_losing_the_final_acknowledgement() {
     check_snapshot_transfer(TransferFault::FinalReply, 1_000);
+}
+
+#[test]
+fn snapshot_retries_only_the_unacknowledged_frame_of_a_split_chunk() {
+    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 2_000, Some(1024), None);
+}
+
+#[test]
+fn snapshot_recognizes_a_retried_tail_larger_than_the_default_limit() {
+    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 2_000, Some(1024), Some(1024));
 }
 
 #[test]
@@ -1354,7 +1467,7 @@ fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
     learner.faults.offline.store(false, Ordering::SeqCst);
     learner.wait_applied(applied.index);
     leader.wait_matched(learner.id, applied.index);
-    learner.gateway.consensus_handle.block_on(async {
+    let (image, last) = learner.gateway.consensus_handle.block_on(async {
         let image = learner.raft.get_snapshot().await.unwrap().unwrap();
         let bytes = image.snapshot.get_ref();
         let offset = snapshot_wire::CHUNK_BYTES;
@@ -1365,7 +1478,7 @@ fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
                 .with_raft_state(|s| *s.vote_ref())
                 .await
                 .unwrap(),
-            meta: image.meta,
+            meta: image.meta.clone(),
             offset: offset as u64,
             data: bytes[offset..].to_vec(),
             done: true,
@@ -1391,7 +1504,33 @@ fn snapshot_ack_requires_the_installed_tail_and_current_vote() {
         for chunk in wrong {
             assert!(!send(chunk).await.unwrap().status().is_success());
         }
-        assert!(send(last).await.unwrap().status().is_success());
+        assert!(send(last.clone()).await.unwrap().status().is_success());
+        (image, last)
+    });
+
+    // Replace the snapshot between reading its tail and checking the Raft state.
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("next", "snapshot".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    let newer = snapshot_and_purge(&leader);
+    assert!(newer.index > applied.index);
+    let replacement = leader.snapshot();
+    learner.gateway.consensus_handle.block_on(async {
+        learner
+            .raft
+            .install_full_snapshot(last.vote, replacement)
+            .await
+            .unwrap();
+        let (vote, meta, committed) = learner
+            .raft
+            .with_raft_state(|s| (*s.vote_ref(), s.snapshot_meta.clone(), s.committed))
+            .await
+            .unwrap();
+        assert_eq!(vote, last.vote);
+        assert_eq!(meta.last_log_id, Some(newer));
+        assert!(committed >= Some(applied));
+        assert!(!crate::raft_routes::confirm_installed_tail(&learner.raft, &last, image).await);
     });
     for node in [learner, leader, a, b] {
         node.stop();
@@ -1413,6 +1552,7 @@ fn snapshot_slow_install_recovers_after_timeout() {
 #[derive(Clone, Copy)]
 enum TransferFault {
     MissingRawRoute,
+    StreamLost,
     MiddleReply,
     FinalReply,
     #[cfg(feature = "snapshot-install-tests")]
@@ -1472,35 +1612,47 @@ fn write_snapshot_rows(leader: &Node, value: &str) {
 }
 
 fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
+    check_snapshot_transfer_with_sizes(fault, timeout_ms, None, None);
+}
+
+fn expected_snapshot_frames(fault: TransferFault, receiver_kib: Option<u32>, size: usize) -> usize {
+    assert!(size > 2 * snapshot_wire::CHUNK_BYTES);
+    if receiver_kib.is_some()
+        && matches!(fault, TransferFault::FinalReply | TransferFault::StreamLost)
+    {
+        assert!(size <= 1024 * 1024);
+        2 // JSON prefix and a single large raw tail.
+    } else {
+        size.div_ceil(snapshot_wire::CHUNK_BYTES)
+    }
+}
+
+fn check_snapshot_transfer_with_sizes(
+    fault: TransferFault,
+    timeout_ms: u32,
+    sender_kib: Option<u32>,
+    receiver_kib: Option<u32>,
+) {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
-    let mut cfg = Node::config(2, "127.0.0.1:0".parse().unwrap());
-    cfg.raft.install_snapshot_timeout_ms = std::num::NonZeroU32::new(timeout_ms);
-    let leader = Node::boot_config(&cfg, tempfile::tempdir().unwrap());
+    let leader = snapshot_node(2, sender_kib, Some(timeout_ms));
     let [leader, a, b] = protocol_cluster_with_leader(leader);
-    let learner = attach_learner(&leader, 5);
+    let learner = join_learner(&leader, snapshot_node(5, receiver_kib, None));
     let index = leader.gateway.record_guarded_protocol().unwrap();
     learner.wait_applied(index);
     learner.faults.offline.store(true, Ordering::SeqCst);
     let value = "x".repeat(32 * 1024);
     write_snapshot_rows(&leader, &value);
     let applied = snapshot_and_purge(&leader);
-    let snapshot = leader
-        .gateway
-        .consensus_handle
-        .block_on(leader.raft.get_snapshot())
-        .unwrap()
-        .unwrap();
-    let chunks = snapshot
-        .snapshot
-        .get_ref()
-        .len()
-        .div_ceil(snapshot_wire::CHUNK_BYTES);
-    assert!(chunks >= 3);
+    let snapshot = leader.snapshot();
+    let chunks = expected_snapshot_frames(fault, receiver_kib, snapshot.snapshot.get_ref().len());
     let faults = &learner.faults;
     #[cfg(feature = "snapshot-install-tests")]
     let mut delay = None;
     match fault {
         TransferFault::MissingRawRoute => faults.hide_raw_route.store(true, Ordering::SeqCst),
+        TransferFault::StreamLost => {
+            *faults.replace_stream.lock().unwrap() = Some(Arc::downgrade(&learner.raft));
+        }
         TransferFault::MiddleReply => faults.lose_raw_reply.store(true, Ordering::SeqCst),
         TransferFault::FinalReply => faults.lose_final_reply.store(true, Ordering::SeqCst),
         #[cfg(feature = "snapshot-install-tests")]
@@ -1542,6 +1694,15 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
             assert!(!faults.lose_raw_reply.load(Ordering::SeqCst));
             assert!(faults.raw_replies.load(Ordering::SeqCst) >= chunks);
         }
+        TransferFault::StreamLost => {
+            assert_eq!(faults.json_chunks.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                requests,
+                chunks + 2,
+                "expected one prefix and one rejected continuation before restart"
+            );
+            assert_eq!(faults.raw_replies.load(Ordering::SeqCst), chunks - 1);
+        }
         TransferFault::FinalReply => {
             assert!(!faults.lose_final_reply.load(Ordering::SeqCst));
             assert_eq!(faults.json_chunks.load(Ordering::SeqCst), 1);
@@ -1558,12 +1719,7 @@ fn check_snapshot_transfer(fault: TransferFault, timeout_ms: u32) {
             }
         }
     }
-    let installed = learner
-        .gateway
-        .consensus_handle
-        .block_on(learner.raft.get_snapshot())
-        .unwrap()
-        .unwrap();
+    let installed = learner.snapshot();
     assert_eq!(installed.meta, snapshot.meta);
     assert_eq!(installed.snapshot, snapshot.snapshot);
     check_learner_restart(&leader, learner, &value, applied.index, latest);

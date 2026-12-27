@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 pub const PATH: &str = "/raft/snapshot/v1";
 pub const HEADER: &str = "x-omnikv-snapshot";
 pub const VERSION: &str = "raw-v1";
+pub const RESTART: &str = "restart-v1";
 pub const CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+pub const LIMIT_HEADER: &str = "x-omnikv-snapshot-max-bytes";
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_FRAME_BYTES: usize = MAX_HEADER_BYTES + 1 + CHUNK_BYTES;
 
@@ -21,10 +24,11 @@ struct Header<M = openraft::SnapshotMeta<u64, OmniNode>> {
     len: usize,
 }
 
-pub(super) fn encode(
+pub(super) fn encode_with_limit(
     req: &InstallSnapshotRequest<TypeConfig>,
+    limit: usize,
 ) -> serde_json::Result<Option<Vec<u8>>> {
-    if !(1..=CHUNK_BYTES).contains(&req.data.len()) {
+    if !(1..=limit.min(MAX_CHUNK_BYTES)).contains(&req.data.len()) {
         return Ok(None);
     }
     let header = Header {
@@ -45,7 +49,12 @@ pub(super) fn encode(
 }
 
 pub fn decode(body: &[u8]) -> Option<InstallSnapshotRequest<TypeConfig>> {
-    if body.len() > MAX_FRAME_BYTES {
+    decode_with_limit(body, CHUNK_BYTES)
+}
+
+pub fn decode_with_limit(body: &[u8], limit: usize) -> Option<InstallSnapshotRequest<TypeConfig>> {
+    let limit = limit.min(MAX_CHUNK_BYTES);
+    if body.len() > MAX_HEADER_BYTES + 1 + limit {
         return None;
     }
     let end = body
@@ -54,7 +63,7 @@ pub fn decode(body: &[u8]) -> Option<InstallSnapshotRequest<TypeConfig>> {
         .position(|byte| *byte == b'\n')?;
     let header: Header = serde_json::from_slice(&body[..end]).ok()?;
     let data = &body[end + 1..];
-    if data.len() != header.len || !(1..=CHUNK_BYTES).contains(&header.len) || header.offset == 0 {
+    if data.len() != header.len || !(1..=limit).contains(&header.len) || header.offset == 0 {
         return None;
     }
     header.offset.checked_add(header.len as u64)?;
@@ -71,6 +80,10 @@ pub fn decode(body: &[u8]) -> Option<InstallSnapshotRequest<TypeConfig>> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn encode(req: &InstallSnapshotRequest<TypeConfig>) -> serde_json::Result<Option<Vec<u8>>> {
+        encode_with_limit(req, CHUNK_BYTES)
+    }
 
     proptest! {
         #[test]
@@ -101,6 +114,37 @@ mod tests {
             done: true,
             data: (0..=255).cycle().take(len).collect(),
         }
+    }
+
+    #[test]
+    fn larger_frames_require_both_peer_limits() {
+        let request = chunk(MAX_CHUNK_BYTES);
+        assert!(encode(&request).unwrap().is_none());
+        let frame = encode_with_limit(&request, MAX_CHUNK_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(decode(&frame).is_none());
+        assert!(decode_with_limit(&frame, MAX_CHUNK_BYTES - 1).is_none());
+        assert_eq!(decode_with_limit(&frame, MAX_CHUNK_BYTES), Some(request));
+        assert!(
+            encode_with_limit(&chunk(MAX_CHUNK_BYTES + 1), usize::MAX)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn maximum_payload_checks_the_exclusive_end_offset() {
+        let mut req = chunk(MAX_CHUNK_BYTES);
+        req.offset = u64::MAX - MAX_CHUNK_BYTES as u64;
+        let frame = encode_with_limit(&req, MAX_CHUNK_BYTES).unwrap().unwrap();
+        assert_eq!(
+            decode_with_limit(&frame, MAX_CHUNK_BYTES).as_ref(),
+            Some(&req)
+        );
+        req.offset += 1;
+        let overflow = encode_with_limit(&req, MAX_CHUNK_BYTES).unwrap().unwrap();
+        assert!(decode_with_limit(&overflow, MAX_CHUNK_BYTES).is_none());
     }
 
     #[test]

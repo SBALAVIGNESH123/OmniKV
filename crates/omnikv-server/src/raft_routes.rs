@@ -47,8 +47,16 @@ fn apply_raft_rpc_layers(router: axum::Router, auth_token: String) -> axum::Rout
         ))
 }
 
+fn raw_chunk_limit(raft: &OmniRaft) -> usize {
+    let configured = raft.config().snapshot_max_chunk_size;
+    usize::try_from(configured)
+        .unwrap_or(snapshot_wire::CHUNK_BYTES)
+        .clamp(snapshot_wire::CHUNK_BYTES, snapshot_wire::MAX_CHUNK_BYTES)
+}
+
 pub fn build_raft_router(state: RaftState) -> axum::Router {
     let auth_token = state.auth_token.clone();
+    let frame_limit = snapshot_wire::MAX_HEADER_BYTES + 1 + raw_chunk_limit(&state.raft);
     let router = axum::Router::new()
         .route("/raft/append", axum::routing::post(raft_append_handler))
         .route(GUARDED_APPEND, axum::routing::post(raft_append_handler))
@@ -58,9 +66,8 @@ pub fn build_raft_router(state: RaftState) -> axum::Router {
         .route("/raft/snapshot", axum::routing::post(raft_snapshot_handler))
         .route(
             snapshot_wire::PATH,
-            axum::routing::post(raft_raw_snapshot_handler).layer(
-                axum::extract::DefaultBodyLimit::max(snapshot_wire::MAX_FRAME_BYTES),
-            ),
+            axum::routing::post(raft_raw_snapshot_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(frame_limit)),
         )
         .with_state(state);
     apply_raft_rpc_layers(router, auth_token)
@@ -120,7 +127,7 @@ async fn raft_raw_snapshot_handler(
     state: State<RaftState>,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
-    let Some(req) = snapshot_wire::decode(&body) else {
+    let Some(req) = snapshot_wire::decode_with_limit(&body, raw_chunk_limit(&state.raft)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     raft_snapshot_handler(state, Json(req))
@@ -132,9 +139,10 @@ async fn raft_snapshot_handler(
     State(state): State<RaftState>,
     Json(req): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> impl IntoResponse {
+    let limit = raw_chunk_limit(&state.raft);
+    let advertise = req.offset == 0 && !req.done;
     let retry =
-        (req.done && req.offset != 0 && (1..=snapshot_wire::CHUNK_BYTES).contains(&req.data.len()))
-            .then(|| req.clone());
+        (req.done && req.offset != 0 && (1..=limit).contains(&req.data.len())).then(|| req.clone());
     let result = state.raft.install_snapshot(req).await;
     let result = match result {
         Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(_)))
@@ -143,14 +151,32 @@ async fn raft_snapshot_handler(
         {
             Ok(InstallSnapshotResponse { vote: last.vote })
         }
+        Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch)))
+            if mismatch.expect.offset == 0 && mismatch.got.offset != 0 =>
+        {
+            return (
+                StatusCode::CONFLICT,
+                [(snapshot_wire::HEADER, snapshot_wire::RESTART)],
+            )
+                .into_response();
+        }
         other => other,
     };
     match result {
-        Ok(resp) => (
-            [(snapshot_wire::HEADER, snapshot_wire::VERSION)],
-            Json(resp),
-        )
-            .into_response(),
+        Ok(resp) => {
+            let mut response = (
+                [(snapshot_wire::HEADER, snapshot_wire::VERSION)],
+                Json(resp),
+            )
+                .into_response();
+            if advertise && limit > snapshot_wire::CHUNK_BYTES {
+                response.headers_mut().insert(
+                    snapshot_wire::LIMIT_HEADER,
+                    axum::http::HeaderValue::from(limit),
+                );
+            }
+            response
+        }
         Err(e) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             format!("install_snapshot error: {}", e),
@@ -165,10 +191,18 @@ async fn installed_tail_matches(
     raft: &OmniRaft,
     last: &InstallSnapshotRequest<TypeConfig>,
 ) -> bool {
-    let Ok(offset) = usize::try_from(last.offset) else {
+    let Ok(Some(installed)) = raft.get_snapshot().await else {
         return false;
     };
-    let Ok(Some(installed)) = raft.get_snapshot().await else {
+    confirm_installed_tail(raft, last, installed).await
+}
+
+pub async fn confirm_installed_tail(
+    raft: &OmniRaft,
+    last: &InstallSnapshotRequest<TypeConfig>,
+    installed: openraft::Snapshot<TypeConfig>,
+) -> bool {
+    let Ok(offset) = usize::try_from(last.offset) else {
         return false;
     };
     if installed.meta != last.meta

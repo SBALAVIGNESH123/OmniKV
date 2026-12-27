@@ -174,6 +174,50 @@ async fn snapshot_falls_back_only_for_missing_raw_routes() {
 }
 
 #[tokio::test]
+async fn snapshot_stops_a_split_chunk_on_a_higher_vote_from_a_json_peer() {
+    use omni_engine::raft_impl::TypeConfig;
+    use omni_engine::raft_network::snapshot_wire::CHUNK_BYTES;
+    use openraft::raft::{InstallSnapshotRequest, InstallSnapshotResponse};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = BasicNode::new(listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let higher = openraft::Vote::new_committed(2, 2);
+    let router = Router::new().route(
+        "/raft/snapshot",
+        post(move |Json(req): Json<InstallSnapshotRequest<TypeConfig>>| {
+            let tx = tx.clone();
+            async move {
+                tx.send((req.offset, req.data.len(), req.done)).unwrap();
+                let vote = if req.offset == 0 { req.vote } else { higher };
+                Json(InstallSnapshotResponse { vote })
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut peer = OmniNetwork::new("peer").new_client(2, &target).await;
+    let req = InstallSnapshotRequest {
+        vote: openraft::Vote::new_committed(1, 1),
+        meta: openraft::SnapshotMeta::default(),
+        offset: 0,
+        data: vec![1; 3 * CHUNK_BYTES],
+        done: true,
+    };
+    let reply = peer
+        .install_snapshot(req, RPCOption::new(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(reply.vote, higher);
+    assert_eq!(rx.try_recv().unwrap(), (0, CHUNK_BYTES, false));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        (CHUNK_BYTES as u64, CHUNK_BYTES, false)
+    );
+    assert!(rx.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn snapshot_http_timeout_reports_the_rpc_budget_and_peer() {
     use omni_engine::raft_impl::TypeConfig;
     use openraft::error::RPCError;

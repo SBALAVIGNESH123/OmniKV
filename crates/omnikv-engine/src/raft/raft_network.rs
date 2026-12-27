@@ -1,4 +1,6 @@
-use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError};
+use openraft::error::{
+    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, SnapshotMismatch,
+};
 use openraft::network::{RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -212,14 +214,19 @@ impl OmniNetwork {
     }
 }
 
+#[derive(Default)]
+struct SnapshotProgress {
+    // OpenRaft retries a whole chunk even if the peer accepted some of its frames.
+    confirmed_offset: u64,
+    restarted: bool,
+}
+
 pub struct OmniNetworkConnection {
     target_id: u64,
-    client: reqwest::Client,
-    snapshot_slots: Arc<Semaphore>,
-    raw_snapshot_id: Option<String>,
+    network: OmniNetwork,
+    raw_snapshot: Option<(String, usize)>,
+    progress: Option<SnapshotProgress>,
     target: OmniNode,
-    auth_token: String,
-    tls: bool,
 }
 
 #[expect(
@@ -232,13 +239,176 @@ impl RaftNetworkFactory<OmniTypeConfig> for OmniNetwork {
     async fn new_client(&mut self, target: u64, node: &OmniNode) -> Self::Network {
         OmniNetworkConnection {
             target_id: target,
-            client: self.client.clone(),
-            snapshot_slots: Arc::clone(&self.snapshot_slots),
-            raw_snapshot_id: None,
+            network: self.clone(),
+            raw_snapshot: None,
+            progress: None,
             target: node.clone(),
-            auth_token: self.auth_token.clone(),
-            tls: self.tls,
         }
+    }
+}
+
+fn snapshot_header(headers: &reqwest::header::HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all(snapshot_wire::HEADER).iter();
+    values.next().is_some_and(|value| value == expected) && values.next().is_none()
+}
+
+fn snapshot_limit(headers: &reqwest::header::HeaderMap) -> usize {
+    let mut values = headers.get_all(snapshot_wire::LIMIT_HEADER).iter();
+    let Some(value) = values.next() else {
+        return snapshot_wire::CHUNK_BYTES;
+    };
+    if values.next().is_some() {
+        return snapshot_wire::CHUNK_BYTES;
+    }
+    value
+        .to_str()
+        .ok()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (snapshot_wire::CHUNK_BYTES..=snapshot_wire::MAX_CHUNK_BYTES).contains(n))
+        .unwrap_or(snapshot_wire::CHUNK_BYTES)
+}
+
+impl OmniNetworkConnection {
+    fn stream_mismatch(
+        &mut self,
+        req: &InstallSnapshotRequest<OmniTypeConfig>,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Option<SnapshotMismatch> {
+        if req.offset == 0
+            || status != reqwest::StatusCode::CONFLICT
+            || !snapshot_header(headers, snapshot_wire::RESTART)
+        {
+            return None;
+        }
+        if let Some(progress) = &mut self.progress {
+            // OpenRaft resets its retry budget on a typed mismatch.
+            if progress.restarted {
+                return None;
+            }
+            progress.restarted = true;
+            progress.confirmed_offset = 0;
+        }
+        self.raw_snapshot = None;
+        let id = &req.meta.snapshot_id;
+        Some(SnapshotMismatch {
+            expect: (id, 0).into(),
+            got: (id, req.offset).into(),
+        })
+    }
+
+    fn raw_limit(&self, id: &str) -> Option<usize> {
+        self.raw_snapshot
+            .as_ref()
+            .filter(|(current, _)| current == id)
+            .map(|(_, limit)| *limit)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Forward OpenRaft's InstallSnapshot RPC error unchanged without boxing it for one call."
+    )]
+    async fn send_snapshot_chunk(
+        &mut self,
+        req: &InstallSnapshotRequest<OmniTypeConfig>,
+        started: tokio::time::Instant,
+        timeout: std::time::Duration,
+    ) -> Result<
+        Option<InstallSnapshotResponse<u64>>,
+        RPCError<u64, OmniNode, RaftError<u64, InstallSnapshotError>>,
+    > {
+        let scheme = if self.network.tls { "https" } else { "http" };
+        let first = req.offset == 0;
+        let raw = if let Some(limit) = self.raw_limit(&req.meta.snapshot_id) {
+            snapshot_wire::encode_with_limit(req, limit)
+                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?
+        } else {
+            None
+        };
+        let target = self.target_id;
+        let timed_out = || {
+            RPCError::Timeout(openraft::error::Timeout {
+                action: openraft::RPCTypes::InstallSnapshot,
+                id: req.vote.leader_id.node_id,
+                target,
+                timeout,
+            })
+        };
+        let transport_error = |error: reqwest::Error| {
+            if error.is_timeout() {
+                timed_out()
+            } else {
+                RPCError::Network(NetworkError::new(&error))
+            }
+        };
+        let post = |path: &str| {
+            self.network
+                .client
+                .post(format!("{scheme}://{}{path}", self.target.addr))
+                .header("x-omnikv-raft-auth", &self.network.auth_token)
+        };
+        let negotiate = first && !req.done;
+        let id = negotiate.then(|| req.meta.snapshot_id.clone());
+        let done = req.done;
+        let remaining = || {
+            timeout
+                .checked_sub(started.elapsed())
+                .filter(|d| !d.is_zero())
+        };
+        let mut response = None;
+        if let Some(body) = raw {
+            let resp = post(snapshot_wire::PATH)
+                .timeout(remaining().ok_or_else(timed_out)?)
+                .header("content-type", "application/octet-stream")
+                .body(body)
+                .send()
+                .await
+                .map_err(transport_error)?;
+            match resp.status() {
+                reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    if req.data.len() > snapshot_wire::CHUNK_BYTES =>
+                {
+                    // A proxy can accept smaller frames than the receiver advertises.
+                    self.raw_snapshot =
+                        Some((req.meta.snapshot_id.clone(), snapshot_wire::CHUNK_BYTES));
+                    return Ok(None);
+                }
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                    self.raw_snapshot = None;
+                }
+                _ => response = Some(resp),
+            }
+        }
+        let resp = if let Some(resp) = response {
+            resp
+        } else {
+            // A missing raw route or oversized header must not expand a large frame into JSON.
+            if req.data.len() > snapshot_wire::CHUNK_BYTES {
+                self.raw_snapshot = None;
+                return Ok(None);
+            }
+            let request = post("/raft/snapshot").json(req);
+            request
+                .timeout(remaining().ok_or_else(timed_out)?)
+                .send()
+                .await
+                .map_err(transport_error)?
+        };
+        if let Some(mismatch) = self.stream_mismatch(req, resp.status(), resp.headers()) {
+            let error = RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch));
+            return Err(RPCError::RemoteError(RemoteError::new(target, error)));
+        }
+        let resp = resp.error_for_status().map_err(transport_error)?;
+        let supported = snapshot_header(resp.headers(), snapshot_wire::VERSION);
+        let limit = snapshot_limit(resp.headers());
+        let res = resp.json().await.map_err(transport_error)?;
+        if done {
+            self.raw_snapshot = None;
+        } else if negotiate && supported {
+            self.raw_snapshot = id.map(|id| (id, limit));
+        }
+        Ok(Some(res))
     }
 }
 
@@ -248,7 +418,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         req: AppendEntriesRequest<OmniTypeConfig>,
         _option: openraft::network::RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, OmniNode, RaftError<u64>>> {
-        let scheme = if self.tls { "https" } else { "http" };
+        let scheme = if self.network.tls { "https" } else { "http" };
         // A peer can be replaced after admission. Never send guarded data
         // to the legacy route, including during follower catch-up.
         let mut path = "/raft/append";
@@ -265,9 +435,10 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         }
         let url = format!("{scheme}://{}{path}", self.target.addr);
         let resp = self
+            .network
             .client
             .post(&url)
-            .header("x-omnikv-raft-auth", &self.auth_token)
+            .header("x-omnikv-raft-auth", &self.network.auth_token)
             .json(&req)
             .send()
             .await
@@ -295,7 +466,9 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
     > {
         use openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
 
-        let slots = Arc::clone(&self.snapshot_slots);
+        let mut sender = self.network.new_client(self.target_id, &self.target).await;
+        sender.progress = Some(SnapshotProgress::default());
+        let slots = &self.network.snapshot_slots;
         let transfer = async {
             let waiting = GaugeGuard::enter(&RAFT_SNAPSHOT_WAITING);
             let _slot = slots
@@ -304,7 +477,8 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 .expect("snapshot semaphore stays open");
             drop(waiting);
             let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
-            Chunked::send_snapshot(self, vote, snapshot, std::future::pending(), option).await
+            Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
+                .await
         };
         tokio::select! {
             biased;
@@ -321,86 +495,55 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         InstallSnapshotResponse<u64>,
         RPCError<u64, OmniNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        let scheme = if self.tls { "https" } else { "http" };
-        // Negotiate anew on offset zero, even if the peer was replaced at the same address.
-        let first = req.offset == 0;
-        if first {
-            self.raw_snapshot_id = None;
-        }
-        let raw = if self.raw_snapshot_id.as_ref() == Some(&req.meta.snapshot_id) {
-            snapshot_wire::encode(&req).map_err(|e| RPCError::Network(NetworkError::new(&e)))?
-        } else {
-            None
-        };
-        let timeout = option.soft_ttl();
-        let timed_out = || {
-            RPCError::Timeout(openraft::error::Timeout {
-                action: openraft::RPCTypes::InstallSnapshot,
-                id: req.vote.leader_id.node_id,
-                target: self.target_id,
-                timeout,
-            })
-        };
-        let transport_error = |error: reqwest::Error| {
-            if error.is_timeout() {
-                timed_out()
-            } else {
-                RPCError::Network(NetworkError::new(&error))
-            }
-        };
-        let post = |path: &str| {
-            self.client
-                .post(format!("{scheme}://{}{path}", self.target.addr))
-                .header("x-omnikv-raft-auth", &self.auth_token)
-        };
-        let negotiate = first && !req.done;
-        let id = negotiate.then(|| req.meta.snapshot_id.clone());
-        let done = req.done;
         let started = tokio::time::Instant::now();
-        let mut response = None;
-        if let Some(body) = raw {
-            let resp = post(snapshot_wire::PATH)
-                .timeout(timeout)
-                .header("content-type", "application/octet-stream")
-                .body(body)
-                .send()
-                .await
-                .map_err(transport_error)?;
-            if matches!(
-                resp.status(),
-                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-            ) {
-                self.raw_snapshot_id = None;
+        let timeout = option.soft_ttl();
+        let end = req
+            .offset
+            .checked_add(req.data.len() as u64)
+            .ok_or_else(|| {
+                RPCError::Network(NetworkError::new(&std::io::Error::other(
+                    "snapshot offset overflow",
+                )))
+            })?;
+        let mut next = self
+            .progress
+            .as_ref()
+            .map(|progress| progress.confirmed_offset)
+            .filter(|n| (req.offset..end).contains(n))
+            .unwrap_or(req.offset);
+        if next == 0 {
+            self.raw_snapshot = None;
+        }
+        loop {
+            let limit = self
+                .raw_limit(&req.meta.snapshot_id)
+                .unwrap_or(snapshot_wire::CHUNK_BYTES);
+            let at = (next - req.offset) as usize;
+            let len = (req.data.len() - at).min(limit);
+            let fragment;
+            let frame = if len == req.data.len() {
+                &req
             } else {
-                response = Some(resp);
+                fragment = InstallSnapshotRequest {
+                    vote: req.vote,
+                    meta: req.meta.clone(),
+                    offset: next,
+                    done: req.done && at + len == req.data.len(),
+                    data: req.data[at..at + len].to_vec(),
+                };
+                &fragment
+            };
+            let Some(response) = self.send_snapshot_chunk(frame, started, timeout).await? else {
+                continue;
+            };
+            next += len as u64;
+            if response.vote > req.vote || next == end {
+                return Ok(response);
+            }
+            if let Some(progress) = &mut self.progress {
+                progress.confirmed_offset = next;
             }
         }
-        let resp = if let Some(resp) = response {
-            resp
-        } else {
-            let request = post("/raft/snapshot").json(&req);
-            let remaining = timeout
-                .checked_sub(started.elapsed())
-                .ok_or_else(timed_out)?;
-            request
-                .timeout(remaining)
-                .send()
-                .await
-                .map_err(transport_error)?
-        }
-        .error_for_status()
-        .map_err(transport_error)?;
-
-        let mut versions = resp.headers().get_all(snapshot_wire::HEADER).iter();
-        let supported = versions.next().is_some_and(|v| v == snapshot_wire::VERSION)
-            && versions.next().is_none();
-        let res = resp.json().await.map_err(transport_error)?;
-        if done {
-            self.raw_snapshot_id = None;
-        } else if negotiate && supported {
-            self.raw_snapshot_id = id;
-        }
-        Ok(res)
     }
 
     async fn vote(
@@ -408,12 +551,13 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         req: VoteRequest<u64>,
         _option: openraft::network::RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, OmniNode, RaftError<u64>>> {
-        let scheme = if self.tls { "https" } else { "http" };
+        let scheme = if self.network.tls { "https" } else { "http" };
         let url = format!("{scheme}://{}/raft/vote", self.target.addr);
         let resp = self
+            .network
             .client
             .post(&url)
-            .header("x-omnikv-raft-auth", &self.auth_token)
+            .header("x-omnikv-raft-auth", &self.network.auth_token)
             .json(&req)
             .send()
             .await
@@ -435,11 +579,88 @@ mod tests {
     use openraft::network::RPCOption;
     use std::time::Duration;
 
+    #[test]
+    fn snapshot_limit_requires_a_single_bounded_value() {
+        use reqwest::header::HeaderMap;
+        let mut headers = HeaderMap::new();
+        assert_eq!(snapshot_limit(&headers), snapshot_wire::CHUNK_BYTES);
+        for value in [
+            "0",
+            "65536",
+            "4194305",
+            "+1048576",
+            "invalid",
+            "524288,1048576",
+        ] {
+            headers.insert(snapshot_wire::LIMIT_HEADER, value.parse().unwrap());
+            assert_eq!(snapshot_limit(&headers), snapshot_wire::CHUNK_BYTES);
+        }
+        headers.insert(snapshot_wire::LIMIT_HEADER, "4194304".parse().unwrap());
+        assert_eq!(snapshot_limit(&headers), snapshot_wire::MAX_CHUNK_BYTES);
+        headers.append(snapshot_wire::LIMIT_HEADER, "1048576".parse().unwrap());
+        assert_eq!(snapshot_limit(&headers), snapshot_wire::CHUNK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn snapshot_restart_is_explicit_and_bounded_per_transfer() {
+        use reqwest::{StatusCode, header::HeaderMap};
+        let mut peer = OmniNetwork::default()
+            .new_client(2, &OmniNode::default())
+            .await;
+        let mut req = InstallSnapshotRequest {
+            vote: openraft::Vote::new_committed(1, 1),
+            meta: openraft::SnapshotMeta::default(),
+            offset: 42,
+            data: vec![1],
+            done: false,
+        };
+        let raw = Some((req.meta.snapshot_id.clone(), snapshot_wire::CHUNK_BYTES));
+        peer.raw_snapshot.clone_from(&raw);
+        peer.progress = Some(SnapshotProgress {
+            confirmed_offset: 42,
+            restarted: false,
+        });
+        let conflict = StatusCode::CONFLICT;
+        let mut headers = HeaderMap::new();
+        assert!(peer.stream_mismatch(&req, conflict, &headers).is_none());
+        headers.insert(
+            snapshot_wire::HEADER,
+            snapshot_wire::RESTART.parse().unwrap(),
+        );
+        headers.append(
+            snapshot_wire::HEADER,
+            snapshot_wire::RESTART.parse().unwrap(),
+        );
+        assert!(peer.stream_mismatch(&req, conflict, &headers).is_none());
+        headers.insert(
+            snapshot_wire::HEADER,
+            snapshot_wire::RESTART.parse().unwrap(),
+        );
+        assert!(
+            peer.stream_mismatch(&req, StatusCode::INTERNAL_SERVER_ERROR, &headers)
+                .is_none()
+        );
+        req.offset = 0;
+        assert!(peer.stream_mismatch(&req, conflict, &headers).is_none());
+        assert_eq!(peer.progress.as_ref().unwrap().confirmed_offset, 42);
+        assert_eq!(peer.raw_snapshot, raw);
+        req.offset = 42;
+        let mismatch = peer.stream_mismatch(&req, conflict, &headers).unwrap();
+        assert_eq!(mismatch.expect.offset, 0);
+        assert_eq!(mismatch.got.offset, req.offset);
+        assert_eq!(peer.progress.as_ref().unwrap().confirmed_offset, 0);
+        assert!(peer.raw_snapshot.is_none());
+        assert!(peer.stream_mismatch(&req, conflict, &headers).is_none());
+    }
+
     #[tokio::test]
     async fn cancelled_snapshot_does_not_take_a_send_slot() {
         let network = OmniNetwork::default();
         let mut peer = network.clone().new_client(2, &OmniNode::default()).await;
-        assert!(Arc::ptr_eq(&network.snapshot_slots, &peer.snapshot_slots));
+        assert!(Arc::ptr_eq(
+            &network.snapshot_slots,
+            &peer.network.snapshot_slots
+        ));
         let slots = network.snapshot_slots.clone();
         let occupied = slots
             .acquire_many(u32::try_from(SNAPSHOT_SEND_LIMIT).unwrap())

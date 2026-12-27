@@ -8,6 +8,11 @@
   operators can compare voting configurations across replicas. Each
   side of a joint configuration appears separately.
 
+- Configure snapshot chunks with `OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB`
+  (64–4096 KiB, default 256). Raw payloads above 256 KiB require peer
+  agreement. Rust callers listing all `RaftConfig` fields can set
+  `snapshot_chunk_size_kib: None` to retain the default.
+
 - Raft snapshot transfers default to 256 KiB chunks and a five-second
   Raft deadline per attempt. HTTP uses OpenRaft's soft deadline
   (3.75 seconds by default). Set `OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS`

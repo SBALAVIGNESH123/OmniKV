@@ -60,6 +60,45 @@ fn with_env_removed<F: FnOnce()>(vars: &[(&str, &str)], removed: &[&str], f: F) 
 }
 
 #[test]
+fn snapshot_chunk_size_bounds_and_override() {
+    let config = |kib: u32| {
+        toml::from_str::<ServerConfig>(&format!(
+            "[raft]\npeers = []\nsnapshot_chunk_size_kib = {kib}"
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        ServerConfig::default().raft.snapshot_chunk_bytes().unwrap(),
+        None
+    );
+    for kib in [64, 256, 1024, 4096] {
+        let cfg = config(kib);
+        cfg.validate_runtime().unwrap();
+        assert_eq!(
+            cfg.raft.snapshot_chunk_bytes().unwrap(),
+            Some(u64::from(kib) * 1024)
+        );
+    }
+    for kib in [0, 63, 4097, u32::MAX] {
+        assert!(
+            config(kib)
+                .validate_runtime()
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot_chunk_size_kib")
+        );
+    }
+    let mut cfg = config(256);
+    with_env(&[("OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB", "1024")], || {
+        cfg.apply_env().unwrap();
+        assert_eq!(cfg.raft.snapshot_chunk_bytes().unwrap(), Some(1024 * 1024));
+    });
+    with_env(&[("OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB", "-1")], || {
+        assert!(cfg.apply_env().is_err());
+    });
+}
+
+#[test]
 fn snapshot_timeout_config_and_env_override() {
     const KEY: &str = "OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS";
     let config = |ms: &str| {

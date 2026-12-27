@@ -76,6 +76,7 @@ export OMNIKV_RAFT_HEARTBEAT_MS=500
 export OMNIKV_RAFT_ELECTION_MIN_MS=1500
 export OMNIKV_RAFT_ELECTION_MAX_MS=3000
 export OMNIKV_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS=5000
+export OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB=256
 ```
 
 Every cluster member must use the same `OMNIKV_RAFT_AUTH_TOKEN`. The peer
@@ -329,29 +330,57 @@ five-second budget gives HTTP 3.75 seconds. A 20-second budget gives
 HTTP 15 seconds. The connection limit is still five seconds within
 that budget. Check peer proxy timeouts when raising the deadline.
 
-Rust callers listing every field of `omni_engine::config::RaftConfig`
-should add `install_snapshot_timeout_ms: None` to keep the default.
+Set `snapshot_chunk_size_kib` under `[raft]` or override it with
+`OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB` (64 to 4096 KiB). The default is
+256 KiB. Larger chunks reduce the number of round trips and increase
+per-request memory, serialization time and transfer time. The leader's
+setting controls the OpenRaft chunk size. Receivers accept raw payloads
+up to their own setting or 256 KiB, whichever is larger.
 
-The first chunk uses JSON on `POST /raft/snapshot`. A receiver can opt
-in to raw continuation chunks with one `x-omnikv-snapshot: raw-v1`
+Rust callers listing every field of `omni_engine::config::RaftConfig`
+should add `install_snapshot_timeout_ms: None` and
+`snapshot_chunk_size_kib: None` to keep the defaults.
+
+The first request uses JSON on `POST /raft/snapshot`. Each JSON
+request carries at most 256 KiB of snapshot data before encoding.
+A receiver can opt in to raw continuations with one `x-omnikv-snapshot: raw-v1`
 response header. Each continuation on `POST /raft/snapshot/v1` carries
 a JSON header line with the vote, metadata, offset, completion flag and
-byte count, followed by the raw bytes. The raw route accepts up to
-64 KiB of header, one newline and 256 KiB of data. The sender uses JSON
-if either limit would be exceeded. Both routes require the same peer
-authentication.
+byte count, followed by the raw bytes. The raw route allows a 64 KiB
+header, one newline and a bounded payload. Larger payloads require
+one valid `x-omnikv-snapshot-max-bytes` response header. Absent,
+ambiguous or invalid limits leave the 256 KiB raw limit in effect.
+The sender splits each OpenRaft chunk to fit the peer's limit. If the
+header is too large it uses JSON. Both routes require peer authentication.
+
+All requests for one OpenRaft chunk share a single attempt deadline.
+For example, a 1 MiB chunk needs four requests to a 256 KiB peer.
+Budget for all four round trips and the final install. On slow links,
+reduce the chunk size or increase the deadline. After a transient
+failure the sender resumes at the first unacknowledged frame.
 
 If the final reply is lost, a receiver that has closed the stream can
-acknowledge a retried continuation of up to 256 KiB. It checks the
+acknowledge a retried continuation within its raw payload limit. It checks the
 current vote, committed position, snapshot metadata and exact bytes
 from the requested offset to the end of the installed snapshot.
-If the snapshot is no longer available, recovery can require a fresh
-transfer.
 
-Allow both paths through peer proxies. If the raw route returns HTTP
-404 or 405, the sender retries the same chunk as JSON within the remaining
-request budget and stays on JSON for that transfer. Other errors follow
-the normal Raft retry policy. Older peers keep using JSON.
+If the receiver has lost the stream and cannot verify an installed
+tail, it returns HTTP 409 with `x-omnikv-snapshot: restart-v1`.
+On a continuation, the sender clears its saved offset and renegotiates
+from byte zero. It allows one immediate restart per full transfer.
+Further mismatches use the bounded Raft retry policy. A generic HTTP
+409 or 500 cannot trigger an immediate restart.
+
+Allow both paths through peer proxies. If a raw payload above 256 KiB
+gets HTTP 413, the sender retries from the same offset with at most
+256 KiB of raw data per request for the rest of that transfer. The
+retry shares the original attempt deadline. Allow room for the raw
+header and newline as well as the payload.
+
+If the raw route returns HTTP 404 or 405, the sender retries from the
+same offset in bounded JSON requests and stays on JSON for that transfer.
+Other errors, including HTTP 413 at or below 256 KiB, follow the normal
+Raft retry policy. Peers without raw support keep using JSON.
 Negotiation starts over at offset zero. The sending node
 controls the chunk size and timeout, so an old leader retains its
 previous limits until upgraded.
