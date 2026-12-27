@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod recovery;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -32,6 +34,7 @@ struct Faults {
     lose_final_reply: AtomicBool,
     replace_stream: std::sync::Mutex<Option<std::sync::Weak<OmniRaft>>>,
     snapshot_requests: AtomicUsize,
+    recovery: std::sync::OnceLock<recovery::Trace>,
     json_chunks: AtomicUsize,
     hide_raw_route: AtomicBool,
     limit_raw_body: AtomicBool,
@@ -101,6 +104,11 @@ impl Faults {
     }
 
     async fn pause_request(&self, path: &str, id: u64, tx: &mpsc::SyncSender<()>) {
+        if matches!(path, "/raft/snapshot" | snapshot_wire::PATH)
+            && let Some(trace) = self.recovery.get()
+        {
+            trace.record_request().await;
+        }
         if path == "/raft/snapshot" {
             let started = self.snapshot_started.lock().unwrap().take();
             if let Some(started) = started {
@@ -1771,7 +1779,7 @@ fn check_recovered_data(leader: &Node, recovered: &OmniKV, value: &str, concurre
     );
 }
 
-fn snapshot_sends() -> (u64, u64) {
+fn snapshot_gauges() -> (u64, u64, u64) {
     let metrics = omni_engine::metrics_prometheus::render_metrics();
     let gauge = |name: &str| {
         metrics
@@ -1783,11 +1791,17 @@ fn snapshot_sends() -> (u64, u64) {
             .parse::<u64>()
             .unwrap()
     };
-    assert!(gauge("omnikv_raft_snapshot_buffer_bytes") > 0);
     (
         gauge("omnikv_raft_snapshot_sends_active"),
         gauge("omnikv_raft_snapshot_sends_waiting"),
+        gauge("omnikv_raft_snapshot_buffer_bytes"),
     )
+}
+
+fn snapshot_sends() -> (u64, u64) {
+    let (active, waiting, bytes) = snapshot_gauges();
+    assert!(bytes > 0);
+    (active, waiting)
 }
 
 #[test]
