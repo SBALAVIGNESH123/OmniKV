@@ -366,10 +366,16 @@ from the requested offset to the end of the installed snapshot.
 If the snapshot is no longer available, recovery can require a fresh
 transfer.
 
-Allow both paths through peer proxies. If the raw route returns HTTP
-404 or 405, the sender retries from the same offset in bounded JSON
-requests and stays on JSON for that transfer. Other errors follow
-the normal Raft retry policy. Older peers keep using JSON.
+Allow both paths through peer proxies. If a raw payload above 256 KiB
+gets HTTP 413, the sender retries from the same offset with at most
+256 KiB of raw data per request for the rest of that transfer. The
+retry shares the original attempt deadline. Allow room for the raw
+header and newline as well as the payload.
+
+If the raw route returns HTTP 404 or 405, the sender retries from the
+same offset in bounded JSON requests and stays on JSON for that transfer.
+Other errors, including HTTP 413 at or below 256 KiB, follow the normal
+Raft retry policy. Older peers keep using JSON.
 Negotiation starts over at offset zero. The sending node
 controls the chunk size and timeout, so an old leader retains its
 previous limits until upgraded.

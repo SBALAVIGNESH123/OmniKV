@@ -323,13 +323,19 @@ impl OmniNetworkConnection {
                 .send()
                 .await
                 .map_err(transport_error)?;
-            if matches!(
-                resp.status(),
-                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-            ) {
-                self.raw_snapshot = None;
-            } else {
-                response = Some(resp);
+            match resp.status() {
+                reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    if req.data.len() > snapshot_wire::CHUNK_BYTES =>
+                {
+                    // A proxy can accept smaller frames than the receiver advertises.
+                    self.raw_snapshot =
+                        Some((req.meta.snapshot_id.clone(), snapshot_wire::CHUNK_BYTES));
+                    return Ok(None);
+                }
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                    self.raw_snapshot = None;
+                }
+                _ => response = Some(resp),
             }
         }
         let resp = if let Some(resp) = response {

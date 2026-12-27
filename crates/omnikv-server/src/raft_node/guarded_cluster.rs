@@ -33,6 +33,7 @@ struct Faults {
     snapshot_requests: AtomicUsize,
     json_chunks: AtomicUsize,
     hide_raw_route: AtomicBool,
+    limit_raw_body: AtomicBool,
     raw_replies: AtomicUsize,
     block_append: AtomicBool,
     block_replication_and_vote: AtomicBool,
@@ -47,13 +48,18 @@ impl Faults {
         if self.hide_raw_route.load(Ordering::SeqCst) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let (req, done) = if self.lose_raw_reply.load(Ordering::SeqCst)
+        let limited = self.limit_raw_body.load(Ordering::SeqCst);
+        let (req, done) = if limited
+            || self.lose_raw_reply.load(Ordering::SeqCst)
             || self.lose_final_reply.load(Ordering::SeqCst)
         {
             let (parts, body) = req.into_parts();
             let bytes = axum::body::to_bytes(body, crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES)
                 .await
                 .unwrap();
+            if limited && bytes.len() > snapshot_wire::MAX_FRAME_BYTES {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
             let done = snapshot_wire::decode_with_limit(&bytes, snapshot_wire::MAX_CHUNK_BYTES)
                 .unwrap()
                 .done;
@@ -1340,12 +1346,14 @@ fn snapshot_chunk_size_respects_each_learners_limit() {
     let [leader, a, b] = protocol_cluster_with_leader(snapshot_node(2, Some(512), None));
     let small = attach_learner(&leader, 5);
     let large = join_learner(&leader, snapshot_node(6, Some(512), None));
+    let proxied = join_learner(&leader, snapshot_node(7, Some(512), None));
+    proxied.faults.limit_raw_body.store(true, Ordering::SeqCst);
     let index = leader.gateway.record_guarded_protocol().unwrap();
-    for peer in [&small, &large] {
+    for peer in [&small, &large, &proxied] {
         peer.wait_applied(index);
         peer.faults.offline.store(true, Ordering::SeqCst);
     }
-    for n in 0..33 {
+    for n in 0..49 {
         let mut batch = WriteBatch::new();
         batch
             .set(&format!("sized-{n}"), "x".repeat(32 * 1024))
@@ -1359,11 +1367,11 @@ fn snapshot_chunk_size_respects_each_learners_limit() {
         .block_on(leader.raft.get_snapshot())
         .unwrap()
         .unwrap();
-    assert_eq!(image.snapshot.get_ref().len().div_ceil(512 * 1024), 3);
-    for peer in [&small, &large] {
+    assert_eq!(image.snapshot.get_ref().len().div_ceil(512 * 1024), 4);
+    for peer in [&small, &large, &proxied] {
         peer.faults.offline.store(false, Ordering::SeqCst);
     }
-    for (peer, json, raw) in [(&small, 1, 4), (&large, 1, 3)] {
+    for (peer, raw, rejected) in [(&small, 6, 0), (&large, 4, 0), (&proxied, 6, 1)] {
         peer.wait_applied(applied.index);
         leader.wait_matched(peer.id, applied.index);
         let installed = peer
@@ -1374,14 +1382,14 @@ fn snapshot_chunk_size_respects_each_learners_limit() {
             .unwrap();
         assert_eq!(installed.meta, image.meta);
         assert_eq!(installed.snapshot, image.snapshot);
-        assert_eq!(peer.faults.json_chunks.load(Ordering::SeqCst), json);
+        assert_eq!(peer.faults.json_chunks.load(Ordering::SeqCst), 1);
         assert_eq!(peer.faults.raw_replies.load(Ordering::SeqCst), raw);
         assert_eq!(
             peer.faults.snapshot_requests.load(Ordering::SeqCst),
-            json + raw
+            1 + raw + rejected
         );
     }
-    for node in [small, large, leader, a, b] {
+    for node in [small, large, proxied, leader, a, b] {
         node.stop();
     }
 }
