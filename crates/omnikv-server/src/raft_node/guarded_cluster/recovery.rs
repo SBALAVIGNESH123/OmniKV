@@ -105,6 +105,48 @@ struct Progress {
     last_write_ns: Option<u64>,
 }
 
+impl Progress {
+    fn observe(&mut self, base: u64, last: u64, target: u64, applied: u64, now: u64) {
+        if applied > base {
+            self.first_write_ns.get_or_insert(now);
+        }
+        let target = if applied >= last {
+            self.last_write_ns.get_or_insert(now);
+            last
+        } else {
+            target
+        };
+        if target > base && applied >= target && self.caught_up_ns.is_none() {
+            self.caught_up_ns = Some(now);
+            self.caught_up_index = Some(target);
+        }
+    }
+}
+
+#[test]
+fn final_write_can_arrive_between_leader_and_learner_samples() {
+    let mut progress = Progress::default();
+    progress.observe(10, 12, 10, 12, 100);
+    progress.observe(10, 12, 12, 12, 200);
+    assert_eq!(progress.first_write_ns, Some(100));
+    assert_eq!(progress.caught_up_ns, Some(100));
+    assert_eq!(progress.caught_up_index, Some(12));
+    assert_eq!(progress.last_write_ns, Some(100));
+}
+
+#[test]
+fn final_write_preserves_an_earlier_catch_up() {
+    let mut progress = Progress::default();
+    progress.observe(10, 13, 12, 11, 100);
+    assert_eq!(progress.caught_up_ns, None);
+    progress.observe(10, 13, 12, 12, 150);
+    progress.observe(10, 13, 13, 13, 200);
+    assert_eq!(progress.first_write_ns, Some(100));
+    assert_eq!(progress.caught_up_ns, Some(150));
+    assert_eq!(progress.caught_up_index, Some(12));
+    assert_eq!(progress.last_write_ns, Some(200));
+}
+
 #[derive(Default, Serialize)]
 struct Samples {
     count: u64,
@@ -128,17 +170,7 @@ impl Samples {
         let target = leader.gateway.applied_index();
         for (peer, progress) in learners.iter().zip(&mut self.progress) {
             let applied = peer.gateway.applied_index();
-            let now = elapsed(start);
-            if applied > base {
-                progress.first_write_ns.get_or_insert(now);
-            }
-            if target > base && applied >= target && progress.caught_up_ns.is_none() {
-                progress.caught_up_ns = Some(now);
-                progress.caught_up_index = Some(target);
-            }
-            if applied >= last {
-                progress.last_write_ns.get_or_insert(now);
-            }
+            progress.observe(base, last, target, applied, elapsed(start));
         }
         let (active, waiting, bytes) = snapshot_gauges();
         self.count += 1;

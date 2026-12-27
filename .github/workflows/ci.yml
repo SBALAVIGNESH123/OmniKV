@@ -426,6 +426,7 @@ jobs:
     - name: Guarded writes across elections and incompatible peers
       run: cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked guarded_cluster -- --test-threads=1
     - name: Measure foreground writes during learner recovery
+      id: recovery
       env:
         OMNIKV_RECOVERY_DELAY_MS: "50"
       run: |
@@ -434,9 +435,15 @@ jobs:
           export OMNIKV_RECOVERY_REPORT="$RUNNER_TEMP/recovery-$peers.json"
           cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked \
             raft_node::guarded_cluster::recovery::recovery_under_load -- --exact --ignored --test-threads=1
-          python3 scripts/check_raft_recovery.py "$OMNIKV_RECOVERY_REPORT" --learners "$peers"
         done
-    - uses: actions/upload-artifact@v4
+    - name: Check learner recovery reports
+      run: |
+        for peers in 0 1 3; do
+          python3 scripts/check_raft_recovery.py "$RUNNER_TEMP/recovery-$peers.json" --learners "$peers"
+        done
+    - name: Upload learner recovery reports
+      if: always() && steps.recovery.outcome != 'skipped'
+      uses: actions/upload-artifact@v4
       with:
         name: raft-recovery
         path: ${{ runner.temp }}/recovery-*.json

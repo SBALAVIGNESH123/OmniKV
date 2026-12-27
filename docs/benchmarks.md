@@ -500,8 +500,10 @@ uses the longer of the offered interval and time to the last reply.
 
 `samples.progress` follows the order of `peers`. It records when the
 sampler first observes the first and final writes and when the learner
-first reaches a sampled leader index beyond the snapshot. The leader
-can advance again. Request arrival times include reconnect and scheduling
+first reaches a sampled leader index beyond the snapshot. If the learner
+has already applied the final write before catch-up was observed, the
+sampler records catch-up at that final index in the same observation.
+Request arrival times include reconnect and scheduling
 delays, so they cannot isolate time waiting for a send slot.
 
 The sampler sleeps 10 ms between observations and can miss short peaks.
