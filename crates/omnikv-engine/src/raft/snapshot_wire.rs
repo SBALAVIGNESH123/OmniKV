@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const PATH: &str = "/raft/snapshot/v1";
 pub const HEADER: &str = "x-omnikv-snapshot";
 pub const VERSION: &str = "raw-v1";
+pub const RESTART: &str = "restart-v1";
 pub const CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const LIMIT_HEADER: &str = "x-omnikv-snapshot-max-bytes";

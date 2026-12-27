@@ -356,15 +356,20 @@ header is too large it uses JSON. Both routes require peer authentication.
 All requests for one OpenRaft chunk share a single attempt deadline.
 For example, a 1 MiB chunk needs four requests to a 256 KiB peer.
 Budget for all four round trips and the final install. On slow links,
-reduce the chunk size or increase the deadline. Within a transfer,
-retries resume at the first unacknowledged frame.
+reduce the chunk size or increase the deadline. After a transient
+failure the sender resumes at the first unacknowledged frame.
 
 If the final reply is lost, a receiver that has closed the stream can
 acknowledge a retried continuation within its raw payload limit. It checks the
 current vote, committed position, snapshot metadata and exact bytes
 from the requested offset to the end of the installed snapshot.
-If the snapshot is no longer available, recovery can require a fresh
-transfer.
+
+If the receiver has lost the stream and cannot verify an installed
+tail, it returns HTTP 409 with `x-omnikv-snapshot: restart-v1`.
+On a continuation, the sender clears its saved offset and renegotiates
+from byte zero. It allows one immediate restart per full transfer.
+Further mismatches use the bounded Raft retry policy. A generic HTTP
+409 or 500 cannot trigger an immediate restart.
 
 Allow both paths through peer proxies. If a raw payload above 256 KiB
 gets HTTP 413, the sender retries from the same offset with at most
@@ -375,7 +380,7 @@ header and newline as well as the payload.
 If the raw route returns HTTP 404 or 405, the sender retries from the
 same offset in bounded JSON requests and stays on JSON for that transfer.
 Other errors, including HTTP 413 at or below 256 KiB, follow the normal
-Raft retry policy. Older peers keep using JSON.
+Raft retry policy. Peers without raw support keep using JSON.
 Negotiation starts over at offset zero. The sending node
 controls the chunk size and timeout, so an old leader retains its
 previous limits until upgraded.

@@ -151,6 +151,15 @@ async fn raft_snapshot_handler(
         {
             Ok(InstallSnapshotResponse { vote: last.vote })
         }
+        Err(RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch)))
+            if mismatch.expect.offset == 0 && mismatch.got.offset != 0 =>
+        {
+            return (
+                StatusCode::CONFLICT,
+                [(snapshot_wire::HEADER, snapshot_wire::RESTART)],
+            )
+                .into_response();
+        }
         other => other,
     };
     match result {
