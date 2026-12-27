@@ -29,11 +29,20 @@ pub(super) struct Trace {
     start: Instant,
     delay: Duration,
     requests: Mutex<Vec<u64>>,
+    max_raw_body: AtomicUsize,
 }
 
 impl Trace {
-    pub(super) async fn record_request(&self) {
+    pub(super) async fn record_request(&self, path: &str, headers: &axum::http::HeaderMap) {
         self.requests.lock().unwrap().push(elapsed(self.start));
+        if path == snapshot_wire::PATH {
+            let bytes = headers[axum::http::header::CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            self.max_raw_body.fetch_max(bytes, Ordering::Relaxed);
+        }
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
@@ -103,6 +112,7 @@ struct Samples {
     waiting_max: u64,
     buffer_bytes_max: u64,
     rss_kib_max: Option<u64>,
+    process_hwm_kib: Option<u64>,
     progress: [Progress; 3],
 }
 
@@ -136,14 +146,17 @@ impl Samples {
         self.waiting_max = self.waiting_max.max(waiting);
         self.buffer_bytes_max = self.buffer_bytes_max.max(bytes);
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            let rss = status.lines().find_map(|line| {
-                line.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            });
-            self.rss_kib_max = self.rss_kib_max.max(rss);
+            let kib = |field: &str| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix(field)?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+            };
+            self.rss_kib_max = self.rss_kib_max.max(kib("VmRSS:"));
+            self.process_hwm_kib = self.process_hwm_kib.max(kib("VmHWM:"));
         }
     }
 }
@@ -161,6 +174,7 @@ fn measure(
             start,
             delay: Duration::from_millis(u64::from(load.delay_ms)),
             requests: Mutex::default(),
+            max_raw_body: AtomicUsize::default(),
         };
         assert!(peer.faults.recovery.set(trace).is_ok());
     }
@@ -222,15 +236,9 @@ fn check_learner(
     let last = writes.last().unwrap().index;
     peer.wait_applied(last);
     leader.wait_matched(peer.id, last);
-    let requests = peer
-        .faults
-        .recovery
-        .get()
-        .unwrap()
-        .requests
-        .lock()
-        .unwrap()
-        .clone();
+    let trace = peer.faults.recovery.get().unwrap();
+    let requests = trace.requests.lock().unwrap().clone();
+    let max_raw_body = trace.max_raw_body.load(Ordering::Relaxed);
     let json_requests = peer.faults.json_chunks.load(Ordering::SeqCst);
     let raw_replies = peer.faults.raw_replies.load(Ordering::SeqCst);
     let mut overlap = 0;
@@ -263,6 +271,7 @@ fn check_learner(
     verify_data(leader, &open(&dir), load);
     json!({
         "id": id, "recovering": recovering, "request_ns": requests,
+        "max_raw_body_bytes": max_raw_body,
         "json_requests": json_requests, "raw_replies": raw_replies, "writes_between_requests": overlap,
     })
 }
@@ -299,15 +308,7 @@ fn recovery_under_load() {
         peer.wait_applied(leader.gateway.applied_index());
     }
     let applied = snapshot_and_purge(&leader);
-    let bytes = leader
-        .gateway
-        .consensus_handle
-        .block_on(leader.raft.get_snapshot())
-        .unwrap()
-        .unwrap()
-        .snapshot
-        .get_ref()
-        .len();
+    let bytes = leader.snapshot().snapshot.get_ref().len();
     let (writes, samples) = measure(&leader, &learners, &load, applied.index);
     let peers: Vec<_> = learners
         .into_iter()

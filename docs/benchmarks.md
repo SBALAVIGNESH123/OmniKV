@@ -505,8 +505,19 @@ can advance again. Request arrival times include reconnect and scheduling
 delays, so they cannot isolate time waiting for a send slot.
 
 The sampler sleeps 10 ms between observations and can miss short peaks.
-Memory figures cover the entire test process. Linux RSS includes the test
-harness and all six nodes. Snapshot buffer capacity is a separate gauge.
+On Linux, `rss_kib_max` is the largest RSS sample during the run and
+`process_hwm_kib` is the process high-water mark through the last sample.
+The high-water mark includes setup. Both cover the test harness and all
+six nodes and can be null when procfs is unavailable. Snapshot buffer
+capacity is a separate gauge. Each learner's `max_raw_body_bytes` includes
+the header and newline.
+
+To exercise two concurrent 4 MiB transfers, use two recovering learners,
+256 seed rows and 4096 KiB chunks. Check that `active_max` reached two
+and each recovering peer saw a raw body larger than 4 MiB. The number
+of active transfers alone cannot show that both large frames were in
+memory simultaneously.
+
 This fixture uses local HTTP, temporary storage, short election timers and
 a one-entry replication lag threshold. The injected delay applies only to
 snapshot requests. Use separate hosts for deployment sizing.

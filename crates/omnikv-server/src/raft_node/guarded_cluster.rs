@@ -103,11 +103,17 @@ impl Faults {
         response
     }
 
-    async fn pause_request(&self, path: &str, id: u64, tx: &mpsc::SyncSender<()>) {
+    async fn pause_request(
+        &self,
+        path: &str,
+        headers: &axum::http::HeaderMap,
+        id: u64,
+        tx: &mpsc::SyncSender<()>,
+    ) {
         if matches!(path, "/raft/snapshot" | snapshot_wire::PATH)
             && let Some(trace) = self.recovery.get()
         {
-            trace.record_request().await;
+            trace.record_request(path, headers).await;
         }
         if path == "/raft/snapshot" {
             let started = self.snapshot_started.lock().unwrap().take();
@@ -192,7 +198,7 @@ impl Node {
                     {
                         control.offline.store(true, Ordering::SeqCst);
                     }
-                    control.pause_request(path, id, &tx).await;
+                    control.pause_request(path, req.headers(), id, &tx).await;
                     if matches!(path, "/raft/snapshot" | snapshot_wire::PATH) {
                         control.snapshot_requests.fetch_add(1, Ordering::SeqCst);
                     }

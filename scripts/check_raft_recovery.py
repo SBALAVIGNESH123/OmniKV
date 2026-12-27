@@ -27,6 +27,7 @@ def check(report, learners):
     base = report["snapshot_index"]
     require(len(writes) == load["writes"] >= 2 and rate > 0, "invalid workload")
     require(base > 0 and report["snapshot_bytes"] > 0, "missing snapshot")
+    require(64 <= load["chunk_kib"] <= 4096, "invalid chunk size")
 
     calls, scheduled = [], []
     previous = 0
@@ -52,6 +53,10 @@ def check(report, learners):
     require(len(samples["progress"]) == 3 and samples["count"] > 0, "missing samples")
     require(0 <= samples["active_max"] <= min(2, learners), "invalid active count")
     require(0 <= samples["waiting_max"] <= learners, "invalid queue count")
+    require(samples["buffer_bytes_max"] >= report["snapshot_bytes"], "missing snapshot buffer")
+    rss, peak = samples["rss_kib_max"], samples["process_hwm_kib"]
+    require(rss is None or rss > 0, "invalid RSS")
+    require(peak is None or peak >= (rss or 1), "invalid process high-water mark")
     for i, (peer, progress) in enumerate(zip(peers, samples["progress"])):
         recovering = i < learners
         require(peer["recovering"] is recovering, "wrong recovery target")
@@ -65,15 +70,21 @@ def check(report, learners):
                 "applied before dispatch")
         times = peer["request_ns"]
         raw, initial = peer["raw_replies"], peer["json_requests"]
+        body = peer["max_raw_body_bytes"]
         if recovering:
             require(raw > 0 and initial > 0 and raw + initial <= len(times), "missing frames")
+            chunk = load["chunk_kib"] * 1024
+            size = report["snapshot_bytes"]
+            first_raw = min(chunk, size) - min(chunk, 256 * 1024)
+            largest = max(first_raw, min(chunk, size - chunk))
+            require(0 < largest < body <= largest + 65537, "unexpected raw body size")
             require(times == sorted(times) and 0 <= times[0] < times[-1], "bad request times")
             overlap = sum(times[0] <= w["start_ns"] and w["finish_ns"] <= times[-1]
                           for w in writes)
             require(overlap > 0 and overlap == peer["writes_between_requests"],
                     "invalid recovery overlap")
         else:
-            require(not times and raw == initial == peer["writes_between_requests"] == 0,
+            require(not times and raw == initial == body == peer["writes_between_requests"] == 0,
                     "snapshot on healthy learner")
 
 
