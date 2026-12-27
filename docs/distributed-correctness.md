@@ -37,9 +37,9 @@ For the tested Raft path:
 - after reconciliation, all reachable nodes should agree on the committed
   key/value state for the tested key ranges.
 
-A local TCP read can be stale on a partitioned node, including a former
-leader. Routing to a node that believes it is leader does not establish
-linearizability.
+TCP and REST key reads and scans can be stale on a partitioned node,
+including a former leader. Routing to a node that believes it is leader
+does not establish [linearizability](cluster.md#read-semantics).
 
 ## Automated evidence
 

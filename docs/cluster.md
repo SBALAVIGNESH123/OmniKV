@@ -14,6 +14,41 @@ CI exercises two setups.
   to check replication and failover after killing the leader container.
   The separate `docker-compose.yml` includes Prometheus and Grafana.
 
+## Upgrading from OpenRaft 0.9.24
+
+OpenRaft 0.9.26 includes the
+[quorum and snapshot fixes from 0.9.25](https://github.com/databendlabs/openraft/releases/tag/v0.9.25).
+An older leader could commit an entry before a quorum had accepted it.
+An older follower could keep using a membership change after
+a snapshot removed the log entry that contained it.
+
+The upgrade cannot repair earlier divergence. Snapshot catch-up can
+overwrite the only copy of an acknowledged write. A successful install
+can also remove the rollback directory.
+
+1. **Pause client writes and stop replication.** Keep disconnected
+   replicas offline. Before upgrading, restarting or reconnecting any
+   replica, preserve every voter and learner separately. For filesystem
+   copies, shut down every replica process cleanly before copying any
+   data directory and WAL. Alternatively, take a
+   [verified backup with the WAL](runbooks/backup-restore.md) of each
+   replica. Label each copy with its node ID and store it outside the
+   live data directories.
+2. Keep Raft peer traffic blocked throughout the upgrade. Do not use a
+   rolling restart that lets patched and unpatched replicas communicate.
+   Verify that every voter and learner is running the patched build
+   before restoring peer connectivity. Then let replication catch up
+   with client writes still paused.
+3. Query `GET /cluster/status` directly on every replica with a `cluster`
+   or `admin` token. Compare `data.effective_voter_sets` with the intended
+   configuration. For a stable three-voter cluster, expect `[[1,2,3]]`
+   if the voter IDs are 1, 2 and 3. A missing field, an empty list or
+   an unexpected joint configuration requires investigation.
+4. Check each replica's data against the application's record of
+   acknowledged writes. Matching voter sets and applied indexes alone
+   cannot establish that the data agrees. Keep writes paused until all
+   checks pass. Investigate discrepancies using the pre-upgrade copies.
+
 ## Enabling cluster mode
 
 Set `OMNIKV_NODE_ID` and `OMNIKV_RAFT_ADDR` together to enable Raft.
@@ -289,7 +324,7 @@ Longer timeouts can tie up transfer slots when a peer stops responding.
 Embedded callers can set OpenRaft's `install_snapshot_timeout` in
 milliseconds. This is the hard limit per attempt. Both snapshot routes
 use OpenRaft's earlier soft deadline for HTTP so the sender can report
-a timeout and retry the same chunk. In OpenRaft 0.9.24 the default
+a timeout and retry the same chunk. In OpenRaft 0.9.26 the default
 five-second budget gives HTTP 3.75 seconds. A 20-second budget gives
 HTTP 15 seconds. The connection limit is still five seconds within
 that budget. Check peer proxy timeouts when raising the deadline.
@@ -515,14 +550,22 @@ so use this guard where the caller can tolerate contention across the log.
 
 ## Read semantics
 
-TCP `GET` and `SCAN` read the node's local applied state. An isolated
-former leader can return stale data even while it still considers
-itself leader. A successful read does not confirm quorum.
+TCP `GET` and `SCAN` read the responding node's local applied state.
+The REST endpoints `GET /kv/:key` and `GET /scan` do the same. These reads
+are not linearizable. A lagging follower or an isolated former leader
+can return stale data. A successful read neither confirms quorum nor
+guarantees the latest committed value.
 
 `GET /cluster/status` requires a `cluster` or `admin` JWT. The response's
 `data` object contains `mode`, `node_id`, `leader_id`, `term`,
-`last_applied_index` and `members`. It reflects the responding node's
-view. The public `/health` endpoint reports process health and `/ready`
+`last_applied_index`, `members` and `effective_voter_sets`. The member list
+includes learners. The voter sets exclude learners and preserve each
+side of a joint configuration, for example `[[1,2,3],[1,2,4]]`.
+Single-node mode reports `[]`. A Raft node can also report `[]` before
+it knows its membership. This is the responding node's local view and
+can include an uncommitted membership change. It does not confirm quorum.
+
+The public `/health` endpoint reports process health and `/ready`
 checks local storage readiness. Neither verifies leadership or quorum.
 
 ## Failover
