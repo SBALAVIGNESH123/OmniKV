@@ -1,6 +1,6 @@
 import unittest
 
-from check_raft_recovery import check, check_transfers, peak_overlap
+from check_raft_recovery import check, check_transfers, peak_overlap, slot_summary
 
 
 def latency(low, high):
@@ -33,6 +33,51 @@ def control():
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_schema_two_single_writer(self):
+        report = control()
+        report["schema"] = 2
+        for key in ("transfers", "per_writer"):
+            del report[key]
+        for key in ("writers", "slots", "learner_count"):
+            del report["workload"][key]
+        report["writes"] = [
+            dict(index=11, scheduled_ns=0, start_ns=0, finish_ns=10_000),
+            dict(index=12, scheduled_ns=100_000, start_ns=101_000, finish_ns=300_000),
+        ]
+        report["scheduled_to_finish_ns"] = latency(10_000, 200_000)
+        self.assertEqual(check(report, 0), (1, None))
+        with self.assertRaisesRegex(ValueError, "no slot timings"):
+            check(report, 0, require_coverage=True)
+
+    def test_four_slots_must_be_reached_in_the_coverage_run(self):
+        peers = [dict(id=i, request_ns=[i * 10]) for i in range(5, 9)]
+        sends = [dict(peer=i, queued_ns=-1, acquired_ns=0, finished_ns=100, was_pending=False)
+                 for i in range(5, 9)]
+        report = dict(peers=peers, transfers=sends)
+        self.assertEqual(check_transfers(report, 4, 4, require_coverage=True), 4)
+        for send in sends:
+            start = send["peer"] * 10
+            send.update(queued_ns=start - 1, acquired_ns=start, finished_ns=start + 5)
+        self.assertEqual(check_transfers(report, 4, 4), 1)
+        with self.assertRaisesRegex(ValueError, "capacity was not reached"):
+            check_transfers(report, 4, 4, require_coverage=True)
+
+    def test_positive_duration_alone_does_not_prove_contention(self):
+        peers = [dict(id=5, request_ns=[2]), dict(id=6, request_ns=[8])]
+        sends = [dict(peer=5, queued_ns=-2, acquired_ns=-1, finished_ns=5, was_pending=False),
+                 dict(peer=6, queued_ns=1, acquired_ns=6, finished_ns=9, was_pending=True)]
+        report = dict(peers=peers, transfers=sends)
+        self.assertEqual(check_transfers(report, 2, 1, require_coverage=True), 1)
+        self.assertIn("queued=1, positive waits=2, max wait ns=5", slot_summary(sends))
+        for queued, pending in [(5, True), (1, False)]:
+            sends[1].update(queued_ns=queued, was_pending=pending)
+            with self.assertRaisesRegex(ValueError, "no learner waited"):
+                check_transfers(report, 2, 1, require_coverage=True)
+        del sends[1]["was_pending"]
+        self.assertEqual(check_transfers(report, 2, 1), 1)
+        with self.assertRaisesRegex(ValueError, "was_pending"):
+            check_transfers(report, 2, 1, require_coverage=True)
+
     def test_raft_order_and_last_reply(self):
         report = control()
         self.assertEqual(check(report, 0, writers=2), (2, 0))

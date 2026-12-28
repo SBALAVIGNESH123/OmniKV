@@ -6,7 +6,7 @@ use std::time::Instant;
 
 #[derive(Serialize)]
 struct Workload {
-    learner_count: usize,
+    learner_count: u32,
     recovering: usize,
     slots: usize,
     writers: u32,
@@ -383,15 +383,11 @@ fn check_learner(
     })
 }
 
-#[test]
-#[ignore = "run separately with OMNIKV_RECOVERY_REPORT set"]
-fn recovery_under_load() {
-    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
-    let output = std::env::var_os("OMNIKV_RECOVERY_REPORT").expect("set OMNIKV_RECOVERY_REPORT");
+fn recovery_workload() -> Workload {
     let learner_count = setting("LEARNER_COUNT", 3, 3..=4);
     let writes = setting("WRITES", 100, 2..=100_000);
     let load = Workload {
-        learner_count: learner_count as usize,
+        learner_count,
         recovering: setting("LEARNERS", 1, 0..=learner_count) as usize,
         slots: setting("SLOTS", 2, 1..=4) as usize,
         writers: setting("WRITERS", 1, 1..=writes.min(32)),
@@ -407,11 +403,25 @@ fn recovery_under_load() {
         matches!(load.slots, 1 | 2 | 4),
         "OMNIKV_RECOVERY_SLOTS must be 1, 2 or 4"
     );
+    load
+}
+
+#[test]
+#[ignore = "run separately with OMNIKV_RECOVERY_REPORT set"]
+fn recovery_under_load() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let output = std::env::var_os("OMNIKV_RECOVERY_REPORT").expect("set OMNIKV_RECOVERY_REPORT");
+    let load = recovery_workload();
     let node = |id| snapshot_node(id, Some(load.chunk_kib), None);
     let leader = node(2);
     let sends = leader.gateway.benchmark_snapshot_sends(load.slots);
     let [leader, a, b] = protocol_cluster_with_leader(leader);
-    let learners: Vec<_> = (5..5 + u64::from(learner_count))
+    // The slot limit and sender trace belong to the initial leader.
+    for voter in [&a, &b] {
+        voter.raft.runtime_config().elect(false);
+    }
+    let term = leader.raft.metrics().borrow().current_term;
+    let learners: Vec<_> = (5..5 + u64::from(load.learner_count))
         .map(|id| join_learner(&leader, node(id)))
         .collect();
     let protocol = leader.gateway.record_guarded_protocol().unwrap();
@@ -428,7 +438,10 @@ fn recovery_under_load() {
     for i in 0..load.seed_rows {
         let mut batch = WriteBatch::new();
         batch.set(&format!("bulk-{i}"), payload(i)).unwrap();
-        leader.db.commit_batch(&batch).unwrap();
+        leader
+            .db
+            .commit_batch(&batch)
+            .unwrap_or_else(|err| panic!("seed row {i} failed in term {term}: {err}"));
     }
     for peer in [&a, &b].into_iter().chain(&learners[load.recovering..]) {
         peer.wait_applied(leader.gateway.applied_index());
@@ -449,7 +462,8 @@ fn recovery_under_load() {
         .filter(|s| s.finished > start)
         .map(|s| {
             json!({
-                "peer": s.peer, "queued_ns": ns(s.queued), "acquired_ns": ns(s.acquired),
+                "peer": s.peer, "was_pending": s.was_pending,
+                "queued_ns": ns(s.queued), "acquired_ns": ns(s.acquired),
                 "finished_ns": ns(s.finished)
             })
         })
@@ -458,6 +472,13 @@ fn recovery_under_load() {
         voter.wait_applied(writes.last().unwrap().index);
         verify_data(&leader, &voter.db, &load, writes.last().unwrap().id);
     }
+    let metrics = leader.raft.metrics().borrow().clone();
+    assert_eq!(metrics.current_term, term, "term changed during recovery");
+    assert_eq!(
+        metrics.current_leader,
+        Some(leader.id),
+        "leader changed during recovery"
+    );
     for voter in [leader, a, b] {
         voter.stop();
     }

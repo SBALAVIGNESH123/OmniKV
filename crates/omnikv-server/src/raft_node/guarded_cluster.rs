@@ -1808,6 +1808,7 @@ fn snapshot_sends() -> (u64, u64) {
 fn removing_a_learner_cancels_its_active_snapshot_send() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
+    let events = leader.gateway.benchmark_snapshot_sends(2);
     let learner = attach_learner(&leader, 5);
     let gateway = &leader.gateway;
     let version = gateway
@@ -1826,6 +1827,7 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
     learner.faults.offline.store(false, Ordering::SeqCst);
     assert_eq!(rx.recv_timeout(WAIT).unwrap(), learner.id);
     assert_eq!(snapshot_sends(), (1, 0));
+    let held = std::time::Instant::now();
     let until = std::time::Instant::now() + Duration::from_secs(3);
     gateway
         .consensus_handle
@@ -1842,6 +1844,16 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let event = loop {
+        let event = events
+            .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        if event.finished >= held {
+            break event;
+        }
+    };
+    assert_eq!(event.peer, learner.id);
+    assert!(event.queued <= event.acquired && event.acquired <= held);
     learner.faults.resume_snapshot.notify_one();
     for node in [learner, leader, a, b] {
         node.stop();
@@ -1852,6 +1864,7 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
 fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
+    let events = leader.gateway.benchmark_snapshot_sends(2);
     let learners = [5, 6, 7].map(|id| attach_learner(&leader, id));
     let index = leader.gateway.record_guarded_protocol().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -1902,10 +1915,12 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
     });
     assert_eq!(snapshot_sends(), (2, 1));
     assert!(rx.try_recv().is_err(), "third transfer bypassed the queue");
+    let released = std::time::Instant::now();
     for learner in &learners {
         learner.faults.resume_snapshot.notify_one();
     }
-    assert!(started.insert(rx.recv_timeout(WAIT).unwrap()));
+    let third = rx.recv_timeout(WAIT).unwrap();
+    assert!(started.insert(third));
     for learner in learners {
         learner.wait_applied(first.index + 1);
         assert_eq!(
@@ -1915,6 +1930,17 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
         assert_eq!(learner.raft.metrics().borrow().snapshot, Some(first));
         learner.stop();
     }
+    let deadline = std::time::Instant::now() + WAIT;
+    let queued = loop {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+        if event.peer == third && event.acquired >= released {
+            break event;
+        }
+    };
+    assert!(queued.was_pending && queued.queued <= released);
+    assert!(queued.acquired <= queued.finished);
     for node in [leader, a, b] {
         node.stop();
     }

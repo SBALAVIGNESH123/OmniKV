@@ -21,6 +21,7 @@ const SNAPSHOT_SEND_LIMIT: usize = 2;
 #[derive(Debug)]
 pub struct SnapshotSend {
     pub peer: u64,
+    pub was_pending: bool,
     pub queued: std::time::Instant,
     pub acquired: std::time::Instant,
     pub finished: std::time::Instant,
@@ -30,6 +31,7 @@ pub struct SnapshotSend {
 struct TimedSlot<'a> {
     tx: &'a std::sync::mpsc::Sender<SnapshotSend>,
     peer: u64,
+    was_pending: bool,
     queued: std::time::Instant,
     acquired: std::time::Instant,
 }
@@ -39,6 +41,7 @@ impl Drop for TimedSlot<'_> {
     fn drop(&mut self) {
         let _ = self.tx.send(SnapshotSend {
             peer: self.peer,
+            was_pending: self.was_pending,
             queued: self.queued,
             acquired: self.acquired,
             finished: std::time::Instant::now(),
@@ -536,14 +539,23 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 .snapshot_trace
                 .get()
                 .map(|tx| (tx, std::time::Instant::now()));
-            let _slot = slots
-                .acquire()
-                .await
-                .expect("snapshot semaphore stays open");
+            let acquire = slots.acquire();
+            #[cfg(feature = "snapshot-bench")]
+            let mut was_pending = false;
+            #[cfg(feature = "snapshot-bench")]
+            let mut acquire = std::pin::pin!(acquire);
+            #[cfg(feature = "snapshot-bench")]
+            let acquire = std::future::poll_fn(|cx| {
+                let result = acquire.as_mut().poll(cx);
+                was_pending |= result.is_pending();
+                result
+            });
+            let _slot = acquire.await.expect("snapshot semaphore stays open");
             #[cfg(feature = "snapshot-bench")]
             let _timed = trace.map(|(tx, queued)| TimedSlot {
                 tx,
                 peer: self.target_id,
+                was_pending,
                 queued,
                 acquired: std::time::Instant::now(),
             });
@@ -725,9 +737,39 @@ mod tests {
         assert!(peer.stream_mismatch(&req, conflict, &headers).is_none());
     }
 
+    #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
+    #[tokio::test]
+    async fn benchmark_slots_enforce_the_configured_capacity() {
+        for limit in [1, 2, 4] {
+            let network = OmniNetwork::default();
+            let peer = network.clone().new_client(2, &OmniNode::default()).await;
+            let _events = network.benchmark_snapshot_sends(limit);
+            let slots = &peer.network.snapshot_slots;
+            let mut held: Vec<_> = (0..limit).map(|_| slots.try_acquire().unwrap()).collect();
+            let extra = slots.acquire();
+            tokio::pin!(extra);
+            tokio::select! {
+                biased;
+                result = &mut extra => panic!("unexpected extra permit: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            drop(held.pop().unwrap());
+            let permit = tokio::time::timeout(Duration::from_secs(2), extra)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(slots.available_permits(), 0);
+            drop(permit);
+            drop(held);
+            assert_eq!(slots.available_permits(), limit);
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_snapshot_does_not_take_a_send_slot() {
         let network = OmniNetwork::default();
+        #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
+        let events = network.benchmark_snapshot_sends(SNAPSHOT_SEND_LIMIT);
         let mut peer = network.clone().new_client(2, &OmniNode::default()).await;
         assert!(Arc::ptr_eq(
             &network.snapshot_slots,
@@ -763,6 +805,11 @@ mod tests {
         assert_eq!(RAFT_SNAPSHOT_WAITING.get(), 0);
         drop(occupied);
         assert_eq!(slots.available_permits(), SNAPSHOT_SEND_LIMIT);
+        #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
+        assert!(matches!(
+            events.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
     }
 
     #[cfg(feature = "raft-guarded-writes")]

@@ -456,6 +456,11 @@ writes. In recovery runs the leader disconnects selected learners, takes
 a snapshot after seeding, purges the covered log and reconnects the
 learners as foreground writes start.
 
+After the initial election the two other voters keep replicating and
+voting but do not start elections. The slot settings and trace are local
+to the initial leader. The benchmark rejects a change of term or leader.
+Quorum requirements are unchanged. Exercise failover separately.
+
 Run one case per process from the workspace root. Choose a fresh directory
 for each pass. Rotate the order on subsequent passes.
 
@@ -545,16 +550,30 @@ scheduled write, raise the offered rate and increase the write count
 proportionally to preserve the run duration. The benchmark does not
 measure maximum capacity.
 
+CI also passes `--require-slot-coverage` for the four recovering learners.
+The peak number of simultaneous slot holds must reach the configured
+limit. In the one-slot case, at least one acquisition must have returned
+pending while another learner held the slot. Omit this flag for controls
+or experiments where the offered load may leave slots idle.
+
 Each `transfers` entry covers one acquired sender slot. Subtract
 `queued_ns` from `acquired_ns` for the observed wait, and `acquired_ns`
-from `finished_ns` for time holding the slot. The interval ends just before
-release, including on cancellation. It excludes attempts cancelled before
+from `finished_ns` for the observed hold time. The end timestamp precedes
+event publication and permit release, including on cancellation. The
+trace excludes attempts cancelled before
 acquisition and attempts that ended before reconnection. Negative queue or
 acquisition times indicate a send already underway at reconnection.
 For each recovering learner, the checker requires at least one request
 arrival inside a recorded send. A cancelled request can arrive after
 slot release, so this check cannot establish that every send was recorded.
 The data checks verify recovery.
+
+The checker reports peak active sends, total slot holds, acquisitions
+that returned pending (`was_pending`), positive wait durations and the
+maximum wait in nanoseconds. Even an immediate acquisition can take
+measurable time. Older schema 3 reports lack `was_pending` and show an
+unknown queued count. Slot holds include cancelled sends and do not
+count successful installations.
 Only the development dependency enables the `snapshot-bench` feature.
 
 ### Interpreting recovery reports

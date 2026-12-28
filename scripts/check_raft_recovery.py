@@ -27,14 +27,17 @@ def peak_overlap(intervals):
     return max(accumulate(delta for _, delta in sorted(events)), default=0)
 
 
-def check_transfers(report, learners, slots):
+def check_transfers(report, learners, slots, require_coverage=False):
     spans = {peer: [] for peer in range(5, 5 + learners)}
-    for attempt in report["transfers"]:
+    holds = report["transfers"]
+    for attempt in holds:
         peer = attempt["peer"]
         queued, acquired, finished = (attempt[k] for k in ("queued_ns", "acquired_ns", "finished_ns"))
         require(type(peer) is int and peer in spans, "transfer to unexpected learner")
         require(all(type(t) is int for t in (queued, acquired, finished))
                 and queued <= acquired < finished and finished > 0, "invalid transfer times")
+        if require_coverage or "was_pending" in attempt:
+            require(type(attempt.get("was_pending")) is bool, "missing or invalid was_pending")
         spans[peer].append((acquired, finished))
     peak = peak_overlap(span for group in spans.values() for span in group)
     require(peak <= slots, "snapshot slot limit exceeded")
@@ -43,10 +46,26 @@ def check_transfers(report, learners, slots):
         require(peak_overlap(intervals) == 1, "missing or overlapping sends to learner")
         require(any(start <= t <= end for start, end in intervals for t in peer["request_ns"]),
                 "no request during transfer")
+    if require_coverage:
+        require(peak == slots, "configured snapshot capacity was not reached")
+        if slots == 1:
+            ordered = sorted(holds, key=lambda s: s["acquired_ns"])
+            require(any(a["peer"] != b["peer"] and b["was_pending"]
+                        and b["queued_ns"] < a["finished_ns"]
+                        for a, b in zip(ordered, ordered[1:])),
+                    "no learner waited for another learner's slot")
     return peak
 
 
-def check(report, learners, expected_profile=None, writers=1, slots=2, learner_count=3):
+def slot_summary(holds):
+    waits = [s["acquired_ns"] - s["queued_ns"] for s in holds]
+    pending = sum(s["was_pending"] for s in holds) if all("was_pending" in s for s in holds) else "unknown"
+    return (f"slot holds={len(holds)}, queued={pending}, positive waits={sum(w > 0 for w in waits)}, "
+            f"max wait ns={max(waits, default=0)}")
+
+
+def check(report, learners, expected_profile=None, writers=1, slots=2, learner_count=3,
+          require_coverage=False):
     schema = report.get("schema")
     require(schema in (2, 3), "expected recovery report schema 2 or 3")
     debug = report.get("debug_assertions")
@@ -57,6 +76,7 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
         require(profile == expected_profile, f"expected {expected_profile} profile")
     load = report["workload"]
     if schema == 2:
+        require(not require_coverage, "schema 2 has no slot timings")
         require((writers, slots, learner_count) == (1, 2, 3)
                 and not {"writers", "slots", "learner_count"}.intersection(load),
                 "schema 2 requires the original topology")
@@ -160,7 +180,7 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
         else:
             require(not times and raw == initial == body == peer["writes_between_requests"] == 0,
                     "snapshot on healthy learner")
-    active = check_transfers(report, learners, slots) if schema == 3 else None
+    active = check_transfers(report, learners, slots, require_coverage) if schema == 3 else None
     return peak_overlap((w["start_ns"], w["finish_ns"]) for w in writes), active
 
 
@@ -172,14 +192,17 @@ if __name__ == "__main__":
     parser.add_argument("--slots", type=int, default=2, choices=(1, 2, 4))
     parser.add_argument("--writers", type=int, default=1)
     parser.add_argument("--require-concurrent", action="store_true")
+    parser.add_argument("--require-slot-coverage", action="store_true")
     parser.add_argument("--expect-profile", choices=("smoke", "benchmark"))
     args = parser.parse_args()
     data = json.loads(args.report.read_text(encoding="utf-8"))
     try:
         peak, active = check(data, args.learners, args.expect_profile, args.writers,
-                             args.slots, args.learner_count)
+                             args.slots, args.learner_count, args.require_slot_coverage)
         if args.require_concurrent:
             require(peak > 1, "no overlapping write calls")
     except (KeyError, TypeError, ValueError, IndexError) as error:
         parser.error(f"invalid recovery report: {error}")
-    print(f"Verified {args.report} ({data['profile']}) peak write calls={peak}, peak sends={active}")
+    print(f"Verified {args.report} ({data['profile']}) peak write calls={peak}")
+    if active is not None:
+        print(f"Peak active sends={active}, {slot_summary(data['transfers'])}")

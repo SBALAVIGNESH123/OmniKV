@@ -418,7 +418,7 @@ jobs:
     - name: Guarded batch retries
       run: cargo test -p omnikv-engine --test raft_cluster --locked --features raft-guarded-writes guarded_batch -- --test-threads=1
     - name: Raft snapshot buffers and peer transport
-      run: cargo test -p omnikv-engine --lib --locked --features raft-guarded-writes raft_ -- --test-threads=1
+      run: cargo test -p omnikv-engine --lib --locked --features raft-guarded-writes,snapshot-bench raft_ -- --test-threads=1
     - name: Snapshot transfer with default server settings
       run: cargo test -p omnikv-server --bin omnikv-server --locked snapshot_ -- --test-threads=1
     - name: Check snapshot transport framing
@@ -451,7 +451,8 @@ jobs:
         done
         for slots in 1 4; do
           python3 scripts/check_raft_recovery.py "$RUNNER_TEMP/recovery-slots-$slots.json" \
-            --learners 4 --learner-count 4 --writers 4 --slots "$slots" --expect-profile smoke --require-concurrent
+            --learners 4 --learner-count 4 --writers 4 --slots "$slots" --expect-profile smoke \
+            --require-concurrent --require-slot-coverage
         done
     - name: Upload learner recovery reports
       if: always() && steps.recovery.outcome != 'skipped'
