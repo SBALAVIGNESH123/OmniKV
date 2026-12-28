@@ -15,6 +15,7 @@ path = "src/lib.rs"
 default = []
 failpoints = []
 commit-timing = []
+snapshot-bench = []
 raft-guarded-writes = []
 
 [lints]

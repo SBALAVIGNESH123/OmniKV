@@ -347,6 +347,17 @@ impl ClusterGateway {
         self
     }
 
+    #[cfg(all(feature = "raft-guarded-writes", feature = "snapshot-bench"))]
+    pub fn benchmark_snapshot_sends(
+        &self,
+        slots: usize,
+    ) -> std::sync::mpsc::Receiver<crate::raft_network::SnapshotSend> {
+        self.peer_network
+            .as_ref()
+            .expect("benchmark requires peer network")
+            .benchmark_snapshot_sends(slots)
+    }
+
     #[cfg(feature = "raft-guarded-writes")]
     async fn check_protocol_peers(
         &self,

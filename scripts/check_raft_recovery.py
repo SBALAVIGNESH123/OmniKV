@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+from itertools import accumulate
 from pathlib import Path
 
 
@@ -18,8 +19,36 @@ def check_latency(samples, reported):
         require(reported[name] == expected, f"incorrect {name}")
 
 
-def check(report, learners, expected_profile=None):
-    require(report.get("schema") == 2, "expected recovery report schema 2")
+def peak_overlap(intervals):
+    events = []
+    for start, end in intervals:
+        if start < end:
+            events.extend(((start, 1), (end, -1)))
+    return max(accumulate(delta for _, delta in sorted(events)), default=0)
+
+
+def check_transfers(report, learners, slots):
+    spans = {peer: [] for peer in range(5, 5 + learners)}
+    for attempt in report["transfers"]:
+        peer = attempt["peer"]
+        queued, acquired, finished = (attempt[k] for k in ("queued_ns", "acquired_ns", "finished_ns"))
+        require(type(peer) is int and peer in spans, "transfer to unexpected learner")
+        require(all(type(t) is int for t in (queued, acquired, finished))
+                and queued <= acquired < finished and finished > 0, "invalid transfer times")
+        spans[peer].append((acquired, finished))
+    peak = peak_overlap(span for group in spans.values() for span in group)
+    require(peak <= slots, "snapshot slot limit exceeded")
+    for peer in report["peers"][:learners]:
+        intervals = spans[peer["id"]]
+        require(peak_overlap(intervals) == 1, "missing or overlapping sends to learner")
+        require(any(start <= t <= end for start, end in intervals for t in peer["request_ns"]),
+                "no request during transfer")
+    return peak
+
+
+def check(report, learners, expected_profile=None, writers=1, slots=2, learner_count=3):
+    schema = report.get("schema")
+    require(schema in (2, 3), "expected recovery report schema 2 or 3")
     debug = report.get("debug_assertions")
     require(type(debug) is bool, "missing or invalid debug_assertions")
     profile = "smoke" if debug else "benchmark"
@@ -27,8 +56,16 @@ def check(report, learners, expected_profile=None):
     if expected_profile is not None:
         require(profile == expected_profile, f"expected {expected_profile} profile")
     load = report["workload"]
+    if schema == 2:
+        require((writers, slots, learner_count) == (1, 2, 3)
+                and not {"writers", "slots", "learner_count"}.intersection(load),
+                "schema 2 requires the original topology")
+    else:
+        for field, expected in (("writers", writers), ("slots", slots), ("learner_count", learner_count)):
+            require(type(load.get(field)) is int and load[field] == expected, f"wrong {field}")
+        require(slots in (1, 2, 4) and learner_count in (3, 4), "invalid topology")
     for field, low, high in (
-        ("recovering", 0, 3), ("writes", 2, 100_000), ("rate", 1, 10_000),
+        ("recovering", 0, learner_count), ("writes", 2, 100_000), ("rate", 1, 10_000),
         ("seed_rows", 1, 1024), ("chunk_kib", 64, 4096), ("delay_ms", 0, 1000),
         ("timeout_secs", 1, 86_400),
     ):
@@ -47,28 +84,44 @@ def check(report, learners, expected_profile=None):
     require(not learners or size > initial_bytes, "snapshot too small for raw frames")
 
     calls, scheduled = [], []
-    previous = 0
+    require(1 <= writers <= min(len(writes), 32), "invalid writer count")
+    previous = [0] * writers
+    groups = [[] for _ in previous]
+    dispatched = list(accumulate((w["start_ns"] for w in writes), max))
     for i, write in enumerate(writes):
-        due = i * 10**9 // rate
+        ident = write["id"] if schema == 3 else i
+        require(type(ident) is int and 0 <= ident < len(writes), "invalid write id")
+        worker = ident % writers
+        require(ident == worker + len(groups[worker]) * writers, "write missing or out of order")
+        due = ident * 10**9 // rate
         start, end = write["start_ns"], write["finish_ns"]
         require(write["scheduled_ns"] == due, f"write {i} off schedule")
-        require(max(due, previous) <= start <= end, f"invalid timing at write {i}")
+        require(max(due, previous[worker]) <= start and dispatched[i] <= end,
+                f"invalid timing at write {i}")
         require(write["index"] == base + i + 1, f"unexpected log index at write {i}")
         calls.append(end - start)
         scheduled.append(end - due)
-        previous = end
+        groups[worker].append(i)
+        previous[worker] = end
+    if schema == 3:
+        require(len(report["per_writer"]) == writers, "missing writer statistics")
+        for group, stats in zip(groups, report["per_writer"]):
+            require(stats["count"] == len(group), "incorrect writer count")
+            check_latency([calls[i] for i in group], stats["call_ns"])
+            check_latency([scheduled[i] for i in group], stats["scheduled_to_finish_ns"])
+    finished = max(previous)
     check_latency(calls, report["call_ns"])
     check_latency(scheduled, report["scheduled_to_finish_ns"])
-    elapsed = max(previous, (len(writes) * 10**9 + rate - 1) // rate)
+    elapsed = max(finished, (len(writes) * 10**9 + rate - 1) // rate)
     require(elapsed == report["elapsed_ns"], "bad elapsed time")
     require(math.isclose(len(writes) * 10**9 / elapsed, report["acknowledged_per_sec"]),
             "incorrect throughput")
 
     samples = report["samples"]
     peers = report["peers"]
-    require([p["id"] for p in peers] == [5, 6, 7], "unexpected membership")
-    require(len(samples["progress"]) == 3 and samples["count"] > 0, "missing samples")
-    require(0 <= samples["active_max"] <= min(2, learners), "invalid active count")
+    require([p["id"] for p in peers] == list(range(5, 5 + learner_count)), "unexpected membership")
+    require(len(samples["progress"]) == learner_count and samples["count"] > 0, "missing samples")
+    require(0 <= samples["active_max"] <= min(slots, learners), "invalid active count")
     require(0 <= samples["waiting_max"] <= learners, "invalid queue count")
     require(samples["buffer_bytes_max"] >= report["snapshot_bytes"], "missing snapshot buffer")
     rss, peak = samples["rss_kib_max"], samples["process_hwm_kib"]
@@ -84,12 +137,12 @@ def check(report, learners, expected_profile=None):
         for field in ("first_write_ns", "caught_up_ns", "last_write_ns"):
             require(type(progress.get(field)) is int, f"missing or invalid {field}")
         if not load["sample_during_writes"]:
-            require(progress["first_write_ns"] >= previous, "sample before writer finished")
+            require(progress["first_write_ns"] >= finished, "sample before writer finished")
         require(writes[0]["start_ns"] <= progress["first_write_ns"]
                 <= progress["caught_up_ns"] <= progress["last_write_ns"],
                 "invalid progress times")
-        require(writes[index - base - 1]["start_ns"] <= progress["caught_up_ns"]
-                and writes[-1]["start_ns"] <= progress["last_write_ns"],
+        require(dispatched[index - base - 1] <= progress["caught_up_ns"]
+                and dispatched[-1] <= progress["last_write_ns"],
                 "applied before dispatch")
         times = peer["request_ns"]
         raw, initial = peer["raw_replies"], peer["json_requests"]
@@ -107,14 +160,26 @@ def check(report, learners, expected_profile=None):
         else:
             require(not times and raw == initial == body == peer["writes_between_requests"] == 0,
                     "snapshot on healthy learner")
+    active = check_transfers(report, learners, slots) if schema == 3 else None
+    return peak_overlap((w["start_ns"], w["finish_ns"]) for w in writes), active
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--learners", type=int, required=True, choices=range(4))
+    parser.add_argument("--learners", type=int, required=True, choices=range(5))
+    parser.add_argument("--learner-count", type=int, default=3, choices=(3, 4))
+    parser.add_argument("--slots", type=int, default=2, choices=(1, 2, 4))
+    parser.add_argument("--writers", type=int, default=1)
+    parser.add_argument("--require-concurrent", action="store_true")
     parser.add_argument("--expect-profile", choices=("smoke", "benchmark"))
     args = parser.parse_args()
     data = json.loads(args.report.read_text(encoding="utf-8"))
-    check(data, args.learners, args.expect_profile)
-    print(f"Verified {args.report} ({data['profile']}) with {args.learners} recovering learners")
+    try:
+        peak, active = check(data, args.learners, args.expect_profile, args.writers,
+                             args.slots, args.learner_count)
+        if args.require_concurrent:
+            require(peak > 1, "no overlapping write calls")
+    except (KeyError, TypeError, ValueError, IndexError) as error:
+        parser.error(f"invalid recovery report: {error}")
+    print(f"Verified {args.report} ({data['profile']}) peak write calls={peak}, peak sends={active}")

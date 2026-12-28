@@ -17,6 +17,35 @@ pub mod snapshot_wire;
 
 const SNAPSHOT_SEND_LIMIT: usize = 2;
 
+#[cfg(feature = "snapshot-bench")]
+#[derive(Debug)]
+pub struct SnapshotSend {
+    pub peer: u64,
+    pub queued: std::time::Instant,
+    pub acquired: std::time::Instant,
+    pub finished: std::time::Instant,
+}
+
+#[cfg(feature = "snapshot-bench")]
+struct TimedSlot<'a> {
+    tx: &'a std::sync::mpsc::Sender<SnapshotSend>,
+    peer: u64,
+    queued: std::time::Instant,
+    acquired: std::time::Instant,
+}
+
+#[cfg(feature = "snapshot-bench")]
+impl Drop for TimedSlot<'_> {
+    fn drop(&mut self) {
+        let _ = self.tx.send(SnapshotSend {
+            peer: self.peer,
+            queued: self.queued,
+            acquired: self.acquired,
+            finished: std::time::Instant::now(),
+        });
+    }
+}
+
 struct GaugeGuard(&'static prometheus::IntGauge);
 
 impl GaugeGuard {
@@ -86,6 +115,8 @@ fn transport_outage(error: &(dyn std::error::Error + 'static)) -> bool {
 pub struct OmniNetwork {
     client: reqwest::Client,
     snapshot_slots: Arc<Semaphore>,
+    #[cfg(feature = "snapshot-bench")]
+    snapshot_trace: Arc<std::sync::OnceLock<std::sync::mpsc::Sender<SnapshotSend>>>,
     auth_token: String,
     tls: bool,
 }
@@ -97,6 +128,32 @@ impl Default for OmniNetwork {
 }
 
 impl OmniNetwork {
+    #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
+    pub(crate) fn benchmark_snapshot_sends(
+        &self,
+        slots: usize,
+    ) -> std::sync::mpsc::Receiver<SnapshotSend> {
+        assert!(matches!(slots, 1 | 2 | 4));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.snapshot_trace
+            .set(tx)
+            .expect("benchmark already started");
+        let current = self.snapshot_slots.available_permits();
+        assert_eq!(
+            current, SNAPSHOT_SEND_LIMIT,
+            "benchmark needs an idle network"
+        );
+        if slots < current {
+            assert_eq!(
+                self.snapshot_slots.forget_permits(current - slots),
+                current - slots
+            );
+        } else if slots > current {
+            self.snapshot_slots.add_permits(slots - current);
+        }
+        rx
+    }
+
     #[cfg(feature = "raft-guarded-writes")]
     pub(crate) async fn probe_guarded_entries(
         &self,
@@ -208,6 +265,8 @@ impl OmniNetwork {
         Ok(Self {
             client,
             snapshot_slots: Arc::new(Semaphore::new(SNAPSHOT_SEND_LIMIT)),
+            #[cfg(feature = "snapshot-bench")]
+            snapshot_trace: Arc::default(),
             auth_token,
             tls,
         })
@@ -471,10 +530,23 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
         let slots = &self.network.snapshot_slots;
         let transfer = async {
             let waiting = GaugeGuard::enter(&RAFT_SNAPSHOT_WAITING);
+            #[cfg(feature = "snapshot-bench")]
+            let trace = self
+                .network
+                .snapshot_trace
+                .get()
+                .map(|tx| (tx, std::time::Instant::now()));
             let _slot = slots
                 .acquire()
                 .await
                 .expect("snapshot semaphore stays open");
+            #[cfg(feature = "snapshot-bench")]
+            let _timed = trace.map(|(tx, queued)| TimedSlot {
+                tx,
+                peer: self.target_id,
+                queued,
+                acquired: std::time::Instant::now(),
+            });
             drop(waiting);
             let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
             Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)

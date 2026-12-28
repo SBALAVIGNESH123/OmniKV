@@ -1,0 +1,73 @@
+import unittest
+
+from check_raft_recovery import check, check_transfers, peak_overlap
+
+
+def latency(low, high):
+    return {"p50": low, "p99": high, "p999": high, "max": high}
+
+
+def control():
+    # Writer 1 commits first but receives its reply last.
+    writes = [
+        dict(id=1, index=11, scheduled_ns=100_000, start_ns=101_000, finish_ns=300_000),
+        dict(id=0, index=12, scheduled_ns=0, start_ns=120_000, finish_ns=130_000),
+    ]
+    progress = dict(first_write_ns=140_000, caught_up_ns=140_000,
+                    last_write_ns=140_000, caught_up_index=12)
+    return dict(
+        schema=3, profile="smoke", debug_assertions=True, transfers=[],
+        workload=dict(writers=2, writes=2, rate=10_000, recovering=0, slots=2,
+                      learner_count=3, seed_rows=1, chunk_kib=256, delay_ms=0,
+                      timeout_secs=15, sample_during_writes=True),
+        writes=writes, snapshot_index=10, snapshot_bytes=32_768,
+        call_ns=latency(10_000, 199_000), scheduled_to_finish_ns=latency(130_000, 200_000),
+        per_writer=[dict(count=1, call_ns=latency(c, c), scheduled_to_finish_ns=latency(s, s))
+                    for c, s in [(10_000, 130_000), (199_000, 200_000)]],
+        elapsed_ns=300_000, acknowledged_per_sec=2e9 / 300_000,
+        samples=dict(progress=[progress.copy() for _ in range(3)], count=1, active_max=0,
+                     waiting_max=0, buffer_bytes_max=32_768, rss_kib_max=None, process_hwm_kib=None),
+        peers=[dict(id=i, recovering=False, request_ns=[], raw_replies=0, json_requests=0,
+                    max_raw_body_bytes=0, writes_between_requests=0) for i in (5, 6, 7)],
+    )
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_raft_order_and_last_reply(self):
+        report = control()
+        self.assertEqual(check(report, 0, writers=2), (2, 0))
+        report["elapsed_ns"] = 200_000
+        with self.assertRaisesRegex(ValueError, "elapsed"):
+            check(report, 0, writers=2)
+
+    def test_duplicate_id(self):
+        report = control()
+        report["writes"][1]["id"] = 1
+        with self.assertRaisesRegex(ValueError, "out of order"):
+            check(report, 0, writers=2)
+
+    def test_swapped_writer_statistics(self):
+        report = control()
+        report["per_writer"].reverse()
+        with self.assertRaisesRegex(ValueError, "p50"):
+            check(report, 0, writers=2)
+
+    def test_adjacent_windows_do_not_overlap(self):
+        self.assertEqual(peak_overlap([(0, 5), (5, 7), (6, 6)]), 1)
+
+    def test_slot_limit_and_queue_order(self):
+        peers = [dict(id=5, request_ns=[2]), dict(id=6, request_ns=[8])]
+        sends = [dict(peer=5, queued_ns=-5, acquired_ns=-1, finished_ns=5),
+                 dict(peer=6, queued_ns=1, acquired_ns=5, finished_ns=9)]
+        report = dict(peers=peers, transfers=sends)
+        self.assertEqual(check_transfers(report, 2, 1), 1)
+        sends[1]["acquired_ns"] = 4
+        with self.assertRaisesRegex(ValueError, "slot limit"):
+            check_transfers(report, 2, 1)
+        sends[1]["queued_ns"] = 5
+        with self.assertRaisesRegex(ValueError, "transfer times"):
+            check_transfers(report, 2, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

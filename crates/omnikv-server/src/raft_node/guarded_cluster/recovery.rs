@@ -6,7 +6,10 @@ use std::time::Instant;
 
 #[derive(Serialize)]
 struct Workload {
+    learner_count: usize,
     recovering: usize,
+    slots: usize,
+    writers: u32,
     writes: u32,
     rate: u32,
     seed_rows: u32,
@@ -72,17 +75,35 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).unwrap()
 }
 
+fn relative_ns(start: Instant, at: Instant) -> i64 {
+    if at < start {
+        -i64::try_from((start - at).as_nanos()).unwrap()
+    } else {
+        i64::try_from((at - start).as_nanos()).unwrap()
+    }
+}
+
+#[test]
+fn queue_time_includes_wait_before_reconnection() {
+    let queued = Instant::now();
+    let start = queued + Duration::from_millis(2);
+    let acquired = start + Duration::from_millis(3);
+    assert_eq!(relative_ns(start, queued), -2_000_000);
+    assert_eq!(relative_ns(start, acquired), 3_000_000);
+}
+
 #[derive(Serialize)]
 struct Write {
+    id: u32,
     scheduled_ns: u64,
     start_ns: u64,
     finish_ns: u64,
     index: u64,
 }
 
-fn write_load(db: &OmniKV, load: &Workload, start: Instant, base: u64) -> Vec<Write> {
-    let mut writes = Vec::with_capacity(load.writes as usize);
-    for i in 0..load.writes {
+fn write_load(db: &OmniKV, load: &Workload, start: Instant, worker: u32) -> Vec<Write> {
+    let mut writes = Vec::with_capacity(load.writes.div_ceil(load.writers) as usize);
+    for i in (worker..load.writes).step_by(load.writers as usize) {
         let mut batch = WriteBatch::new();
         batch
             .set(&format!("write-{i}"), format!("value-{i}"))
@@ -99,8 +120,8 @@ fn write_load(db: &OmniKV, load: &Workload, start: Instant, base: u64) -> Vec<Wr
             .commit_batch(&batch)
             .expect("unacknowledged foreground write");
         let finish_ns = elapsed(start);
-        assert_eq!(index, base + u64::from(i) + 1, "unexpected Raft entry");
         writes.push(Write {
+            id: i,
             scheduled_ns,
             start_ns,
             finish_ns,
@@ -114,6 +135,30 @@ fn latency(mut values: Vec<u64>) -> serde_json::Value {
     values.sort_unstable();
     let rank = |per_mille: usize| values[(values.len() * per_mille).div_ceil(1000) - 1];
     json!({"p50": rank(500), "p99": rank(990), "p999": rank(999), "max": values.last().unwrap()})
+}
+
+#[test]
+fn nearest_rank_includes_small_samples_and_exact_boundaries() {
+    assert_eq!(
+        latency(vec![9, 1]),
+        json!({"p50":1,"p99":9,"p999":9,"max":9})
+    );
+    assert_eq!(
+        latency((1..=1000).rev().collect()),
+        json!({"p50":500,"p99":990,"p999":999,"max":1000})
+    );
+}
+
+fn writer_stats(writes: &[Write], workers: u32) -> Vec<serde_json::Value> {
+    let mut groups = vec![Vec::new(); workers as usize];
+    for w in writes {
+        groups[(w.id % workers) as usize].push(w);
+    }
+    groups.into_iter().map(|group| json!({
+        "count": group.len(),
+        "call_ns": latency(group.iter().map(|w| w.finish_ns - w.start_ns).collect()),
+        "scheduled_to_finish_ns": latency(group.iter().map(|w| w.finish_ns - w.scheduled_ns).collect()),
+    })).collect()
 }
 
 #[derive(Default, Serialize)]
@@ -174,18 +219,11 @@ struct Samples {
     buffer_bytes_max: u64,
     rss_kib_max: Option<u64>,
     process_hwm_kib: Option<u64>,
-    progress: [Progress; 3],
+    progress: Vec<Progress>,
 }
 
 impl Samples {
-    fn observe(
-        &mut self,
-        leader: &Node,
-        learners: &[Node; 3],
-        start: Instant,
-        base: u64,
-        last: u64,
-    ) {
+    fn observe(&mut self, leader: &Node, learners: &[Node], start: Instant, base: u64, last: u64) {
         let target = leader.gateway.applied_index();
         for (peer, progress) in learners.iter().zip(&mut self.progress) {
             let applied = peer.gateway.applied_index();
@@ -214,11 +252,14 @@ impl Samples {
 
 fn measure(
     leader: &Node,
-    learners: &[Node; 3],
+    learners: &[Node],
     load: &Workload,
     base: u64,
-) -> (Vec<Write>, Samples) {
-    let mut samples = Samples::default();
+) -> (Vec<Write>, Samples, Instant) {
+    let mut samples = Samples {
+        progress: (0..learners.len()).map(|_| Progress::default()).collect(),
+        ..Samples::default()
+    };
     let start = Instant::now();
     for peer in learners {
         let trace = Trace {
@@ -234,13 +275,18 @@ fn measure(
     }
     let db = &leader.db;
     let last = base + u64::from(load.writes);
-    let writes = std::thread::scope(|scope| {
-        let writer = scope.spawn(|| write_load(db, load, start, base));
-        while load.sample_during_writes && !writer.is_finished() {
+    let mut writes = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..load.writers)
+            .map(|id| scope.spawn(move || write_load(db, load, start, id)))
+            .collect();
+        while load.sample_during_writes && workers.iter().any(|w| !w.is_finished()) {
             samples.observe(leader, learners, start, base, last);
             std::thread::sleep(Duration::from_millis(10));
         }
-        writer.join().unwrap()
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
     });
     let until = Instant::now() + Duration::from_secs(u64::from(load.timeout_secs));
     loop {
@@ -259,13 +305,18 @@ fn measure(
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    (writes, samples)
+    assert_eq!(writes.len(), load.writes as usize);
+    writes.sort_unstable_by_key(|w| w.index);
+    for (w, expected) in writes.iter().zip(base + 1..=last) {
+        assert_eq!(w.index, expected, "unexpected Raft entry");
+    }
+    (writes, samples, start)
 }
 
-fn verify_data(leader: &Node, db: &OmniKV, load: &Workload) {
+fn verify_data(leader: &Node, db: &OmniKV, load: &Workload, latest: u32) {
     let read = |key: &str| db.find_latest_internal(key).unwrap();
     assert_eq!(read("seed"), None);
-    assert_eq!(read("latest"), Some((load.writes - 1).to_string()));
+    assert_eq!(read("latest"), Some(latest.to_string()));
     for i in 0..load.writes {
         assert_eq!(read(&format!("write-{i}")), Some(format!("value-{i}")));
     }
@@ -321,9 +372,10 @@ fn check_learner(
         );
     }
     let id = peer.id;
-    verify_data(leader, &peer.db, load);
+    let latest = writes.last().unwrap().id;
+    verify_data(leader, &peer.db, load, latest);
     let dir = peer.stop();
-    verify_data(leader, &open(&dir), load);
+    verify_data(leader, &open(&dir), load, latest);
     json!({
         "id": id, "recovering": recovering, "request_ns": requests,
         "max_raw_body_bytes": max_raw_body,
@@ -336,9 +388,14 @@ fn check_learner(
 fn recovery_under_load() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let output = std::env::var_os("OMNIKV_RECOVERY_REPORT").expect("set OMNIKV_RECOVERY_REPORT");
+    let learner_count = setting("LEARNER_COUNT", 3, 3..=4);
+    let writes = setting("WRITES", 100, 2..=100_000);
     let load = Workload {
-        recovering: setting("LEARNERS", 1, 0..=3) as usize,
-        writes: setting("WRITES", 100, 2..=100_000),
+        learner_count: learner_count as usize,
+        recovering: setting("LEARNERS", 1, 0..=learner_count) as usize,
+        slots: setting("SLOTS", 2, 1..=4) as usize,
+        writers: setting("WRITERS", 1, 1..=writes.min(32)),
+        writes,
         rate: setting("RATE", 25, 1..=10_000),
         seed_rows: setting("ROWS", 64, 1..=1024),
         chunk_kib: setting("CHUNK_KIB", 256, 64..=4096),
@@ -346,12 +403,24 @@ fn recovery_under_load() {
         timeout_secs: setting("TIMEOUT_SECS", 15, 1..=86_400),
         sample_during_writes: setting("SAMPLE_DURING_WRITES", 1, 0..=1) == 1,
     };
+    assert!(
+        matches!(load.slots, 1 | 2 | 4),
+        "OMNIKV_RECOVERY_SLOTS must be 1, 2 or 4"
+    );
     let node = |id| snapshot_node(id, Some(load.chunk_kib), None);
-    let [leader, a, b] = protocol_cluster_with_leader(node(2));
-    let learners = [5, 6, 7].map(|id| join_learner(&leader, node(id)));
+    let leader = node(2);
+    let sends = leader.gateway.benchmark_snapshot_sends(load.slots);
+    let [leader, a, b] = protocol_cluster_with_leader(leader);
+    let learners: Vec<_> = (5..5 + u64::from(learner_count))
+        .map(|id| join_learner(&leader, node(id)))
+        .collect();
     let protocol = leader.gateway.record_guarded_protocol().unwrap();
-    for peer in &learners {
+    for peer in [&leader, &a, &b].into_iter().chain(&learners) {
         peer.wait_applied(protocol);
+        assert_eq!(
+            peer.db.find_latest_internal("seed").unwrap().as_deref(),
+            Some("ready")
+        );
     }
     for peer in &learners[..load.recovering] {
         peer.faults.offline.store(true, Ordering::SeqCst);
@@ -367,24 +436,36 @@ fn recovery_under_load() {
     let applied = snapshot_and_purge(&leader);
     let bytes = leader.snapshot().snapshot.get_ref().len();
     check_snapshot_size(load.recovering, load.chunk_kib, bytes);
-    let (writes, samples) = measure(&leader, &learners, &load, applied.index);
+    let (writes, samples, start) = measure(&leader, &learners, &load, applied.index);
     let peers: Vec<_> = learners
         .into_iter()
         .enumerate()
         .map(|(i, peer)| check_learner(&leader, peer, &load, &writes, applied, i < load.recovering))
         .collect();
     assert_eq!(snapshot_sends(), (0, 0));
+    let ns = |t| relative_ns(start, t);
+    let transfers: Vec<_> = sends
+        .try_iter()
+        .filter(|s| s.finished > start)
+        .map(|s| {
+            json!({
+                "peer": s.peer, "queued_ns": ns(s.queued), "acquired_ns": ns(s.acquired),
+                "finished_ns": ns(s.finished)
+            })
+        })
+        .collect();
     for voter in [&leader, &a, &b] {
         voter.wait_applied(writes.last().unwrap().index);
-        verify_data(&leader, &voter.db, &load);
+        verify_data(&leader, &voter.db, &load, writes.last().unwrap().id);
     }
     for voter in [leader, a, b] {
         voter.stop();
     }
     let offered_ns = (u64::from(load.writes) * 1_000_000_000).div_ceil(u64::from(load.rate));
-    let elapsed_ns = offered_ns.max(writes.last().unwrap().finish_ns);
+    let elapsed_ns = offered_ns.max(writes.iter().map(|w| w.finish_ns).max().unwrap());
     let report = json!({
-        "schema": 2,
+        "schema": 3,
+        "transfers": transfers, "per_writer": writer_stats(&writes, load.writers),
         "profile": if cfg!(debug_assertions) { "smoke" } else { "benchmark" },
         "debug_assertions": cfg!(debug_assertions),
         "workload": load, "snapshot_bytes": bytes, "snapshot_index": applied.index,

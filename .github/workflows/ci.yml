@@ -430,16 +430,28 @@ jobs:
       env:
         OMNIKV_RECOVERY_DELAY_MS: "50"
       run: |
-        for peers in 0 1 3; do
-          export OMNIKV_RECOVERY_LEARNERS="$peers"
-          export OMNIKV_RECOVERY_REPORT="$RUNNER_TEMP/recovery-$peers.json"
+        run_recovery() {
+          export OMNIKV_RECOVERY_REPORT="$RUNNER_TEMP/recovery-$1.json"
           cargo test -p omnikv-server --bin omnikv-server --features raft-guarded-writes --locked \
             raft_node::guarded_cluster::recovery::recovery_under_load -- --exact --ignored --test-threads=1
+        }
+        for peers in 0 1 3; do
+          OMNIKV_RECOVERY_LEARNERS="$peers" run_recovery "$peers"
+        done
+        export OMNIKV_RECOVERY_LEARNER_COUNT=4 OMNIKV_RECOVERY_LEARNERS=4
+        export OMNIKV_RECOVERY_WRITERS=4 OMNIKV_RECOVERY_WRITES=401 OMNIKV_RECOVERY_RATE=100
+        for slots in 1 4; do
+          OMNIKV_RECOVERY_SLOTS="$slots" run_recovery "slots-$slots"
         done
     - name: Check learner recovery reports
       run: |
+        python3 scripts/test_raft_recovery.py
         for peers in 0 1 3; do
           python3 scripts/check_raft_recovery.py "$RUNNER_TEMP/recovery-$peers.json" --learners "$peers" --expect-profile smoke
+        done
+        for slots in 1 4; do
+          python3 scripts/check_raft_recovery.py "$RUNNER_TEMP/recovery-slots-$slots.json" \
+            --learners 4 --learner-count 4 --writers 4 --slots "$slots" --expect-profile smoke
         done
     - name: Upload learner recovery reports
       if: always() && steps.recovery.outcome != 'skipped'
