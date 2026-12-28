@@ -55,6 +55,15 @@ class RecoveryTests(unittest.TestCase):
     def test_adjacent_windows_do_not_overlap(self):
         self.assertEqual(peak_overlap([(0, 5), (5, 7), (6, 6)]), 1)
 
+    def test_late_request_still_needs_one_arrival_during_a_send(self):
+        peer = dict(id=5, request_ns=[2, 18])
+        send = dict(peer=5, queued_ns=0, acquired_ns=1, finished_ns=5)
+        report = dict(peers=[peer], transfers=[send])
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        peer["request_ns"] = [6, 18]
+        with self.assertRaisesRegex(ValueError, "no request during transfer"):
+            check_transfers(report, 1, 1)
+
     def test_slot_limit_and_queue_order(self):
         peers = [dict(id=5, request_ns=[2]), dict(id=6, request_ns=[8])]
         sends = [dict(peer=5, queued_ns=-5, acquired_ns=-1, finished_ns=5),

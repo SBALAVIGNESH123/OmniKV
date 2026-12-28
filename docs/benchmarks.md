@@ -538,18 +538,23 @@ for progress and resource data.
 )
 ```
 
-Use `--require-concurrent` to reject a run without overlapping commit
-call windows. These windows include waiting for the gateway to serialize
-proposals. Check the reported peak before claiming concurrent load.
-The benchmark does not measure maximum capacity.
+CI uses `--require-concurrent` for both four-writer runs. At least two
+commit call windows must overlap. These windows include time waiting for
+the gateway to serialize proposals. If calls finish before the next
+scheduled write, raise the offered rate and increase the write count
+proportionally to preserve the run duration. The benchmark does not
+measure maximum capacity.
 
 Each `transfers` entry covers one acquired sender slot. Subtract
 `queued_ns` from `acquired_ns` for the observed wait, and `acquired_ns`
 from `finished_ns` for time holding the slot. The interval ends just before
 release, including on cancellation. It excludes attempts cancelled before
 acquisition and attempts that ended before reconnection. Negative queue or
-acquisition times indicate a send already underway at reconnection. Verify recovery
-using the data checks, since releasing a slot alone cannot show success.
+acquisition times indicate a send already underway at reconnection.
+For each recovering learner, the checker requires at least one request
+arrival inside a recorded send. A cancelled request can arrive after
+slot release, so this check cannot establish that every send was recorded.
+The data checks verify recovery.
 Only the development dependency enables the `snapshot-bench` feature.
 
 ### Interpreting recovery reports

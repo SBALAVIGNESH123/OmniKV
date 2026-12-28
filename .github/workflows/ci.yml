@@ -439,7 +439,7 @@ jobs:
           OMNIKV_RECOVERY_LEARNERS="$peers" run_recovery "$peers"
         done
         export OMNIKV_RECOVERY_LEARNER_COUNT=4 OMNIKV_RECOVERY_LEARNERS=4
-        export OMNIKV_RECOVERY_WRITERS=4 OMNIKV_RECOVERY_WRITES=401 OMNIKV_RECOVERY_RATE=100
+        export OMNIKV_RECOVERY_WRITERS=4 OMNIKV_RECOVERY_WRITES=1001 OMNIKV_RECOVERY_RATE=250
         for slots in 1 4; do
           OMNIKV_RECOVERY_SLOTS="$slots" run_recovery "slots-$slots"
         done
@@ -451,7 +451,7 @@ jobs:
         done
         for slots in 1 4; do
           python3 scripts/check_raft_recovery.py "$RUNNER_TEMP/recovery-slots-$slots.json" \
-            --learners 4 --learner-count 4 --writers 4 --slots "$slots" --expect-profile smoke
+            --learners 4 --learner-count 4 --writers 4 --slots "$slots" --expect-profile smoke --require-concurrent
         done
     - name: Upload learner recovery reports
       if: always() && steps.recovery.outcome != 'skipped'
