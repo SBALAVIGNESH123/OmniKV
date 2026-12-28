@@ -554,10 +554,11 @@ scheduled write, raise the offered rate and increase the write count
 proportionally to preserve the run duration. The benchmark does not
 measure maximum capacity.
 
-Both also pass `--require-slot-coverage` when four learners recover.
-The peak number of simultaneous slot holds must reach the configured
-limit. In the one-slot case, at least one acquisition must have returned
-pending while another learner held the slot. Omit this flag for controls
+CI and the manual comparison both test one, two and four slots with
+four recovering learners. `--require-slot-coverage` checks that all slots
+were held at once. When recovering learners outnumber slots, at least
+one acquisition must have returned pending and its wait must overlap
+a period when other learners held every slot. Omit this flag for controls
 or experiments where the offered load may leave slots idle.
 
 Each `transfers` entry covers one acquired sender slot. Subtract

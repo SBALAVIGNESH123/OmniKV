@@ -27,6 +27,19 @@ def peak_overlap(intervals):
     return max(accumulate(delta for _, delta in sorted(events)), default=0)
 
 
+def waited_at_capacity(holds, spans, slots):
+    for send in holds:
+        if not send["was_pending"]:
+            continue
+        queued, acquired = send["queued_ns"], send["acquired_ns"]
+        during_wait = ((max(queued, start), min(acquired, end))
+                       for peer, intervals in spans.items() if peer != send["peer"]
+                       for start, end in intervals)
+        if peak_overlap(during_wait) == slots:
+            return True
+    return False
+
+
 def check_transfers(report, learners, slots, require_coverage=False):
     spans = {peer: [] for peer in range(5, 5 + learners)}
     holds = report["transfers"]
@@ -50,12 +63,9 @@ def check_transfers(report, learners, slots, require_coverage=False):
                 "no request during transfer")
     if require_coverage:
         require(peak == slots, "configured snapshot capacity was not reached")
-        if slots == 1:
-            ordered = sorted(holds, key=lambda s: s["acquired_ns"])
-            require(any(a["peer"] != b["peer"] and b["was_pending"]
-                        and b["queued_ns"] < a["finished_ns"]
-                        for a, b in zip(ordered, ordered[1:])),
-                    "no learner waited for another learner's slot")
+        if slots < learners:
+            require(waited_at_capacity(holds, spans, slots),
+                    "no learner waited while other learners held all slots")
     return peak
 
 

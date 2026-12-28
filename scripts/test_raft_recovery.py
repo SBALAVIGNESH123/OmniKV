@@ -62,6 +62,21 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capacity was not reached"):
             check_transfers(report, 4, 4, require_coverage=True)
 
+    def test_two_slots_require_a_wait_while_both_are_held(self):
+        peers = [dict(id=i, request_ns=[t]) for i, t in zip(range(5, 9), (2, 3, 8, 13))]
+        sends = [dict(peer=5, queued_ns=0, acquired_ns=0, finished_ns=5, was_pending=False),
+                 dict(peer=6, queued_ns=1, acquired_ns=1, finished_ns=7, was_pending=False),
+                 dict(peer=7, queued_ns=3, acquired_ns=7, finished_ns=12, was_pending=True),
+                 dict(peer=8, queued_ns=12, acquired_ns=12, finished_ns=14, was_pending=False)]
+        report = dict(peers=peers, transfers=sends)
+        self.assertEqual(check_transfers(report, 4, 2, require_coverage=True), 2)
+        for queued, pending in [(3, False), (5, True), (7, True)]:
+            with self.subTest(queued=queued, pending=pending):
+                sends[2].update(queued_ns=queued, was_pending=pending)
+                self.assertEqual(check_transfers(report, 4, 2), 2)
+                with self.assertRaisesRegex(ValueError, "no learner waited"):
+                    check_transfers(report, 4, 2, require_coverage=True)
+
     def test_positive_duration_alone_does_not_prove_contention(self):
         peers = [dict(id=5, request_ns=[2]), dict(id=6, request_ns=[8])]
         sends = [dict(peer=5, queued_ns=-2, acquired_ns=-1, finished_ns=5, was_pending=False),

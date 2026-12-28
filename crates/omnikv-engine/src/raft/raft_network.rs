@@ -561,13 +561,13 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                     });
                 }
             });
+            drop(waiting);
             let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
             #[cfg(feature = "snapshot-bench")]
             let _timed = TimedSlot {
                 held: Some((_active, _slot)),
                 publish,
             };
-            drop(waiting);
             Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
                 .await
         };
