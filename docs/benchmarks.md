@@ -450,18 +450,23 @@ predict full replica recovery time.
 
 ## Raft recovery under write load
 
-Use the same three voters and three learners for every run. In the control,
-all replicas receive the seed writes. In the other runs, one or three
-learners miss those writes. The leader takes a snapshot, purges the covered
-log and reconnects the learners as the writer starts. All runs use the
-normal two outbound snapshot slots.
+The baseline uses three voters, three learners, one writer and the usual
+two outbound snapshot slots. In the control all replicas receive the seed
+writes. In recovery runs the leader disconnects selected learners, takes
+a snapshot after seeding, purges the covered log and reconnects the
+learners as foreground writes start.
+
+After the initial election the two other voters keep replicating and
+voting but do not start elections. The slot settings and trace are local
+to the initial leader. The benchmark rejects a change of term or leader.
+Quorum requirements are unchanged. Exercise failover separately.
 
 Run one case per process from the workspace root. Choose a fresh directory
 for each pass. Rotate the order on subsequent passes.
 
 ```bash
 mkdir -p target
-reports=$(mktemp -d target/recovery.XXXXXX)
+reports=$(mktemp -d "$PWD/target/recovery.XXXXXX") || exit 1
 for peers in 0 1 3; do
   export OMNIKV_RECOVERY_LEARNERS="$peers"
   export OMNIKV_RECOVERY_REPORT="$reports/$peers.json"
@@ -474,7 +479,8 @@ for peers in 0 1 3; do
 done
 ```
 
-Schema 2 records `debug_assertions` and a measurement `profile`. The harness
+Schema 3 adds write IDs, per-writer latencies and sender timings. The
+checker also reads schema 2 reports from the original baseline. The harness
 labels builds with debug assertions `smoke` and other builds `benchmark`.
 CI checks the smoke profile for correctness. Use the release command above
 for latency comparisons and keep the same compiler settings across runs.
@@ -482,25 +488,105 @@ The label alone cannot identify custom optimization settings.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
-| `OMNIKV_RECOVERY_LEARNERS` | 1 | Number of disconnected learners (0–3) |
+| `OMNIKV_RECOVERY_LEARNER_COUNT` | 3 | Total learners (3 or 4) |
+| `OMNIKV_RECOVERY_LEARNERS` | 1 | Disconnected learners (0 to learner count) |
+| `OMNIKV_RECOVERY_SLOTS` | 2 | Outbound snapshot slots on the benchmark leader (1, 2 or 4) |
+| `OMNIKV_RECOVERY_WRITERS` | 1 | Writer threads (1–32, at most one per batch) |
 | `OMNIKV_RECOVERY_ROWS` | 64 | 32 KiB seed values (1–1024) |
 | `OMNIKV_RECOVERY_CHUNK_KIB` | 256 | Snapshot chunk size on the leader and learners (64–4096) |
 | `OMNIKV_RECOVERY_DELAY_MS` | 20 | Delay before handling each snapshot request (0–1000 ms) |
-| `OMNIKV_RECOVERY_RATE` | 25 | Scheduled batches per second (1–10000) |
+| `OMNIKV_RECOVERY_RATE` | 25 | Total scheduled batches per second (1–10000) |
 | `OMNIKV_RECOVERY_WRITES` | 100 | Foreground batches (2–100000) |
 | `OMNIKV_RECOVERY_TIMEOUT_SECS` | 15 | Seconds to wait for learners after the writer finishes (1–86400) |
 | `OMNIKV_RECOVERY_SAMPLE_DURING_WRITES` | 1 | Sample throughout the run (1) or only after the writer finishes (0) |
 
 For large snapshots or slow links, increase `OMNIKV_RECOVERY_TIMEOUT_SECS`.
 Allow for the delay on each request, time to install the snapshot and
-queueing when more than two learners recover. The report records this
+queueing when recovering learners outnumber slots. The report records this
 limit in `workload.timeout_secs`. Raft RPC deadlines stay unchanged.
 
-One writer issues batches in order and keeps the original schedule when
-it falls behind. Each batch creates a key and overwrites another. The
-first also deletes a seed key. A failed commit aborts the run. Before
-writing a new report the harness checks the contents and protocol record
-on all six nodes and reopens each learner's storage to check again.
+Batch `id` goes to writer `id % writers` at its original scheduled time.
+Each writer waits for its own outstanding commit. A late writer keeps
+its schedule. Each batch creates a key and overwrites `latest`. Batch
+zero deletes `seed`, verified present on every node before disconnection.
+The report lists writes in Raft index order. The highest index determines
+the expected value of `latest`, even when replies arrive out of order.
+The harness checks every node and reopens each learner's storage.
+A failed commit aborts the run.
+
+### Comparing snapshot send limits
+
+Keep four learners even for the control so all four slots can be exercised
+without changing membership between runs. Use a fresh directory per pass.
+Rotate slot order and repeat with `OMNIKV_RECOVERY_SAMPLE_DURING_WRITES=1`
+for progress and resource data.
+
+```bash
+(
+  set -e
+  mkdir -p target
+  reports=$(mktemp -d "$PWD/target/recovery.XXXXXX")
+  export OMNIKV_RECOVERY_LEARNER_COUNT=4 OMNIKV_RECOVERY_WRITERS=4
+  export OMNIKV_RECOVERY_RATE=100 OMNIKV_RECOVERY_WRITES=401
+  export OMNIKV_RECOVERY_DELAY_MS=50 OMNIKV_RECOVERY_SAMPLE_DURING_WRITES=0
+  for slots in 1 2 4; do
+    for peers in 0 4; do
+      export OMNIKV_RECOVERY_SLOTS="$slots" OMNIKV_RECOVERY_LEARNERS="$peers"
+      export OMNIKV_RECOVERY_REPORT="$reports/$slots-$peers.json"
+      cargo test --locked --release -p omnikv-server --bin omnikv-server \
+        --features raft-guarded-writes raft_node::guarded_cluster::recovery::recovery_under_load \
+        -- --exact --ignored --test-threads=1
+      checks=(--require-concurrent)
+      if [[ "$peers" == 4 ]]; then
+        checks+=(--require-slot-coverage)
+      fi
+      python3 scripts/check_raft_recovery.py "$OMNIKV_RECOVERY_REPORT" --learners "$peers" \
+        --learner-count 4 --writers 4 --slots "$slots" --expect-profile benchmark "${checks[@]}"
+    done
+  done
+)
+```
+
+The comparison and CI use `--require-concurrent` for all four-writer runs.
+At least two commit call windows must overlap. These include time waiting for
+the gateway to serialize proposals. If calls finish before the next
+scheduled write, raise the offered rate and increase the write count
+proportionally to preserve the run duration. The benchmark does not
+measure maximum capacity.
+
+CI and the manual comparison both test one, two and four slots with
+four recovering learners. `--require-slot-coverage` checks that all slots
+were held at once. When recovering learners outnumber slots, at least
+one acquisition must have returned pending and its wait must overlap
+a period when other learners held every slot. Omit this flag for controls
+or experiments where the offered load may leave slots idle.
+
+Each `transfers` entry covers one acquired sender slot. Subtract
+`queued_ns` from `acquired_ns` for the observed wait, and `acquired_ns`
+from `finished_ns` for the observed hold time. The sender records the end
+time just before decrementing the active count and releasing the permit.
+It publishes the event after release, including on cancellation. The
+benchmark drains the channel after shutdown until all senders disconnect.
+The trace excludes attempts cancelled before acquisition and attempts that
+ended at or before reconnection. A negative `queued_ns` means the attempt
+entered the queue before reconnection. If `acquired_ns` is also negative,
+the sender already held a slot at reconnection. Otherwise it acquired
+the slot at or after reconnection.
+For each recovering learner, the checker requires at least one request
+arrival in a recorded interval `[acquired_ns, finished_ns)`. A cancelled
+request can arrive after slot release, so this check cannot establish
+that every send was recorded.
+The data checks verify recovery.
+
+The checker reports peak active sends, total slot holds, acquisitions
+that returned pending (`was_pending`), positive wait durations and the
+maximum wait in nanoseconds. Even an immediate acquisition can take
+measurable time. Older schema 3 reports lack `was_pending` and show an
+unknown queued count. Slot holds include cancelled sends and do not
+count successful installations.
+Only the development dependency enables the `snapshot-bench` feature.
+
+### Interpreting recovery reports
 
 With recovering learners, the snapshot must exceed the smaller of the
 configured chunk size and 256 KiB. Increase `OMNIKV_RECOVERY_ROWS` if it
@@ -521,8 +607,8 @@ sampler first observes the first and final writes and when the learner
 first reaches a sampled leader index beyond the snapshot. If the learner
 has already applied the final write before catch-up was observed, the
 sampler records catch-up at that final index in the same observation.
-Request arrival times include reconnect and scheduling
-delays, so they cannot isolate time waiting for a send slot.
+Request arrival times include reconnect and scheduling delays. Use the
+sender timings to measure queueing.
 
 The sampler reads the three snapshot gauges directly and sleeps 10 ms
 between observations. It can miss short peaks. To estimate its effect on
@@ -534,7 +620,7 @@ Request tracing, overlap checks and data verification run in both modes.
 On Linux, `rss_kib_max` is the largest RSS sample during the run and
 `process_hwm_kib` is the process high-water mark through the last sample.
 The high-water mark includes setup. Both cover the test harness and all
-six nodes and can be null when procfs is unavailable. Snapshot buffer
+nodes and can be null when procfs is unavailable. Snapshot buffer
 capacity is a separate gauge. Each learner's `max_raw_body_bytes` includes
 the header and newline.
 

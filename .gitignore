@@ -31,6 +31,7 @@ omni.toml
 !scripts/check_sustained_benchmark.py
 !scripts/check_group_commit.py
 !scripts/check_raft_recovery.py
+!scripts/test_raft_recovery.py
 !scripts/test_group_commit.py
 !scripts/test_sustained_benchmark.py
 !scripts/pg16_diff_oracle.py
