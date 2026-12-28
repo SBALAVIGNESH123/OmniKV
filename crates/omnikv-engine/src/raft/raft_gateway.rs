@@ -351,10 +351,10 @@ impl ClusterGateway {
     pub fn benchmark_snapshot_sends(
         &self,
         slots: usize,
-    ) -> std::sync::mpsc::Receiver<crate::raft_network::SnapshotSend> {
+    ) -> Result<std::sync::mpsc::Receiver<crate::raft_network::SnapshotSend>, &'static str> {
         self.peer_network
             .as_ref()
-            .expect("benchmark requires peer network")
+            .ok_or("benchmark requires peer network")?
             .benchmark_snapshot_sends(slots)
     }
 

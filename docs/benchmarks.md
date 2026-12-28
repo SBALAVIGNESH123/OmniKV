@@ -466,7 +466,7 @@ for each pass. Rotate the order on subsequent passes.
 
 ```bash
 mkdir -p target
-reports=$(mktemp -d target/recovery.XXXXXX)
+reports=$(mktemp -d "$PWD/target/recovery.XXXXXX") || exit 1
 for peers in 0 1 3; do
   export OMNIKV_RECOVERY_LEARNERS="$peers"
   export OMNIKV_RECOVERY_REPORT="$reports/$peers.json"
@@ -525,7 +525,7 @@ for progress and resource data.
 (
   set -e
   mkdir -p target
-  reports=$(mktemp -d target/recovery.XXXXXX)
+  reports=$(mktemp -d "$PWD/target/recovery.XXXXXX")
   export OMNIKV_RECOVERY_LEARNER_COUNT=4 OMNIKV_RECOVERY_WRITERS=4
   export OMNIKV_RECOVERY_RATE=100 OMNIKV_RECOVERY_WRITES=401
   export OMNIKV_RECOVERY_DELAY_MS=50 OMNIKV_RECOVERY_SAMPLE_DURING_WRITES=0
@@ -536,21 +536,25 @@ for progress and resource data.
       cargo test --locked --release -p omnikv-server --bin omnikv-server \
         --features raft-guarded-writes raft_node::guarded_cluster::recovery::recovery_under_load \
         -- --exact --ignored --test-threads=1
+      checks=(--require-concurrent)
+      if [[ "$peers" == 4 ]]; then
+        checks+=(--require-slot-coverage)
+      fi
       python3 scripts/check_raft_recovery.py "$OMNIKV_RECOVERY_REPORT" --learners "$peers" \
-        --learner-count 4 --writers 4 --slots "$slots" --expect-profile benchmark
+        --learner-count 4 --writers 4 --slots "$slots" --expect-profile benchmark "${checks[@]}"
     done
   done
 )
 ```
 
-CI uses `--require-concurrent` for both four-writer runs. At least two
-commit call windows must overlap. These windows include time waiting for
+The comparison and CI use `--require-concurrent` for all four-writer runs.
+At least two commit call windows must overlap. These include time waiting for
 the gateway to serialize proposals. If calls finish before the next
 scheduled write, raise the offered rate and increase the write count
 proportionally to preserve the run duration. The benchmark does not
 measure maximum capacity.
 
-CI also passes `--require-slot-coverage` for the four recovering learners.
+Both also pass `--require-slot-coverage` when four learners recover.
 The peak number of simultaneous slot holds must reach the configured
 limit. In the one-slot case, at least one acquisition must have returned
 pending while another learner held the slot. Omit this flag for controls

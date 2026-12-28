@@ -414,7 +414,7 @@ fn recovery_under_load() {
     let load = recovery_workload();
     let node = |id| snapshot_node(id, Some(load.chunk_kib), None);
     let leader = node(2);
-    let sends = leader.gateway.benchmark_snapshot_sends(load.slots);
+    let sends = leader.gateway.benchmark_snapshot_sends(load.slots).unwrap();
     let [leader, a, b] = protocol_cluster_with_leader(leader);
     // The slot limit and sender trace belong to the initial leader.
     for voter in [&a, &b] {

@@ -135,26 +135,25 @@ impl OmniNetwork {
     pub(crate) fn benchmark_snapshot_sends(
         &self,
         slots: usize,
-    ) -> std::sync::mpsc::Receiver<SnapshotSend> {
-        assert!(matches!(slots, 1 | 2 | 4));
+    ) -> Result<std::sync::mpsc::Receiver<SnapshotSend>, &'static str> {
+        if !matches!(slots, 1 | 2 | 4) {
+            return Err("snapshot benchmark requires 1, 2 or 4 slots");
+        }
+        if self.snapshot_trace.get().is_some() {
+            return Err("benchmark already started");
+        }
+        // Reserve the entire idle pool until the trace and capacity are ready.
+        let permits = self
+            .snapshot_slots
+            .try_acquire_many(u32::try_from(SNAPSHOT_SEND_LIMIT).unwrap())
+            .map_err(|_| "benchmark needs an idle network")?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.snapshot_trace
             .set(tx)
-            .expect("benchmark already started");
-        let current = self.snapshot_slots.available_permits();
-        assert_eq!(
-            current, SNAPSHOT_SEND_LIMIT,
-            "benchmark needs an idle network"
-        );
-        if slots < current {
-            assert_eq!(
-                self.snapshot_slots.forget_permits(current - slots),
-                current - slots
-            );
-        } else if slots > current {
-            self.snapshot_slots.add_permits(slots - current);
-        }
-        rx
+            .map_err(|_| "benchmark already started")?;
+        permits.forget();
+        self.snapshot_slots.add_permits(slots);
+        Ok(rx)
     }
 
     #[cfg(feature = "raft-guarded-writes")]
@@ -738,12 +737,37 @@ mod tests {
     }
 
     #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
+    #[test]
+    fn rejected_benchmark_setup_leaves_the_network_reusable() {
+        let network = OmniNetwork::default();
+        assert!(network.benchmark_snapshot_sends(3).is_err());
+        let held = network.snapshot_slots.try_acquire().unwrap();
+        assert_eq!(
+            network.benchmark_snapshot_sends(1).unwrap_err(),
+            "benchmark needs an idle network"
+        );
+        assert!(network.snapshot_trace.get().is_none());
+        assert_eq!(
+            network.snapshot_slots.available_permits(),
+            SNAPSHOT_SEND_LIMIT - 1
+        );
+        drop(held);
+
+        let _events = network.benchmark_snapshot_sends(4).unwrap();
+        assert_eq!(
+            network.clone().benchmark_snapshot_sends(1).unwrap_err(),
+            "benchmark already started"
+        );
+        assert_eq!(network.snapshot_slots.available_permits(), 4);
+    }
+
+    #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
     #[tokio::test]
     async fn benchmark_slots_enforce_the_configured_capacity() {
         for limit in [1, 2, 4] {
             let network = OmniNetwork::default();
             let peer = network.clone().new_client(2, &OmniNode::default()).await;
-            let _events = network.benchmark_snapshot_sends(limit);
+            let _events = network.benchmark_snapshot_sends(limit).unwrap();
             let slots = &peer.network.snapshot_slots;
             let mut held: Vec<_> = (0..limit).map(|_| slots.try_acquire().unwrap()).collect();
             let extra = slots.acquire();
@@ -769,7 +793,9 @@ mod tests {
     async fn cancelled_snapshot_does_not_take_a_send_slot() {
         let network = OmniNetwork::default();
         #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
-        let events = network.benchmark_snapshot_sends(SNAPSHOT_SEND_LIMIT);
+        let events = network
+            .benchmark_snapshot_sends(SNAPSHOT_SEND_LIMIT)
+            .unwrap();
         let mut peer = network.clone().new_client(2, &OmniNode::default()).await;
         assert!(Arc::ptr_eq(
             &network.snapshot_slots,

@@ -1808,7 +1808,7 @@ fn snapshot_sends() -> (u64, u64) {
 fn removing_a_learner_cancels_its_active_snapshot_send() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
-    let events = leader.gateway.benchmark_snapshot_sends(2);
+    let events = leader.gateway.benchmark_snapshot_sends(2).unwrap();
     let learner = attach_learner(&leader, 5);
     let gateway = &leader.gateway;
     let version = gateway
@@ -1864,7 +1864,7 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
 fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
-    let events = leader.gateway.benchmark_snapshot_sends(2);
+    let events = leader.gateway.benchmark_snapshot_sends(2).unwrap();
     let learners = [5, 6, 7].map(|id| attach_learner(&leader, id));
     let index = leader.gateway.record_guarded_protocol().unwrap();
     let (tx, rx) = mpsc::channel();
