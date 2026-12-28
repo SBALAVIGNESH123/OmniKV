@@ -142,10 +142,12 @@ impl OmniNetwork {
         if self.snapshot_trace.get().is_some() {
             return Err("benchmark already started");
         }
+        let capacity = u32::try_from(SNAPSHOT_SEND_LIMIT)
+            .map_err(|_| "snapshot send limit exceeds the semaphore acquisition range")?;
         // Reserve the entire idle pool until the trace and capacity are ready.
         let permits = self
             .snapshot_slots
-            .try_acquire_many(u32::try_from(SNAPSHOT_SEND_LIMIT).unwrap())
+            .try_acquire_many(capacity)
             .map_err(|_| "benchmark needs an idle network")?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.snapshot_trace
