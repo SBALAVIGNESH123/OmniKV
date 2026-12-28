@@ -1844,14 +1844,10 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let event = loop {
-        let event = events
-            .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
-            .unwrap();
-        if event.finished >= held {
-            break event;
-        }
-    };
+    let event = events
+        .try_iter()
+        .find(|event| event.finished >= held)
+        .expect("cancelled send must be recorded before the gauges reach zero");
     assert_eq!(event.peer, learner.id);
     assert!(event.queued <= event.acquired && event.acquired <= held);
     learner.faults.resume_snapshot.notify_one();
@@ -1931,14 +1927,27 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
         learner.stop();
     }
     let deadline = std::time::Instant::now() + WAIT;
-    let queued = loop {
-        let event = events
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .unwrap();
-        if event.peer == third && event.acquired >= released {
-            break event;
-        }
-    };
+    while snapshot_sends() != (0, 0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshot sends still busy"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let completed: Vec<_> = events
+        .try_iter()
+        .filter(|s| s.finished >= released)
+        .collect();
+    for peer in started {
+        assert!(
+            completed.iter().any(|s| s.peer == peer),
+            "missing send for {peer}"
+        );
+    }
+    let queued = completed
+        .iter()
+        .find(|s| s.peer == third && s.acquired >= released)
+        .unwrap();
     assert!(queued.was_pending && queued.queued <= released);
     assert!(queued.acquired <= queued.finished);
     for node in [leader, a, b] {

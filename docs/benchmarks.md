@@ -564,9 +564,11 @@ Each `transfers` entry covers one acquired sender slot. Subtract
 `queued_ns` from `acquired_ns` for the observed wait, and `acquired_ns`
 from `finished_ns` for the observed hold time. The end timestamp precedes
 event publication and permit release, including on cancellation. The
-trace excludes attempts cancelled before
-acquisition and attempts that ended before reconnection. Negative queue or
-acquisition times indicate a send already underway at reconnection.
+trace excludes attempts cancelled before acquisition and attempts that
+ended at or before reconnection. A negative `queued_ns` means the attempt
+entered the queue before reconnection. If `acquired_ns` is also negative,
+the sender already held a slot at reconnection. Otherwise it acquired
+the slot at or after reconnection.
 For each recovering learner, the checker requires at least one request
 arrival inside a recorded send. A cancelled request can arrive after
 slot release, so this check cannot establish that every send was recorded.

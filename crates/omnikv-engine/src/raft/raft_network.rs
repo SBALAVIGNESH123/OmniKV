@@ -552,6 +552,8 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 result
             });
             let _slot = acquire.await.expect("snapshot semaphore stays open");
+            // Publish the timing event before the active count drops, even on cancellation.
+            let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
             #[cfg(feature = "snapshot-bench")]
             let _timed = trace.map(|(tx, queued)| TimedSlot {
                 tx,
@@ -561,7 +563,6 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 acquired: std::time::Instant::now(),
             });
             drop(waiting);
-            let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
             Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
                 .await
         };
