@@ -1785,7 +1785,7 @@ fn check_recovered_data(leader: &Node, recovered: &OmniKV, value: &str, concurre
     );
 }
 
-fn snapshot_gauges() -> (u64, u64, u64) {
+fn snapshot_sends() -> (u64, u64) {
     let metrics = omni_engine::metrics_prometheus::render_metrics();
     let gauge = |name: &str| {
         metrics
@@ -1797,17 +1797,11 @@ fn snapshot_gauges() -> (u64, u64, u64) {
             .parse::<u64>()
             .unwrap()
     };
+    assert!(gauge("omnikv_raft_snapshot_buffer_bytes") > 0);
     (
         gauge("omnikv_raft_snapshot_sends_active"),
         gauge("omnikv_raft_snapshot_sends_waiting"),
-        gauge("omnikv_raft_snapshot_buffer_bytes"),
     )
-}
-
-fn snapshot_sends() -> (u64, u64) {
-    let (active, waiting, bytes) = snapshot_gauges();
-    assert!(bytes > 0);
-    (active, waiting)
 }
 
 #[test]

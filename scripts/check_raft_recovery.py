@@ -18,16 +18,33 @@ def check_latency(samples, reported):
         require(reported[name] == expected, f"incorrect {name}")
 
 
-def check(report, learners):
-    require(report["schema"] == 1, "unknown schema")
+def check(report, learners, expected_profile=None):
+    require(report.get("schema") == 2, "expected recovery report schema 2")
+    debug = report.get("debug_assertions")
+    require(type(debug) is bool, "missing or invalid debug_assertions")
+    profile = "smoke" if debug else "benchmark"
+    require(report.get("profile") == profile, "inconsistent measurement profile")
+    if expected_profile is not None:
+        require(profile == expected_profile, f"expected {expected_profile} profile")
     load = report["workload"]
-    require(0 <= learners <= 3 and load["recovering"] == learners, "wrong learner count")
+    for field, low, high in (
+        ("recovering", 0, 3), ("writes", 2, 100_000), ("rate", 1, 10_000),
+        ("seed_rows", 1, 1024), ("chunk_kib", 64, 4096), ("delay_ms", 0, 1000),
+        ("timeout_secs", 1, 86_400),
+    ):
+        value = load.get(field)
+        require(type(value) is int and low <= value <= high, f"invalid workload {field}")
+    require(type(load.get("sample_during_writes")) is bool, "invalid sampling mode")
+    require(load["recovering"] == learners, "wrong learner count")
     writes = report["writes"]
     rate = load["rate"]
     base = report["snapshot_index"]
-    require(len(writes) == load["writes"] >= 2 and rate > 0, "invalid workload")
-    require(base > 0 and report["snapshot_bytes"] > 0, "missing snapshot")
-    require(64 <= load["chunk_kib"] <= 4096, "invalid chunk size")
+    require(len(writes) == load["writes"], "wrong write count")
+    size = report["snapshot_bytes"]
+    chunk = load["chunk_kib"] * 1024
+    initial_bytes = min(chunk, 256 * 1024)
+    require(type(base) is int and base > 0 and type(size) is int and size > 0, "missing snapshot")
+    require(not learners or size > initial_bytes, "snapshot too small for raw frames")
 
     calls, scheduled = [], []
     previous = 0
@@ -66,6 +83,8 @@ def check(report, learners):
         require(base < index <= base + len(writes), "bad catch-up index")
         for field in ("first_write_ns", "caught_up_ns", "last_write_ns"):
             require(type(progress.get(field)) is int, f"missing or invalid {field}")
+        if not load["sample_during_writes"]:
+            require(progress["first_write_ns"] >= previous, "sample before writer finished")
         require(writes[0]["start_ns"] <= progress["first_write_ns"]
                 <= progress["caught_up_ns"] <= progress["last_write_ns"],
                 "invalid progress times")
@@ -77,9 +96,7 @@ def check(report, learners):
         body = peer["max_raw_body_bytes"]
         if recovering:
             require(raw > 0 and initial > 0 and raw + initial <= len(times), "missing frames")
-            chunk = load["chunk_kib"] * 1024
-            size = report["snapshot_bytes"]
-            first_raw = min(chunk, size) - min(chunk, 256 * 1024)
+            first_raw = min(chunk, size) - initial_bytes
             largest = max(first_raw, min(chunk, size - chunk))
             require(0 < largest < body <= largest + 65537, "unexpected raw body size")
             require(times == sorted(times) and 0 <= times[0] < times[-1], "bad request times")
@@ -96,6 +113,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--learners", type=int, required=True, choices=range(4))
+    parser.add_argument("--expect-profile", choices=("smoke", "benchmark"))
     args = parser.parse_args()
-    check(json.loads(args.report.read_text(encoding="utf-8")), args.learners)
-    print(f"Verified {args.report} with {args.learners} recovering learners")
+    data = json.loads(args.report.read_text(encoding="utf-8"))
+    check(data, args.learners, args.expect_profile)
+    print(f"Verified {args.report} ({data['profile']}) with {args.learners} recovering learners")

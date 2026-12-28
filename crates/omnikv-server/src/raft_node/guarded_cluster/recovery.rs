@@ -13,6 +13,24 @@ struct Workload {
     chunk_kib: u32,
     delay_ms: u32,
     timeout_secs: u32,
+    sample_during_writes: bool,
+}
+
+fn check_snapshot_size(recovering: usize, chunk_kib: u32, bytes: usize) {
+    let initial = (chunk_kib as usize * 1024).min(snapshot_wire::CHUNK_BYTES);
+    assert!(
+        recovering == 0 || bytes > initial,
+        "snapshot ({bytes} bytes) fits in the initial JSON request ({initial} bytes). Increase OMNIKV_RECOVERY_ROWS to exercise raw frames"
+    );
+}
+
+#[test]
+fn raw_frames_require_more_than_the_initial_request() {
+    check_snapshot_size(0, 256, 1);
+    for (chunk_kib, initial) in [(64, 64 * 1024), (256, 256 * 1024), (4096, 256 * 1024)] {
+        check_snapshot_size(1, chunk_kib, initial + 1);
+        assert!(std::panic::catch_unwind(|| check_snapshot_size(1, chunk_kib, initial)).is_err());
+    }
 }
 
 fn setting(name: &str, default: u32, range: std::ops::RangeInclusive<u32>) -> u32 {
@@ -173,11 +191,11 @@ impl Samples {
             let applied = peer.gateway.applied_index();
             progress.observe(base, last, target, applied, elapsed(start));
         }
-        let (active, waiting, bytes) = snapshot_gauges();
+        let (active, waiting, bytes) = omni_engine::metrics_prometheus::raft_snapshot_gauges();
         self.count += 1;
-        self.active_max = self.active_max.max(active);
-        self.waiting_max = self.waiting_max.max(waiting);
-        self.buffer_bytes_max = self.buffer_bytes_max.max(bytes);
+        self.active_max = self.active_max.max(active.try_into().unwrap());
+        self.waiting_max = self.waiting_max.max(waiting.try_into().unwrap());
+        self.buffer_bytes_max = self.buffer_bytes_max.max(bytes.try_into().unwrap());
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             let kib = |field: &str| {
                 status.lines().find_map(|line| {
@@ -218,7 +236,7 @@ fn measure(
     let last = base + u64::from(load.writes);
     let writes = std::thread::scope(|scope| {
         let writer = scope.spawn(|| write_load(db, load, start, base));
-        while !writer.is_finished() {
+        while load.sample_during_writes && !writer.is_finished() {
             samples.observe(leader, learners, start, base, last);
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -326,6 +344,7 @@ fn recovery_under_load() {
         chunk_kib: setting("CHUNK_KIB", 256, 64..=4096),
         delay_ms: setting("DELAY_MS", 20, 0..=1000),
         timeout_secs: setting("TIMEOUT_SECS", 15, 1..=86_400),
+        sample_during_writes: setting("SAMPLE_DURING_WRITES", 1, 0..=1) == 1,
     };
     let node = |id| snapshot_node(id, Some(load.chunk_kib), None);
     let [leader, a, b] = protocol_cluster_with_leader(node(2));
@@ -347,6 +366,7 @@ fn recovery_under_load() {
     }
     let applied = snapshot_and_purge(&leader);
     let bytes = leader.snapshot().snapshot.get_ref().len();
+    check_snapshot_size(load.recovering, load.chunk_kib, bytes);
     let (writes, samples) = measure(&leader, &learners, &load, applied.index);
     let peers: Vec<_> = learners
         .into_iter()
@@ -364,7 +384,10 @@ fn recovery_under_load() {
     let offered_ns = (u64::from(load.writes) * 1_000_000_000).div_ceil(u64::from(load.rate));
     let elapsed_ns = offered_ns.max(writes.last().unwrap().finish_ns);
     let report = json!({
-        "schema": 1, "workload": load, "snapshot_bytes": bytes, "snapshot_index": applied.index,
+        "schema": 2,
+        "profile": if cfg!(debug_assertions) { "smoke" } else { "benchmark" },
+        "debug_assertions": cfg!(debug_assertions),
+        "workload": load, "snapshot_bytes": bytes, "snapshot_index": applied.index,
         "peers": peers, "samples": samples,
         "elapsed_ns": elapsed_ns,
         "acknowledged_per_sec": f64::from(load.writes) / Duration::from_nanos(elapsed_ns).as_secs_f64(),

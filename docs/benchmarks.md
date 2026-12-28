@@ -469,9 +469,16 @@ for peers in 0 1 3; do
     --features raft-guarded-writes \
     raft_node::guarded_cluster::recovery::recovery_under_load \
     -- --exact --ignored --test-threads=1 || exit 1
-  python3 scripts/check_raft_recovery.py "$OMNIKV_RECOVERY_REPORT" --learners "$peers" || exit 1
+  python3 scripts/check_raft_recovery.py "$OMNIKV_RECOVERY_REPORT" --learners "$peers" \
+    --expect-profile benchmark || exit 1
 done
 ```
+
+Schema 2 records `debug_assertions` and a measurement `profile`. The harness
+labels builds with debug assertions `smoke` and other builds `benchmark`.
+CI checks the smoke profile for correctness. Use the release command above
+for latency comparisons and keep the same compiler settings across runs.
+The label alone cannot identify custom optimization settings.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
@@ -482,6 +489,7 @@ done
 | `OMNIKV_RECOVERY_RATE` | 25 | Scheduled batches per second (1–10000) |
 | `OMNIKV_RECOVERY_WRITES` | 100 | Foreground batches (2–100000) |
 | `OMNIKV_RECOVERY_TIMEOUT_SECS` | 15 | Seconds to wait for learners after the writer finishes (1–86400) |
+| `OMNIKV_RECOVERY_SAMPLE_DURING_WRITES` | 1 | Sample throughout the run (1) or only after the writer finishes (0) |
 
 For large snapshots or slow links, increase `OMNIKV_RECOVERY_TIMEOUT_SECS`.
 Allow for the delay on each request, time to install the snapshot and
@@ -494,7 +502,9 @@ first also deletes a seed key. A failed commit aborts the run. Before
 writing a new report the harness checks the contents and protocol record
 on all six nodes and reopens each learner's storage to check again.
 
-Use a dataset large enough for raw continuations. The test requires a
+With recovering learners, the snapshot must exceed the smaller of the
+configured chunk size and 256 KiB. Increase `OMNIKV_RECOVERY_ROWS` if it
+fits in the initial JSON request. The test requires a
 whole commit between the first and last snapshot request arrivals on
 each recovering learner and no snapshot requests on healthy learners.
 Increase the write count or delay if the transfer window is too short.
@@ -514,7 +524,13 @@ sampler records catch-up at that final index in the same observation.
 Request arrival times include reconnect and scheduling
 delays, so they cannot isolate time waiting for a send slot.
 
-The sampler sleeps 10 ms between observations and can miss short peaks.
+The sampler reads the three snapshot gauges directly and sleeps 10 ms
+between observations. It can miss short peaks. To estimate its effect on
+latency, repeat the same workload with `OMNIKV_RECOVERY_SAMPLE_DURING_WRITES`
+set to 0 and 1, alternating the order. With 0, progress and resource
+sampling start after the writer finishes. Compare write latencies only.
+Request tracing, overlap checks and data verification run in both modes.
+
 On Linux, `rss_kib_max` is the largest RSS sample during the run and
 `process_hwm_kib` is the process high-water mark through the last sample.
 The high-water mark includes setup. Both cover the test harness and all
