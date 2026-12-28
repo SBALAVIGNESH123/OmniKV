@@ -44,7 +44,9 @@ def check_transfers(report, learners, slots, require_coverage=False):
     for peer in report["peers"][:learners]:
         intervals = spans[peer["id"]]
         require(peak_overlap(intervals) == 1, "missing or overlapping sends to learner")
-        require(any(start <= t <= end for start, end in intervals for t in peer["request_ns"]),
+        times = peer["request_ns"]
+        require(all(type(t) is int and t >= 0 for t in times), "invalid request timestamp")
+        require(any(start <= t < end for start, end in intervals for t in times),
                 "no request during transfer")
     if require_coverage:
         require(peak == slots, "configured snapshot capacity was not reached")

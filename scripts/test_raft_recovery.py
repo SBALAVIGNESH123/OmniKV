@@ -100,6 +100,19 @@ class RecoveryTests(unittest.TestCase):
     def test_adjacent_windows_do_not_overlap(self):
         self.assertEqual(peak_overlap([(0, 5), (5, 7), (6, 6)]), 1)
 
+    def test_request_must_arrive_before_the_send_finishes(self):
+        peer = dict(id=5, request_ns=[1])
+        send = dict(peer=5, queued_ns=0, acquired_ns=1, finished_ns=5)
+        report = dict(peers=[peer], transfers=[send])
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        peer["request_ns"] = [5]
+        with self.assertRaisesRegex(ValueError, "no request during transfer"):
+            check_transfers(report, 1, 1)
+        for invalid in (True, 2.5, -1):
+            peer["request_ns"] = [1, invalid]
+            with self.assertRaisesRegex(ValueError, "invalid request timestamp"):
+                check_transfers(report, 1, 1)
+
     def test_late_request_still_needs_one_arrival_during_a_send(self):
         peer = dict(id=5, request_ns=[2, 18])
         send = dict(peer=5, queued_ns=0, acquired_ns=1, finished_ns=5)

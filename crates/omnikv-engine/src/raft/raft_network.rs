@@ -28,24 +28,19 @@ pub struct SnapshotSend {
 }
 
 #[cfg(feature = "snapshot-bench")]
-struct TimedSlot<'a> {
-    tx: &'a std::sync::mpsc::Sender<SnapshotSend>,
-    peer: u64,
-    was_pending: bool,
-    queued: std::time::Instant,
-    acquired: std::time::Instant,
+struct TimedSlot<'a, F: FnOnce(std::time::Instant)> {
+    held: Option<(GaugeGuard, tokio::sync::SemaphorePermit<'a>)>,
+    publish: Option<F>,
 }
 
 #[cfg(feature = "snapshot-bench")]
-impl Drop for TimedSlot<'_> {
+impl<F: FnOnce(std::time::Instant)> Drop for TimedSlot<'_, F> {
     fn drop(&mut self) {
-        let _ = self.tx.send(SnapshotSend {
-            peer: self.peer,
-            was_pending: self.was_pending,
-            queued: self.queued,
-            acquired: self.acquired,
-            finished: std::time::Instant::now(),
-        });
+        if let Some(publish) = self.publish.take() {
+            let finished = std::time::Instant::now();
+            drop(self.held.take());
+            publish(finished);
+        }
     }
 }
 
@@ -552,16 +547,26 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 result
             });
             let _slot = acquire.await.expect("snapshot semaphore stays open");
-            // Publish the timing event before the active count drops, even on cancellation.
+            #[cfg(feature = "snapshot-bench")]
+            let publish = trace.map(|(tx, queued)| {
+                let acquired = std::time::Instant::now();
+                let peer = self.target_id;
+                move |finished| {
+                    let _ = tx.send(SnapshotSend {
+                        peer,
+                        was_pending,
+                        queued,
+                        acquired,
+                        finished,
+                    });
+                }
+            });
             let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
             #[cfg(feature = "snapshot-bench")]
-            let _timed = trace.map(|(tx, queued)| TimedSlot {
-                tx,
-                peer: self.target_id,
-                was_pending,
-                queued,
-                acquired: std::time::Instant::now(),
-            });
+            let _timed = TimedSlot {
+                held: Some((_active, _slot)),
+                publish,
+            };
             drop(waiting);
             Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
                 .await
@@ -664,6 +669,28 @@ mod tests {
     use openraft::error::{ReplicationClosed, StreamingError};
     use openraft::network::RPCOption;
     use std::time::Duration;
+
+    #[cfg(feature = "snapshot-bench")]
+    #[test]
+    fn snapshot_slot_is_reusable_before_timing_publication() {
+        static ACTIVE: std::sync::LazyLock<prometheus::IntGauge> = std::sync::LazyLock::new(|| {
+            prometheus::IntGauge::new("active", "active sends").unwrap()
+        });
+        let slots = Semaphore::new(1);
+        let mut published = false;
+        let guard = TimedSlot {
+            held: Some((GaugeGuard::enter(&ACTIVE), slots.try_acquire().unwrap())),
+            publish: Some(|_| {
+                assert_eq!(ACTIVE.get(), 0);
+                let _next = slots.try_acquire().expect("slot held during publication");
+                published = true;
+            }),
+        };
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(ACTIVE.get(), 1);
+        drop(guard);
+        assert!(published);
+    }
 
     #[test]
     fn snapshot_limit_requires_a_single_bounded_value() {

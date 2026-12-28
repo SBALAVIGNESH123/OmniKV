@@ -471,24 +471,17 @@ fn recovery_under_load() {
         voter.stop();
     }
     let ns = |t| relative_ns(start, t);
-    let mut transfers = Vec::new();
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let s = match sends.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(s) => s,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                panic!("snapshot trace still open after shutdown")
-            }
-        };
-        if s.finished > start {
-            transfers.push(json!({
+    let transfers: Vec<_> = drain_snapshot_sends(&sends)
+        .into_iter()
+        .filter(|s| s.finished > start)
+        .map(|s| {
+            json!({
                 "peer": s.peer, "was_pending": s.was_pending,
                 "queued_ns": ns(s.queued), "acquired_ns": ns(s.acquired),
                 "finished_ns": ns(s.finished)
-            }));
-        }
-    }
+            })
+        })
+        .collect();
     let offered_ns = (u64::from(load.writes) * 1_000_000_000).div_ceil(u64::from(load.rate));
     let elapsed_ns = offered_ns.max(writes.iter().map(|w| w.finish_ns).max().unwrap());
     let report = json!({

@@ -7,7 +7,8 @@ use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_gateway::GuardedWrite;
 use omni_engine::raft_init::{add_learner, change_membership, remove_learner};
 use omni_engine::raft_network::{
-    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER, snapshot_wire,
+    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER, SnapshotSend,
+    snapshot_wire,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -1804,6 +1805,20 @@ fn snapshot_sends() -> (u64, u64) {
     )
 }
 
+fn drain_snapshot_sends(events: &mpsc::Receiver<SnapshotSend>) -> Vec<SnapshotSend> {
+    let deadline = std::time::Instant::now() + WAIT;
+    let mut completed = Vec::new();
+    loop {
+        match events.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(event) => completed.push(event),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return completed,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("snapshot trace still open after shutdown")
+            }
+        }
+    }
+}
+
 #[test]
 fn removing_a_learner_cancels_its_active_snapshot_send() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
@@ -1844,16 +1859,18 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let event = events
-        .try_iter()
-        .find(|event| event.finished >= held)
-        .expect("cancelled send must be recorded before the gauges reach zero");
-    assert_eq!(event.peer, learner.id);
-    assert!(event.queued <= event.acquired && event.acquired <= held);
+    let idle = std::time::Instant::now();
+    let id = learner.id;
     learner.faults.resume_snapshot.notify_one();
     for node in [learner, leader, a, b] {
         node.stop();
     }
+    let event = drain_snapshot_sends(&events)
+        .into_iter()
+        .find(|event| event.finished >= held && event.finished <= idle)
+        .expect("missing cancelled send");
+    assert_eq!(event.peer, id);
+    assert!(event.queued <= event.acquired && event.acquired <= held);
 }
 
 #[test]
@@ -1934,9 +1951,13 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let completed: Vec<_> = events
-        .try_iter()
-        .filter(|s| s.finished >= released)
+    let idle = std::time::Instant::now();
+    for node in [leader, a, b] {
+        node.stop();
+    }
+    let completed: Vec<_> = drain_snapshot_sends(&events)
+        .into_iter()
+        .filter(|s| s.finished >= released && s.finished <= idle)
         .collect();
     for peer in started {
         assert!(
@@ -1950,9 +1971,6 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
         .unwrap();
     assert!(queued.was_pending && queued.queued <= released);
     assert!(queued.acquired <= queued.finished);
-    for node in [leader, a, b] {
-        node.stop();
-    }
 }
 
 fn check_snapshot_catch_up(restart_leader: bool) {

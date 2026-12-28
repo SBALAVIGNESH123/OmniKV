@@ -562,16 +562,19 @@ or experiments where the offered load may leave slots idle.
 
 Each `transfers` entry covers one acquired sender slot. Subtract
 `queued_ns` from `acquired_ns` for the observed wait, and `acquired_ns`
-from `finished_ns` for the observed hold time. The end timestamp precedes
-event publication and permit release, including on cancellation. The
-trace excludes attempts cancelled before acquisition and attempts that
+from `finished_ns` for the observed hold time. The sender records the end
+time just before decrementing the active count and releasing the permit.
+It publishes the event after release, including on cancellation. The
+benchmark drains the channel after shutdown until all senders disconnect.
+The trace excludes attempts cancelled before acquisition and attempts that
 ended at or before reconnection. A negative `queued_ns` means the attempt
 entered the queue before reconnection. If `acquired_ns` is also negative,
 the sender already held a slot at reconnection. Otherwise it acquired
 the slot at or after reconnection.
 For each recovering learner, the checker requires at least one request
-arrival inside a recorded send. A cancelled request can arrive after
-slot release, so this check cannot establish that every send was recorded.
+arrival in a recorded interval `[acquired_ns, finished_ns)`. A cancelled
+request can arrive after slot release, so this check cannot establish
+that every send was recorded.
 The data checks verify recovery.
 
 The checker reports peak active sends, total slot holds, acquisitions
