@@ -173,6 +173,16 @@ lazy_static! {
     .expect("OmniKV metric registration failed at startup: duplicate or invalid metric name");
 }
 
+/// Active sends, queued sends and live snapshot buffer bytes, read independently.
+#[must_use]
+pub fn raft_snapshot_gauges() -> (i64, i64, i64) {
+    (
+        RAFT_SNAPSHOT_ACTIVE.get(),
+        RAFT_SNAPSHOT_WAITING.get(),
+        RAFT_SNAPSHOT_BYTES.get(),
+    )
+}
+
 /// Sample the live table set once per scrape, outside the commit path.
 pub fn render_metrics_for(db: &crate::OmniKV) -> String {
     let roots = db.load_roots();

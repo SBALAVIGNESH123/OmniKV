@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod recovery;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -32,6 +34,7 @@ struct Faults {
     lose_final_reply: AtomicBool,
     replace_stream: std::sync::Mutex<Option<std::sync::Weak<OmniRaft>>>,
     snapshot_requests: AtomicUsize,
+    recovery: std::sync::OnceLock<recovery::Trace>,
     json_chunks: AtomicUsize,
     hide_raw_route: AtomicBool,
     limit_raw_body: AtomicBool,
@@ -100,7 +103,18 @@ impl Faults {
         response
     }
 
-    async fn pause_request(&self, path: &str, id: u64, tx: &mpsc::SyncSender<()>) {
+    async fn pause_request(
+        &self,
+        path: &str,
+        headers: &axum::http::HeaderMap,
+        id: u64,
+        tx: &mpsc::SyncSender<()>,
+    ) {
+        if matches!(path, "/raft/snapshot" | snapshot_wire::PATH)
+            && let Some(trace) = self.recovery.get()
+        {
+            trace.record_request(path, headers).await;
+        }
         if path == "/raft/snapshot" {
             let started = self.snapshot_started.lock().unwrap().take();
             if let Some(started) = started {
@@ -184,7 +198,7 @@ impl Node {
                     {
                         control.offline.store(true, Ordering::SeqCst);
                     }
-                    control.pause_request(path, id, &tx).await;
+                    control.pause_request(path, req.headers(), id, &tx).await;
                     if matches!(path, "/raft/snapshot" | snapshot_wire::PATH) {
                         control.snapshot_requests.fetch_add(1, Ordering::SeqCst);
                     }
