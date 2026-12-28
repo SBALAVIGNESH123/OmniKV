@@ -10,6 +10,8 @@ use openraft::raft::{
 use crate::metrics_prometheus::{RAFT_SNAPSHOT_ACTIVE, RAFT_SNAPSHOT_WAITING};
 use crate::raft_impl::{OmniNode, OmniTypeConfig};
 use std::sync::Arc;
+#[cfg(feature = "snapshot-bench")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Semaphore;
 
 #[path = "snapshot_wire.rs"]
@@ -18,8 +20,36 @@ pub mod snapshot_wire;
 const SNAPSHOT_SEND_LIMIT: usize = 2;
 
 #[cfg(feature = "snapshot-bench")]
+pub const SNAPSHOT_ATTEMPT_HEADER: &str = "x-omnikv-bench-attempt";
+
+#[cfg(feature = "snapshot-bench")]
+struct SnapshotTrace {
+    tx: std::sync::mpsc::Sender<SnapshotSend>,
+    next_id: AtomicU64,
+}
+
+#[cfg(feature = "snapshot-bench")]
+struct Attempt {
+    id: u64,
+    requests: AtomicU64,
+}
+
+#[cfg(feature = "snapshot-bench")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotOutcome {
+    Completed,
+    HigherVote,
+    Failed,
+    Cancelled,
+}
+
+#[cfg(feature = "snapshot-bench")]
 #[derive(Debug)]
 pub struct SnapshotSend {
+    pub attempt_id: u64,
+    pub requests_started: u64,
+    pub outcome: SnapshotOutcome,
     pub peer: u64,
     pub was_pending: bool,
     pub queued: std::time::Instant,
@@ -28,18 +58,19 @@ pub struct SnapshotSend {
 }
 
 #[cfg(feature = "snapshot-bench")]
-struct TimedSlot<'a, F: FnOnce(std::time::Instant)> {
+struct TimedSlot<'a, F: FnOnce(std::time::Instant, SnapshotOutcome)> {
     held: Option<(GaugeGuard, tokio::sync::SemaphorePermit<'a>)>,
     publish: Option<F>,
+    outcome: SnapshotOutcome,
 }
 
 #[cfg(feature = "snapshot-bench")]
-impl<F: FnOnce(std::time::Instant)> Drop for TimedSlot<'_, F> {
+impl<F: FnOnce(std::time::Instant, SnapshotOutcome)> Drop for TimedSlot<'_, F> {
     fn drop(&mut self) {
         if let Some(publish) = self.publish.take() {
             let finished = std::time::Instant::now();
             drop(self.held.take());
-            publish(finished);
+            publish(finished, self.outcome);
         }
     }
 }
@@ -114,7 +145,7 @@ pub struct OmniNetwork {
     client: reqwest::Client,
     snapshot_slots: Arc<Semaphore>,
     #[cfg(feature = "snapshot-bench")]
-    snapshot_trace: Arc<std::sync::OnceLock<std::sync::mpsc::Sender<SnapshotSend>>>,
+    snapshot_trace: Arc<std::sync::OnceLock<SnapshotTrace>>,
     auth_token: String,
     tls: bool,
 }
@@ -146,7 +177,10 @@ impl OmniNetwork {
             .map_err(|_| "benchmark needs an idle network")?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.snapshot_trace
-            .set(tx)
+            .set(SnapshotTrace {
+                tx,
+                next_id: AtomicU64::new(1),
+            })
             .map_err(|_| "benchmark already started")?;
         permits.forget();
         self.snapshot_slots.add_permits(slots);
@@ -280,6 +314,8 @@ struct SnapshotProgress {
 }
 
 pub struct OmniNetworkConnection {
+    #[cfg(feature = "snapshot-bench")]
+    attempt: Option<Arc<Attempt>>,
     target_id: u64,
     network: OmniNetwork,
     raw_snapshot: Option<(String, usize)>,
@@ -296,6 +332,8 @@ impl RaftNetworkFactory<OmniTypeConfig> for OmniNetwork {
 
     async fn new_client(&mut self, target: u64, node: &OmniNode) -> Self::Network {
         OmniNetworkConnection {
+            #[cfg(feature = "snapshot-bench")]
+            attempt: None,
             target_id: target,
             network: self.clone(),
             raw_snapshot: None,
@@ -401,10 +439,17 @@ impl OmniNetworkConnection {
             }
         };
         let post = |path: &str| {
-            self.network
+            let request = self
+                .network
                 .client
                 .post(format!("{scheme}://{}{path}", self.target.addr))
-                .header("x-omnikv-raft-auth", &self.network.auth_token)
+                .header("x-omnikv-raft-auth", &self.network.auth_token);
+            #[cfg(feature = "snapshot-bench")]
+            if let Some(attempt) = &self.attempt {
+                let seq = attempt.requests.fetch_add(1, Ordering::Relaxed) + 1;
+                return request.header(SNAPSHOT_ATTEMPT_HEADER, format!("{}/{seq}", attempt.id));
+            }
+            request
         };
         let negotiate = first && !req.done;
         let id = negotiate.then(|| req.meta.snapshot_id.clone());
@@ -534,7 +579,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 .network
                 .snapshot_trace
                 .get()
-                .map(|tx| (tx, std::time::Instant::now()));
+                .map(|trace| (trace, std::time::Instant::now()));
             let acquire = slots.acquire();
             #[cfg(feature = "snapshot-bench")]
             let mut was_pending = false;
@@ -548,11 +593,19 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
             });
             let _slot = acquire.await.expect("snapshot semaphore stays open");
             #[cfg(feature = "snapshot-bench")]
-            let publish = trace.map(|(tx, queued)| {
+            let publish = trace.map(|(trace, queued)| {
                 let acquired = std::time::Instant::now();
                 let peer = self.target_id;
-                move |finished| {
-                    let _ = tx.send(SnapshotSend {
+                let attempt = Arc::new(Attempt {
+                    id: trace.next_id.fetch_add(1, Ordering::Relaxed),
+                    requests: AtomicU64::new(0),
+                });
+                sender.attempt = Some(Arc::clone(&attempt));
+                move |finished, outcome| {
+                    let _ = trace.tx.send(SnapshotSend {
+                        attempt_id: attempt.id,
+                        requests_started: attempt.requests.load(Ordering::Relaxed),
+                        outcome,
                         peer,
                         was_pending,
                         queued,
@@ -564,12 +617,23 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
             drop(waiting);
             let _active = GaugeGuard::enter(&RAFT_SNAPSHOT_ACTIVE);
             #[cfg(feature = "snapshot-bench")]
-            let _timed = TimedSlot {
+            let mut timed = TimedSlot {
                 held: Some((_active, _slot)),
                 publish,
+                outcome: SnapshotOutcome::Cancelled,
             };
-            Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
-                .await
+            let result =
+                Chunked::send_snapshot(&mut sender, vote, snapshot, std::future::pending(), option)
+                    .await;
+            #[cfg(feature = "snapshot-bench")]
+            {
+                timed.outcome = match &result {
+                    Ok(response) if response.vote > vote => SnapshotOutcome::HigherVote,
+                    Ok(_) => SnapshotOutcome::Completed,
+                    Err(_) => SnapshotOutcome::Failed,
+                };
+            }
+            result
         };
         tokio::select! {
             biased;
@@ -680,7 +744,9 @@ mod tests {
         let mut published = false;
         let guard = TimedSlot {
             held: Some((GaugeGuard::enter(&ACTIVE), slots.try_acquire().unwrap())),
-            publish: Some(|_| {
+            outcome: SnapshotOutcome::Cancelled,
+            publish: Some(|_, outcome| {
+                assert_eq!(outcome, SnapshotOutcome::Cancelled);
                 assert_eq!(ACTIVE.get(), 0);
                 let _next = slots.try_acquire().expect("slot held during publication");
                 published = true;

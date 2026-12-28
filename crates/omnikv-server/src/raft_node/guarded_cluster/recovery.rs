@@ -47,16 +47,57 @@ fn setting(name: &str, default: u32, range: std::ops::RangeInclusive<u32>) -> u3
     value
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(super) struct Arrival {
+    pub(super) attempt_id: u64,
+    pub(super) sequence: u64,
+    at_ns: u64,
+}
+
 pub(super) struct Trace {
     start: Instant,
     delay: Duration,
-    requests: Mutex<Vec<u64>>,
+    requests: Mutex<Vec<Option<Arrival>>>,
     max_raw_body: AtomicUsize,
 }
 
 impl Trace {
+    pub(super) fn new(start: Instant, delay: Duration) -> Self {
+        Self {
+            start,
+            delay,
+            requests: Mutex::default(),
+            max_raw_body: AtomicUsize::default(),
+        }
+    }
+
+    pub(super) fn arrivals(&self) -> Vec<Arrival> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Option<_>>()
+            .expect("missing or invalid snapshot attempt header")
+    }
+
+    fn arrival(&self, headers: &axum::http::HeaderMap) -> Option<Arrival> {
+        let mut values = headers
+            .get_all(omni_engine::raft_network::SNAPSHOT_ATTEMPT_HEADER)
+            .iter();
+        let (attempt, sequence) = values.next()?.to_str().ok()?.split_once('/')?;
+        if values.next().is_some() {
+            return None;
+        }
+        Some(Arrival {
+            at_ns: elapsed(self.start),
+            attempt_id: attempt.parse::<std::num::NonZeroU64>().ok()?.get(),
+            sequence: sequence.parse::<std::num::NonZeroU64>().ok()?.get(),
+        })
+    }
+
     pub(super) async fn record_request(&self, path: &str, headers: &axum::http::HeaderMap) {
-        self.requests.lock().unwrap().push(elapsed(self.start));
+        self.requests.lock().unwrap().push(self.arrival(headers));
         if path == snapshot_wire::PATH {
             let bytes = headers[axum::http::header::CONTENT_LENGTH]
                 .to_str()
@@ -69,6 +110,23 @@ impl Trace {
             tokio::time::sleep(self.delay).await;
         }
     }
+}
+
+#[test]
+fn snapshot_request_needs_one_attempt_and_sequence() {
+    use omni_engine::raft_network::SNAPSHOT_ATTEMPT_HEADER as HEADER;
+    let trace = Trace::new(Instant::now(), Duration::ZERO);
+    let mut headers = axum::http::HeaderMap::new();
+    assert!(trace.arrival(&headers).is_none());
+    for value in ["1", "1/0", "0/1", "bad/2", "1/2/3"] {
+        headers.insert(HEADER, value.parse().unwrap());
+        assert!(trace.arrival(&headers).is_none());
+    }
+    headers.insert(HEADER, "4/7".parse().unwrap());
+    let arrival = trace.arrival(&headers).unwrap();
+    assert_eq!((arrival.attempt_id, arrival.sequence), (4, 7));
+    headers.append(HEADER, "4/7".parse().unwrap());
+    assert!(trace.arrival(&headers).is_none());
 }
 
 fn elapsed(start: Instant) -> u64 {
@@ -262,12 +320,7 @@ fn measure(
     };
     let start = Instant::now();
     for peer in learners {
-        let trace = Trace {
-            start,
-            delay: Duration::from_millis(u64::from(load.delay_ms)),
-            requests: Mutex::default(),
-            max_raw_body: AtomicUsize::default(),
-        };
+        let trace = Trace::new(start, Duration::from_millis(u64::from(load.delay_ms)));
         assert!(peer.faults.recovery.set(trace).is_ok());
     }
     for peer in learners {
@@ -342,28 +395,35 @@ fn check_learner(
     let last = writes.last().unwrap().index;
     peer.wait_applied(last);
     leader.wait_matched(peer.id, last);
-    let trace = peer.faults.recovery.get().unwrap();
-    let requests = trace.requests.lock().unwrap().clone();
-    let max_raw_body = trace.max_raw_body.load(Ordering::Relaxed);
-    let json_requests = peer.faults.json_chunks.load(Ordering::SeqCst);
-    let raw_replies = peer.faults.raw_replies.load(Ordering::SeqCst);
-    let mut overlap = 0;
     if recovering {
         assert_eq!(peer.raft.metrics().borrow().snapshot, Some(applied));
+    }
+    let id = peer.id;
+    let latest = writes.last().unwrap().id;
+    verify_data(leader, &peer.db, load, latest);
+    let faults = Arc::clone(&peer.faults);
+    let dir = peer.stop();
+    verify_data(leader, &open(&dir), load, latest);
+    let trace = faults.recovery.get().unwrap();
+    let requests = trace.arrivals();
+    let max_raw_body = trace.max_raw_body.load(Ordering::Relaxed);
+    let json_requests = faults.json_chunks.load(Ordering::SeqCst);
+    let raw_replies = faults.raw_replies.load(Ordering::SeqCst);
+    let mut overlap = 0;
+    if recovering {
         assert!(
             json_requests > 0 && raw_replies > 0,
             "missing snapshot traffic"
         );
-        let first = requests[0];
-        let last = *requests.last().unwrap();
+        let first = requests[0].at_ns;
+        let last = requests.last().unwrap().at_ns;
         overlap = writes
             .iter()
             .filter(|w| w.start_ns >= first && w.finish_ns <= last)
             .count();
         assert!(
             overlap > 0,
-            "no full write between snapshot requests on learner {}",
-            peer.id
+            "no full write between snapshot requests on learner {id}"
         );
     } else {
         assert!(
@@ -371,13 +431,8 @@ fn check_learner(
             "unexpected snapshot on healthy learner"
         );
     }
-    let id = peer.id;
-    let latest = writes.last().unwrap().id;
-    verify_data(leader, &peer.db, load, latest);
-    let dir = peer.stop();
-    verify_data(leader, &open(&dir), load, latest);
     json!({
-        "id": id, "recovering": recovering, "request_ns": requests,
+        "id": id, "recovering": recovering, "requests": requests,
         "max_raw_body_bytes": max_raw_body,
         "json_requests": json_requests, "raw_replies": raw_replies, "writes_between_requests": overlap,
     })
@@ -473,9 +528,9 @@ fn recovery_under_load() {
     let ns = |t| relative_ns(start, t);
     let transfers: Vec<_> = drain_snapshot_sends(&sends)
         .into_iter()
-        .filter(|s| s.finished > start)
         .map(|s| {
             json!({
+                "attempt_id": s.attempt_id, "outcome": s.outcome, "requests_started": s.requests_started,
                 "peer": s.peer, "was_pending": s.was_pending,
                 "queued_ns": ns(s.queued), "acquired_ns": ns(s.acquired),
                 "finished_ns": ns(s.finished)
@@ -485,7 +540,7 @@ fn recovery_under_load() {
     let offered_ns = (u64::from(load.writes) * 1_000_000_000).div_ceil(u64::from(load.rate));
     let elapsed_ns = offered_ns.max(writes.iter().map(|w| w.finish_ns).max().unwrap());
     let report = json!({
-        "schema": 3,
+        "schema": 4,
         "transfers": transfers, "per_writer": writer_stats(&writes, load.writers),
         "profile": if cfg!(debug_assertions) { "smoke" } else { "benchmark" },
         "debug_assertions": cfg!(debug_assertions),

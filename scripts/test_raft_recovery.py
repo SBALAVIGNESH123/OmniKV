@@ -32,7 +32,76 @@ def control():
     )
 
 
+def traced_recovery():
+    sends = [
+        dict(peer=5, attempt_id=1, queued_ns=-6, acquired_ns=-5, finished_ns=-1,
+             was_pending=False, outcome="cancelled", requests_started=1),
+        dict(peer=5, attempt_id=2, queued_ns=1, acquired_ns=2, finished_ns=10,
+             was_pending=False, outcome="completed", requests_started=3),
+    ]
+    arrivals = [dict(attempt_id=2, sequence=2, at_ns=4),
+                dict(attempt_id=1, sequence=1, at_ns=5),
+                dict(attempt_id=2, sequence=3, at_ns=8)]
+    return dict(schema=4, transfers=sends, peers=[dict(id=5, requests=arrivals)])
+
+
 class RecoveryTests(unittest.TestCase):
+    def test_late_cancelled_request_during_retry(self):
+        report = traced_recovery()
+        report["transfers"].reverse()
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        report["peers"][0]["requests"][1]["attempt_id"] = 3
+        with self.assertRaisesRegex(ValueError, "unknown request attempt"):
+            check_transfers(report, 1, 1)
+
+    def test_completed_send_needs_its_final_request(self):
+        report = traced_recovery()
+        final = report["peers"][0]["requests"].pop()
+        with self.assertRaisesRegex(ValueError, "missing final request"):
+            check_transfers(report, 1, 1)
+        final["at_ns"] = 10
+        report["peers"][0]["requests"].append(final)
+        with self.assertRaisesRegex(ValueError, "reply before final"):
+            check_transfers(report, 1, 1)
+
+    def test_request_identity_and_order(self):
+        for changes, message in [
+            ({"sequence": 0}, "invalid request sequence"),
+            ({"sequence": True}, "invalid request sequence"),
+            ({"sequence": 4}, "invalid request sequence"),
+            ({"sequence": 3}, "duplicate request"),
+            ({"at_ns": 1}, "before acquisition"),
+            ({"attempt_id": True}, "unknown request attempt"),
+        ]:
+            with self.subTest(changes=changes):
+                report = traced_recovery()
+                report["peers"][0]["requests"][0].update(changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    check_transfers(report, 1, 1)
+
+    def test_attempt_outcomes(self):
+        for changes, message in [
+            ({"attempt_id": 1}, "duplicate attempt"),
+            ({"attempt_id": 3}, "invalid or duplicate attempt"),
+            ({"outcome": "unknown"}, "unknown transfer outcome"),
+            ({"requests_started": -1}, "invalid request count"),
+            ({"outcome": "failed"}, "missing completed"),
+            ({"outcome": "higher_vote"}, "missing completed"),
+            ({"outcome": "cancelled"}, "missing completed"),
+        ]:
+            with self.subTest(changes=changes):
+                report = traced_recovery()
+                report["transfers"][1].update(changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    check_transfers(report, 1, 1)
+
+    def test_request_cannot_borrow_another_learners_send(self):
+        report = traced_recovery()
+        report["transfers"].append(dict(report["transfers"][1], peer=6, attempt_id=3))
+        report["peers"].append(dict(id=6, requests=[dict(attempt_id=2, sequence=3, at_ns=7)]))
+        with self.assertRaisesRegex(ValueError, "different learner"):
+            check_transfers(report, 2, 2)
+
     def test_schema_two_single_writer(self):
         report = control()
         report["schema"] = 2

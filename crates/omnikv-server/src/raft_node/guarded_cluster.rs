@@ -7,8 +7,8 @@ use omni_engine::raft_command::RaftCommand;
 use omni_engine::raft_gateway::GuardedWrite;
 use omni_engine::raft_init::{add_learner, change_membership, remove_learner};
 use omni_engine::raft_network::{
-    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER, SnapshotSend,
-    snapshot_wire,
+    GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_HEADER, SNAPSHOT_ATTEMPT_HEADER,
+    SnapshotOutcome, SnapshotSend, snapshot_wire,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -17,6 +17,7 @@ use std::time::Duration;
 mod recovery;
 
 const WAIT: Duration = Duration::from_secs(15);
+type SnapshotStart = (u64, axum::http::HeaderValue);
 
 #[derive(Default)]
 struct Faults {
@@ -29,7 +30,7 @@ struct Faults {
     offline: AtomicBool,
     hold_probe: AtomicBool,
     resume_probe: tokio::sync::Notify,
-    snapshot_started: std::sync::Mutex<Option<mpsc::Sender<u64>>>,
+    snapshot_started: std::sync::Mutex<Option<mpsc::Sender<SnapshotStart>>>,
     resume_snapshot: tokio::sync::Notify,
     lose_raw_reply: AtomicBool,
     lose_final_reply: AtomicBool,
@@ -45,6 +46,11 @@ struct Faults {
 }
 
 impl Faults {
+    fn trace_snapshots(&self) {
+        let trace = recovery::Trace::new(std::time::Instant::now(), Duration::ZERO);
+        assert!(self.recovery.set(trace).is_ok());
+    }
+
     async fn raw_request(
         &self,
         req: axum::extract::Request,
@@ -119,7 +125,9 @@ impl Faults {
         if path == "/raft/snapshot" {
             let started = self.snapshot_started.lock().unwrap().take();
             if let Some(started) = started {
-                started.send(id).unwrap();
+                started
+                    .send((id, headers[SNAPSHOT_ATTEMPT_HEADER].clone()))
+                    .unwrap();
                 self.resume_snapshot.notified().await;
             }
         }
@@ -1604,6 +1612,18 @@ impl InstallDelay {
         }
     }
 
+    fn write_during_install(&self, leader: &Node, learner: &Node, index: u64) -> u64 {
+        self.started
+            .recv_timeout(WAIT)
+            .expect("installer reached completion marker");
+        let mut batch = WriteBatch::new();
+        batch.set("during", "install".into()).unwrap();
+        let committed = leader.db.commit_batch(&batch).unwrap();
+        assert_eq!(committed, index + 1);
+        assert!(learner.gateway.applied_index() < index);
+        committed
+    }
+
     fn check_installation(&self, chunks: usize) {
         assert!(self.started.try_recv().is_err(), "duplicate install");
         // The first request is JSON and the last cannot succeed before the marker.
@@ -1650,6 +1670,11 @@ fn check_snapshot_transfer_with_sizes(
 ) {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let leader = snapshot_node(2, sender_kib, Some(timeout_ms));
+    let events = matches!(
+        fault,
+        TransferFault::FinalReply | TransferFault::MissingRawRoute
+    )
+    .then(|| leader.gateway.benchmark_snapshot_sends(2).unwrap());
     let [leader, a, b] = protocol_cluster_with_leader(leader);
     let learner = join_learner(&leader, snapshot_node(5, receiver_kib, None));
     let index = leader.gateway.record_guarded_protocol().unwrap();
@@ -1661,6 +1686,9 @@ fn check_snapshot_transfer_with_sizes(
     let snapshot = leader.snapshot();
     let chunks = expected_snapshot_frames(fault, receiver_kib, snapshot.snapshot.get_ref().len());
     let faults = &learner.faults;
+    if events.is_some() {
+        faults.trace_snapshots();
+    }
     #[cfg(feature = "snapshot-install-tests")]
     let mut delay = None;
     match fault {
@@ -1679,20 +1707,9 @@ fn check_snapshot_transfer_with_sizes(
     faults.json_chunks.store(0, Ordering::SeqCst);
     learner.faults.offline.store(false, Ordering::SeqCst);
     #[cfg(feature = "snapshot-install-tests")]
-    let latest = if let Some(delay) = &delay {
-        delay
-            .started
-            .recv_timeout(WAIT)
-            .expect("installer reached completion marker");
-        let mut batch = WriteBatch::new();
-        batch.set("during", "install".into()).unwrap();
-        let committed = leader.db.commit_batch(&batch).unwrap();
-        assert_eq!(committed, applied.index + 1);
-        assert!(learner.gateway.applied_index() < applied.index);
-        committed
-    } else {
-        applied.index
-    };
+    let latest = delay.as_ref().map_or(applied.index, |d| {
+        d.write_during_install(&leader, &learner, applied.index)
+    });
     #[cfg(not(feature = "snapshot-install-tests"))]
     let latest = applied.index;
     learner.wait_applied(latest);
@@ -1737,10 +1754,33 @@ fn check_snapshot_transfer_with_sizes(
     let installed = learner.snapshot();
     assert_eq!(installed.meta, snapshot.meta);
     assert_eq!(installed.snapshot, snapshot.snapshot);
+    let arrivals = faults.recovery.get().map(recovery::Trace::arrivals);
     check_learner_restart(&leader, learner, &value, applied.index, latest);
     for node in [leader, a, b] {
         node.stop();
     }
+    if let Some(events) = events {
+        let arrivals = arrivals.unwrap();
+        assert_eq!(arrivals.len(), requests);
+        check_retry_trace(&events, &arrivals);
+    }
+}
+
+fn check_retry_trace(events: &mpsc::Receiver<SnapshotSend>, arrivals: &[recovery::Arrival]) {
+    let completed = drain_snapshot_sends(events)
+        .into_iter()
+        .find(|send| send.attempt_id == arrivals[0].attempt_id)
+        .expect("missing send for retried snapshot");
+    assert_eq!(completed.outcome, SnapshotOutcome::Completed);
+    assert_eq!(completed.peer, 5);
+    for pair in arrivals.windows(2) {
+        assert_eq!(pair[1].attempt_id, completed.attempt_id);
+        assert!(pair[1].sequence > pair[0].sequence);
+    }
+    assert_eq!(
+        arrivals.last().unwrap().sequence,
+        completed.requests_started
+    );
 }
 
 fn check_learner_restart(
@@ -1840,7 +1880,8 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
     leader.db.commit_batch(&batch).unwrap();
     snapshot_and_purge(&leader);
     learner.faults.offline.store(false, Ordering::SeqCst);
-    assert_eq!(rx.recv_timeout(WAIT).unwrap(), learner.id);
+    let (id, header) = rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(id, learner.id);
     assert_eq!(snapshot_sends(), (1, 0));
     let held = std::time::Instant::now();
     let until = std::time::Instant::now() + Duration::from_secs(3);
@@ -1860,7 +1901,14 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let idle = std::time::Instant::now();
-    let id = learner.id;
+    // Deliver the captured header to the receiver trace after the sender released its slot.
+    let trace = recovery::Trace::new(held, Duration::ZERO);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(SNAPSHOT_ATTEMPT_HEADER, header);
+    gateway
+        .consensus_handle
+        .block_on(trace.record_request("/raft/snapshot", &headers));
+    let arrival = trace.arrivals().pop().unwrap();
     learner.faults.resume_snapshot.notify_one();
     for node in [learner, leader, a, b] {
         node.stop();
@@ -1870,6 +1918,9 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
         .find(|event| event.finished >= held && event.finished <= idle)
         .expect("missing cancelled send");
     assert_eq!(event.peer, id);
+    assert_eq!(event.outcome, SnapshotOutcome::Cancelled);
+    assert_eq!(event.attempt_id, arrival.attempt_id);
+    assert_eq!(event.requests_started, arrival.sequence);
     assert!(event.queued <= event.acquired && event.acquired <= held);
 }
 
@@ -1907,7 +1958,7 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
     }
     let mut started = std::collections::BTreeSet::new();
     for _ in 0..2 {
-        assert!(started.insert(rx.recv_timeout(WAIT).unwrap()));
+        assert!(started.insert(rx.recv_timeout(WAIT).unwrap().0));
     }
     let until = std::time::Instant::now() + WAIT;
     while snapshot_sends() != (2, 1) {
@@ -1932,7 +1983,7 @@ fn queued_snapshot_sends_allow_guarded_writes_and_resume_after_replacement() {
     for learner in &learners {
         learner.faults.resume_snapshot.notify_one();
     }
-    let third = rx.recv_timeout(WAIT).unwrap();
+    let (third, _) = rx.recv_timeout(WAIT).unwrap();
     assert!(started.insert(third));
     for learner in learners {
         learner.wait_applied(first.index + 1);

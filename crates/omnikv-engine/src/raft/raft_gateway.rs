@@ -347,6 +347,7 @@ impl ClusterGateway {
         self
     }
 
+    /// Start development tracing once on an idle network before starting snapshot traffic.
     #[cfg(all(feature = "raft-guarded-writes", feature = "snapshot-bench"))]
     pub fn benchmark_snapshot_sends(
         &self,

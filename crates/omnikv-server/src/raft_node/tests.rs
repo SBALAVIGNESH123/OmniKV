@@ -19,21 +19,27 @@ async fn snapshot_negotiation_is_per_transfer() {
     let router = Router::new()
         .route(
             "/raft/snapshot",
-            post(move |Json(req): Json<InstallSnapshotRequest<TypeConfig>>| {
-                let tx = plain.clone();
-                async move {
-                    tx.send(false).unwrap();
-                    let mut response =
-                        Json(InstallSnapshotResponse { vote: req.vote }).into_response();
-                    for _ in 0..req.data[0] {
-                        response.headers_mut().append(
-                            snapshot_wire::HEADER,
-                            snapshot_wire::VERSION.parse().unwrap(),
+            post(
+                move |headers: HeaderMap, Json(req): Json<InstallSnapshotRequest<TypeConfig>>| {
+                    let tx = plain.clone();
+                    async move {
+                        assert!(
+                            !headers
+                                .contains_key(omni_engine::raft_network::SNAPSHOT_ATTEMPT_HEADER)
                         );
+                        tx.send(false).unwrap();
+                        let mut response =
+                            Json(InstallSnapshotResponse { vote: req.vote }).into_response();
+                        for _ in 0..req.data[0] {
+                            response.headers_mut().append(
+                                snapshot_wire::HEADER,
+                                snapshot_wire::VERSION.parse().unwrap(),
+                            );
+                        }
+                        response
                     }
-                    response
-                }
-            }),
+                },
+            ),
         )
         .route(
             snapshot_wire::PATH,
@@ -41,6 +47,9 @@ async fn snapshot_negotiation_is_per_transfer() {
                 let tx = sent.clone();
                 async move {
                     assert_eq!(headers["x-omnikv-raft-auth"], "test");
+                    assert!(
+                        !headers.contains_key(omni_engine::raft_network::SNAPSHOT_ATTEMPT_HEADER)
+                    );
                     let req = snapshot_wire::decode(&body).unwrap();
                     tx.send(true).unwrap();
                     if req.data[0] == 3 {
