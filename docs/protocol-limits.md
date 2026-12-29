@@ -19,7 +19,7 @@ A zero limit returns an empty list. Requests above the maximum return
 ## TCP scans
 
 `SCAN [start [end]]` uses the same inclusive bounds. It returns up to 50
-rows and reads at most one extra visible row to detect truncation. Exactly
+rows and checks for another visible key without reading its value. Exactly
 50 matches produce `50 results:`. More matches produce `50 results (truncated):`
 without counting the rest of the range.
 
@@ -31,9 +31,10 @@ envelope. TCP counts the header, separators and newlines. The extra
 row used to detect TCP truncation contributes no bytes to the reply.
 
 If the page would exceed the cap, the server discards it. REST returns
-HTTP 422 with `success: false` and `data: null`. TCP returns
-`ERROR: SCAN_RESPONSE_TOO_LARGE`. Request fewer rows or narrow the
-range. If escaping makes a single JSON row too large, fetch the key
+HTTP 422 with `success: false` and `data: null`. Lower the REST `limit`
+or narrow the key range. TCP returns `ERROR: SCAN_RESPONSE_TOO_LARGE`.
+Its 50-row limit is fixed, so retry with a narrower key range.
+If escaping makes a single JSON row too large, fetch the key
 with a point read. Upgrade older Rust clients before deploying this
 change. Older versions can interpret a failed scan as an empty page.
 

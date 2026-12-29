@@ -3,6 +3,8 @@ use crate::{auth, quic_server};
 use omni_engine::{OmniKV, WriteBatch, hardening::RateLimiter};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::time::{advance, pause, timeout};
 
 const LIMIT: usize = 16 * 1024 * 1024;
 const LARGE: usize = LIMIT / 2 - 512;
@@ -22,20 +24,28 @@ fn set_tail(db: &OmniKV, bytes: usize) {
     db.commit_batch(&batch).unwrap();
 }
 
+fn tcp_tls() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
+    crate::install_rustls_crypto_provider();
+    let (certs, key) = quic_server::generate_self_signed_cert().unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certs[0].clone()).unwrap();
+    let acceptor = quic_server::build_tcp_tls_acceptor(certs, key).unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (acceptor, tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
 #[tokio::test]
 async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
-    crate::install_rustls_crypto_provider();
+    let (acceptor, connector) = tcp_tls();
     let (_router, _dir, secret, db) = test_router_with_db();
     seed(&db);
     let framing = b"4 results:\n  a = ok\n  b = \n  c = \n  d = \n".len();
     let tail = LIMIT - 2 * LARGE - framing;
     set_tail(&db, tail);
 
-    let (certs, key) = quic_server::generate_self_signed_cert().unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(certs[0].clone()).unwrap();
-    let acceptor = quic_server::build_tcp_tls_acceptor(certs, key).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let token = auth::generate_token("reader", "read", &secret, 120).unwrap();
     let server = tokio::spawn(crate::run_tcp_server(
@@ -46,12 +56,9 @@ async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
         Some(acceptor),
     ));
 
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    timeout(Duration::from_secs(60), async {
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let tls = connector
             .connect("localhost".try_into().unwrap(), socket)
             .await
             .unwrap();
@@ -85,6 +92,64 @@ async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
     .await
     .expect("TCP scan timed out");
     server.abort();
+}
+
+#[tokio::test]
+async fn stalled_tls_scan_releases_the_connection_after_the_reply_deadline() {
+    let (acceptor, connector) = tcp_tls();
+    let (_router, _dir, secret, db) = test_router_with_db();
+    seed(&db);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = auth::generate_token("reader", "read", &secret, 120).unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, peer) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(socket).await.unwrap();
+        let limits = crate::TcpLimits::new(Arc::new(RateLimiter::new(1000.0, 100, 10_000)));
+        crate::handle_tcp_connection(
+            tls,
+            peer,
+            db,
+            secret,
+            Arc::new(limits),
+            Arc::new(crate::TcpAuthFailures::new()),
+        )
+        .await;
+    });
+    let client = timeout(Duration::from_secs(30), async {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        let socket = socket.connect(addr).await.unwrap();
+        let tls = connector
+            .connect("localhost".try_into().unwrap(), socket)
+            .await
+            .unwrap();
+        let mut client = BufReader::new(tls);
+        client
+            .write_all(format!("AUTH {token}\nSCAN a c\nQUIT\n").as_bytes())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("OK: authenticated"));
+        line.clear();
+        client.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "3 results:\n");
+        client
+    })
+    .await
+    .expect("TLS scan did not start");
+
+    pause();
+    advance(crate::TCP_REPLY_TIMEOUT / 2).await;
+    assert!(!server.is_finished());
+    advance(crate::TCP_REPLY_TIMEOUT / 2).await;
+    timeout(crate::TCP_SHUTDOWN_TIMEOUT + Duration::from_secs(1), server)
+        .await
+        .expect("stalled session retained its socket")
+        .unwrap();
+    drop(client);
 }
 
 #[tokio::test]

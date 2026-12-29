@@ -65,11 +65,17 @@ export class OmniClient {
     if (body) opts.body = JSON.stringify(body);
     const resp = await fetch(`${this.baseUrl}${path}`, opts);
     const text = await resp.text();
+    if (expectedStatus !== null && resp.status !== expectedStatus) {
+      let detail;
+      try {
+        detail = text && JSON.parse(text)?.error;
+      } catch {
+        // A proxy may return a non-JSON error page.
+      }
+      throw new Error(`OmniKV ${resp.status}: ${detail || 'Unexpected HTTP status'}`);
+    }
     if (!text) return { success: true, data: null };
     const json = JSON.parse(text);
-    if (expectedStatus !== null && resp.status !== expectedStatus) {
-      throw new Error(`OmniKV ${resp.status}: ${json.error || 'Unexpected HTTP status'}`);
-    }
     if (!json.success && json.error) throw new Error(`OmniKV ${resp.status}: ${json.error}`);
     return json;
   }

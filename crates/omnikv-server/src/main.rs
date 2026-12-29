@@ -1209,23 +1209,17 @@ fn tcp_scan(db: &Arc<OmniKV>, start: &str, end: Option<&str>, max_bytes: usize) 
     let mut rows = ScanBody::new(max_bytes);
     let mut count = 0_usize;
     let mut oversized = false;
-    let result = db.visit_local_scan(start, end, TCP_SCAN_LIMIT + 1, |key, value| {
+    let result = db.visit_local_page(start, end, TCP_SCAN_LIMIT, |key, value| {
         count += 1;
-        if count > TCP_SCAN_LIMIT {
-            return false;
-        }
         let header_len = count.ilog10() as usize + 1 + " results:\n".len();
         rows.limit = max_bytes.saturating_sub(header_len);
         oversized = writeln!(rows, "  {key} = {value}").is_err();
         !oversized
     });
-    if let Err(err) = result {
-        return tcp_err_response(&err);
-    }
-    let header = if count > TCP_SCAN_LIMIT {
-        format!("{TCP_SCAN_LIMIT} results (truncated):\n")
-    } else {
-        format!("{count} results:\n")
+    let header = match result {
+        Err(err) => return tcp_err_response(&err),
+        Ok(true) => format!("{count} results (truncated):\n"),
+        Ok(false) => format!("{count} results:\n"),
     };
     if oversized || header.len() > max_bytes - rows.bytes.len() {
         return "ERROR: SCAN_RESPONSE_TOO_LARGE\n".into();
@@ -1940,7 +1934,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run(&db, "SCAN k00"), truncated);
-        assert_eq!(run(&db, "SCAN k02"), "ERROR: INTERNAL\n");
+        let page = rows.strip_prefix("  k01 = latest\n").unwrap();
+        assert_eq!(
+            run(&db, "SCAN k02"),
+            format!("50 results (truncated):\n{page}  \u{10ffff}tail = extra\n")
+        );
+        assert_eq!(run(&db, "SCAN k03"), "ERROR: INTERNAL\n");
     }
 
     #[test]

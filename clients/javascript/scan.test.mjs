@@ -15,6 +15,10 @@ test('scan preserves zero limits and rejects failed or incomplete pages', async 
   fetch.mock.mockImplementation(async () => Response.json(
     { success: true, data: [] }, { status: 500 }));
   await assert.rejects(client.scan('a', 'z'), /500/);
+  fetch.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+  await assert.rejects(client.scan('a', 'z'), /OmniKV 503/);
+  fetch.mock.mockImplementation(async () => new Response('Bad gateway', { status: 502 }));
+  await assert.rejects(client.scan('a', 'z'), /OmniKV 502/);
   fetch.mock.mockImplementation(async () => Response.json({ success: true, data: null }));
   await assert.rejects(client.scan('a', 'z'), /Invalid scan response/);
 });

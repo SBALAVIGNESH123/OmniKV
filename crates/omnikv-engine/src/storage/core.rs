@@ -4832,6 +4832,32 @@ impl OmniKV {
         limit: usize,
         visit: impl FnMut(String, String) -> bool,
     ) -> Result<(), OmniError> {
+        self.visit_local_rows(start, end, limit, None, visit)
+    }
+
+    /// Like `visit_local_scan`, but checks for another visible key after a full page.
+    /// Returns true only if that key exists. Its heap value is never read.
+    /// A zero limit or an early stop by the visitor skips the check and returns false.
+    pub fn visit_local_page(
+        self: &Arc<Self>,
+        start: &str,
+        end: Option<&str>,
+        limit: usize,
+        visit: impl FnMut(String, String) -> bool,
+    ) -> Result<bool, OmniError> {
+        let mut more = false;
+        self.visit_local_rows(start, end, limit, Some(&mut more), visit)?;
+        Ok(more)
+    }
+
+    fn visit_local_rows(
+        self: &Arc<Self>,
+        start: &str,
+        end: Option<&str>,
+        limit: usize,
+        more: Option<&mut bool>,
+        visit: impl FnMut(String, String) -> bool,
+    ) -> Result<(), OmniError> {
         if limit == 0 {
             return Ok(());
         }
@@ -4842,6 +4868,7 @@ impl OmniKV {
             bound,
             snapshot.sequence(),
             limit,
+            more,
             visit,
         )
     }
@@ -4904,7 +4931,7 @@ impl OmniKV {
         limit: usize,
     ) -> Result<Vec<(String, String)>, OmniError> {
         let mut results = Vec::with_capacity(limit.min(1024));
-        self.visit_scan_bounds(start_key, end_bound, read_seq, limit, |key, value| {
+        self.visit_scan_bounds(start_key, end_bound, read_seq, limit, None, |key, value| {
             results.push((key, value));
             true
         })?;
@@ -4917,6 +4944,7 @@ impl OmniKV {
         end_bound: ScanEnd<'_>,
         read_seq: u64,
         mut remaining: usize,
+        mut more: Option<&mut bool>,
         mut visit: impl FnMut(String, String) -> bool,
     ) -> Result<(), OmniError> {
         let roots = self.roots.load();
@@ -4936,6 +4964,12 @@ impl OmniKV {
 
         let mut read_buffer = self.scan_buffer_pool.acquire();
         self.visit_visible(&roots, start_key, end_bound, read_seq, now, |candidate| {
+            if remaining == 0 {
+                if let Some(found) = more.take() {
+                    *found = true;
+                }
+                return Ok(false);
+            }
             let key = key_to_string(&candidate.key);
             let value = self.read_from_heap_with_reader_into(
                 &roots.heap_reader,
@@ -4946,7 +4980,7 @@ impl OmniKV {
                 read_buffer.as_mut_vec(),
             )?;
             remaining -= 1;
-            Ok(visit(key, value) && remaining > 0)
+            Ok(visit(key, value) && (remaining > 0 || more.is_some()))
         })
     }
 
@@ -11003,6 +11037,47 @@ mod tests {
             !Path::new(&l0_bloom).exists(),
             "failed bloom rebuild must not write a poisoned bloom sidecar to disk"
         );
+    }
+
+    #[test]
+    fn page_lookahead_skips_hidden_versions_and_uses_the_pinned_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest.json").to_str().unwrap(),
+            dir.path().join("wal.bin").to_str().unwrap(),
+        )
+        .unwrap();
+        let mut batch = WriteBatch::new();
+        for key in ["a", "b", "c"] {
+            batch.set(key, "old".into()).unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        db.flush_memtable_to_disk(0).unwrap();
+        let mut changes = WriteBatch::new();
+        changes.set("a", "latest".into()).unwrap();
+        changes.delete("b").unwrap();
+        changes.set_with_expiry("c", "expired".into(), 1).unwrap();
+        db.commit_batch(&changes).unwrap();
+        let mut next = WriteBatch::new();
+        next.set("d", "later".into()).unwrap();
+
+        let more = db
+            .visit_local_page("a", None, 1, |key, value| {
+                assert_eq!(key, "a");
+                assert_eq!(value, "latest");
+                db.commit_batch(&next).unwrap();
+                true
+            })
+            .unwrap();
+        assert!(!more);
+        assert!(db.visit_local_page("a", None, 1, |_, _| true).unwrap());
+        assert!(!db.visit_local_page("a", Some("c"), 1, |_, _| true).unwrap());
+        assert!(!db.visit_local_page("a", None, 1, |_, _| false).unwrap());
+        assert!(
+            !db.visit_local_page("a", None, 0, |_, _| panic!("zero limit"))
+                .unwrap()
+        );
+        assert!(db.oldest_active_snapshot().unwrap().is_none());
     }
 
     #[test]
