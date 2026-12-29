@@ -225,6 +225,21 @@ jobs:
           ~/.cargo/git
           target
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+    - uses: actions/setup-node@v6
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - name: JavaScript scan contract
+      run: node --test clients/javascript/scan.test.mjs
+    - uses: actions/setup-go@v6
+      with:
+        go-version: '1.25.x'
+        cache: false
+    - name: Go scan contract
+      working-directory: clients/go
+      run: go test omni.go omni_test.go
+    - name: Scan limits over HTTPS and TCP with TLS
+      run: cargo test -p omnikv-server --bin omnikv-server --locked api::tests::scan_tls -- --test-threads=1
     - name: REST API response contracts
       run: cargo test -p omnikv-server rest_contract --locked -- --test-threads=1
     - name: Replica readiness and probe cancellation

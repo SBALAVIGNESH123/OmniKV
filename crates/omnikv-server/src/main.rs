@@ -408,6 +408,7 @@ const TCP_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10
 /// on any received bytes, so a slow-but-working client is never cut.
 const TCP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+const TCP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const TCP_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a session may accumulate one incomplete command line, counting
@@ -815,7 +816,7 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    tokio::time::timeout(TCP_IDLE_TIMEOUT, async {
+    tokio::time::timeout(TCP_REPLY_TIMEOUT, async {
         write_half.write_all(reply).await?;
         write_half.flush().await
     })
@@ -1555,7 +1556,7 @@ mod tests {
         let (mut writer, _reader) = tokio::io::duplex(8);
         let start = tokio::time::Instant::now();
         assert!(!write_reply(&mut writer, b"1 results:\n  a = 1\n").await);
-        assert!(start.elapsed() >= TCP_IDLE_TIMEOUT);
+        assert_eq!(start.elapsed(), TCP_REPLY_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

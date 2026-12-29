@@ -1299,6 +1299,8 @@ async fn token_handler(
 
 #[cfg(test)]
 mod tests {
+    mod scan_tls;
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request};

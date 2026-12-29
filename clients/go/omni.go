@@ -127,13 +127,16 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 func (c *Client) Scan(ctx context.Context, start, end string, limit int) ([]KeyValue, error) {
 	path := fmt.Sprintf("/scan?start=%s&end=%s&limit=%d",
 		url.QueryEscape(start), url.QueryEscape(end), limit)
-	resp, err := c.doRequest(ctx, "GET", path, nil)
+	resp, err := c.request(ctx, "GET", path, nil, http.StatusOK)
 	if err != nil {
 		return nil, err
 	}
 	var items []KeyValue
 	if err := json.Unmarshal(resp.Data, &items); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
+	}
+	if items == nil || resp.Error != nil {
+		return nil, fmt.Errorf("invalid scan response")
 	}
 	return items, nil
 }
@@ -189,6 +192,10 @@ type HealthStatus struct {
 }
 
 func (c *Client) doRequest(ctx context.Context, method, path string, body interface{}) (*APIResponse, error) {
+	return c.request(ctx, method, path, body, 0)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body interface{}, expectedStatus int) (*APIResponse, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -228,6 +235,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body interf
 			errMsg = *apiResp.Error
 		}
 		return nil, fmt.Errorf("api error: %s", errMsg)
+	}
+	if expectedStatus != 0 && resp.StatusCode != expectedStatus {
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 	return &apiResp, nil
 }

@@ -4824,7 +4824,7 @@ impl OmniKV {
     }
 
     /// Visits up to `limit` rows in an inclusive local snapshot. Return false to stop.
-    /// Discard any buffered output if a subsequent read fails.
+    /// A later read error cannot undo callback effects. Buffer results until success.
     pub fn visit_local_scan(
         self: &Arc<Self>,
         start: &str,
@@ -11003,6 +11003,53 @@ mod tests {
             !Path::new(&l0_bloom).exists(),
             "failed bloom rebuild must not write a poisoned bloom sidecar to disk"
         );
+    }
+
+    #[test]
+    fn scan_stops_after_resolving_versions_across_memtable_l0_and_l1() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest.json").to_str().unwrap(),
+            dir.path().join("wal.bin").to_str().unwrap(),
+        )
+        .unwrap();
+        let mut base = WriteBatch::new();
+        base.set("a", "old".into()).unwrap();
+        base.set("b", "old".into()).unwrap();
+        db.commit_batch(&base).unwrap();
+        db.flush_memtable_to_disk(0).unwrap();
+        db.compact_l0_to_l1().unwrap();
+        let pinned = db.local_snapshot_guard().unwrap();
+
+        let mut newer = WriteBatch::new();
+        newer.set("a", "updated".into()).unwrap();
+        newer.set("b", "updated".into()).unwrap();
+        db.commit_batch(&newer).unwrap();
+        db.flush_memtable_to_disk(0).unwrap();
+        let mut deletes = WriteBatch::new();
+        deletes.delete("a").unwrap();
+        db.commit_batch(&deletes).unwrap();
+        db.try_insert_replica_record(b"c".to_vec(), db.get_seq(), u64::MAX / 2, 1, 0, 0)
+            .unwrap();
+
+        assert_eq!(
+            db.scan_limit("a", "c", pinned.sequence(), 1).unwrap(),
+            [("a".into(), "old".into())]
+        );
+        let mut seen = Vec::new();
+        db.visit_local_scan("a", None, 3, |key, value| {
+            seen.push((key, value));
+            false
+        })
+        .unwrap();
+        assert_eq!(seen, [("b".into(), "updated".into())]);
+        assert_eq!(db.scan_local_limit("a", None, 1).unwrap(), seen);
+        assert!(matches!(
+            db.scan_local_limit("a", None, 2),
+            Err(OmniError::IoError(_))
+        ));
+        drop(pinned);
+        assert!(db.oldest_active_snapshot().unwrap().is_none());
     }
 
     #[test]
