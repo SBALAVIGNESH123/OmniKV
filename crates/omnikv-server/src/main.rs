@@ -201,6 +201,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let handle = node.gateway.consensus_handle.clone();
         handle.spawn(raft_node::serve_raft_rpc(node, raft_tls))
     });
+    let pgwire_addr = listeners.pgwire_socket.local_addr()?;
     let pgwire = start_pgwire(listeners.pgwire, listeners.pgwire_socket)?;
     let http = tokio::spawn(async move {
         http.serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
@@ -217,7 +218,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         quic_server::run_quic_server(listeners.quic, db, cfg.jwt_secret, rate_limiter).await;
         Ok(())
     });
-    tracing::info!("All listeners bound");
+    tracing::info!(%pgwire_addr, "All listeners bound");
     let failure = supervise(http, tcp, quic, pgwire, raft).await;
     tracing::error!(%failure, "Listener stopped");
     Err(failure.into())

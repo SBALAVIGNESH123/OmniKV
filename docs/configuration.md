@@ -65,7 +65,7 @@ cargo run -p omnikv-server -- --config /etc/omnikv/omnikv.toml
 | `OMNIKV_RAFT_ADVERTISE_ADDR` | Bind address | Reachable peer address. Required for a wildcard bind. |
 | `OMNIKV_RAFT_BOOTSTRAP_VOTERS` | Unset | Required for fresh production Raft voters. Same comma-separated list on every [initial voter](cluster.md#bootstrap), starting with node 1 and including this node. In TOML use `bootstrap_voters` under `[raft]` and set `peers = []` when using just the full list. |
 | `OMNIKV_RAFT_JOIN_AS_LEARNER` | `false` | Set to `true` on a new learner with an ID above 1 and no voter or peer lists. In TOML set `join_as_learner = true` and `peers = []` under `[raft]`. The leader still needs to admit it. |
-| `OMNIKV_RAFT_PEERS` | Empty | Other initial voters in ID order. Leave empty for a new learner. A nonempty list must agree with the full roster when both are supplied on a fresh node. |
+| `OMNIKV_RAFT_PEERS` | Empty | Other initial voters in ID order. Leave empty for a new learner. When a fresh node has both lists, the nonempty peer list must match `OMNIKV_RAFT_BOOTSTRAP_VOTERS` with this node omitted. |
 | `OMNIKV_RAFT_HEARTBEAT_MS` | `500` | Server heartbeat interval in milliseconds |
 | `OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB` | `256` | Outbound snapshot chunk size in KiB (64–4096). Values above 256 also raise this node's advertised raw receive limit. |
 | `OMNIKV_RAFT_ELECTION_MIN_MS` | `1500` | Lower election timeout bound in milliseconds |

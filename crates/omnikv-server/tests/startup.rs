@@ -92,6 +92,61 @@ fn check_boot(cmd: &mut Command, dir: &tempfile::TempDir, message: &str) {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pgwire_accept_failure_stops_the_server() {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = server(&dir).spawn().unwrap();
+    let log = dir.path().join("stdout");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut injected = false;
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        if std::fs::metadata(dir.path().join("stderr")).unwrap().len() > 64 * 1024 {
+            break;
+        }
+        if !injected {
+            let stdout = std::fs::read_to_string(&log).unwrap();
+            if let Some(addr) = stdout.lines().find_map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).ok()?;
+                entry["fields"]["pgwire_addr"]
+                    .as_str()?
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+            }) {
+                let limit = Rlimit {
+                    current: Some(0),
+                    maximum: Some(0),
+                };
+                let result = prlimit(Some(Pid::from_child(&child)), Resource::Nofile, limit);
+                if let Err(err) = result {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("could not limit server file descriptors: {err}");
+                }
+                // Wake an accept that reserved its descriptor before the limit changed.
+                let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+                injected = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    let stderr = std::fs::read_to_string(dir.path().join("stderr")).unwrap();
+    assert!(
+        injected && status.code() == Some(1),
+        "{status}: {stderr:.512}"
+    );
+    let emfile = format!("os error {}", rustix::io::Errno::MFILE.raw_os_error());
+    assert!(
+        stderr.contains("PgWire listener failed") && stderr.contains(&emfile),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn a_saved_vote_is_not_a_bootstrap_roster() {
     let dir = tempfile::tempdir().unwrap();
@@ -116,6 +171,13 @@ fn a_saved_vote_is_not_a_bootstrap_roster() {
         &dir,
         "OMNIKV_RAFT_BOOTSTRAP_VOTERS",
     );
+
+    let mut voter = production_node(&dir, 2);
+    voter.env("OMNIKV_RAFT_BOOTSTRAP_VOTERS", "node-1:9090,node-2:9090");
+    check_boot(&mut voter, &dir, "Bootstrap voter awaiting replication");
+    let mut learner = production_node(&dir, 2);
+    learner.env("OMNIKV_RAFT_JOIN_AS_LEARNER", "true");
+    check_boot(&mut learner, &dir, "Awaiting admission as a Raft learner");
 }
 
 #[test]

@@ -88,6 +88,31 @@ fn bootstrap_roster_preserves_positions_and_checks_legacy_peers() {
 }
 
 #[test]
+fn only_the_matching_peer_order_is_accepted() {
+    use proptest::prelude::*;
+
+    let rosters = (2usize..=10).prop_flat_map(|size| {
+        let voters = (1..=size)
+            .map(|i| format!("node-{i}:9090"))
+            .collect::<Vec<_>>();
+        (
+            Just(voters).prop_shuffle(),
+            0..size,
+            Just((0..size - 1).collect::<Vec<_>>()).prop_shuffle(),
+        )
+    });
+    proptest!(|((voters, local, order) in rosters)| {
+        let mut cfg = ServerConfig::default().raft;
+        cfg.bootstrap_voters = Some(voters.clone());
+        let mut peers = voters;
+        let address = peers.remove(local);
+        cfg.peers = order.iter().map(|&i| peers[i].clone()).collect();
+        let id = local as u64 + 1;
+        prop_assert_eq!(cfg.validate_bootstrap(id, &address).is_ok(), cfg.peers == peers);
+    });
+}
+
+#[test]
 fn learner_join_requires_an_unambiguous_identity() {
     let mut cfg: ServerConfig =
         toml::from_str("[raft]\npeers = []\njoin_as_learner = true").unwrap();

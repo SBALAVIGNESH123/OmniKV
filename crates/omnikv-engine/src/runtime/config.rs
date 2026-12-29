@@ -93,15 +93,11 @@ impl StorageConfig {
     }
 }
 
-/// Cluster (Raft) configuration. Absent — `raft_addr` and `node_id`
-/// both unset — the server runs as an
-/// independent single-node engine. Present, the server boots an openraft
-/// node on `raft_addr` and every write goes through consensus before it is
-/// acknowledged.
+/// Leave `raft_addr` and `node_id` unset for a standalone server.
 ///
-/// `peers` are the OTHER nodes' raft addresses ("host:port"), used only
-/// at bootstrap to seed cluster membership; a node joining an existing
-/// cluster learns the full membership from the leader.
+/// Fresh production voters use the same ordered `bootstrap_voters` list.
+/// The legacy `peers` list omits this node and can stand alone in development.
+/// New learners receive membership from the leader.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RaftConfig {

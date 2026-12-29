@@ -180,6 +180,11 @@ restart it on failure. Check the named listener and address before
 retrying a persistent bind error. `All listeners bound` confirms socket
 setup only. Check for a leader and replication progress separately.
 
+PgWire retries interrupted accepts and dropped connections. A fatal
+accept error, including file descriptor exhaustion, stops the server.
+If this recurs, check the process descriptor limit and open connections
+before restarting.
+
 ## The write path
 
 In cluster mode, key-value writes over REST, QUIC and TCP use the
