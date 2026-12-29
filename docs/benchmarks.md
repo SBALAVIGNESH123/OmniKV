@@ -632,9 +632,15 @@ and event publication. It measures sender preparation only.
 
 With recovering learners, the snapshot must exceed the smaller of the
 configured chunk size and 256 KiB. Increase `OMNIKV_RECOVERY_ROWS` if it
-fits in the initial JSON request. The test requires a
-whole commit between the first and last snapshot request arrivals on
-each recovering learner and no snapshot requests on healthy learners.
+fits in the initial JSON request. Healthy learners must receive no snapshot requests.
+
+For each recovering learner, schema 4 requires a whole commit within a
+single completed snapshot send. The commit must start at or after slot
+acquisition and finish by slot release, with a positive duration.
+`writes_between_requests` counts commits between the first and last
+request arrivals. Late requests can extend that window after the sender
+finishes. Only schemas 2 and 3 use this count to establish overlap.
+
 Increase the write count or delay if the transfer window is too short.
 If a queued learner starts after the last write, increase the write
 count to keep the writer active. A longer timeout alone cannot add overlap.

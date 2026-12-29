@@ -46,6 +46,35 @@ def traced_recovery():
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_late_arrival_does_not_extend_completed_send(self):
+        report = control()
+        trace = traced_recovery()
+        report.update(schema=4, transfers=trace["transfers"], snapshot_bytes=256 * 1024 + 100)
+        report["samples"]["buffer_bytes_max"] = report["snapshot_bytes"]
+        report["workload"]["recovering"] = 1
+        for peer in report["peers"]:
+            del peer["request_ns"]
+            peer["requests"] = []
+        arrivals = trace["peers"][0]["requests"]
+        arrivals.append(dict(attempt_id=2, sequence=1, at_ns=12))
+        report["peers"][0].update(recovering=True, requests=arrivals, json_requests=1,
+                                  raw_replies=1, max_raw_body_bytes=150, writes_between_requests=1)
+        report["writes"] = [
+            dict(id=0, index=11, scheduled_ns=0, start_ns=10, finish_ns=11),
+            dict(id=1, index=12, scheduled_ns=100_000, start_ns=101_000, finish_ns=300_000),
+        ]
+        report["call_ns"] = latency(1, 199_000)
+        report["scheduled_to_finish_ns"] = latency(11, 200_000)
+        report["per_writer"][0].update(call_ns=latency(1, 1), scheduled_to_finish_ns=latency(11, 11))
+
+        with self.assertRaisesRegex(ValueError, "completed snapshot"):
+            check(report, 1, writers=2)
+        report["transfers"][1]["finished_ns"] = 11
+        self.assertEqual(check(report, 1, writers=2), (1, 1))
+        arrivals.pop()
+        report["peers"][0]["writes_between_requests"] = 0
+        self.assertEqual(check(report, 1, writers=2), (1, 1))
+
     def test_late_cancelled_request_during_retry(self):
         report = traced_recovery()
         report["transfers"].reverse()

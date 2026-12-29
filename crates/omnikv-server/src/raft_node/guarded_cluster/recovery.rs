@@ -409,33 +409,84 @@ fn check_learner(
     let max_raw_body = trace.max_raw_body.load(Ordering::Relaxed);
     let json_requests = faults.json_chunks.load(Ordering::SeqCst);
     let raw_replies = faults.raw_replies.load(Ordering::SeqCst);
-    let mut overlap = 0;
-    if recovering {
+    let writes_between_requests = if recovering {
         assert!(
             json_requests > 0 && raw_replies > 0,
             "missing snapshot traffic"
         );
         let first = requests[0].at_ns;
         let last = requests.last().unwrap().at_ns;
-        overlap = writes
+        writes
             .iter()
             .filter(|w| w.start_ns >= first && w.finish_ns <= last)
-            .count();
-        assert!(
-            overlap > 0,
-            "no full write between snapshot requests on learner {id}"
-        );
+            .count()
     } else {
         assert!(
             requests.is_empty(),
             "unexpected snapshot on healthy learner"
         );
-    }
+        0
+    };
     json!({
         "id": id, "recovering": recovering, "requests": requests,
         "max_raw_body_bytes": max_raw_body,
-        "json_requests": json_requests, "raw_replies": raw_replies, "writes_between_requests": overlap,
+        "json_requests": json_requests, "raw_replies": raw_replies,
+        "writes_between_requests": writes_between_requests,
     })
+}
+
+fn wrote_during_completed_send(
+    peer: u64,
+    sends: &[SnapshotSend],
+    writes: &[Write],
+    start: Instant,
+) -> bool {
+    sends.iter().any(|send| {
+        send.peer == peer
+            && send.outcome == SnapshotOutcome::Completed
+            && writes.iter().any(|w| {
+                w.start_ns < w.finish_ns
+                    && send.acquired <= start + Duration::from_nanos(w.start_ns)
+                    && start + Duration::from_nanos(w.finish_ns) <= send.finished
+            })
+    })
+}
+
+#[test]
+fn write_must_fit_within_one_completed_send_to_the_learner() {
+    use SnapshotOutcome::*;
+    let start = Instant::now();
+    let send = |peer, outcome, from, to| SnapshotSend {
+        peer,
+        outcome,
+        attempt_id: from,
+        requests_prepared: 3,
+        was_pending: false,
+        queued: start,
+        acquired: start + Duration::from_nanos(from),
+        finished: start + Duration::from_nanos(to),
+    };
+    let covered = |sends: &[SnapshotSend], finish_ns| {
+        let write = Write {
+            id: 0,
+            index: 11,
+            scheduled_ns: 0,
+            start_ns: 10,
+            finish_ns,
+        };
+        wrote_during_completed_send(5, sends, &[write], start)
+    };
+    assert!(!covered(&[send(5, Completed, 2, 10)], 11));
+    assert!(!covered(&[send(6, Completed, 2, 12)], 11));
+    assert!(!covered(
+        &[send(5, Completed, 2, 11), send(5, Completed, 11, 14)],
+        12
+    ));
+    for outcome in [Cancelled, Failed, HigherVote] {
+        assert!(!covered(&[send(5, outcome, 2, 12)], 11));
+    }
+    assert!(!covered(&[send(5, Completed, 2, 12)], 10));
+    assert!(covered(&[send(5, Completed, 10, 11)], 11));
 }
 
 fn recovery_workload() -> Workload {
@@ -476,7 +527,9 @@ fn recovery_under_load() {
         voter.raft.runtime_config().elect(false);
     }
     let term = leader.raft.metrics().borrow().current_term;
-    let learners: Vec<_> = (5..5 + u64::from(load.learner_count))
+    let learner_ids = 5..5 + u64::from(load.learner_count);
+    let learners: Vec<_> = learner_ids
+        .clone()
         .map(|id| join_learner(&leader, node(id)))
         .collect();
     let protocol = leader.gateway.record_guarded_protocol().unwrap();
@@ -526,7 +579,14 @@ fn recovery_under_load() {
         voter.stop();
     }
     let ns = |t| relative_ns(start, t);
-    let transfers: Vec<_> = drain_snapshot_sends(&sends)
+    let sends = drain_snapshot_sends(&sends);
+    for id in learner_ids.take(load.recovering) {
+        assert!(
+            wrote_during_completed_send(id, &sends, &writes, start),
+            "no full write during a completed snapshot send to learner {id}"
+        );
+    }
+    let transfers: Vec<_> = sends
         .into_iter()
         .map(|s| {
             json!({

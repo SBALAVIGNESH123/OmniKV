@@ -236,14 +236,24 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
             largest = max(first_raw, min(chunk, size - chunk))
             require(0 < largest < body <= largest + 65537, "unexpected raw body size")
             require(times == sorted(times) and 0 <= times[0] < times[-1], "bad request times")
-            overlap = sum(times[0] <= w["start_ns"] and w["finish_ns"] <= times[-1]
+            between = sum(times[0] <= w["start_ns"] and w["finish_ns"] <= times[-1]
                           for w in writes)
-            require(overlap > 0 and overlap == peer["writes_between_requests"],
-                    "invalid recovery overlap")
+            require(between == peer["writes_between_requests"], "incorrect writes_between_requests")
+            if schema < 4:
+                require(between > 0, "invalid recovery overlap")
         else:
             require(not times and raw == initial == body == peer["writes_between_requests"] == 0,
                     "snapshot on healthy learner")
     active = check_transfers(report, learners, slots, require_coverage) if schema >= 3 else None
+    if schema == 4:
+        for peer in peers[:learners]:
+            covered = any(
+                send["acquired_ns"] <= w["start_ns"] < w["finish_ns"] <= send["finished_ns"]
+                for send in report["transfers"]
+                if send["peer"] == peer["id"] and send["outcome"] == "completed"
+                for w in writes
+            )
+            require(covered, f"no full write during a completed snapshot send to learner {peer['id']}")
     return peak_overlap((w["start_ns"], w["finish_ns"]) for w in writes), active
 
 
