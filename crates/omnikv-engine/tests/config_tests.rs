@@ -139,10 +139,32 @@ fn learner_join_requires_an_unambiguous_identity() {
 }
 
 #[test]
-fn blank_learners_can_join_without_an_initial_roster() {
-    let cfg = omni_engine::config::RaftConfig::default();
-    assert!(cfg.validate_bootstrap(0, "learner:9090").is_err());
-    cfg.validate_bootstrap(5, "learner:9090").unwrap();
+fn fresh_voters_require_their_own_entry_even_with_legacy_peers() {
+    let mut cfg = omni_engine::config::RaftConfig::default();
+    for id in [0, 1, 2, 5, u64::MAX] {
+        assert!(cfg.validate_bootstrap(id, "node:9090").is_err());
+    }
+    cfg.peers = vec!["other:9090".into()];
+    assert!(cfg.validate_bootstrap(2, "node:9090").is_err());
+    cfg.bootstrap_voters = Some(vec!["other:9090".into(), "node:9090".into()]);
+    cfg.validate_bootstrap(2, "node:9090").unwrap();
+}
+
+#[test]
+fn follower_read_lag_accepts_zero_and_rejects_invalid_overrides() {
+    const KEY: &str = "OMNIKV_RAFT_READ_LAG_ENTRIES";
+    assert_eq!(ServerConfig::default().raft.read_lag_entries, None);
+    let mut cfg: ServerConfig = toml::from_str("[raft]\npeers = []\nread_lag_entries = 7").unwrap();
+    assert_eq!(cfg.raft.read_lag_entries, Some(7));
+    with_env(&[(KEY, "0")], || {
+        cfg.apply_env().unwrap();
+        assert_eq!(cfg.raft.read_lag_entries, Some(0));
+    });
+    for invalid in ["", "-1", "18446744073709551616"] {
+        with_env(&[(KEY, invalid)], || {
+            assert!(cfg.apply_env().unwrap_err().to_string().contains(KEY));
+        });
+    }
 }
 
 #[test]

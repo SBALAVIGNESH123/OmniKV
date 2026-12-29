@@ -18,10 +18,7 @@ use omni_engine::raft_gateway::ClusterGateway;
 use omni_engine::raft_impl::OmniRaft;
 use omni_engine::raft_network::OmniNetwork;
 use omni_engine::raft_storage::OmniRaftStorage;
-use omni_engine::{
-    OmniKV,
-    config::{ServerConfig, ServerMode},
-};
+use omni_engine::{OmniKV, config::ServerConfig};
 use openraft::BasicNode;
 use rustls::pki_types::pem::PemObject;
 
@@ -36,6 +33,8 @@ pub struct ClusterNode {
     pub gateway: Arc<ClusterGateway>,
     pub raft_listener: tokio::net::TcpListener,
     pub raft_addr: SocketAddr,
+    pub advertise_addr: String,
+    pub read_lag_entries: u64,
     pub auth_token: String,
 }
 
@@ -107,6 +106,10 @@ fn boot_rt(
         .unwrap_or_else(|| raft_addr_str.clone());
 
     let config = raft_config_from(cfg)?;
+    let read_lag_entries = cfg
+        .raft
+        .read_lag_entries
+        .unwrap_or(config.max_payload_entries);
     let raft_listener = rt
         .block_on(tokio::net::TcpListener::bind(raft_addr))
         .map_err(|err| format!("Raft bind {raft_addr}: {err}"))?;
@@ -135,33 +138,21 @@ fn boot_rt(
             );
         }
         cfg.raft.validate_bootstrap(node_id, &advertise_addr)?;
-        if cfg.mode == ServerMode::Production
-            && cfg.raft.bootstrap_voters.is_none()
-            && !cfg.raft.join_as_learner
-        {
-            return Err("fresh production Raft voters require OMNIKV_RAFT_BOOTSTRAP_VOTERS including this node. For a new learner set OMNIKV_RAFT_JOIN_AS_LEARNER=true and omit both lists".into());
-        }
     }
     if has_membership {
         tracing::info!(node_id, "Rejoining Raft using persisted state");
-    } else if node_id == 1 {
-        let peers = cfg
-            .raft
-            .bootstrap_voters
-            .as_deref()
-            .map_or(cfg.raft.peers.as_slice(), |voters| &voters[1..]);
-        let members: BTreeMap<_, _> = std::iter::once(advertise_addr)
-            .chain(peers.iter().cloned())
+    } else if node_id == 1
+        && let Some(voters) = &cfg.raft.bootstrap_voters
+    {
+        let members: BTreeMap<_, _> = voters
+            .iter()
             .enumerate()
-            .map(|(i, addr)| (i as u64 + 1, BasicNode { addr }))
+            .map(|(i, addr)| (i as u64 + 1, BasicNode::new(addr)))
             .collect();
         rt.block_on(raft.initialize(members))?;
-        tracing::info!(members = peers.len() + 1, "Raft cluster initialized");
+        tracing::info!(members = voters.len(), "Raft cluster initialized");
     } else if cfg.raft.join_as_learner {
         tracing::info!(node_id, %advertise_addr, "Awaiting admission as a Raft learner");
-    } else if cfg.raft.bootstrap_voters.is_none() {
-        tracing::warn!(node_id, %advertise_addr,
-                "Blank Raft node awaiting replication. Set OMNIKV_RAFT_BOOTSTRAP_VOTERS on initial voters to verify their IDs and addresses");
     } else {
         tracing::info!(node_id, "Bootstrap voter awaiting replication");
     }
@@ -178,6 +169,8 @@ fn boot_rt(
         gateway,
         raft_listener,
         raft_addr,
+        advertise_addr,
+        read_lag_entries,
         auth_token: cfg.raft.auth_token.clone(),
     }))
 }

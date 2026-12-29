@@ -75,7 +75,9 @@ curl -fsS --cacert "${CA_BUNDLE}" \
 ```
 
 `/health` confirms the process is alive and can report storage stats.
-`/ready` checks local storage. Verify quorum separately with the
+`/ready` checks local storage and, in Raft mode, voter readiness.
+Use [traffic readiness](../cluster.md#traffic-readiness) for read and
+write routing. Verify failover separately with the
 [Raft failover runbook](raft-failover.md#operator-expectations).
 `/metrics` exposes Prometheus text metrics and requires an admin bearer token.
 
