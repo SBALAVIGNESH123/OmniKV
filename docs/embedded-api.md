@@ -70,6 +70,12 @@ for row in rows {
 }
 ```
 
+Embedded `scan(start, end, limit)` includes the start key and excludes
+the end key. REST and TCP include both keys. For embedded range, prefix
+and full scans, `Some(0)` returns an empty vector. `None` collects every
+match. Choose a row limit when the result may be large. Embedded calls
+do not use the network response byte cap.
+
 ## Snapshot reads
 
 Snapshots provide repeatable reads across a sequence. The embedded snapshot is

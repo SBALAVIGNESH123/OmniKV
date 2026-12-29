@@ -123,7 +123,7 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 	return err
 }
 
-// Scan returns all keys in the range [start, end).
+// Scan returns up to limit rows in the inclusive range [start, end].
 func (c *Client) Scan(ctx context.Context, start, end string, limit int) ([]KeyValue, error) {
 	path := fmt.Sprintf("/scan?start=%s&end=%s&limit=%d",
 		url.QueryEscape(start), url.QueryEscape(end), limit)

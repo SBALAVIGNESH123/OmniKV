@@ -5,7 +5,6 @@
 
 #![expect(
     clippy::doc_markdown,
-    clippy::format_push_string,
     clippy::missing_const_for_fn,
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
@@ -247,24 +246,38 @@ impl OmniClient {
         .map(|_| ())
     }
 
-    /// SCAN a key range.
+    /// Scan an inclusive key range. Oversized responses return an API error.
     pub async fn scan(
         &self,
         start: &str,
         end: &str,
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, OmniClientError> {
-        let mut url = format!("{}/scan?start={}&end={}", self.base_url, start, end);
-        if let Some(l) = limit {
-            url.push_str(&format!("&limit={}", l));
+        let mut url = reqwest::Url::parse(&format!("{}/scan", self.base_url))
+            .map_err(|_| OmniClientError::Api("Invalid REST base URL".into()))?;
+        url.query_pairs_mut()
+            .append_pair("start", start)
+            .append_pair("end", end);
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
         }
-        let mut req = self.client.get(&url);
+        let mut req = self.client.get(url);
         if let Some(ref t) = self.token {
             req = req.bearer_auth(t);
         }
         let resp = req.send().await?;
+        let status = resp.status();
         let body: ApiResponse<Vec<KvPair>> = resp.json().await?;
-        Ok(body.data.unwrap_or_default())
+        if let Some(error) = body.error {
+            return Err(OmniClientError::Api(error));
+        }
+        match body.data {
+            Some(rows) if status == StatusCode::OK && body.success => Ok(rows),
+            _ => Err(OmniClientError::Api(format!(
+                "Invalid scan response (HTTP {status})"
+            ))),
+        }
     }
 
     /// Execute a batch of operations atomically.
@@ -385,6 +398,38 @@ mod tests {
         });
 
         (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn client_contract_scan_distinguishes_empty_pages_from_errors() {
+        let empty = r#"{"success":true,"data":[],"error":null}"#;
+        for (status, body) in [
+            (
+                "422 Unprocessable Entity",
+                r#"{"success":false,"data":null,"error":"scan response too large"}"#,
+            ),
+            ("500 Internal Server Error", empty),
+            ("200 OK", r#"{"success":false,"data":[],"error":null}"#),
+            ("200 OK", r#"{"success":true,"data":null,"error":null}"#),
+        ] {
+            let (url, server) = spawn_one_response(status, body).await;
+            let result = OmniClient::new(&url).scan("a", "z", None).await;
+            assert!(
+                matches!(result, Err(OmniClientError::Api(_))),
+                "{status}: {result:?}"
+            );
+            server.await.unwrap();
+        }
+        let (url, server) = spawn_one_response("200 OK", empty).await;
+        assert!(OmniClient::new(&url)
+            .scan("a&b", "z+#", Some(0))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            server.await.unwrap(),
+            "GET /scan?start=a%26b&end=z%2B%23&limit=0 HTTP/1.1\r\n"
+        );
     }
 
     #[tokio::test]

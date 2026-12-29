@@ -23,9 +23,30 @@ rows and reads at most one extra visible row to detect truncation. Exactly
 50 matches produce `50 results:`. More matches produce `50 results (truncated):`
 without counting the rest of the range.
 
-Both protocols read a [local snapshot](cluster.md#read-semantics). The
-limits count visible rows. Large values can still produce large replies,
-and finding those rows can require skipping deleted or expired keys.
+## Scan response size
+
+REST and TCP scans allow up to 16 MiB (16,777,216 bytes) per successful
+reply. REST counts the JSON body including escaping and the response
+envelope. TCP counts the header, separators and newlines. The extra
+row used to detect TCP truncation contributes no bytes to the reply.
+
+If the page would exceed the cap, the server discards it. REST returns
+HTTP 422 with `success: false` and `data: null`. TCP returns
+`ERROR: SCAN_RESPONSE_TOO_LARGE`. Request fewer rows or narrow the
+range. If escaping makes a single JSON row too large, fetch the key
+with a point read. Upgrade older Rust clients before deploying this
+change. Older versions can interpret a failed scan as an empty page.
+
+Both protocols read a [local snapshot](cluster.md#read-semantics).
+The byte cap applies to one encoded response. Decoding a value and
+serving concurrent requests use additional memory. Finding visible
+rows may require skipping deleted or expired keys. A damaged SSTable
+record can still fail a scan if the engine needs it to determine which
+version of the final key is visible.
+
+TCP gives a reply five minutes to write and flush. A timeout closes
+the session. Discard incomplete replies. For a write with a missing
+reply, follow the [write recovery guidance](cluster.md#tcp-write-outcomes).
 
 ## PostgreSQL wire protocol
 

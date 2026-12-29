@@ -4380,7 +4380,7 @@ impl OmniKV {
             .expect("FATAL: snapshot lock poisoned")
     }
 
-    fn local_snapshot_guard(self: &Arc<Self>) -> Result<SnapshotGuard, OmniError> {
+    pub(crate) fn local_snapshot_guard(self: &Arc<Self>) -> Result<SnapshotGuard, OmniError> {
         Ok(SnapshotGuard {
             db: self.clone(),
             sequence: self.pin_latest_snapshot()?,
@@ -4815,14 +4815,35 @@ impl OmniKV {
         end: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, String)>, OmniError> {
+        let mut rows = Vec::new();
+        self.visit_local_scan(start, end, limit, |k, v| {
+            rows.push((k, v));
+            true
+        })?;
+        Ok(rows)
+    }
+
+    /// Visits up to `limit` rows in an inclusive local snapshot. Return false to stop.
+    /// Discard any buffered output if a subsequent read fails.
+    pub fn visit_local_scan(
+        self: &Arc<Self>,
+        start: &str,
+        end: Option<&str>,
+        limit: usize,
+        visit: impl FnMut(String, String) -> bool,
+    ) -> Result<(), OmniError> {
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let snapshot = self.local_snapshot_guard()?;
-        match end {
-            Some(end) => self.scan_limit(start, end, snapshot.sequence(), limit),
-            None => self.scan_exclusive_limit(start, None, snapshot.sequence(), limit),
-        }
+        let bound = end.map_or(ScanEnd::Unbounded, |key| ScanEnd::Inclusive(key.as_bytes()));
+        self.visit_scan_bounds(
+            string_to_key(start),
+            bound,
+            snapshot.sequence(),
+            limit,
+            visit,
+        )
     }
 
     /// Collects up to `limit` visible entries in the lexical range `[start_key, end_key]`
@@ -4882,6 +4903,22 @@ impl OmniKV {
         read_seq: u64,
         limit: usize,
     ) -> Result<Vec<(String, String)>, OmniError> {
+        let mut results = Vec::with_capacity(limit.min(1024));
+        self.visit_scan_bounds(start_key, end_bound, read_seq, limit, |key, value| {
+            results.push((key, value));
+            true
+        })?;
+        Ok(results)
+    }
+
+    fn visit_scan_bounds(
+        &self,
+        start_key: Vec<u8>,
+        end_bound: ScanEnd<'_>,
+        read_seq: u64,
+        mut remaining: usize,
+        mut visit: impl FnMut(String, String) -> bool,
+    ) -> Result<(), OmniError> {
         let roots = self.roots.load();
         if read_seq < roots.read_seq_floor {
             return Err(OmniError::StaleSnapshot {
@@ -4889,15 +4926,14 @@ impl OmniKV {
                 floor: roots.read_seq_floor,
             });
         }
-        if limit == 0 {
-            return Ok(Vec::new());
+        if remaining == 0 {
+            return Ok(());
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
 
-        let mut results = Vec::with_capacity(limit.min(1024));
         let mut read_buffer = self.scan_buffer_pool.acquire();
         self.visit_visible(&roots, start_key, end_bound, read_seq, now, |candidate| {
             let key = key_to_string(&candidate.key);
@@ -4909,10 +4945,9 @@ impl OmniKV {
                 candidate.crc,
                 read_buffer.as_mut_vec(),
             )?;
-            results.push((key, value));
-            Ok(results.len() < limit)
-        })?;
-        Ok(results)
+            remaining -= 1;
+            Ok(visit(key, value) && remaining > 0)
+        })
     }
 
     pub(crate) fn any_latest_in_range(
@@ -5026,6 +5061,14 @@ impl OmniKV {
             source_id,
         }) = heap.pop()
         {
+            if last_decided_key.as_deref() != Some(candidate.key.as_slice()) {
+                last_decided_key = Some(candidate.key.clone());
+                let visible =
+                    candidate.length != 0 && (candidate.expiry == 0 || candidate.expiry > now);
+                if visible && !visit(candidate)? {
+                    break;
+                }
+            }
             if let Some(next_candidate) =
                 sources[source_id].next_visible(&start_key, end_bound, read_seq)?
             {
@@ -5033,16 +5076,6 @@ impl OmniKV {
                     candidate: next_candidate,
                     source_id,
                 });
-            }
-            if last_decided_key.as_deref() == Some(candidate.key.as_slice()) {
-                continue;
-            }
-            last_decided_key = Some(candidate.key.clone());
-            if candidate.length == 0 || (candidate.expiry > 0 && candidate.expiry <= now) {
-                continue;
-            }
-            if !visit(candidate)? {
-                break;
             }
         }
         Ok(())
@@ -10970,6 +11003,48 @@ mod tests {
             !Path::new(&l0_bloom).exists(),
             "failed bloom rebuild must not write a poisoned bloom sidecar to disk"
         );
+    }
+
+    #[test]
+    fn bounded_scan_stops_after_proving_the_last_sstable_key() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest.json").to_str().unwrap(),
+            dir.path().join("wal.bin").to_str().unwrap(),
+        )
+        .unwrap();
+        let mut batch = WriteBatch::new();
+        for key in ["a", "b", "c"] {
+            batch.set(key, key.into()).unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        db.flush_memtable_to_disk(0).unwrap();
+        let roots = db.roots.load_full();
+        let (_, bloom, path) = &roots.sstables[0];
+        let mut bytes = std::fs::read(path).unwrap();
+        let (_, first) = OmniRecord::decode(&bytes).unwrap();
+        let (_, second) = OmniRecord::decode(&bytes[first..]).unwrap();
+        bytes[first + second..first + second + 12].fill(0xff);
+        let corrupt = dir.path().join("bad-third-record.sst");
+        std::fs::write(&corrupt, bytes).unwrap();
+        let file = File::open(&corrupt).unwrap();
+        // SAFETY: This test owns the file and never modifies it after mapping.
+        let mmap = Arc::new(unsafe { MmapOptions::new().map(&file) }.unwrap());
+        db.update_roots(|r| StorageRoots {
+            sstables: Arc::new(vec![(mmap.clone(), bloom.clone(), path.clone())]),
+            ..r.clone()
+        });
+        for end in [None, Some("c")] {
+            assert_eq!(
+                db.scan_local_limit("a", end, 1).unwrap(),
+                [("a".into(), "a".into())]
+            );
+            assert!(matches!(
+                db.scan_local_limit("a", end, 2),
+                Err(OmniError::IoError(_))
+            ));
+        }
+        assert!(db.oldest_active_snapshot().unwrap().is_none());
     }
 
     #[test]

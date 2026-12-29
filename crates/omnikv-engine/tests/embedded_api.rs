@@ -1,6 +1,37 @@
 use omni_engine::{EmbeddedBatch, EmbeddedConfig, EmbeddedOmniKv, EmbeddedSqlResult, KeyValue};
 
 #[test]
+fn embedded_scans_respect_zero_limits_half_open_ranges_and_unicode_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = EmbeddedOmniKv::open(EmbeddedConfig::new(dir.path())).unwrap();
+    let high = "\u{10ffff}tail";
+    db.put(high, "top").unwrap();
+    assert_eq!(
+        db.scan_all(None).unwrap(),
+        [KeyValue {
+            key: high.into(),
+            value: "top".into()
+        }]
+    );
+    let store = db.scoped("tenant").unwrap();
+    for key in ["a", "a\u{10ffff}tail", "b", high] {
+        store.put(key, key).unwrap();
+    }
+    assert_eq!(store.scan_all(Some(0)).unwrap(), []);
+    assert_eq!(store.scan_prefix("a", Some(0)).unwrap(), []);
+    assert_eq!(store.scan("a", "b", Some(0)).unwrap(), []);
+    assert_eq!(store.scan("a", "a", None).unwrap(), []);
+    let prefix = store.scan_prefix("a", None).unwrap();
+    assert_eq!(prefix.len(), 2);
+    assert_eq!(prefix[1].key, "a\u{10ffff}tail");
+    assert_eq!(store.scan("a", "b", None).unwrap(), prefix);
+    assert_eq!(store.scan_all(Some(1)).unwrap(), prefix[..1]);
+    let all = store.scan_all(None).unwrap();
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[3].key, high);
+}
+
+#[test]
 fn embedded_api_round_trips_namespaced_data_and_reopens() {
     let dir = tempfile::tempdir().expect("embedded db dir");
     let store = EmbeddedOmniKv::open(EmbeddedConfig::new(dir.path()).namespace("sketchlog"))

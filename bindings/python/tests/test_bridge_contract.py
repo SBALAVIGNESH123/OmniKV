@@ -3,6 +3,17 @@ import tempfile
 import omnikv
 
 
+def test_prefix_limit_counts_visible_unicode_keys() -> None:
+    with tempfile.TemporaryDirectory() as data_dir:
+        db = omnikv.open_embedded(data_dir, namespace="tenant")
+        db.put("k1", "first")
+        db.put("k\U0010fffftail", "last")
+        assert db.scan_prefix("k", 0) == []
+        assert db.scan_prefix("k", 1) == [{"key": "k1", "value": "first"}]
+        assert db.scan_prefix("k")[-1] == {"key": "k\U0010fffftail", "value": "last"}
+        db.close()
+
+
 def test_python_bridge_contract_survives_reopen() -> None:
     with tempfile.TemporaryDirectory() as data_dir:
         db = omnikv.open_embedded(data_dir, namespace="sketchlog")
