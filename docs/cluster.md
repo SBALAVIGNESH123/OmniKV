@@ -91,8 +91,8 @@ Production clusters reject `OMNIKV_TLS_INSECURE_SKIP=true`.
 ## Bootstrap
 
 Give every initial voter the same ordered list of advertised addresses.
-Fresh production voters require this list, including node 1 in a
-one-voter Raft cluster. Standalone servers without Raft are unaffected.
+Fresh voters require this list in development and production, including
+node 1 in a one-voter Raft cluster. Standalone servers without Raft are unaffected.
 Position 1 belongs to node 1, position 2 to node 2, and so on.
 
 ```bash
@@ -113,18 +113,16 @@ can add it to the cluster. Keep it out of client routing during recovery.
 The flag does not demote an existing voter or prevent later promotion.
 
 On upgrade, replicas with persisted membership use that state. Editing a
-bootstrap list does not change membership. A production node above ID 1
+bootstrap list does not change membership. A node above ID 1
 with a saved vote but no membership still needs a voter list or an explicit
 learner role. [Node 1 stops in this state](#node-1-without-membership).
 
-`OMNIKV_RAFT_PEERS` remains available for older deployments. It lists
-the other voters in ID order. When both lists are set on a fresh node,
-a nonempty peer list must match the voter list with the local entry removed.
-In development with only the peer list, node 1 assigns IDs starting at 2. Other nodes
-can check the ID range from a nonempty peer list, but cannot check their
-own address against node 1's configuration. Blank followers in this mode
-log a warning. A fresh production voter with only a peer list exits with
-an error. Populate the full list on all initial voters before bootstrap.
+To migrate a development setup that used only `OMNIKV_RAFT_PEERS`, set
+`OMNIKV_RAFT_BOOTSTRAP_VOTERS` on each fresh voter before starting it.
+Include the local address at its ID position. For a one-voter cluster,
+use that voter's advertised address as the entire list. You can omit
+`OMNIKV_RAFT_PEERS`. If nonempty it must match the voter list with the
+local entry removed. Keep existing stores intact.
 
 Both Compose files supply the full voter list and per-node peers. The Raft
 ports stay on the private network. Prometheus targets the client HTTPS port.
@@ -647,8 +645,32 @@ Single-node mode reports `[]`. A Raft node can also report `[]` before
 it knows its membership. This is the responding node's local view and
 can include an uncommitted membership change. It does not confirm quorum.
 
-The public `/health` endpoint reports process health and `/ready`
-checks local storage readiness. Neither verifies leadership or quorum.
+## Traffic readiness
+
+Use `/health` for process liveness. Route requests using the appropriate
+readiness endpoint. A completed probe returns HTTP 200 or 503 with
+`data.ready`, `data.reason` and `data.checks`. Probes have a one-second
+deadline. A timeout or a full pool of four probes returns 503.
+
+| Endpoint | Access | Conditions |
+| --- | --- | --- |
+| `/ready/read` | Public | A local lookup succeeds. In Raft mode the node must also meet the voter checks below. |
+| `/ready` | Public | Read checks pass, writes are unfenced and L0 is below the configured write stall threshold. Followers can pass. |
+| `/ready/write` | Cluster or admin JWT | In addition to the general checks, a Raft node must be leader and confirm quorum. Standalone servers skip Raft checks. |
+
+A Raft voter must match its ID and advertised address in locally committed,
+applied membership. Its effective configuration must match that membership,
+with a single voter set and a known leader. A learner, a pending membership
+change or lag behind the local commit position keeps it out of rotation.
+An isolated voter may have stale information. Read readiness cannot promise
+linearizable reads. A successful write probe cannot guarantee the next
+commit. Clients that bypass routing can still reach the bound listeners.
+
+`checks.sstable_count` counts L0 files. `checks.compaction_backlog` includes
+L0 and L1. `checks.sequence_advancing` reports an increase since the last
+successful storage sample across all three endpoints. It is false on the
+first sample and during idle periods. Neither backlog nor sequence movement
+alone determines readiness. Ignore counters when `checks.storage` is false.
 
 ## Failover
 

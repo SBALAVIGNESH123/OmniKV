@@ -227,6 +227,8 @@ jobs:
         key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
     - name: REST API response contracts
       run: cargo test -p omnikv-server rest_contract --locked -- --test-threads=1
+    - name: Replica readiness and probe cancellation
+      run: cargo test -p omnikv-server --bin omnikv-server --locked api::readiness -- --test-threads=1
     - name: PgWire protocol frame contracts
       run: cargo test -p omnikv-engine pgwire_contract --lib --locked -- --test-threads=1
     - name: PgWire libpq compatibility (real sockets)

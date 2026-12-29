@@ -188,6 +188,10 @@ impl Node {
         let mut cfg = ServerConfig::default();
         cfg.raft.node_id = Some(id);
         cfg.raft.raft_addr = Some(addr.to_string());
+        cfg.raft.join_as_learner = true;
+        if addr.port() == 0 {
+            cfg.raft.advertise_addr = Some(format!("node-{id}:9090"));
+        }
         cfg.raft.heartbeat_interval_ms = Some(75);
         cfg.raft.election_timeout_min_ms = Some(450);
         cfg.raft.election_timeout_max_ms = Some(900);
@@ -1067,9 +1071,84 @@ fn explicit_learner_waits_for_admission_and_replicates() {
 }
 
 #[test]
+fn readiness_tracks_learner_admission_and_quorum_loss() {
+    use crate::api::readiness::check_replica;
+    use openraft::{RaftStorage, Vote};
+
+    let [leader, a, b] = protocol_cluster();
+    let check = |node: &Node, write| {
+        node.gateway.consensus_handle.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                check_replica(&node.gateway, node.id, &node.addr.to_string(), write),
+            )
+            .await
+            .unwrap_or(Err("probe_timeout"))
+        })
+    };
+    assert_eq!(check(&leader, true), Ok(()));
+    assert_eq!(check(&a, false), Ok(()));
+    assert_eq!(check(&a, true), Err("not_leader"));
+
+    let waiting = Node::start(5);
+    let addr = waiting.addr;
+    let dir = waiting.stop();
+    let vote = Vote::new(leader.raft.metrics().borrow().current_term, leader.id);
+    let mut store = OmniRaftStorage::new(open(&dir));
+    leader
+        .gateway
+        .consensus_handle
+        .block_on(RaftStorage::save_vote(&mut store, &vote))
+        .unwrap();
+    drop(store);
+    let learner = Node::boot(5, addr, dir);
+    assert_eq!(check(&learner, false), Err("membership_pending"));
+    let learner = join_learner(&leader, learner);
+    let mut batch = WriteBatch::new();
+    batch.set("after-admission", "present".into()).unwrap();
+    let index = leader.db.commit_batch(&batch).unwrap();
+    learner.wait_applied(index);
+    assert_eq!(
+        learner
+            .db
+            .find_latest_internal("after-admission")
+            .unwrap()
+            .as_deref(),
+        Some("present")
+    );
+    assert_eq!(check(&learner, false), Err("learner"));
+    assert_eq!(check(&leader, true), Ok(()));
+
+    for peer in [&a, &b] {
+        peer.raft.runtime_config().elect(false);
+        peer.faults.offline.store(true, Ordering::SeqCst);
+    }
+    assert!(matches!(
+        check(&leader, true),
+        Err("quorum_unconfirmed" | "probe_timeout" | "no_leader")
+    ));
+    for peer in [&a, &b] {
+        peer.faults.offline.store(false, Ordering::SeqCst);
+        peer.raft.runtime_config().elect(true);
+    }
+    let deadline = std::time::Instant::now() + WAIT;
+    while check(&leader, true).is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leader did not recover"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
 fn rejoining_a_voter_ignores_an_obsolete_bootstrap_roster() {
     let [leader, a, b] = protocol_cluster();
     let mut cfg = Node::config(b.id, b.addr);
+    cfg.raft.join_as_learner = false;
     cfg.raft.bootstrap_voters = Some(vec!["old-node:9090".into()]);
     let restarted = Node::boot_config(&cfg, b.stop());
     let mut batch = WriteBatch::new();

@@ -29,9 +29,9 @@ Query `GET /cluster/status` on each reachable node with a `cluster` or
 `data.effective_voter_sets` and `data.last_applied_index`. Check each
 voter set separately during a joint configuration. The local view can
 include an uncommitted change. Nodes may disagree during an election or
-partition. A leader ID is a routing hint. A green `/ready` only checks
-local storage. Use a successful write to a dedicated drill key to check
-that the cluster can commit.
+partition. A leader ID is a routing hint. A green `/ready` can include
+followers. Probe `/ready/write` with a cluster or admin token to confirm
+leadership and quorum. Use a dedicated drill key to verify a real commit.
 
 ## Leader failure drill
 

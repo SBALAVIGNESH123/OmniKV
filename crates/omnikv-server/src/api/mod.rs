@@ -28,6 +28,8 @@ use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
+pub mod readiness;
+
 /// Default number of rows returned by REST `/scan` when no limit is supplied.
 const DEFAULT_REST_SCAN_LIMIT: usize = 1_000;
 
@@ -60,6 +62,7 @@ pub struct AppState {
     pub cluster_gateway: Option<Arc<omni_engine::raft_gateway::ClusterGateway>>,
     /// This node's openraft id when clustered.
     pub cluster_node_id: Option<u64>,
+    pub cluster_address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -122,18 +125,6 @@ pub struct HealthStatus {
     pub version: String,
     pub uptime_secs: u64,
     pub sstable_count: usize,
-}
-
-#[derive(Serialize)]
-pub struct ReadyStatus {
-    pub ready: bool,
-    pub checks: ReadyChecks,
-}
-
-#[derive(Serialize)]
-pub struct ReadyChecks {
-    pub storage: bool,
-    pub sequence_advancing: bool,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +275,7 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     let cluster_routes = Router::new()
+        .route("/ready/write", axum::routing::get(readiness::handler))
         .route(
             "/cluster/status",
             axum::routing::get(cluster_status_handler),
@@ -300,7 +292,8 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", axum::routing::get(health_handler))
-        .route("/ready", axum::routing::get(ready_handler))
+        .route("/ready", axum::routing::get(readiness::handler))
+        .route("/ready/read", axum::routing::get(readiness::handler))
         .route("/auth/token", axum::routing::post(token_handler))
         .merge(read_routes)
         .merge(write_routes)
@@ -308,6 +301,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(restore_routes)
         .merge(cluster_routes)
         .merge(admin_routes)
+        .layer(Extension(Arc::new(readiness::Probes::default())))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rest_rate_limit,
@@ -547,24 +541,6 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         uptime_secs: uptime,
         sstable_count: state.db.sstable_count(),
     })
-}
-
-async fn ready_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let seq = state.db.get_seq();
-    let storage_ok = state.db.sstable_count() < 10_000;
-    let ready = storage_ok;
-    let status = ReadyStatus {
-        ready,
-        checks: ReadyChecks {
-            storage: storage_ok,
-            sequence_advancing: seq > 0,
-        },
-    };
-    if ready {
-        (StatusCode::OK, ApiResponse::ok(status))
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, ApiResponse::ok(status))
-    }
 }
 
 /// Local topology for the cluster and admin roles.
@@ -1373,6 +1349,7 @@ mod tests {
             rate_limiter: Arc::new(RateLimiter::new(1000.0, 100, 10_000)),
             cluster_gateway: None,
             cluster_node_id: None,
+            cluster_address: None,
         });
         (router, dir, jwt_secret, db)
     }
@@ -1401,6 +1378,73 @@ mod tests {
         assert_eq!(stable["members"].as_array().unwrap().len(), 5);
         assert_eq!(stable["effective_voter_sets"], json!([[1, 2, 3]]));
         assert_eq!(joint["effective_voter_sets"], json!([[1, 2, 3], [1, 2, 4]]));
+    }
+
+    #[tokio::test]
+    async fn rest_contract_readiness_separates_read_and_write_pressure() {
+        let (router, _dir, secret, db) = test_router_with_db();
+        let probe = |path: &'static str, role: Option<&'static str>| {
+            let mut request = Request::get(path);
+            if let Some(role) = role {
+                let token = crate::auth::generate_token("operator", role, &secret, 60).unwrap();
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let app = router.clone();
+            async move {
+                let response = app
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let code = response.status();
+                let data = response_json(response).await["data"].take();
+                (code, data)
+            }
+        };
+        let (status, initial) = probe("/ready", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(initial["checks"]["sequence_advancing"], false);
+        assert_eq!(
+            probe("/ready/write", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            probe("/ready/write", Some("read")).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            probe("/ready/write", Some("cluster")).await.0,
+            StatusCode::OK
+        );
+
+        let mut policy = db.compaction_policy().unwrap();
+        policy.l0_compaction_trigger = 1;
+        policy.l0_write_stall_threshold = 2;
+        db.set_compaction_policy(policy).unwrap();
+        for key in ["first", "second"] {
+            let mut batch = WriteBatch::new();
+            batch.set(key, "value".into()).unwrap();
+            db.commit_batch(&batch).unwrap();
+            db.compact_sstables().unwrap();
+        }
+        let (status, pressure) = probe("/ready", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(pressure["reason"], "write_stall");
+        assert_eq!(pressure["checks"]["sequence_advancing"], true);
+        assert_eq!(pressure["checks"]["sstable_count"], 2);
+        assert_eq!(pressure["checks"]["compaction_backlog"], 2);
+        assert_eq!(
+            probe("/ready/write", Some("admin")).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (status, read) = probe("/ready/read", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["checks"]["sequence_advancing"], false);
+        db.compact_l0_to_l1().unwrap();
+        assert_eq!(
+            probe("/ready/write", Some("cluster")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(probe("/ready", None).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2132,6 +2176,7 @@ mod tests {
             rate_limiter: Arc::new(RateLimiter::new(0.01, 1, 10)),
             cluster_gateway: None,
             cluster_node_id: None,
+            cluster_address: None,
         });
         let token =
             crate::auth::generate_token("reader", "read", &jwt_secret, 60).expect("read token");

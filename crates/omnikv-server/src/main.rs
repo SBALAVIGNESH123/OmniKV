@@ -192,6 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rate_limiter: rate_limiter.clone(),
         cluster_gateway: cluster.as_ref().map(|c| c.gateway.clone()),
         cluster_node_id: cfg.raft.node_id,
+        cluster_address: cluster.as_ref().map(|node| node.advertise_addr.clone()),
     };
 
     let router = api::build_router(app_state);

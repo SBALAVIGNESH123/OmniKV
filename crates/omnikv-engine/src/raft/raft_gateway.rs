@@ -127,6 +127,12 @@ impl Coordination {
     }
 }
 
+/// The voter configuration and log position this replica knows to be committed.
+pub struct CommittedState {
+    pub membership: openraft::StoredMembership<u64, openraft::BasicNode>,
+    pub log_id: Option<openraft::LogId<u64>>,
+}
+
 /// The server-wide handle for cluster writes. Cheap to clone via `Arc`.
 pub struct ClusterGateway {
     raft: OmniRaft,
@@ -286,6 +292,23 @@ impl ClusterGateway {
             .last_applied
             .map(|l| l.index)
             .unwrap_or_default()
+    }
+
+    /// Read both fields from one local Raft state observation. This does not contact a quorum.
+    pub async fn committed_state(&self) -> Result<CommittedState, String> {
+        self.raft
+            .with_raft_state(|state| {
+                let config = state.membership_state.committed();
+                CommittedState {
+                    membership: openraft::StoredMembership::new(
+                        *config.log_id(),
+                        config.membership().clone(),
+                    ),
+                    log_id: state.committed,
+                }
+            })
+            .await
+            .map_err(|err| err.to_string())
     }
 
     /// Whether this node is the leader right now (quorum-checked).

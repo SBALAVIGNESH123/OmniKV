@@ -95,8 +95,8 @@ impl StorageConfig {
 
 /// Leave `raft_addr` and `node_id` unset for a standalone server.
 ///
-/// Fresh production voters use the same ordered `bootstrap_voters` list.
-/// The legacy `peers` list omits this node and can stand alone in development.
+/// Fresh voters use the same ordered `bootstrap_voters` list in every mode.
+/// The optional `peers` list omits this node.
 /// New learners receive membership from the leader.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,15 +146,12 @@ impl RaftConfig {
             }
             return bootstrap_endpoint(advertised).map(|_| ());
         }
-        let Some(voters) = &self.bootstrap_voters else {
-            let last = self.peers.len() as u64 + 1;
-            if id == 0 || (!self.peers.is_empty() && id > last) {
-                return Err(ConfigError(format!(
-                    "fresh Raft node ID {id} outside bootstrap range 1..={last}"
-                )));
-            }
-            return Ok(());
-        };
+        let voters = self.bootstrap_voters.as_ref().ok_or_else(|| {
+            ConfigError(format!(
+                "fresh Raft voter {id} requires OMNIKV_RAFT_BOOTSTRAP_VOTERS including this node. \
+                 For a new learner use an ID above 1, set OMNIKV_RAFT_JOIN_AS_LEARNER=true and omit both lists"
+            ))
+        })?;
         if voters.is_empty() {
             return Err(ConfigError("raft.bootstrap_voters cannot be empty".into()));
         }

@@ -139,10 +139,15 @@ fn learner_join_requires_an_unambiguous_identity() {
 }
 
 #[test]
-fn blank_learners_can_join_without_an_initial_roster() {
-    let cfg = omni_engine::config::RaftConfig::default();
-    assert!(cfg.validate_bootstrap(0, "learner:9090").is_err());
-    cfg.validate_bootstrap(5, "learner:9090").unwrap();
+fn fresh_voters_require_their_own_entry_even_with_legacy_peers() {
+    let mut cfg = omni_engine::config::RaftConfig::default();
+    for id in [0, 1, 2, 5, u64::MAX] {
+        assert!(cfg.validate_bootstrap(id, "node:9090").is_err());
+    }
+    cfg.peers = vec!["other:9090".into()];
+    assert!(cfg.validate_bootstrap(2, "node:9090").is_err());
+    cfg.bootstrap_voters = Some(vec!["other:9090".into(), "node:9090".into()]);
+    cfg.validate_bootstrap(2, "node:9090").unwrap();
 }
 
 #[test]

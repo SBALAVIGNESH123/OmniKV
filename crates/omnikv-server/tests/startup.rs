@@ -258,6 +258,29 @@ fn production_requires_a_roster_only_for_fresh_voters() {
 }
 
 #[test]
+fn development_requires_a_roster_or_explicit_learner() {
+    for (id, peers) in [("5", ""), ("2", "node-1:9090"), ("1", "")] {
+        expect_startup_failure(
+            &[
+                ("OMNIKV_NODE_ID", id),
+                ("OMNIKV_RAFT_ADDR", "127.0.0.1:0"),
+                ("OMNIKV_RAFT_ADVERTISE_ADDR", &format!("node-{id}:9090")),
+                ("OMNIKV_RAFT_PEERS", peers),
+            ],
+            "OMNIKV_RAFT_BOOTSTRAP_VOTERS",
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut learner = server(&dir);
+    learner
+        .env("OMNIKV_NODE_ID", "5")
+        .env("OMNIKV_RAFT_ADDR", "127.0.0.1:0")
+        .env("OMNIKV_RAFT_ADVERTISE_ADDR", "node-5:9090")
+        .env("OMNIKV_RAFT_JOIN_AS_LEARNER", "true");
+    check_boot(&mut learner, &dir, "Awaiting admission as a Raft learner");
+}
+
+#[test]
 fn occupied_listeners_fail_the_process() {
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = tcp.local_addr().unwrap().to_string();
@@ -307,7 +330,7 @@ fn invalid_bootstrap_lists_cannot_shift_member_ids() {
             ("OMNIKV_NODE_ID", "5"),
             ("OMNIKV_RAFT_PEERS", "node-1:9090,node-2:9090"),
         ],
-        "1..=3",
+        "OMNIKV_RAFT_BOOTSTRAP_VOTERS",
     );
 }
 
