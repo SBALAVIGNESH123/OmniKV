@@ -6,6 +6,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub const SCAN_REPLY_MIB: u16 = 16;
+// Allow for an encoded heap record and two UTF-8 strings after lossy expansion.
+pub const SCAN_RESERVATION_MIB: u16 = SCAN_REPLY_MIB
+    + (omnikv_codec::MAX_ENCODED_VALUE_SIZE + 6 * omnikv_codec::MAX_VALUE_SIZE as u64)
+        .div_ceil(1024 * 1024) as u16;
+
 pub const DEV_JWT_SECRET: &str = "dev-secret-do-not-use-in-production";
 pub const DEV_BOOTSTRAP_ADMIN_KEY: &str = "dev-bootstrap-admin-key-do-not-use-in-production";
 pub const DEV_RAFT_AUTH_TOKEN: &str = "dev-raft-peer-token-do-not-use-in-production";
@@ -288,6 +294,9 @@ pub struct ServerConfig {
     /// Maximum concurrent REST and TCP scan responses, including slow readers.
     #[serde(default = "default_max_in_flight_scans")]
     pub max_in_flight_scans: u16,
+    /// Shared reservation budget for scan encoding, heap decoding and pending replies.
+    #[serde(default = "default_scan_memory_mib")]
+    pub scan_memory_mib: u16,
     #[serde(default)]
     pub tls_cert_path: Option<String>,
     #[serde(default)]
@@ -324,6 +333,10 @@ fn default_tcp_tls() -> bool {
 
 fn default_max_in_flight_scans() -> u16 {
     8
+}
+
+fn default_scan_memory_mib() -> u16 {
+    256
 }
 
 fn default_pgwire_tls() -> bool {
@@ -371,6 +384,7 @@ impl Default for ServerConfig {
             rate_limit_burst: default_rate_limit_burst(),
             rate_limit_max_users: default_rate_limit_max_users(),
             max_in_flight_scans: default_max_in_flight_scans(),
+            scan_memory_mib: default_scan_memory_mib(),
             tls_cert_path: None,
             tls_key_path: None,
             tls_insecure_skip: false,
@@ -493,6 +507,9 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("OMNIKV_MAX_IN_FLIGHT_SCANS") {
             self.max_in_flight_scans = parse_env_value("OMNIKV_MAX_IN_FLIGHT_SCANS", &v)?;
+        }
+        if let Ok(v) = std::env::var("OMNIKV_SCAN_MEMORY_MIB") {
+            self.scan_memory_mib = parse_env_value("OMNIKV_SCAN_MEMORY_MIB", &v)?;
         }
         if let Ok(v) = std::env::var("OMNIKV_TLS_CERT_PATH") {
             self.tls_cert_path = if v.is_empty() { None } else { Some(v) };
@@ -967,6 +984,11 @@ impl ServerConfig {
             return Err(ConfigError(
                 "max_in_flight_scans must be greater than 0".into(),
             ));
+        }
+        if self.scan_memory_mib < SCAN_RESERVATION_MIB {
+            return Err(ConfigError(format!(
+                "scan_memory_mib must be at least {SCAN_RESERVATION_MIB}"
+            )));
         }
         if self.rate_limit_per_sec <= 0.0 {
             return Err(ConfigError(

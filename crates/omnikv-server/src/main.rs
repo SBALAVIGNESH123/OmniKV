@@ -185,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cluster = raft_node::boot_cluster_node(&cfg, &db)?;
     print_banner(&cfg, cfg.raft.node_id);
-    let scans = ScanBudget::new(cfg.max_in_flight_scans);
+    let scans = ScanBudget::with_memory(cfg.max_in_flight_scans, cfg.scan_memory_mib);
     let app_state = api::AppState {
         scans: scans.clone(),
         db: db.clone(),
@@ -362,7 +362,7 @@ impl ClientListeners {
 const MAX_TCP_LINE: usize = 12 * 1024 * 1024;
 
 const TCP_SCAN_LIMIT: usize = 50;
-const MAX_SCAN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCAN_RESPONSE_BYTES: usize = omni_engine::config::SCAN_REPLY_MIB as usize * 1024 * 1024;
 
 /// Failed AUTH attempts tolerated on one connection before it is dropped.
 /// Slows token grinding on a publicly bound interface; a legitimate client

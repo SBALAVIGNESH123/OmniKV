@@ -1830,6 +1830,8 @@ mod tests {
         for expected in [
             "omnikv_scan_slots 4",
             "omnikv_scan_in_flight 4",
+            "omnikv_scan_memory_limit_bytes 402653184",
+            "omnikv_scan_reserved_bytes 4194304",
             r#"omnikv_scan_rejections_total{protocol="rest"} 96"#,
             r#"omnikv_scan_rejections_total{protocol="tcp"} 1"#,
         ] {

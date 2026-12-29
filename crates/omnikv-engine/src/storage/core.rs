@@ -2049,6 +2049,7 @@ impl Metrics {
 }
 
 const SCAN_BUFFER_INITIAL_CAPACITY: usize = 8 * 1024;
+const SCAN_BUFFER_MAX_RETAINED: usize = 64 * 1024;
 const SCAN_BUFFER_POOL_MAX_BUFFERS: usize = 64;
 
 #[derive(Default)]
@@ -2085,6 +2086,9 @@ impl ScanBufferPool {
     }
 
     fn release(&self, mut buffer: Vec<u8>) {
+        if buffer.capacity() > SCAN_BUFFER_MAX_RETAINED {
+            return;
+        }
         buffer.clear();
         if let Ok(mut buffers) = self.buffers.lock()
             && buffers.len() < SCAN_BUFFER_POOL_MAX_BUFFERS
@@ -6549,6 +6553,9 @@ impl OmniKV {
         }
 
         buf.clear();
+        if buf.capacity() > MAX_ENCODED_VALUE_SIZE as usize / 2 {
+            buf.reserve_exact(length as usize);
+        }
         buf.resize(length as usize, 0);
 
         #[cfg(unix)]
@@ -6582,7 +6589,7 @@ impl OmniKV {
         }
 
         let result = if is_uncompressed {
-            Ok(String::from_utf8_lossy(buf.as_slice()).to_string())
+            Ok(String::from_utf8_lossy(buf.as_slice()).into_owned())
         } else {
             let declared = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
             if declared > MAX_VALUE_SIZE {
@@ -6592,7 +6599,7 @@ impl OmniKV {
             }
             let decompressed = lz4_flex::decompress(&buf[4..], declared)
                 .map_err(|e| OmniError::IoError(format!("LZ4 Error: {:?}", e)))?;
-            Ok(String::from_utf8_lossy(&decompressed).to_string())
+            Ok(String::from_utf8_lossy(&decompressed).into_owned())
         };
 
         if let Ok(ref val) = result {
@@ -8682,6 +8689,17 @@ mod tests {
             assert_eq!(actual, expected);
             cursor.reset();
         }
+    }
+
+    #[test]
+    fn scan_buffer_pool_discards_oversized_scratch() {
+        let pool = Arc::new(ScanBufferPool::default());
+        let mut buffer = pool.acquire();
+        buffer.as_mut_vec().resize(SCAN_BUFFER_MAX_RETAINED + 1, 0);
+        drop(buffer);
+        assert_eq!(pool.available(), 0);
+        drop(pool.acquire());
+        assert_eq!(pool.available(), 1);
     }
 
     #[test]

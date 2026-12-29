@@ -1,4 +1,5 @@
 use axum::body::Bytes;
+use omni_engine::config::SCAN_RESERVATION_MIB;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub struct ScanBudget(Arc<Pool>);
 
 struct Pool {
+    memory: Arc<Semaphore>,
+    memory_mib: usize,
     slots: Arc<Semaphore>,
     capacity: usize,
     rest_rejections: AtomicU64,
@@ -15,9 +18,17 @@ struct Pool {
 }
 
 impl ScanBudget {
+    #[cfg(test)]
     pub(crate) fn new(capacity: u16) -> Self {
+        Self::with_memory(capacity, capacity * SCAN_RESERVATION_MIB)
+    }
+
+    pub(crate) fn with_memory(capacity: u16, memory_mib: u16) -> Self {
         let capacity = usize::from(capacity);
+        let memory_mib = usize::from(memory_mib);
         Self(Arc::new(Pool {
+            memory: Arc::new(Semaphore::new(memory_mib)),
+            memory_mib,
             slots: Arc::new(Semaphore::new(capacity)),
             capacity,
             rest_rejections: AtomicU64::new(0),
@@ -34,8 +45,16 @@ impl ScanBudget {
     }
 
     fn acquire(&self, rejected: &AtomicU64) -> Option<ScanPermit> {
-        match self.0.slots.clone().try_acquire_owned() {
-            Ok(permit) => Some(ScanPermit(permit)),
+        let reservation = self.0.slots.clone().try_acquire_owned().and_then(|slot| {
+            let memory = self
+                .0
+                .memory
+                .clone()
+                .try_acquire_many_owned(u32::from(SCAN_RESERVATION_MIB))?;
+            Ok(ScanPermit { slot, memory })
+        });
+        match reservation {
+            Ok(permit) => Some(permit),
             Err(_) => {
                 rejected.fetch_add(1, Ordering::Relaxed);
                 None
@@ -51,6 +70,8 @@ impl ScanBudget {
         let pool = &self.0;
         let capacity = pool.capacity;
         let active = self.in_flight();
+        let limit = pool.memory_mib as u64 * 1024 * 1024;
+        let reserved = (pool.memory_mib - pool.memory.available_permits()) as u64 * 1024 * 1024;
         writeln!(
             text,
             "# HELP omnikv_scan_slots Shared REST and TCP scan capacity.\n\
@@ -59,6 +80,12 @@ impl ScanBudget {
              # HELP omnikv_scan_in_flight Reserved scan slots including pending replies.\n\
              # TYPE omnikv_scan_in_flight gauge\n\
              omnikv_scan_in_flight {active}\n\
+             # HELP omnikv_scan_memory_limit_bytes Scan reservation budget.\n\
+             # TYPE omnikv_scan_memory_limit_bytes gauge\n\
+             omnikv_scan_memory_limit_bytes {limit}\n\
+             # HELP omnikv_scan_reserved_bytes Scan reservations including pending replies.\n\
+             # TYPE omnikv_scan_reserved_bytes gauge\n\
+             omnikv_scan_reserved_bytes {reserved}\n\
              # HELP omnikv_scan_rejections_total Scans refused because capacity was exhausted.\n\
              # TYPE omnikv_scan_rejections_total counter"
         )
@@ -77,11 +104,15 @@ impl ScanBudget {
     }
 }
 
-pub struct ScanPermit(OwnedSemaphorePermit);
+pub struct ScanPermit {
+    slot: OwnedSemaphorePermit,
+    memory: OwnedSemaphorePermit,
+}
 
 struct Reply {
     bytes: Vec<u8>,
     _slot: OwnedSemaphorePermit,
+    _memory: OwnedSemaphorePermit,
     _deadline: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
@@ -94,14 +125,72 @@ impl AsRef<[u8]> for Reply {
 impl ScanPermit {
     // Hyper can retain the final frame after it drops the response body.
     pub(crate) fn attach(
-        self,
+        mut self,
         bytes: Vec<u8>,
         connection: Option<crate::https::ScanConnection>,
     ) -> Bytes {
+        let retained = bytes.capacity().div_ceil(1024 * 1024);
+        let memory = self
+            .memory
+            .split(retained)
+            .expect("scan reply fits reservation");
         Bytes::from_owner(Reply {
             _deadline: connection.map(crate::https::ScanConnection::watch),
             bytes,
-            _slot: self.0,
+            _slot: self.slot,
+            _memory: memory,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_contract_scan_decoding_and_reply_reservations_are_shared() {
+        let pool = ScanBudget::with_memory(4, SCAN_RESERVATION_MIB + 1);
+        let permit = pool.try_rest().unwrap();
+        assert_eq!(
+            permit.memory.num_permits(),
+            usize::from(SCAN_RESERVATION_MIB)
+        );
+        assert_eq!(pool.0.memory.available_permits(), 1);
+        assert!(pool.try_tcp().is_none());
+        assert_eq!(pool.in_flight(), 1);
+        drop(permit);
+        let page = pool
+            .try_rest()
+            .unwrap()
+            .attach(vec![0; 1024 * 1024 + 1], None);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib - 2);
+        assert!(pool.try_tcp().is_none());
+        drop(page);
+        let small = pool.try_tcp().unwrap().attach(vec![0; 128], None);
+        let next = pool.try_rest().unwrap();
+        assert_eq!(pool.0.memory.available_permits(), 0);
+        drop((next, small));
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib);
+        assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn rest_contract_detached_worker_keeps_memory_until_it_exits() {
+        let pool = ScanBudget::with_memory(2, SCAN_RESERVATION_MIB);
+        let permit = pool.try_rest().unwrap();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            permit.attach(vec![0; 32], None)
+        });
+        running.await.unwrap();
+        worker.abort();
+        assert!(pool.try_tcp().is_none());
+        finish.send(()).unwrap();
+        drop(worker.await.unwrap());
+        assert_eq!(pool.in_flight(), 0);
+        assert!(pool.try_tcp().is_some());
     }
 }

@@ -39,7 +39,7 @@ fn tcp_tls() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
 #[tokio::test]
 async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
     let (acceptor, connector) = tcp_tls();
-    let scans = crate::ScanBudget::new(1);
+    let scans = crate::ScanBudget::with_memory(2, omni_engine::config::SCAN_RESERVATION_MIB);
     let (router, _dir, secret, db) = test_router_with_budget(scans.clone());
     seed(&db);
     let framing = b"4 results:\n  a = ok\n  b = \n  c = \n  d = \n".len();

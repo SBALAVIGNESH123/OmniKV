@@ -54,26 +54,40 @@ reply, follow the [write recovery guidance](cluster.md#tcp-write-outcomes).
 Each server shares one pool between REST `GET /scan` and TCP `SCAN`.
 Set `max_in_flight_scans` at the top level of `omnikv.toml` or override it
 with `OMNIKV_MAX_IN_FLIGHT_SCANS` (1 through 65,535, default 8).
-Each scan reserves a slot before reading storage because the encoded size
-is unknown. A REST request with `limit=0` needs no slot.
+Set `scan_memory_mib` or `OMNIKV_SCAN_MEMORY_MIB` to control the shared
+reservation budget (96 through 65,535 MiB, default 256). A REST request
+with `limit=0` bypasses both limits.
 
-When the pool is full, the server rejects the scan immediately. REST
+Before reading storage, a scan reserves one slot and 96 MiB. This allows
+16 MiB for the reply and 80 MiB for an encoded heap record and temporary
+value copies, including UTF-8 replacement. The server processes one row
+at a time. After encoding, only the reply buffer capacity rounded up to
+whole MiB stays reserved. The defaults allow up to two simultaneous
+builders and up to eight outstanding scans in total. To allow eight
+simultaneous builders, provision enough headroom and set the budget to
+at least 768 MiB.
+
+When either reservation fails, the server rejects the scan immediately. REST
 returns HTTP 503 with `Retry-After: 1`, `success: false` and `data: null`.
 TCP returns `ERROR: BUSY` and keeps the session open. Retry with backoff
 and jitter. Point reads and writes use their usual limits.
 
-The default allows up to 128 MiB of encoded scan replies per server.
-Leave extra memory for decoded values, indexes, allocator overhead,
-transport buffers and other requests. SQL and embedded scans are outside
-this pool. A cancelled request still occupies a slot while its blocking
-worker finishes. Slow readers can hold slots until the server releases
+The default slot count allows up to 128 MiB of encoded replies per server.
+The reservation budget estimates scan working memory. Leave extra room
+for caches, indexes, allocation overhead, transport buffers and other
+requests. SQL and embedded scans are outside this pool. A cancelled
+request retains its reservations while its blocking worker finishes.
+
+Slow readers can hold slots until the server releases
 the response bytes. HTTPS closes the connection if it still holds a
 scan reply five minutes after encoding. On HTTP/2 this interrupts
 other streams on the same connection. Use a separate connection for
 long scans and check the outcome of any interrupted write before retrying.
 Allow one extra socket handle per HTTPS connection for deadline enforcement.
 
-Compare `omnikv_scan_in_flight` with `omnikv_scan_slots` on `/metrics`.
+On `/metrics`, compare `omnikv_scan_in_flight` with `omnikv_scan_slots`
+and `omnikv_scan_reserved_bytes` with `omnikv_scan_memory_limit_bytes`.
+Even with free slots, a scan needs 96 MiB of available budget to start.
 `omnikv_scan_rejections_total` counts capacity rejections by protocol
 (`rest` or `tcp`). Check for slow clients and memory pressure before
 raising the limit.
