@@ -335,7 +335,7 @@ impl Node {
                     let matched = m.replication.as_ref().and_then(|peers| peers.get(&peer));
                     matches!(matched, Some(Some(log)) if log.index >= index)
                 },
-                "leader observed learner replication",
+                "leader observed peer replication",
             ))
             .unwrap();
     }

@@ -538,6 +538,15 @@ fn recovery_workload() -> Workload {
     load
 }
 
+fn wait_for_healthy_peers<'a>(leader: &Node, peers: impl Iterator<Item = &'a Node>, index: u64) {
+    leader.wait_applied(index);
+    for peer in peers {
+        peer.wait_applied(index);
+        // A peer can apply the last row before the leader receives its acknowledgement.
+        leader.wait_matched(peer.id, index);
+    }
+}
+
 #[test]
 #[ignore = "run separately with OMNIKV_RECOVERY_REPORT set"]
 fn recovery_under_load() {
@@ -567,18 +576,19 @@ fn recovery_under_load() {
     for peer in &learners[..load.recovering] {
         peer.faults.offline.store(true, Ordering::SeqCst);
     }
+    let mut seeded = protocol;
     for i in 0..load.seed_rows {
         let mut batch = WriteBatch::new();
         batch.set(&format!("bulk-{i}"), payload(i)).unwrap();
-        leader
+        seeded = leader
             .db
             .commit_batch(&batch)
             .unwrap_or_else(|err| panic!("seed row {i} failed in term {term}: {err}"));
     }
-    for peer in [&a, &b].into_iter().chain(&learners[load.recovering..]) {
-        peer.wait_applied(leader.gateway.applied_index());
-    }
+    let healthy = [&a, &b].into_iter().chain(&learners[load.recovering..]);
+    wait_for_healthy_peers(&leader, healthy, seeded);
     let applied = snapshot_and_purge(&leader);
+    assert_eq!(applied.index, seeded);
     let bytes = leader.snapshot().snapshot.get_ref().len();
     check_snapshot_size(load.recovering, load.chunk_kib, bytes);
     let (writes, samples, start) = measure(&leader, &learners, &load, applied.index);
