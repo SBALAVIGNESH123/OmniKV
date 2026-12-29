@@ -21,7 +21,6 @@ use std::time::Duration;
 const MANIFEST_FILE: &str = "manifest.json";
 const WAL_FILE: &str = "wal.bin";
 const NAMESPACE_PREFIX: &str = "__omnikv_ns";
-const RANGE_END_SENTINEL: &str = "\u{10ffff}";
 
 /// Error type exposed by the embedded API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,7 +403,7 @@ impl EmbeddedOmniKv {
     ) -> Result<Vec<KeyValue>, EmbeddedError> {
         let raw_start = self.storage_key(start)?;
         let raw_end = self.storage_key(end)?;
-        self.scan_raw_range(&raw_start, &raw_end, limit)
+        self.scan_raw_range(&raw_start, Some(&raw_end), limit)
     }
 
     /// Scan keys with an application-visible prefix.
@@ -414,18 +413,15 @@ impl EmbeddedOmniKv {
         limit: Option<usize>,
     ) -> Result<Vec<KeyValue>, EmbeddedError> {
         let raw_start = self.storage_key(prefix)?;
-        let raw_end = format!("{raw_start}{RANGE_END_SENTINEL}");
-        self.scan_raw_range(&raw_start, &raw_end, limit)
+        let end = OmniKV::prefix_successor_str(&raw_start);
+        self.scan_raw_range(&raw_start, end.as_deref(), limit)
     }
 
     /// Scan all keys visible inside this handle's namespace.
     pub fn scan_all(&self, limit: Option<usize>) -> Result<Vec<KeyValue>, EmbeddedError> {
-        if let Some(prefix) = self.namespace_prefix() {
-            let raw_end = format!("{prefix}{RANGE_END_SENTINEL}");
-            self.scan_raw_range(&prefix, &raw_end, limit)
-        } else {
-            self.scan_raw_range("", RANGE_END_SENTINEL, limit)
-        }
+        let prefix = self.namespace_prefix().unwrap_or_default();
+        let end = OmniKV::prefix_successor_str(&prefix);
+        self.scan_raw_range(&prefix, end.as_deref(), limit)
     }
 
     /// Pin a snapshot for repeatable reads.
@@ -544,12 +540,23 @@ impl EmbeddedOmniKv {
     fn scan_raw_range(
         &self,
         start: &str,
-        end: &str,
+        end: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<KeyValue>, EmbeddedError> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.db.local_snapshot_guard()?;
+        let entries = self.db.scan_exclusive_limit(
+            start,
+            end,
+            snapshot.sequence(),
+            limit.unwrap_or(usize::MAX),
+        )?;
+        drop(snapshot);
         let namespace_prefix = self.namespace_prefix();
-        let mut rows = Vec::new();
-        for (key, value) in self.db.scan(start, end, self.db.get_seq())? {
+        let mut rows = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
             if let Some(prefix) = &namespace_prefix {
                 if let Some(stripped) = key.strip_prefix(prefix) {
                     rows.push(KeyValue {
@@ -559,10 +566,6 @@ impl EmbeddedOmniKv {
                 }
             } else {
                 rows.push(KeyValue { key, value });
-            }
-
-            if limit.is_some_and(|limit| rows.len() >= limit) {
-                break;
             }
         }
         Ok(rows)

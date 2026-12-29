@@ -354,6 +354,7 @@ impl ClientListeners {
 const MAX_TCP_LINE: usize = 12 * 1024 * 1024;
 
 const TCP_SCAN_LIMIT: usize = 50;
+const MAX_SCAN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Failed AUTH attempts tolerated on one connection before it is dropped.
 /// Slows token grinding on a publicly bound interface; a legitimate client
@@ -406,6 +407,9 @@ const TCP_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10
 /// a forgotten terminal cannot squat on a permit indefinitely. It resets
 /// on any received bytes, so a slow-but-working client is never cut.
 const TCP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+const TCP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const TCP_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a session may accumulate one incomplete command line, counting
 /// from the first byte of that line. The idle timeout alone does not bound
@@ -646,7 +650,7 @@ async fn handle_tcp_connection<S>(
     // the write side first lets a client that was mid-write land its
     // segment, instead of taking a reset off a socket closed with bytes
     // still unread.
-    let _ = write_half.shutdown().await;
+    let _ = tokio::time::timeout(TCP_SHUTDOWN_TIMEOUT, write_half.shutdown()).await;
 }
 
 /// One authenticated client session. See [`run_tcp_server`] for the
@@ -812,7 +816,12 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    write_half.write_all(reply).await.is_ok() && write_half.flush().await.is_ok()
+    tokio::time::timeout(TCP_REPLY_TIMEOUT, async {
+        write_half.write_all(reply).await?;
+        write_half.flush().await
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
 }
 
 /// What an AUTH attempt resolved to: the session was dropped over its
@@ -1156,29 +1165,68 @@ fn dispatch_tcp_command(
                 "ERROR: Missing key\n".to_string()
             }
         }
-        "SCAN" => {
-            use std::fmt::Write;
-
-            let start = parts.next().unwrap_or("");
-            match db.scan_local_limit(start, parts.next(), TCP_SCAN_LIMIT + 1) {
-                Ok(mut results) => {
-                    let suffix = if results.len() > TCP_SCAN_LIMIT {
-                        results.truncate(TCP_SCAN_LIMIT);
-                        " (truncated)"
-                    } else {
-                        ""
-                    };
-                    let mut out = format!("{} results{suffix}:\n", results.len());
-                    for (k, v) in results {
-                        writeln!(out, "  {k} = {v}").expect("writing to a string");
-                    }
-                    out
-                }
-                Err(e) => tcp_err_response(&e),
-            }
-        }
+        "SCAN" => tcp_scan(
+            db,
+            parts.next().unwrap_or(""),
+            parts.next(),
+            MAX_SCAN_RESPONSE_BYTES,
+        ),
         _ => "ERROR: Unknown command (AUTH, GET, SET, DELETE, SCAN, QUIT)\n".to_string(),
     }
+}
+
+struct ScanBody {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl ScanBody {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl std::io::Write for ScanBody {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn tcp_scan(db: &Arc<OmniKV>, start: &str, end: Option<&str>, max_bytes: usize) -> String {
+    use std::io::Write;
+
+    let mut rows = ScanBody::new(max_bytes);
+    let mut count = 0_usize;
+    let mut oversized = false;
+    let result = db.visit_local_page(start, end, TCP_SCAN_LIMIT, |key, value| {
+        count += 1;
+        let header_len = count.ilog10() as usize + 1 + " results:\n".len();
+        rows.limit = max_bytes.saturating_sub(header_len);
+        oversized = writeln!(rows, "  {key} = {value}").is_err();
+        !oversized
+    });
+    let header = match result {
+        Err(err) => return tcp_err_response(&err),
+        Ok(true) => format!("{count} results (truncated):\n"),
+        Ok(false) => format!("{count} results:\n"),
+    };
+    if oversized || header.len() > max_bytes - rows.bytes.len() {
+        return "ERROR: SCAN_RESPONSE_TOO_LARGE\n".into();
+    }
+    let mut rows = String::from_utf8(rows.bytes).expect("formatted UTF-8 rows");
+    rows.insert_str(0, &header);
+    rows
 }
 
 /// Map a storage error to a safe client-facing TCP response line.
@@ -1495,6 +1543,14 @@ mod tests {
             replies[1].contains("AUTH_REQUIRED"),
             "a rejected AUTH granted access: {replies:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_reply_times_out_when_the_reader_stops() {
+        let (mut writer, _reader) = tokio::io::duplex(8);
+        let start = tokio::time::Instant::now();
+        assert!(!write_reply(&mut writer, b"1 results:\n  a = 1\n").await);
+        assert_eq!(start.elapsed(), TCP_REPLY_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1819,6 +1875,25 @@ mod tests {
     }
 
     #[test]
+    fn tcp_scan_budget_counts_header_and_rows_but_excludes_lookahead() {
+        let db = test_db();
+        let mut batch = omni_engine::WriteBatch::new();
+        for i in 0..50 {
+            batch.set(&format!("k{i:02}"), "é".into()).unwrap();
+        }
+        batch.set("k50", "x".repeat(4096)).unwrap();
+        db.commit_batch(&batch).unwrap();
+        let error = "ERROR: SCAN_RESPONSE_TOO_LARGE\n";
+        for end in ["k00", "k49", "k50"] {
+            let expected = run(&db, &format!("SCAN k00 {end}"));
+            assert!(expected.ends_with(" = é\n"));
+            assert_eq!(tcp_scan(&db, "k00", Some(end), expected.len()), expected);
+            assert_eq!(tcp_scan(&db, "k00", Some(end), expected.len() - 1), error);
+        }
+        assert_eq!(tcp_scan(&db, "k50", None, 1024), error);
+    }
+
+    #[test]
     fn tcp_scan_marks_only_truncated_visible_ranges() {
         use std::fmt::Write;
 
@@ -1859,7 +1934,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run(&db, "SCAN k00"), truncated);
-        assert_eq!(run(&db, "SCAN k02"), "ERROR: INTERNAL\n");
+        let page = rows.strip_prefix("  k01 = latest\n").unwrap();
+        assert_eq!(
+            run(&db, "SCAN k02"),
+            format!("50 results (truncated):\n{page}  \u{10ffff}tail = extra\n")
+        );
+        assert_eq!(run(&db, "SCAN k03"), "ERROR: INTERNAL\n");
     }
 
     #[test]

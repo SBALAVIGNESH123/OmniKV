@@ -27,9 +27,12 @@ export class OmniClient {
 
   async scan(start, end, limit = null) {
     let p = `/scan?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
-    if (limit) p += `&limit=${limit}`;
-    const r = await this._req('GET', p);
-    return r.data || [];
+    if (limit !== null) p += `&limit=${encodeURIComponent(limit)}`;
+    const r = await this._req('GET', p, null, 200);
+    if (r.success !== true || r.error != null || !Array.isArray(r.data)) {
+      throw new Error('Invalid scan response');
+    }
+    return r.data;
   }
 
   async batch(operations) {
@@ -57,11 +60,20 @@ export class OmniClient {
     return h;
   }
 
-  async _req(method, path, body = null) {
+  async _req(method, path, body = null, expectedStatus = null) {
     const opts = { method, headers: this._h() };
     if (body) opts.body = JSON.stringify(body);
     const resp = await fetch(`${this.baseUrl}${path}`, opts);
     const text = await resp.text();
+    if (expectedStatus !== null && resp.status !== expectedStatus) {
+      let detail;
+      try {
+        detail = text && JSON.parse(text)?.error;
+      } catch {
+        // A proxy may return a non-JSON error page.
+      }
+      throw new Error(`OmniKV ${resp.status}: ${detail || 'Unexpected HTTP status'}`);
+    }
     if (!text) return { success: true, data: null };
     const json = JSON.parse(text);
     if (!json.success && json.error) throw new Error(`OmniKV ${resp.status}: ${json.error}`);

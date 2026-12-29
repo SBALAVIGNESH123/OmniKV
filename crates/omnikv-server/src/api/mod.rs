@@ -752,33 +752,53 @@ async fn batch_handler(
     }
 }
 
-async fn scan_handler(
-    State(state): State<AppState>,
-    Query(q): Query<ScanQuery>,
-) -> impl IntoResponse {
+async fn scan_handler(State(state): State<AppState>, Query(q): Query<ScanQuery>) -> Response {
+    scan_response(&state.db, &q, crate::MAX_SCAN_RESPONSE_BYTES)
+}
+
+fn scan_response(db: &Arc<OmniKV>, q: &ScanQuery, max_bytes: usize) -> Response {
+    use std::io::Write;
+
     let limit = match bounded_rest_scan_limit(q.limit) {
         Ok(limit) => limit,
         Err(msg) => {
             return (
                 StatusCode::BAD_REQUEST,
                 ApiResponse::<Vec<KeyValue>>::err(&msg),
-            );
+            )
+                .into_response();
         }
     };
     let start = q.start.as_deref().unwrap_or("");
-    match state.db.scan_local_limit(start, q.end.as_deref(), limit) {
-        Ok(results) => {
-            let items: Vec<KeyValue> = results
-                .into_iter()
-                .map(|(k, v)| KeyValue { key: k, value: v })
-                .collect();
-            (StatusCode::OK, ApiResponse::ok(items))
-        }
-        Err(e) => (
+    let suffix = br#"],"error":null}"#;
+    let mut body = crate::ScanBody::new(max_bytes.saturating_sub(suffix.len()));
+    let mut oversized = body.write_all(br#"{"success":true,"data":["#).is_err();
+    let mut first = true;
+    let result = db.visit_local_scan(start, q.end.as_deref(), limit, |key, value| {
+        oversized = oversized
+            || (!first && body.write_all(b",").is_err())
+            || serde_json::to_writer(&mut body, &KeyValue { key, value }).is_err();
+        first = false;
+        !oversized
+    });
+    if let Err(e) = result {
+        return (
             StatusCode::INTERNAL_SERVER_ERROR,
             ApiResponse::<Vec<KeyValue>>::err(&sanitize_storage_err(&e)),
-        ),
+        )
+            .into_response();
     }
+    if oversized {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiResponse::<Vec<KeyValue>>::err(
+                "scan response too large, reduce the limit or narrow the range",
+            ),
+        )
+            .into_response();
+    }
+    body.bytes.extend_from_slice(suffix);
+    ([(header::CONTENT_TYPE, "application/json")], body.bytes).into_response()
 }
 
 fn bounded_rest_scan_limit(limit: Option<usize>) -> Result<usize, String> {
@@ -1279,6 +1299,8 @@ async fn token_handler(
 
 #[cfg(test)]
 mod tests {
+    mod scan_tls;
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Method, Request};
@@ -1700,6 +1722,67 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rest_contract_scan_budget_counts_the_encoded_envelope() {
+        let (_router, _dir, _secret, db) = test_router_with_db();
+        let mut batch = WriteBatch::new();
+        let mut rows = Vec::new();
+        for (k, v) in [("a\"", "é\n"), ("b", "\\\0")] {
+            batch.set(k, v.into()).unwrap();
+            rows.push(KeyValue {
+                key: k.into(),
+                value: v.into(),
+            });
+        }
+        db.commit_batch(&batch).unwrap();
+        let mut query = ScanQuery {
+            start: None,
+            end: None,
+            limit: None,
+        };
+        for count in 0..=2 {
+            query.limit = Some(count);
+            let expected = serde_json::to_vec(&ApiResponse::ok(&rows[..count]).0).unwrap();
+            let response = scan_response(&db, &query, expected.len());
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(response.into_body(), expected.len())
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected);
+
+            let response = scan_response(&db, &query, expected.len() - 1);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = response_json(response).await;
+            assert_eq!(body["success"], false);
+            assert!(body["data"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_contract_scan_stops_on_overflow_before_reading_a_bad_tail() {
+        let (_router, _dir, _secret, db) = test_router_with_db();
+        let mut batch = WriteBatch::new();
+        batch.set("a", "\0".repeat(100)).unwrap();
+        db.commit_batch(&batch).unwrap();
+        db.try_insert_replica_record(b"b".to_vec(), db.get_seq(), u64::MAX / 2, 1, 0, 0)
+            .unwrap();
+        let query = ScanQuery {
+            start: None,
+            end: None,
+            limit: None,
+        };
+        let response = scan_response(&db, &query, 256);
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(response_json(response).await["data"].is_null());
+        assert_eq!(
+            scan_response(&db, &query, 1024).status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let next = db.commit_batch(&batch).unwrap();
+        assert_eq!(db.min_active_snapshot(), next);
     }
 
     #[tokio::test]

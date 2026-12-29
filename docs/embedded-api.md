@@ -20,9 +20,15 @@ let store = EmbeddedOmniKv::open(
 )?;
 ```
 
-The namespace is applied to key-value operations. This lets SketchLog separate
-product state, tenant state, stream state, and local replay buffers inside one
-database without exposing the raw prefix to callers.
+Namespaces group key-value operations by a string prefix. Use simple names
+without colons. For example, `a` with key `b:k` and `a:b` with key `k`
+address the same record. Either handle can overwrite it. An unscoped handle
+can also access raw keys. Use separate database directories with appropriate
+access controls when tenants need isolation.
+
+If you already use names containing colons, check for overlapping names
+before writing or renaming data. A stored key alone cannot tell you which
+handle wrote it.
 
 ```rust
 let tenant_a = store.scoped("tenant_a")?;
@@ -69,6 +75,12 @@ for row in rows {
     println!("{} {}", row.key, row.value);
 }
 ```
+
+Embedded `scan(start, end, limit)` includes the start key and excludes
+the end key. REST and TCP include both keys. For embedded range, prefix
+and full scans, `Some(0)` returns an empty vector. `None` collects every
+match. Choose a row limit when the result may be large. Embedded calls
+do not use the network response byte cap.
 
 ## Snapshot reads
 
