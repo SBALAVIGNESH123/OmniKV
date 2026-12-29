@@ -42,7 +42,7 @@ pub mod api_contracts {
     pub struct ScanQuery {
         /// Inclusive scan start key.
         pub start: Option<String>,
-        /// Exclusive scan end key.
+        /// Inclusive scan end key. Omit to scan through the last key.
         pub end: Option<String>,
         /// Optional maximum result count.
         pub limit: Option<usize>,

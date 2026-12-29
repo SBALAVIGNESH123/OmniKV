@@ -22,6 +22,7 @@ use axum::{
 use omni_engine::hardening::RateLimiter;
 use omni_engine::metrics_prometheus;
 use omni_engine::{OmniError, OmniKV, WriteBatch};
+use omnikv_server::api_contracts::{BatchRequest, ScanQuery, SetRequest, TokenRequest};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Component, Path as FsPath, PathBuf};
@@ -66,25 +67,6 @@ pub struct AppState {
     pub read_lag_entries: u64,
 }
 
-#[derive(Deserialize)]
-pub struct SetRequest {
-    pub key: String,
-    pub value: String,
-    pub expiry: Option<u64>,
-}
-
-#[derive(Deserialize)]
-pub struct BatchRequest {
-    pub operations: Vec<BatchOp>,
-}
-
-#[derive(Deserialize)]
-pub struct BatchOp {
-    pub op: String, // "set" or "delete"
-    pub key: String,
-    pub value: Option<String>,
-}
-
 #[derive(Serialize)]
 pub struct ApiResponse<T: Serialize> {
     pub success: bool,
@@ -126,13 +108,6 @@ pub struct HealthStatus {
     pub version: String,
     pub uptime_secs: u64,
     pub sstable_count: usize,
-}
-
-#[derive(Deserialize)]
-pub struct ScanQuery {
-    pub start: Option<String>,
-    pub end: Option<String>,
-    pub limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -791,16 +766,10 @@ async fn scan_handler(
         }
     };
     let start = q.start.as_deref().unwrap_or("");
-    let end = q.end.as_deref().unwrap_or("\u{10ffff}");
-    let seq = state.db.snapshot();
-    let results = state.db.scan(start, end, seq);
-    state.db.unregister_snapshot(seq);
-
-    match results {
+    match state.db.scan_local_limit(start, q.end.as_deref(), limit) {
         Ok(results) => {
             let items: Vec<KeyValue> = results
                 .into_iter()
-                .take(limit)
                 .map(|(k, v)| KeyValue { key: k, value: v })
                 .collect();
             (StatusCode::OK, ApiResponse::ok(items))
@@ -1201,13 +1170,6 @@ async fn compact_handler(
             )
         }
     }
-}
-
-#[derive(Deserialize)]
-pub struct TokenRequest {
-    pub username: String,
-    pub role: Option<String>,
-    pub ttl_seconds: Option<u64>,
 }
 
 async fn token_handler(
@@ -1700,6 +1662,76 @@ mod tests {
                 "error": "missing bearer token"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn rest_contract_scan_limits_visible_rows_and_includes_both_bounds() {
+        let (router, _dir, secret, db) = test_router_with_db();
+        let token = crate::auth::generate_token("reader", "read", &secret, 60).unwrap();
+        let mut batch = WriteBatch::new();
+        for key in ["a", "b c", "d", "\u{10ffff}tail"] {
+            batch.set(key, key.into()).unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        for (query, expected) in [
+            ("start=b%20c&end=d&limit=0", vec![]),
+            ("start=b%20c&end=d&limit=1", vec!["b c"]),
+            ("start=b%20c&end=d", vec!["b c", "d"]),
+            ("start=d&limit=10000", vec!["d", "\u{10ffff}tail"]),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/scan?{query}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let rows: Vec<_> = expected
+                .into_iter()
+                .map(|key| json!({"key": key, "value": key}))
+                .collect();
+            assert_eq!(
+                response_json(response).await,
+                json!({"success": true, "data": rows, "error": null}),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_contract_scan_stops_before_unrequested_values() {
+        let (router, _dir, secret, db) = test_router_with_db();
+        let token = crate::auth::generate_token("reader", "read", &secret, 60).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.set("a", "first".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        db.try_insert_replica_record(b"b".to_vec(), db.get_seq(), u64::MAX / 2, 1, 0, 0)
+            .unwrap();
+        for (limit, status) in [(1, StatusCode::OK), (2, StatusCode::INTERNAL_SERVER_ERROR)] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/scan?start=a&end=b&limit={limit}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body = response_json(response).await;
+            if limit == 1 {
+                assert_eq!(body["data"], json!([{"key": "a", "value": "first"}]));
+            } else {
+                assert!(body["data"].is_null());
+            }
+        }
+        let next = db.commit_batch(&batch).unwrap();
+        assert_eq!(db.min_active_snapshot(), next);
     }
 
     #[tokio::test]

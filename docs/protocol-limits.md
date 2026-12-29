@@ -11,8 +11,21 @@ one client from forcing unbounded memory allocation or response amplification.
 | `/scan` default rows | 1,000 |
 | `/scan` maximum rows | 10,000 |
 
-REST scan requests above the maximum return `400 Bad Request` before the storage
-scan is executed.
+`GET /scan?start=a&end=z&limit=10` returns up to ten visible rows in key
+order, including both endpoints. Omit `end` to scan through the last key.
+A zero limit returns an empty list. Requests above the maximum return
+`400 Bad Request` before the storage scan runs.
+
+## TCP scans
+
+`SCAN [start [end]]` uses the same inclusive bounds. It returns up to 50
+rows and reads at most one extra visible row to detect truncation. Exactly
+50 matches produce `50 results:`. More matches produce `50 results (truncated):`
+without counting the rest of the range.
+
+Both protocols read a [local snapshot](cluster.md#read-semantics). The
+limits count visible rows. Large values can still produce large replies,
+and finding those rows can require skipping deleted or expired keys.
 
 ## PostgreSQL wire protocol
 
