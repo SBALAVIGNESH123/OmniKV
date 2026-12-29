@@ -384,6 +384,17 @@ fn payload(i: u32) -> String {
     format!("{i:08x}").repeat(4096)
 }
 
+#[derive(Serialize)]
+struct LearnerReport {
+    id: u64,
+    recovering: bool,
+    requests: Vec<Arrival>,
+    max_raw_body_bytes: usize,
+    json_requests: usize,
+    raw_replies: usize,
+    writes_between_requests: usize,
+}
+
 fn check_learner(
     leader: &Node,
     peer: Node,
@@ -391,7 +402,7 @@ fn check_learner(
     writes: &[Write],
     applied: openraft::LogId<u64>,
     recovering: bool,
-) -> serde_json::Value {
+) -> LearnerReport {
     let last = writes.last().unwrap().index;
     peer.wait_applied(last);
     leader.wait_matched(peer.id, last);
@@ -427,16 +438,20 @@ fn check_learner(
         );
         0
     };
-    json!({
-        "id": id, "recovering": recovering, "requests": requests,
-        "max_raw_body_bytes": max_raw_body,
-        "json_requests": json_requests, "raw_replies": raw_replies,
-        "writes_between_requests": writes_between_requests,
-    })
+    LearnerReport {
+        id,
+        recovering,
+        requests,
+        max_raw_body_bytes: max_raw_body,
+        json_requests,
+        raw_replies,
+        writes_between_requests,
+    }
 }
 
 fn wrote_during_completed_send(
     peer: u64,
+    requests: &[Arrival],
     sends: &[SnapshotSend],
     writes: &[Write],
     start: Instant,
@@ -444,6 +459,11 @@ fn wrote_during_completed_send(
     sends.iter().any(|send| {
         send.peer == peer
             && send.outcome == SnapshotOutcome::Completed
+            && requests.iter().any(|r| {
+                let at = start + Duration::from_nanos(r.at_ns);
+                (r.attempt_id, r.sequence) == (send.attempt_id, send.requests_prepared)
+                    && (send.acquired..send.finished).contains(&at)
+            })
             && writes.iter().any(|w| {
                 w.start_ns < w.finish_ns
                     && send.acquired <= start + Duration::from_nanos(w.start_ns)
@@ -474,8 +494,14 @@ fn write_must_fit_within_one_completed_send_to_the_learner() {
             start_ns: 10,
             finish_ns,
         };
-        wrote_during_completed_send(5, sends, &[write], start)
+        let requests = [2, 10, 11].map(|attempt_id| Arrival {
+            attempt_id,
+            sequence: 3,
+            at_ns: attempt_id,
+        });
+        wrote_during_completed_send(5, &requests, sends, &[write], start)
     };
+    assert!(!covered(&[send(5, Completed, 1, 12)], 11));
     assert!(!covered(&[send(5, Completed, 2, 10)], 11));
     assert!(!covered(&[send(6, Completed, 2, 12)], 11));
     assert!(!covered(
@@ -527,9 +553,7 @@ fn recovery_under_load() {
         voter.raft.runtime_config().elect(false);
     }
     let term = leader.raft.metrics().borrow().current_term;
-    let learner_ids = 5..5 + u64::from(load.learner_count);
-    let learners: Vec<_> = learner_ids
-        .clone()
+    let learners: Vec<_> = (5..5 + u64::from(load.learner_count))
         .map(|id| join_learner(&leader, node(id)))
         .collect();
     let protocol = leader.gateway.record_guarded_protocol().unwrap();
@@ -580,10 +604,11 @@ fn recovery_under_load() {
     }
     let ns = |t| relative_ns(start, t);
     let sends = drain_snapshot_sends(&sends);
-    for id in learner_ids.take(load.recovering) {
+    for peer in peers.iter().filter(|peer| peer.recovering) {
         assert!(
-            wrote_during_completed_send(id, &sends, &writes, start),
-            "no full write during a completed snapshot send to learner {id}"
+            wrote_during_completed_send(peer.id, &peer.requests, &sends, &writes, start),
+            "no full write during a completed snapshot send with an observed final request to learner {}",
+            peer.id
         );
     }
     let transfers: Vec<_> = sends

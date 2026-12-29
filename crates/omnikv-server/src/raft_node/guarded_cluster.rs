@@ -199,6 +199,14 @@ impl Node {
     }
 
     fn boot_config(cfg: &ServerConfig, dir: tempfile::TempDir) -> Self {
+        Self::boot_with_router(cfg, dir, std::convert::identity)
+    }
+
+    fn boot_with_router(
+        cfg: &ServerConfig,
+        dir: tempfile::TempDir,
+        wrap: impl FnOnce(axum::Router) -> axum::Router,
+    ) -> Self {
         let id = cfg.raft.node_id.unwrap();
         let db = open(&dir);
         let node = boot_cluster_node(cfg, &db).unwrap().unwrap();
@@ -279,6 +287,7 @@ impl Node {
                 }
             },
         ));
+        let router = wrap(router);
         let server = node.gateway.consensus_handle.spawn(async move {
             axum::serve(node.raft_listener, router).await.unwrap();
         });
@@ -1782,16 +1791,19 @@ fn check_retry_trace(events: &mpsc::Receiver<SnapshotSend>, arrivals: &[recovery
         .into_iter()
         .find(|send| send.attempt_id == arrivals[0].attempt_id)
         .expect("missing send for retried snapshot");
+    check_completed_requests(&completed, arrivals);
+}
+
+fn check_completed_requests(completed: &SnapshotSend, arrivals: &[recovery::Arrival]) {
     assert_eq!(completed.outcome, SnapshotOutcome::Completed);
     assert_eq!(completed.peer, 5);
-    for pair in arrivals.windows(2) {
-        assert_eq!(pair[1].attempt_id, completed.attempt_id);
-        assert!(pair[1].sequence > pair[0].sequence);
+    let mut seen = std::collections::HashSet::new();
+    for arrival in arrivals {
+        assert_eq!(arrival.attempt_id, completed.attempt_id);
+        assert!((1..=completed.requests_prepared).contains(&arrival.sequence));
+        assert!(seen.insert(arrival.sequence), "duplicate snapshot request");
     }
-    assert_eq!(
-        arrivals.last().unwrap().sequence,
-        completed.requests_prepared
-    );
+    assert!(seen.contains(&completed.requests_prepared));
 }
 
 fn check_learner_restart(
@@ -1913,6 +1925,73 @@ fn snapshot_trace_distinguishes_exhausted_retries_from_a_higher_vote() {
         .expect("missing request for higher vote");
     assert_eq!(arrival.sequence, stopped.requests_prepared);
     assert!(learner.gateway.applied_index() < applied.index);
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn delayed_snapshot_request_reaches_learner_after_successful_retry() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster_with_leader(snapshot_node(2, None, Some(1_000)));
+    let events = leader.gateway.benchmark_snapshot_sends(1).unwrap();
+    let cfg = Node::config(5, "127.0.0.1:0".parse().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let armed = Arc::new(AtomicBool::new(false));
+    let delay = Arc::clone(&armed);
+    let learner = Node::boot_with_router(&cfg, tempfile::tempdir().unwrap(), |router| {
+        router.layer(middleware::from_fn(
+            move |req: axum::extract::Request, next: Next| {
+                let tx = tx.clone();
+                let delay = Arc::clone(&delay);
+                async move {
+                    if req.uri().path() == "/raft/snapshot" && delay.swap(false, Ordering::SeqCst) {
+                        // Keep the full request alive after the sender times out.
+                        let (parts, body) = req.into_parts();
+                        let bytes =
+                            axum::body::to_bytes(body, crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES)
+                                .await
+                                .unwrap();
+                        tx.send((
+                            next,
+                            axum::extract::Request::from_parts(parts, bytes.into()),
+                        ))
+                        .unwrap();
+                        return std::future::pending().await;
+                    }
+                    next.run(req).await
+                }
+            },
+        ))
+    });
+    let learner = join_learner(&leader, learner);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    learner.faults.trace_snapshots();
+    armed.store(true, Ordering::SeqCst);
+    let applied = snapshot_and_purge(&leader);
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    let (next, req) = rx.recv_timeout(WAIT).unwrap();
+    let completed = events.recv_timeout(WAIT).unwrap();
+    learner.wait_applied(applied.index);
+    let trace = learner.faults.recovery.get().unwrap();
+    let before = trace.arrivals();
+    check_completed_requests(&completed, &before);
+    let response = learner
+        .gateway
+        .consensus_handle
+        .block_on(async { tokio::time::timeout(WAIT, next.run(req)).await.unwrap() });
+    assert!(response.status().is_success());
+    let after = trace.arrivals();
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(after.last().unwrap().sequence < completed.requests_prepared);
+    check_completed_requests(&completed, &after);
+    assert_eq!(
+        learner.db.find_latest_internal("k").unwrap().as_deref(),
+        Some("v")
+    );
     for node in [learner, leader, a, b] {
         node.stop();
     }

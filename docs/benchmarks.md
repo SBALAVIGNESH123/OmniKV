@@ -572,10 +572,10 @@ benchmark drains the channel after shutdown until all senders disconnect.
 Cancellation before acquisition produces no event. Schema 4 retains earlier
 attempts so late arrivals can still be identified. Slot summaries and
 coverage exclude attempts that ended at or before reconnection.
-A negative `queued_ns` means the attempt
-entered the queue before reconnection. If `acquired_ns` is also negative,
-the sender already held a slot at reconnection. Otherwise it acquired
-the slot at or after reconnection.
+A negative `queued_ns` means the attempt entered the queue before
+reconnection. A negative `acquired_ns` means it acquired a slot before
+reconnection. It still held that slot at reconnection only if
+`finished_ns` is positive.
 
 Each acquired attempt gets an `attempt_id` local to the traced leader.
 The sender numbers each HTTP request within that attempt, including
@@ -589,13 +589,18 @@ The sender increments `requests_prepared` when building each HTTP request.
 Some requests never reach the learner, so sequence numbers can have gaps.
 The checker also accepts the earlier schema 4 name `requests_started`.
 
-For `completed` and `higher_vote`, the final request must arrive before the
-sender finishes. Earlier requests may arrive later, even on a completed
+Receiver tracing starts at reconnection. For `completed` and `higher_vote`
+attempts acquired at or after that point, the trace must include the final
+request. For earlier acquisitions, the final request may predate the trace.
+In both cases the sender must have prepared at least one request, and any
+observed final request must precede sender completion.
+
+Earlier requests may arrive later, even on a completed
 transfer. For example, sequence 1 can time out, sequence 2 can succeed,
 and the learner can then observe sequence 1. Both retain their original
 attempt ID. Failed and cancelled attempts need no final reply.
-Each recovering learner needs a `completed` attempt. A higher vote stops
-the transfer early.
+Only a `completed` attempt with an observed final request can establish
+write overlap for a recovering learner. A higher vote stops the transfer early.
 The test independently verifies the data after reopening each learner.
 
 Schema 3 has no attempt IDs. Its checker requires at least one arrival

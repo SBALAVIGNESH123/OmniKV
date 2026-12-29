@@ -104,6 +104,50 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one prepared request count"):
             check_transfers(report, 1, 1)
 
+    def test_final_request_can_predate_receiver_tracing(self):
+        for outcome in ("completed", "higher_vote"):
+            for finished in (-1, 0, 1):
+                with self.subTest(outcome=outcome, finished=finished):
+                    report = traced_recovery()
+                    send = report["transfers"][0]
+                    send.update(outcome=outcome, requests_prepared=2, finished_ns=finished)
+                    self.assertEqual(check_transfers(report, 1, 1), 1)
+                    send["requests_prepared"] = 1
+                    with self.assertRaisesRegex(ValueError, "reply before final"):
+                        check_transfers(report, 1, 1)
+
+    def test_historical_completion_cannot_replace_recovery(self):
+        report = traced_recovery()
+        report["transfers"][0].update(outcome="completed", requests_prepared=2)
+        report["transfers"][1]["outcome"] = "failed"
+        with self.assertRaisesRegex(ValueError, "missing completed"):
+            check_transfers(report, 1, 1)
+
+    def test_incomplete_history_cannot_supply_write_coverage(self):
+        report = traced_recovery()
+        report["transfers"][0].update(outcome="completed", requests_prepared=2, finished_ns=1)
+        report["writes"] = [dict(start_ns=0, finish_ns=1)]
+        with self.assertRaisesRegex(ValueError, "no full write"):
+            check_transfers(report, 1, 1)
+        report["peers"][0]["requests"].insert(0, dict(attempt_id=1, sequence=2, at_ns=0))
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+
+    def test_reply_requires_a_prepared_request_even_before_tracing(self):
+        report = traced_recovery()
+        report["peers"][0]["requests"].pop(1)
+        for outcome in ("completed", "higher_vote"):
+            report["transfers"][0].update(outcome=outcome, requests_prepared=0)
+            with self.assertRaisesRegex(ValueError, "invalid request count"):
+                check_transfers(report, 1, 1)
+
+    def test_acquisition_at_trace_start_requires_final_request(self):
+        report = traced_recovery()
+        for outcome in ("completed", "higher_vote"):
+            report["transfers"][0].update(outcome=outcome, requests_prepared=2,
+                                          acquired_ns=0, finished_ns=1)
+            with self.assertRaisesRegex(ValueError, "missing final request"):
+                check_transfers(report, 1, 1)
+
     def test_completed_send_needs_its_final_request(self):
         report = traced_recovery()
         final = report["peers"][0]["requests"].pop()

@@ -61,7 +61,7 @@ def check_attempts(report, learners):
         attempts[ident] = (send, count)
 
     observed = set()
-    completed = set()
+    completed = {}
     for peer in report["peers"][:learners]:
         for request in peer["requests"]:
             ident, sequence = request["attempt_id"], request["sequence"]
@@ -78,10 +78,20 @@ def check_attempts(report, learners):
 
     for ident, (send, count) in attempts.items():
         if send["outcome"] in ("completed", "higher_vote"):
-            require((ident, count) in observed, "missing final request")
-            if send["outcome"] == "completed":
-                completed.add(send["peer"])
-    require(len(completed) == learners, "missing completed transfer")
+            require(count > 0, "invalid request count")
+            # A send already in progress can have reached the receiver before tracing began.
+            if send["acquired_ns"] >= 0:
+                require((ident, count) in observed, "missing final request")
+            if send["outcome"] == "completed" and (ident, count) in observed:
+                completed.setdefault(send["peer"], []).append(send)
+    require(len(completed) == learners, "missing completed transfer with an observed final request")
+    for peer, sends in completed.items():
+        if "writes" in report:
+            covered = any(
+                send["acquired_ns"] <= w["start_ns"] < w["finish_ns"] <= send["finished_ns"]
+                for send in sends for w in report["writes"]
+            )
+            require(covered, f"no full write during a completed snapshot send to learner {peer}")
 
 
 def check_transfers(report, learners, slots, require_coverage=False):
@@ -245,15 +255,6 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
             require(not times and raw == initial == body == peer["writes_between_requests"] == 0,
                     "snapshot on healthy learner")
     active = check_transfers(report, learners, slots, require_coverage) if schema >= 3 else None
-    if schema == 4:
-        for peer in peers[:learners]:
-            covered = any(
-                send["acquired_ns"] <= w["start_ns"] < w["finish_ns"] <= send["finished_ns"]
-                for send in report["transfers"]
-                if send["peer"] == peer["id"] and send["outcome"] == "completed"
-                for w in writes
-            )
-            require(covered, f"no full write during a completed snapshot send to learner {peer['id']}")
     return peak_overlap((w["start_ns"], w["finish_ns"]) for w in writes), active
 
 
