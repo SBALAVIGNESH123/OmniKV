@@ -32,7 +32,170 @@ def control():
     )
 
 
+def traced_recovery():
+    sends = [
+        dict(peer=5, attempt_id=1, queued_ns=-6, acquired_ns=-5, finished_ns=-1,
+             was_pending=False, outcome="cancelled", requests_prepared=1),
+        dict(peer=5, attempt_id=2, queued_ns=1, acquired_ns=2, finished_ns=10,
+             was_pending=False, outcome="completed", requests_prepared=3),
+    ]
+    arrivals = [dict(attempt_id=2, sequence=2, at_ns=4),
+                dict(attempt_id=1, sequence=1, at_ns=5),
+                dict(attempt_id=2, sequence=3, at_ns=8)]
+    return dict(schema=4, transfers=sends, peers=[dict(id=5, requests=arrivals)])
+
+
 class RecoveryTests(unittest.TestCase):
+    def test_late_arrival_does_not_extend_completed_send(self):
+        report = control()
+        trace = traced_recovery()
+        report.update(schema=4, transfers=trace["transfers"], snapshot_bytes=256 * 1024 + 100)
+        report["samples"]["buffer_bytes_max"] = report["snapshot_bytes"]
+        report["workload"]["recovering"] = 1
+        for peer in report["peers"]:
+            del peer["request_ns"]
+            peer["requests"] = []
+        arrivals = trace["peers"][0]["requests"]
+        arrivals.append(dict(attempt_id=2, sequence=1, at_ns=12))
+        report["peers"][0].update(recovering=True, requests=arrivals, json_requests=1,
+                                  raw_replies=1, max_raw_body_bytes=150, writes_between_requests=1)
+        report["writes"] = [
+            dict(id=0, index=11, scheduled_ns=0, start_ns=10, finish_ns=11),
+            dict(id=1, index=12, scheduled_ns=100_000, start_ns=101_000, finish_ns=300_000),
+        ]
+        report["call_ns"] = latency(1, 199_000)
+        report["scheduled_to_finish_ns"] = latency(11, 200_000)
+        report["per_writer"][0].update(call_ns=latency(1, 1), scheduled_to_finish_ns=latency(11, 11))
+
+        with self.assertRaisesRegex(ValueError, "completed snapshot"):
+            check(report, 1, writers=2)
+        report["transfers"][1]["finished_ns"] = 11
+        self.assertEqual(check(report, 1, writers=2), (1, 1))
+        arrivals.pop()
+        report["peers"][0]["writes_between_requests"] = 0
+        self.assertEqual(check(report, 1, writers=2), (1, 1))
+
+    def test_late_cancelled_request_during_retry(self):
+        report = traced_recovery()
+        report["transfers"].reverse()
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        report["peers"][0]["requests"][1]["attempt_id"] = 3
+        with self.assertRaisesRegex(ValueError, "unknown request attempt"):
+            check_transfers(report, 1, 1)
+
+    def test_timed_out_request_can_arrive_after_a_successful_retry(self):
+        report = traced_recovery()
+        requests = report["peers"][0]["requests"]
+        requests.append(dict(attempt_id=2, sequence=1, at_ns=12))
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        requests[-1]["sequence"] = 3
+        with self.assertRaisesRegex(ValueError, "duplicate request"):
+            check_transfers(report, 1, 1)
+
+    def test_prepared_count_accepts_the_earlier_spelling_only_on_its_own(self):
+        report = traced_recovery()
+        send = report["transfers"][1]
+        send["requests_started"] = send.pop("requests_prepared")
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        send["requests_prepared"] = 4
+        with self.assertRaisesRegex(ValueError, "one prepared request count"):
+            check_transfers(report, 1, 1)
+        del send["requests_started"], send["requests_prepared"]
+        with self.assertRaisesRegex(ValueError, "one prepared request count"):
+            check_transfers(report, 1, 1)
+
+    def test_final_request_can_predate_receiver_tracing(self):
+        for outcome in ("completed", "higher_vote"):
+            for finished in (-1, 0, 1):
+                with self.subTest(outcome=outcome, finished=finished):
+                    report = traced_recovery()
+                    send = report["transfers"][0]
+                    send.update(outcome=outcome, requests_prepared=2, finished_ns=finished)
+                    self.assertEqual(check_transfers(report, 1, 1), 1)
+                    send["requests_prepared"] = 1
+                    with self.assertRaisesRegex(ValueError, "reply before final"):
+                        check_transfers(report, 1, 1)
+
+    def test_historical_completion_cannot_replace_recovery(self):
+        report = traced_recovery()
+        report["transfers"][0].update(outcome="completed", requests_prepared=2)
+        report["transfers"][1]["outcome"] = "failed"
+        with self.assertRaisesRegex(ValueError, "missing completed"):
+            check_transfers(report, 1, 1)
+
+    def test_incomplete_history_cannot_supply_write_coverage(self):
+        report = traced_recovery()
+        report["transfers"][0].update(outcome="completed", requests_prepared=2, finished_ns=1)
+        report["writes"] = [dict(start_ns=0, finish_ns=1)]
+        with self.assertRaisesRegex(ValueError, "no full write"):
+            check_transfers(report, 1, 1)
+        report["peers"][0]["requests"].insert(0, dict(attempt_id=1, sequence=2, at_ns=0))
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+
+    def test_reply_requires_a_prepared_request_even_before_tracing(self):
+        report = traced_recovery()
+        report["peers"][0]["requests"].pop(1)
+        for outcome in ("completed", "higher_vote"):
+            report["transfers"][0].update(outcome=outcome, requests_prepared=0)
+            with self.assertRaisesRegex(ValueError, "invalid request count"):
+                check_transfers(report, 1, 1)
+
+    def test_acquisition_at_trace_start_requires_final_request(self):
+        report = traced_recovery()
+        for outcome in ("completed", "higher_vote"):
+            report["transfers"][0].update(outcome=outcome, requests_prepared=2,
+                                          acquired_ns=0, finished_ns=1)
+            with self.assertRaisesRegex(ValueError, "missing final request"):
+                check_transfers(report, 1, 1)
+
+    def test_completed_send_needs_its_final_request(self):
+        report = traced_recovery()
+        final = report["peers"][0]["requests"].pop()
+        with self.assertRaisesRegex(ValueError, "missing final request"):
+            check_transfers(report, 1, 1)
+        final["at_ns"] = 10
+        report["peers"][0]["requests"].append(final)
+        with self.assertRaisesRegex(ValueError, "reply before final"):
+            check_transfers(report, 1, 1)
+
+    def test_request_identity_and_order(self):
+        for changes, message in [
+            ({"sequence": 0}, "invalid request sequence"),
+            ({"sequence": True}, "invalid request sequence"),
+            ({"sequence": 4}, "invalid request sequence"),
+            ({"sequence": 3}, "duplicate request"),
+            ({"at_ns": 1}, "before acquisition"),
+            ({"attempt_id": True}, "unknown request attempt"),
+        ]:
+            with self.subTest(changes=changes):
+                report = traced_recovery()
+                report["peers"][0]["requests"][0].update(changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    check_transfers(report, 1, 1)
+
+    def test_attempt_outcomes(self):
+        for changes, message in [
+            ({"attempt_id": 1}, "duplicate attempt"),
+            ({"attempt_id": 3}, "invalid or duplicate attempt"),
+            ({"outcome": "unknown"}, "unknown transfer outcome"),
+            ({"requests_prepared": -1}, "invalid request count"),
+            ({"outcome": "failed"}, "missing completed"),
+            ({"outcome": "higher_vote"}, "missing completed"),
+            ({"outcome": "cancelled"}, "missing completed"),
+        ]:
+            with self.subTest(changes=changes):
+                report = traced_recovery()
+                report["transfers"][1].update(changes)
+                with self.assertRaisesRegex(ValueError, message):
+                    check_transfers(report, 1, 1)
+
+    def test_request_cannot_borrow_another_learners_send(self):
+        report = traced_recovery()
+        report["transfers"].append(dict(report["transfers"][1], peer=6, attempt_id=3))
+        report["peers"].append(dict(id=6, requests=[dict(attempt_id=2, sequence=3, at_ns=7)]))
+        with self.assertRaisesRegex(ValueError, "different learner"):
+            check_transfers(report, 2, 2)
+
     def test_schema_two_single_writer(self):
         report = control()
         report["schema"] = 2

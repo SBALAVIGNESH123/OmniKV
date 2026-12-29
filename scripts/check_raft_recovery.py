@@ -40,7 +40,62 @@ def waited_at_capacity(holds, spans, slots):
     return False
 
 
+def request_times(peer, schema):
+    if schema == 4:
+        return [request["at_ns"] for request in peer["requests"]]
+    return peer["request_ns"]
+
+
+def check_attempts(report, learners):
+    attempts = {}
+    for send in report["transfers"]:
+        ident = send["attempt_id"]
+        require(("requests_prepared" in send) != ("requests_started" in send),
+                "expected one prepared request count")
+        count = send.get("requests_prepared", send.get("requests_started"))
+        require(type(ident) is int and 1 <= ident <= len(report["transfers"])
+                and ident not in attempts, "invalid or duplicate attempt id")
+        require(type(count) is int and count >= 0, "invalid request count")
+        require(send["outcome"] in ("completed", "failed", "higher_vote", "cancelled"),
+                "unknown transfer outcome")
+        attempts[ident] = (send, count)
+
+    observed = set()
+    completed = {}
+    for peer in report["peers"][:learners]:
+        for request in peer["requests"]:
+            ident, sequence = request["attempt_id"], request["sequence"]
+            require(type(ident) is int and ident in attempts, "unknown request attempt")
+            send, count = attempts[ident]
+            require(send["peer"] == peer["id"], "request belongs to a different learner")
+            require(type(sequence) is int and 1 <= sequence <= count,
+                    "invalid request sequence")
+            require((ident, sequence) not in observed, "duplicate request")
+            observed.add((ident, sequence))
+            require(send["acquired_ns"] <= request["at_ns"], "request before acquisition")
+            if sequence == count and send["outcome"] in ("completed", "higher_vote"):
+                require(request["at_ns"] < send["finished_ns"], "reply before final request")
+
+    for ident, (send, count) in attempts.items():
+        if send["outcome"] in ("completed", "higher_vote"):
+            require(count > 0, "invalid request count")
+            # A send already in progress can have reached the receiver before tracing began.
+            if send["acquired_ns"] >= 0:
+                require((ident, count) in observed, "missing final request")
+            if send["outcome"] == "completed" and (ident, count) in observed:
+                completed.setdefault(send["peer"], []).append(send)
+    require(len(completed) == learners, "missing completed transfer with an observed final request")
+    for peer, sends in completed.items():
+        if "writes" in report:
+            covered = any(
+                send["acquired_ns"] <= w["start_ns"] < w["finish_ns"] <= send["finished_ns"]
+                for send in sends for w in report["writes"]
+            )
+            require(covered, f"no full write during a completed snapshot send to learner {peer}")
+
+
 def check_transfers(report, learners, slots, require_coverage=False):
+    schema = report.get("schema", 3)
     spans = {peer: [] for peer in range(5, 5 + learners)}
     holds = report["transfers"]
     for attempt in holds:
@@ -48,8 +103,8 @@ def check_transfers(report, learners, slots, require_coverage=False):
         queued, acquired, finished = (attempt[k] for k in ("queued_ns", "acquired_ns", "finished_ns"))
         require(type(peer) is int and peer in spans, "transfer to unexpected learner")
         require(all(type(t) is int for t in (queued, acquired, finished))
-                and queued <= acquired < finished and finished > 0, "invalid transfer times")
-        if require_coverage or "was_pending" in attempt:
+                and queued <= acquired < finished and (schema == 4 or finished > 0), "invalid transfer times")
+        if schema == 4 or require_coverage or "was_pending" in attempt:
             require(type(attempt.get("was_pending")) is bool, "missing or invalid was_pending")
         spans[peer].append((acquired, finished))
     peak = peak_overlap(span for group in spans.values() for span in group)
@@ -57,10 +112,16 @@ def check_transfers(report, learners, slots, require_coverage=False):
     for peer in report["peers"][:learners]:
         intervals = spans[peer["id"]]
         require(peak_overlap(intervals) == 1, "missing or overlapping sends to learner")
-        times = peer["request_ns"]
+        times = request_times(peer, schema)
         require(all(type(t) is int and t >= 0 for t in times), "invalid request timestamp")
-        require(any(start <= t < end for start, end in intervals for t in times),
-                "no request during transfer")
+        if schema == 3:
+            require(any(start <= t < end for start, end in intervals for t in times),
+                    "no request during transfer")
+    if schema == 4:
+        check_attempts(report, learners)
+        holds = [s for s in holds if s["finished_ns"] > 0]
+        spans = {peer: [(a, b) for a, b in intervals if b > 0] for peer, intervals in spans.items()}
+        peak = peak_overlap((s["acquired_ns"], s["finished_ns"]) for s in holds)
     if require_coverage:
         require(peak == slots, "configured snapshot capacity was not reached")
         if slots < learners:
@@ -79,7 +140,7 @@ def slot_summary(holds):
 def check(report, learners, expected_profile=None, writers=1, slots=2, learner_count=3,
           require_coverage=False):
     schema = report.get("schema")
-    require(schema in (2, 3), "expected recovery report schema 2 or 3")
+    require(type(schema) is int and schema in (2, 3, 4), "expected recovery report schema 2, 3 or 4")
     debug = report.get("debug_assertions")
     require(type(debug) is bool, "missing or invalid debug_assertions")
     profile = "smoke" if debug else "benchmark"
@@ -121,7 +182,7 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
     groups = [[] for _ in previous]
     dispatched = list(accumulate((w["start_ns"] for w in writes), max))
     for i, write in enumerate(writes):
-        ident = write["id"] if schema == 3 else i
+        ident = write["id"] if schema >= 3 else i
         require(type(ident) is int and 0 <= ident < len(writes), "invalid write id")
         worker = ident % writers
         require(ident == worker + len(groups[worker]) * writers, "write missing or out of order")
@@ -135,7 +196,7 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
         scheduled.append(end - due)
         groups[worker].append(i)
         previous[worker] = end
-    if schema == 3:
+    if schema >= 3:
         require(len(report["per_writer"]) == writers, "missing writer statistics")
         for group, stats in zip(groups, report["per_writer"]):
             require(stats["count"] == len(group), "incorrect writer count")
@@ -176,7 +237,7 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
         require(dispatched[index - base - 1] <= progress["caught_up_ns"]
                 and dispatched[-1] <= progress["last_write_ns"],
                 "applied before dispatch")
-        times = peer["request_ns"]
+        times = request_times(peer, schema)
         raw, initial = peer["raw_replies"], peer["json_requests"]
         body = peer["max_raw_body_bytes"]
         if recovering:
@@ -185,14 +246,15 @@ def check(report, learners, expected_profile=None, writers=1, slots=2, learner_c
             largest = max(first_raw, min(chunk, size - chunk))
             require(0 < largest < body <= largest + 65537, "unexpected raw body size")
             require(times == sorted(times) and 0 <= times[0] < times[-1], "bad request times")
-            overlap = sum(times[0] <= w["start_ns"] and w["finish_ns"] <= times[-1]
+            between = sum(times[0] <= w["start_ns"] and w["finish_ns"] <= times[-1]
                           for w in writes)
-            require(overlap > 0 and overlap == peer["writes_between_requests"],
-                    "invalid recovery overlap")
+            require(between == peer["writes_between_requests"], "incorrect writes_between_requests")
+            if schema < 4:
+                require(between > 0, "invalid recovery overlap")
         else:
             require(not times and raw == initial == body == peer["writes_between_requests"] == 0,
                     "snapshot on healthy learner")
-    active = check_transfers(report, learners, slots, require_coverage) if schema == 3 else None
+    active = check_transfers(report, learners, slots, require_coverage) if schema >= 3 else None
     return peak_overlap((w["start_ns"], w["finish_ns"]) for w in writes), active
 
 
@@ -205,10 +267,13 @@ if __name__ == "__main__":
     parser.add_argument("--writers", type=int, default=1)
     parser.add_argument("--require-concurrent", action="store_true")
     parser.add_argument("--require-slot-coverage", action="store_true")
+    parser.add_argument("--require-attempts", action="store_true")
     parser.add_argument("--expect-profile", choices=("smoke", "benchmark"))
     args = parser.parse_args()
     data = json.loads(args.report.read_text(encoding="utf-8"))
     try:
+        if args.require_attempts:
+            require(data.get("schema") == 4, "schema 4 attempt trace required")
         peak, active = check(data, args.learners, args.expect_profile, args.writers,
                              args.slots, args.learner_count, args.require_slot_coverage)
         if args.require_concurrent:
@@ -217,4 +282,9 @@ if __name__ == "__main__":
         parser.error(f"invalid recovery report: {error}")
     print(f"Verified {args.report} ({data['profile']}) peak write calls={peak}")
     if active is not None:
-        print(f"Peak active sends={active}, {slot_summary(data['transfers'])}")
+        holds = [s for s in data["transfers"] if s["finished_ns"] > 0]
+        print(f"Peak active sends={active}, {slot_summary(holds)}")
+        if data["schema"] == 4:
+            counts = [f"{name}={sum(s['outcome'] == name for s in holds)}"
+                      for name in ("completed", "failed", "higher_vote", "cancelled")]
+            print("Sender outcomes: " + ", ".join(counts))

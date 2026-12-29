@@ -475,12 +475,14 @@ for peers in 0 1 3; do
     raft_node::guarded_cluster::recovery::recovery_under_load \
     -- --exact --ignored --test-threads=1 || exit 1
   python3 scripts/check_raft_recovery.py "$OMNIKV_RECOVERY_REPORT" --learners "$peers" \
-    --expect-profile benchmark || exit 1
+    --expect-profile benchmark --require-attempts || exit 1
 done
 ```
 
-Schema 3 adds write IDs, per-writer latencies and sender timings. The
-checker also reads schema 2 reports from the original baseline. The harness
+Schema 4 links incoming requests to sender attempts. Use `--require-attempts`
+to reject older reports. Without this flag the checker also reads schema 3
+(write IDs, per-writer latencies and sender timings) and schema 2 (the
+original single-writer baseline). The harness
 labels builds with debug assertions `smoke` and other builds `benchmark`.
 CI checks the smoke profile for correctness. Use the release command above
 for latency comparisons and keep the same compiler settings across runs.
@@ -536,7 +538,7 @@ for progress and resource data.
       cargo test --locked --release -p omnikv-server --bin omnikv-server \
         --features raft-guarded-writes raft_node::guarded_cluster::recovery::recovery_under_load \
         -- --exact --ignored --test-threads=1
-      checks=(--require-concurrent)
+      checks=(--require-concurrent --require-attempts)
       if [[ "$peers" == 4 ]]; then
         checks+=(--require-slot-coverage)
       fi
@@ -567,16 +569,42 @@ from `finished_ns` for the observed hold time. The sender records the end
 time just before decrementing the active count and releasing the permit.
 It publishes the event after release, including on cancellation. The
 benchmark drains the channel after shutdown until all senders disconnect.
-The trace excludes attempts cancelled before acquisition and attempts that
-ended at or before reconnection. A negative `queued_ns` means the attempt
-entered the queue before reconnection. If `acquired_ns` is also negative,
-the sender already held a slot at reconnection. Otherwise it acquired
-the slot at or after reconnection.
-For each recovering learner, the checker requires at least one request
-arrival in a recorded interval `[acquired_ns, finished_ns)`. A cancelled
-request can arrive after slot release, so this check cannot establish
-that every send was recorded.
-The data checks verify recovery.
+Cancellation before acquisition produces no event. Schema 4 retains earlier
+attempts so late arrivals can still be identified. Slot summaries and
+coverage exclude attempts that ended at or before reconnection.
+A negative `queued_ns` means the attempt entered the queue before
+reconnection. A negative `acquired_ns` means it acquired a slot before
+reconnection. It still held that slot at reconnection only if
+`finished_ns` is positive.
+
+Each acquired attempt gets an `attempt_id` local to the traced leader.
+The sender numbers each HTTP request within that attempt, including
+retries, raw continuations and JSON fallback. The test receiver records
+`attempt_id`, `sequence` and `at_ns` in each learner's `requests` array.
+The optional `x-omnikv-bench-attempt` header carries the two numbers.
+It requires no change to the snapshot body or the receiver's reply.
+
+The checker matches each recorded arrival to its learner and attempt.
+The sender increments `requests_prepared` when building each HTTP request.
+Some requests never reach the learner, so sequence numbers can have gaps.
+The checker also accepts the earlier schema 4 name `requests_started`.
+
+Receiver tracing starts at reconnection. For `completed` and `higher_vote`
+attempts acquired at or after that point, the trace must include the final
+request. For earlier acquisitions, the final request may predate the trace.
+In both cases the sender must have prepared at least one request, and any
+observed final request must precede sender completion.
+
+Earlier requests may arrive later, even on a completed
+transfer. For example, sequence 1 can time out, sequence 2 can succeed,
+and the learner can then observe sequence 1. Both retain their original
+attempt ID. Failed and cancelled attempts need no final reply.
+Only a `completed` attempt with an observed final request can establish
+write overlap for a recovering learner. A higher vote stops the transfer early.
+The test independently verifies the data after reopening each learner.
+
+Schema 3 has no attempt IDs. Its checker requires at least one arrival
+inside a recorded send interval per recovering learner.
 
 The checker reports peak active sends, total slot holds, acquisitions
 that returned pending (`was_pending`), positive wait durations and the
@@ -584,15 +612,40 @@ maximum wait in nanoseconds. Even an immediate acquisition can take
 measurable time. Older schema 3 reports lack `was_pending` and show an
 unknown queued count. Slot holds include cancelled sends and do not
 count successful installations.
-Only the development dependency enables the `snapshot-bench` feature.
+The server's development dependency and the engine transport tests enable
+`snapshot-bench`. A benchmark must call `benchmark_snapshot_sends` once
+on an idle network before starting transfers to enable tracing.
+
+### Measuring the cost of request IDs
+
+Run this comparison on an otherwise idle host.
+
+```bash
+cargo test --locked --release -p omnikv-engine --lib --features snapshot-bench \
+  snapshot_request_overhead -- --ignored --nocapture --test-threads=1
+```
+
+After warming up both paths, the test alternates which runs first in
+12 pairs. Both build and drop 20,000 authenticated HTTP requests to
+the raw snapshot route per pair. The traced path also increments the
+sequence counter and formats and inserts the attempt header. Divide
+`traced_ns - plain_ns` by `requests` for each pair and report the median
+and range. The test excludes payloads, network I/O, receiver processing
+and event publication. It measures sender preparation only.
 
 ### Interpreting recovery reports
 
 With recovering learners, the snapshot must exceed the smaller of the
 configured chunk size and 256 KiB. Increase `OMNIKV_RECOVERY_ROWS` if it
-fits in the initial JSON request. The test requires a
-whole commit between the first and last snapshot request arrivals on
-each recovering learner and no snapshot requests on healthy learners.
+fits in the initial JSON request. Healthy learners must receive no snapshot requests.
+
+For each recovering learner, schema 4 requires a whole commit within a
+single completed snapshot send. The commit must start at or after slot
+acquisition and finish by slot release, with a positive duration.
+`writes_between_requests` counts commits between the first and last
+request arrivals. Late requests can extend that window after the sender
+finishes. Only schemas 2 and 3 use this count to establish overlap.
+
 Increase the write count or delay if the transfer window is too short.
 If a queued learner starts after the last write, increase the write
 count to keep the writer active. A longer timeout alone cannot add overlap.
