@@ -1186,6 +1186,7 @@ fn follower_readiness_during_apply() {
     let secret = "a".repeat(40);
     let token = crate::auth::generate_token("ops", "cluster", &secret, 60).unwrap();
     let router = build_router(AppState {
+        scans: crate::ScanBudget::new(1),
         db: follower.db.clone(),
         jwt_secret: secret,
         bootstrap_admin_key: "b".repeat(40),

@@ -49,6 +49,32 @@ TCP gives a reply five minutes to write and flush. A timeout closes
 the session. Discard incomplete replies. For a write with a missing
 reply, follow the [write recovery guidance](cluster.md#tcp-write-outcomes).
 
+## Concurrent scans
+
+Each server shares one pool between REST `GET /scan` and TCP `SCAN`.
+Set `max_in_flight_scans` at the top level of `omnikv.toml` or override it
+with `OMNIKV_MAX_IN_FLIGHT_SCANS` (1 through 65,535, default 8).
+Each scan reserves a slot before reading storage because the encoded size
+is unknown. A REST request with `limit=0` needs no slot.
+
+When the pool is full, the server rejects the scan immediately. REST
+returns HTTP 503 with `Retry-After: 1`, `success: false` and `data: null`.
+TCP returns `ERROR: BUSY` and keeps the session open. Retry with backoff
+and jitter. Point reads and writes use their usual limits.
+
+The default allows up to 128 MiB of encoded scan replies per server.
+Leave extra memory for decoded values, indexes, allocator overhead,
+transport buffers and other requests. SQL and embedded scans are outside
+this pool. A cancelled request still occupies a slot while its blocking
+worker finishes. Slow readers can hold slots until the server releases
+the response bytes. Set a downstream write timeout at the HTTPS proxy
+and ensure it closes stalled upstream requests.
+
+Compare `omnikv_scan_in_flight` with `omnikv_scan_slots` on `/metrics`.
+`omnikv_scan_rejections_total` counts capacity rejections by protocol
+(`rest` or `tcp`). Check for slow clients and memory pressure before
+raising the limit.
+
 ## PostgreSQL wire protocol
 
 | Surface | Limit |

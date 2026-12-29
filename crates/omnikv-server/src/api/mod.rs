@@ -51,6 +51,7 @@ const VALID_TOKEN_ROLES: &[&str] = &["read", "write", "backup", "restore", "clus
 /// Application state shared across all handlers.
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) scans: crate::ScanBudget,
     pub db: Arc<OmniKV>,
     pub jwt_secret: String,
     pub bootstrap_admin_key: String,
@@ -753,13 +754,8 @@ async fn batch_handler(
 }
 
 async fn scan_handler(State(state): State<AppState>, Query(q): Query<ScanQuery>) -> Response {
-    scan_response(&state.db, &q, crate::MAX_SCAN_RESPONSE_BYTES)
-}
-
-fn scan_response(db: &Arc<OmniKV>, q: &ScanQuery, max_bytes: usize) -> Response {
-    use std::io::Write;
-
     let limit = match bounded_rest_scan_limit(q.limit) {
+        Ok(0) => return ApiResponse::ok(Vec::<KeyValue>::new()).into_response(),
         Ok(limit) => limit,
         Err(msg) => {
             return (
@@ -769,6 +765,37 @@ fn scan_response(db: &Arc<OmniKV>, q: &ScanQuery, max_bytes: usize) -> Response 
                 .into_response();
         }
     };
+    let Some(permit) = state.scans.try_rest() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            ApiResponse::<Vec<KeyValue>>::err("scan capacity exhausted, retry later"),
+        )
+            .into_response();
+    };
+    tokio::task::spawn_blocking(move || {
+        encode_scan(&state.db, &q, limit, crate::MAX_SCAN_RESPONSE_BYTES, permit)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        tracing::error!(%err, "REST scan worker failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiResponse::<Vec<KeyValue>>::err("internal error"),
+        )
+            .into_response()
+    })
+}
+
+fn encode_scan(
+    db: &Arc<OmniKV>,
+    q: &ScanQuery,
+    limit: usize,
+    max_bytes: usize,
+    permit: crate::scan_budget::ScanPermit,
+) -> Response {
+    use std::io::Write;
+
     let start = q.start.as_deref().unwrap_or("");
     let suffix = br#"],"error":null}"#;
     let mut body = crate::ScanBody::new(max_bytes.saturating_sub(suffix.len()));
@@ -797,8 +824,13 @@ fn scan_response(db: &Arc<OmniKV>, q: &ScanQuery, max_bytes: usize) -> Response 
         )
             .into_response();
     }
+    body.bytes.reserve_exact(suffix.len());
     body.bytes.extend_from_slice(suffix);
-    ([(header::CONTENT_TYPE, "application/json")], body.bytes).into_response()
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        permit.attach(body.bytes),
+    )
+        .into_response()
 }
 
 fn bounded_rest_scan_limit(limit: Option<usize>) -> Result<usize, String> {
@@ -812,7 +844,8 @@ fn bounded_rest_scan_limit(limit: Option<usize>) -> Result<usize, String> {
 }
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let text = omni_engine::metrics_prometheus::render_metrics_for(&state.db);
+    let mut text = omni_engine::metrics_prometheus::render_metrics_for(&state.db);
+    state.scans.append_metrics(&mut text);
     (
         StatusCode::OK,
         [(
@@ -1314,6 +1347,12 @@ mod tests {
     }
 
     fn test_router_with_db() -> (Router, tempfile::TempDir, String, Arc<OmniKV>) {
+        test_router_with_budget(crate::ScanBudget::new(2))
+    }
+
+    fn test_router_with_budget(
+        scans: crate::ScanBudget,
+    ) -> (Router, tempfile::TempDir, String, Arc<OmniKV>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let manifest = dir.path().join("manifest.json");
         let wal = dir.path().join("wal.bin");
@@ -1325,6 +1364,7 @@ mod tests {
         let jwt_secret = "0123456789abcdef0123456789abcdef".to_string();
         let bootstrap_admin_key = "bootstrap-admin-key-0123456789abcdef".to_string();
         let router = build_router(AppState {
+            scans,
             db: Arc::clone(&db),
             jwt_secret: jwt_secret.clone(),
             bootstrap_admin_key,
@@ -1724,6 +1764,88 @@ mod tests {
         }
     }
 
+    async fn budget_get(router: &Router, token: &str, uri: &str) -> Response {
+        router
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn rest_contract_scan_capacity_survives_a_hundred_simultaneous_requests() {
+        let scans = crate::ScanBudget::new(4);
+        let (router, _dir, secret, db) = test_router_with_budget(scans.clone());
+        let token = crate::auth::generate_token("tester", "admin", &secret, 120).unwrap();
+        let mut batch = WriteBatch::new();
+        batch.set("a", "ok".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+
+        let start = Arc::new(tokio::sync::Barrier::new(100));
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let (router, token, start) = (router.clone(), token.clone(), start.clone());
+            clients.spawn(async move {
+                start.wait().await;
+                budget_get(&router, &token, "/scan").await
+            });
+        }
+        let mut pages = Vec::new();
+        while let Some(reply) = clients.join_next().await {
+            let reply = reply.unwrap();
+            if reply.status() == StatusCode::OK {
+                pages.push(reply);
+            } else {
+                assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(reply.headers()[header::RETRY_AFTER], "1");
+                let error = response_json(reply).await;
+                assert_eq!(error["success"], false);
+                assert!(error["data"].is_null());
+            }
+        }
+        assert_eq!(pages.len(), 4);
+        assert!(scans.try_tcp().is_none());
+        let metrics = budget_get(&router, &token, "/metrics").await;
+        let bytes = axum::body::to_bytes(metrics.into_body(), MAX_REST_BODY_BYTES)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for expected in [
+            "omnikv_scan_slots 4",
+            "omnikv_scan_in_flight 4",
+            r#"omnikv_scan_rejections_total{protocol="rest"} 96"#,
+            r#"omnikv_scan_rejections_total{protocol="tcp"} 1"#,
+        ] {
+            assert!(text.lines().any(|line| line == expected), "{expected}");
+        }
+        let bytes = axum::body::to_bytes(pages.pop().unwrap().into_body(), 1024)
+            .await
+            .unwrap();
+        let slice = bytes.slice(1..);
+        drop(bytes);
+        assert!(scans.try_tcp().is_none());
+        drop(slice);
+        assert!(scans.try_tcp().is_some());
+        drop(pages);
+        assert_eq!(scans.in_flight(), 0);
+    }
+
+    fn scan_response(db: &Arc<OmniKV>, q: &ScanQuery, max_bytes: usize) -> Response {
+        let permit = crate::ScanBudget::new(1).try_rest().unwrap();
+        encode_scan(
+            db,
+            q,
+            bounded_rest_scan_limit(q.limit).unwrap(),
+            max_bytes,
+            permit,
+        )
+    }
+
     #[tokio::test]
     async fn rest_contract_scan_budget_counts_the_encoded_envelope() {
         let (_router, _dir, _secret, db) = test_router_with_db();
@@ -1763,7 +1885,8 @@ mod tests {
 
     #[tokio::test]
     async fn rest_contract_scan_stops_on_overflow_before_reading_a_bad_tail() {
-        let (_router, _dir, _secret, db) = test_router_with_db();
+        let scans = crate::ScanBudget::new(1);
+        let (router, _dir, secret, db) = test_router_with_budget(scans.clone());
         let mut batch = WriteBatch::new();
         batch.set("a", "\0".repeat(100)).unwrap();
         db.commit_batch(&batch).unwrap();
@@ -1777,10 +1900,10 @@ mod tests {
         let response = scan_response(&db, &query, 256);
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(response_json(response).await["data"].is_null());
-        assert_eq!(
-            scan_response(&db, &query, 1024).status(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
+        let token = crate::auth::generate_token("tester", "read", &secret, 120).unwrap();
+        let failure = budget_get(&router, &token, "/scan").await;
+        assert_eq!(failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(scans.in_flight(), 0);
         let next = db.commit_batch(&batch).unwrap();
         assert_eq!(db.min_active_snapshot(), next);
     }
@@ -2284,6 +2407,7 @@ mod tests {
         .expect("open db");
         let jwt_secret = "0123456789abcdef0123456789abcdef".to_string();
         let router = build_router(AppState {
+            scans: crate::ScanBudget::new(1),
             db,
             jwt_secret: jwt_secret.clone(),
             bootstrap_admin_key: "bootstrap-admin-key-0123456789abcdef".to_string(),

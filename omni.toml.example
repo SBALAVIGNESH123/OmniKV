@@ -10,6 +10,7 @@ http_addr = "0.0.0.0:8443"
 quic_addr = "0.0.0.0:4433"
 pgwire_addr = "0.0.0.0:5433"
 tcp_addr = "0.0.0.0:8080"
+max_in_flight_scans = 8
 log_level = "info,omni_engine=debug"
 
 # TLS identity. A real deployment mounts its own certificate and key:

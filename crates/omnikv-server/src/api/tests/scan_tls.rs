@@ -1,4 +1,4 @@
-use super::test_router_with_db;
+use super::test_router_with_budget;
 use crate::{auth, quic_server};
 use omni_engine::{OmniKV, WriteBatch, hardening::RateLimiter};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -39,7 +39,8 @@ fn tcp_tls() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
 #[tokio::test]
 async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
     let (acceptor, connector) = tcp_tls();
-    let (_router, _dir, secret, db) = test_router_with_db();
+    let scans = crate::ScanBudget::new(1);
+    let (router, _dir, secret, db) = test_router_with_budget(scans.clone());
     seed(&db);
     let framing = b"4 results:\n  a = ok\n  b = \n  c = \n  d = \n".len();
     let tail = LIMIT - 2 * LARGE - framing;
@@ -54,6 +55,7 @@ async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
         secret,
         Arc::new(RateLimiter::new(1000.0, 100, 10_000)),
         Some(acceptor),
+        scans,
     ));
 
     timeout(Duration::from_secs(60), async {
@@ -63,14 +65,36 @@ async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
             .await
             .unwrap();
         let mut client = BufReader::new(tls);
+        let held = super::budget_get(&router, &token, "/scan?limit=1").await;
+        assert_eq!(held.status(), super::StatusCode::OK);
+        assert_eq!(
+            super::budget_get(&router, &token, "/scan?limit=10001")
+                .await
+                .status(),
+            super::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::budget_get(&router, &token, "/scan?limit=0")
+                .await
+                .status(),
+            super::StatusCode::OK
+        );
         client
-            .write_all(format!("AUTH {token}\nSCAN a d\n").as_bytes())
+            .write_all(format!("AUTH {token}\nSCAN a d\nGET a\n").as_bytes())
             .await
             .unwrap();
         client.flush().await.unwrap();
         let mut line = String::new();
         client.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("OK: authenticated"));
+        for expected in ["ERROR: BUSY\n", "OK: ok\n"] {
+            line.clear();
+            client.read_line(&mut line).await.unwrap();
+            assert_eq!(line, expected);
+        }
+        drop(held);
+        client.write_all(b"SCAN a d\n").await.unwrap();
+        client.flush().await.unwrap();
         let mut page = vec![0; LIMIT];
         client.read_exact(&mut page).await.unwrap();
         assert!(page.starts_with(b"4 results:\n  a = ok\n  b = "));
@@ -97,7 +121,8 @@ async fn tcp_scan_reuses_the_tls_session_after_an_oversized_reply() {
 #[tokio::test]
 async fn stalled_tls_scan_releases_the_connection_after_the_reply_deadline() {
     let (acceptor, connector) = tcp_tls();
-    let (_router, _dir, secret, db) = test_router_with_db();
+    let scans = crate::ScanBudget::new(1);
+    let (router, _dir, secret, db) = test_router_with_budget(scans.clone());
     seed(&db);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -105,7 +130,7 @@ async fn stalled_tls_scan_releases_the_connection_after_the_reply_deadline() {
     let server = tokio::spawn(async move {
         let (socket, peer) = listener.accept().await.unwrap();
         let tls = acceptor.accept(socket).await.unwrap();
-        let limits = crate::TcpLimits::new(Arc::new(RateLimiter::new(1000.0, 100, 10_000)));
+        let limits = crate::TcpLimits::new(Arc::new(RateLimiter::new(1000.0, 100, 10_000)), scans);
         crate::handle_tcp_connection(
             tls,
             peer,
@@ -141,6 +166,9 @@ async fn stalled_tls_scan_releases_the_connection_after_the_reply_deadline() {
     .await
     .expect("TLS scan did not start");
 
+    let busy = super::budget_get(&router, &token, "/scan?limit=1").await;
+    assert_eq!(busy.status(), super::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["retry-after"], "1");
     pause();
     advance(crate::TCP_REPLY_TIMEOUT / 2).await;
     assert!(!server.is_finished());
@@ -150,12 +178,19 @@ async fn stalled_tls_scan_releases_the_connection_after_the_reply_deadline() {
         .expect("stalled session retained its socket")
         .unwrap();
     drop(client);
+    assert_eq!(
+        super::budget_get(&router, &token, "/scan?limit=1")
+            .await
+            .status(),
+        super::StatusCode::OK
+    );
 }
 
 #[tokio::test]
-async fn https_scan_rejects_one_byte_over_the_limit_and_accepts_a_smaller_retry() {
+async fn https_scan_releases_capacity_on_disconnect_and_overflow() {
     crate::install_rustls_crypto_provider();
-    let (router, _dir, secret, db) = test_router_with_db();
+    let scans = crate::ScanBudget::new(1);
+    let (router, _dir, secret, db) = test_router_with_budget(scans.clone());
     seed(&db);
     let framing = serde_json::to_vec(&serde_json::json!({
         "success":true, "error":null,
@@ -182,6 +217,7 @@ async fn https_scan_rejects_one_byte_over_the_limit_and_accepts_a_smaller_retry(
     );
     let client = reqwest::Client::builder()
         .no_proxy()
+        .http1_only()
         .resolve("localhost", addr)
         .tls_certs_only([cert])
         .timeout(Duration::from_secs(60))
@@ -197,6 +233,21 @@ async fn https_scan_rejects_one_byte_over_the_limit_and_accepts_a_smaller_retry(
             .bearer_auth(&token)
             .send()
     };
+
+    let stalled = scan(4).await.unwrap();
+    assert_eq!(stalled.status(), 200);
+    assert_eq!(stalled.content_length(), Some(LIMIT as u64));
+    let busy = scan(1).await.unwrap();
+    assert_eq!(busy.status(), 503);
+    assert_eq!(busy.headers()["retry-after"], "1");
+    drop(stalled);
+    timeout(Duration::from_secs(10), async {
+        while scans.in_flight() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnected HTTPS scan retained its slot");
 
     let page = scan(4).await.unwrap();
     assert_eq!(page.status(), 200);

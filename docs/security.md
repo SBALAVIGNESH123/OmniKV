@@ -104,10 +104,9 @@ REST has two request guards:
   forwarded IP identity.
 - JSON body size is capped at 1 MiB.
 
-REST scan results are capped:
-
-- default limit: 1000 rows
-- maximum limit: 10000 rows
+REST scans default to 1,000 rows and allow up to 10,000. REST and TCP
+share [scan capacity](protocol-limits.md#concurrent-scans) and cap each
+encoded scan reply at 16 MiB.
 
 Operators should alert on `omnikv_rate_limit_rejections_total{protocol="rest"}`
 and tune `OMNIKV_RATE_LIMIT_PER_SEC`, `OMNIKV_RATE_LIMIT_BURST`, and
