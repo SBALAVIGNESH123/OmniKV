@@ -31,6 +31,7 @@ struct Faults {
     hold_probe: AtomicBool,
     resume_probe: tokio::sync::Notify,
     snapshot_started: std::sync::Mutex<Option<mpsc::Sender<SnapshotStart>>>,
+    snapshot_vote: std::sync::OnceLock<openraft::Vote<u64>>,
     resume_snapshot: tokio::sync::Notify,
     lose_raw_reply: AtomicBool,
     lose_final_reply: AtomicBool,
@@ -49,6 +50,22 @@ impl Faults {
     fn trace_snapshots(&self) {
         let trace = recovery::Trace::new(std::time::Instant::now(), Duration::ZERO);
         assert!(self.recovery.set(trace).is_ok());
+    }
+
+    async fn snapshot_request(
+        &self,
+        req: axum::extract::Request,
+        next: Next,
+    ) -> axum::response::Response {
+        self.snapshot_requests.fetch_add(1, Ordering::SeqCst);
+        if req.uri().path() == snapshot_wire::PATH {
+            return self.raw_request(req, next).await;
+        }
+        self.json_chunks.fetch_add(1, Ordering::SeqCst);
+        if let Some(&vote) = self.snapshot_vote.get() {
+            return axum::Json(openraft::raft::InstallSnapshotResponse { vote }).into_response();
+        }
+        next.run(req).await
     }
 
     async fn raw_request(
@@ -209,13 +226,7 @@ impl Node {
                     }
                     control.pause_request(path, req.headers(), id, &tx).await;
                     if matches!(path, "/raft/snapshot" | snapshot_wire::PATH) {
-                        control.snapshot_requests.fetch_add(1, Ordering::SeqCst);
-                    }
-                    if path == snapshot_wire::PATH {
-                        return control.raw_request(req, next).await;
-                    }
-                    if path == "/raft/snapshot" {
-                        control.json_chunks.fetch_add(1, Ordering::SeqCst);
+                        return control.snapshot_request(req, next).await;
                     }
                     if path == GUARDED_CAPABILITY
                         && let Some((status, id)) = *control.probe_response.lock().unwrap()
@@ -1779,7 +1790,7 @@ fn check_retry_trace(events: &mpsc::Receiver<SnapshotSend>, arrivals: &[recovery
     }
     assert_eq!(
         arrivals.last().unwrap().sequence,
-        completed.requests_started
+        completed.requests_prepared
     );
 }
 
@@ -1860,6 +1871,54 @@ fn drain_snapshot_sends(events: &mpsc::Receiver<SnapshotSend>) -> Vec<SnapshotSe
 }
 
 #[test]
+fn snapshot_trace_distinguishes_exhausted_retries_from_a_higher_vote() {
+    let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
+    let [leader, a, b] = protocol_cluster();
+    let events = leader.gateway.benchmark_snapshot_sends(1).unwrap();
+    let learner = attach_learner(&leader, 5);
+    learner.faults.offline.store(true, Ordering::SeqCst);
+    let mut batch = WriteBatch::new();
+    batch.set("k", "v".into()).unwrap();
+    leader.db.commit_batch(&batch).unwrap();
+    let applied = snapshot_and_purge(&leader);
+
+    let failed = events
+        .recv_timeout(WAIT)
+        .expect("offline learner exhausted retries");
+    assert_eq!(failed.peer, learner.id);
+    assert_eq!(failed.outcome, SnapshotOutcome::Failed);
+    assert!(failed.requests_prepared > 1);
+
+    let term = leader.raft.metrics().borrow().current_term;
+    let vote = openraft::Vote::new_committed(term + 1, a.id);
+    learner.faults.snapshot_vote.set(vote).unwrap();
+    learner.faults.trace_snapshots();
+    learner.faults.offline.store(false, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + WAIT;
+    let stopped = loop {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("sender observed higher vote");
+        assert_eq!(event.peer, learner.id);
+        if event.outcome != SnapshotOutcome::Failed {
+            break event;
+        }
+    };
+    assert_eq!(stopped.outcome, SnapshotOutcome::HigherVote);
+    assert_ne!(stopped.attempt_id, failed.attempt_id);
+    let arrivals = learner.faults.recovery.get().unwrap().arrivals();
+    let arrival = arrivals
+        .iter()
+        .find(|r| r.attempt_id == stopped.attempt_id)
+        .expect("missing request for higher vote");
+    assert_eq!(arrival.sequence, stopped.requests_prepared);
+    assert!(learner.gateway.applied_index() < applied.index);
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
 fn removing_a_learner_cancels_its_active_snapshot_send() {
     let _snapshot_test = SNAPSHOT_TEST.blocking_lock();
     let [leader, a, b] = protocol_cluster();
@@ -1920,7 +1979,7 @@ fn removing_a_learner_cancels_its_active_snapshot_send() {
     assert_eq!(event.peer, id);
     assert_eq!(event.outcome, SnapshotOutcome::Cancelled);
     assert_eq!(event.attempt_id, arrival.attempt_id);
-    assert_eq!(event.requests_started, arrival.sequence);
+    assert_eq!(event.requests_prepared, arrival.sequence);
     assert!(event.queued <= event.acquired && event.acquired <= held);
 }
 

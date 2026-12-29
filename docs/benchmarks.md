@@ -585,13 +585,17 @@ The optional `x-omnikv-bench-attempt` header carries the two numbers.
 It requires no change to the snapshot body or the receiver's reply.
 
 The checker matches each recorded arrival to its learner and attempt.
-A sequence gap is possible because `requests_started` counts requests
-prepared on the sender, including ones that never reach the receiver.
-A cancelled or timed-out request can arrive after slot release. A sender
-that returned `completed` or `higher_vote` must have a matching final
-request before its finish time. Only `completed` counts toward the
-required completion for each recovering learner. A higher vote stops
-the transfer early. The other outcomes are `failed` and `cancelled`.
+The sender increments `requests_prepared` when building each HTTP request.
+Some requests never reach the learner, so sequence numbers can have gaps.
+The checker also accepts the earlier schema 4 name `requests_started`.
+
+For `completed` and `higher_vote`, the final request must arrive before the
+sender finishes. Earlier requests may arrive later, even on a completed
+transfer. For example, sequence 1 can time out, sequence 2 can succeed,
+and the learner can then observe sequence 1. Both retain their original
+attempt ID. Failed and cancelled attempts need no final reply.
+Each recovering learner needs a `completed` attempt. A higher vote stops
+the transfer early.
 The test independently verifies the data after reopening each learner.
 
 Schema 3 has no attempt IDs. Its checker requires at least one arrival
@@ -606,6 +610,23 @@ count successful installations.
 The server's development dependency and the engine transport tests enable
 `snapshot-bench`. A benchmark must call `benchmark_snapshot_sends` once
 on an idle network before starting transfers to enable tracing.
+
+### Measuring the cost of request IDs
+
+Run this comparison on an otherwise idle host.
+
+```bash
+cargo test --locked --release -p omnikv-engine --lib --features snapshot-bench \
+  snapshot_request_overhead -- --ignored --nocapture --test-threads=1
+```
+
+After warming up both paths, the test alternates which runs first in
+12 pairs. Both build and drop 20,000 authenticated HTTP requests to
+the raw snapshot route per pair. The traced path also increments the
+sequence counter and formats and inserts the attempt header. Divide
+`traced_ns - plain_ns` by `requests` for each pair and report the median
+and range. The test excludes payloads, network I/O, receiver processing
+and event publication. It measures sender preparation only.
 
 ### Interpreting recovery reports
 

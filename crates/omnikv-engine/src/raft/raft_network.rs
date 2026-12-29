@@ -48,7 +48,7 @@ pub enum SnapshotOutcome {
 #[derive(Debug)]
 pub struct SnapshotSend {
     pub attempt_id: u64,
-    pub requests_started: u64,
+    pub requests_prepared: u64,
     pub outcome: SnapshotOutcome,
     pub peer: u64,
     pub was_pending: bool,
@@ -401,6 +401,21 @@ impl OmniNetworkConnection {
             .map(|(_, limit)| *limit)
     }
 
+    fn snapshot_post(&self, path: &str) -> reqwest::RequestBuilder {
+        let scheme = if self.network.tls { "https" } else { "http" };
+        let request = self
+            .network
+            .client
+            .post(format!("{scheme}://{}{path}", self.target.addr))
+            .header("x-omnikv-raft-auth", &self.network.auth_token);
+        #[cfg(feature = "snapshot-bench")]
+        if let Some(attempt) = &self.attempt {
+            let seq = attempt.requests.fetch_add(1, Ordering::Relaxed) + 1;
+            return request.header(SNAPSHOT_ATTEMPT_HEADER, format!("{}/{seq}", attempt.id));
+        }
+        request
+    }
+
     #[expect(
         clippy::result_large_err,
         reason = "Forward OpenRaft's InstallSnapshot RPC error unchanged without boxing it for one call."
@@ -414,7 +429,6 @@ impl OmniNetworkConnection {
         Option<InstallSnapshotResponse<u64>>,
         RPCError<u64, OmniNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        let scheme = if self.network.tls { "https" } else { "http" };
         let first = req.offset == 0;
         let raw = if let Some(limit) = self.raw_limit(&req.meta.snapshot_id) {
             snapshot_wire::encode_with_limit(req, limit)
@@ -438,19 +452,6 @@ impl OmniNetworkConnection {
                 RPCError::Network(NetworkError::new(&error))
             }
         };
-        let post = |path: &str| {
-            let request = self
-                .network
-                .client
-                .post(format!("{scheme}://{}{path}", self.target.addr))
-                .header("x-omnikv-raft-auth", &self.network.auth_token);
-            #[cfg(feature = "snapshot-bench")]
-            if let Some(attempt) = &self.attempt {
-                let seq = attempt.requests.fetch_add(1, Ordering::Relaxed) + 1;
-                return request.header(SNAPSHOT_ATTEMPT_HEADER, format!("{}/{seq}", attempt.id));
-            }
-            request
-        };
         let negotiate = first && !req.done;
         let id = negotiate.then(|| req.meta.snapshot_id.clone());
         let done = req.done;
@@ -461,7 +462,8 @@ impl OmniNetworkConnection {
         };
         let mut response = None;
         if let Some(body) = raw {
-            let resp = post(snapshot_wire::PATH)
+            let resp = self
+                .snapshot_post(snapshot_wire::PATH)
                 .timeout(remaining().ok_or_else(timed_out)?)
                 .header("content-type", "application/octet-stream")
                 .body(body)
@@ -491,7 +493,7 @@ impl OmniNetworkConnection {
                 self.raw_snapshot = None;
                 return Ok(None);
             }
-            let request = post("/raft/snapshot").json(req);
+            let request = self.snapshot_post("/raft/snapshot").json(req);
             request
                 .timeout(remaining().ok_or_else(timed_out)?)
                 .send()
@@ -604,7 +606,7 @@ impl RaftNetwork<OmniTypeConfig> for OmniNetworkConnection {
                 move |finished, outcome| {
                     let _ = trace.tx.send(SnapshotSend {
                         attempt_id: attempt.id,
-                        requests_started: attempt.requests.load(Ordering::Relaxed),
+                        requests_prepared: attempt.requests.load(Ordering::Relaxed),
                         outcome,
                         peer,
                         was_pending,
@@ -733,6 +735,47 @@ mod tests {
     use openraft::error::{ReplicationClosed, StreamingError};
     use openraft::network::RPCOption;
     use std::time::Duration;
+
+    #[cfg(feature = "snapshot-bench")]
+    #[tokio::test]
+    #[ignore = "local comparison of HTTP request preparation with and without attempt IDs"]
+    async fn snapshot_request_overhead() {
+        const N: u64 = 20_000;
+        let node = OmniNode::new("127.0.0.1:8080");
+        let mut network = OmniNetwork::default();
+        let mut peer = network.new_client(5, &node).await;
+        let mut measure = |traced: bool| {
+            peer.attempt = traced.then(|| {
+                Arc::new(Attempt {
+                    id: 1,
+                    requests: AtomicU64::new(0),
+                })
+            });
+            let start = std::time::Instant::now();
+            for _ in 0..N {
+                let req = peer.snapshot_post(snapshot_wire::PATH).build().unwrap();
+                drop(std::hint::black_box(req));
+            }
+            let elapsed = start.elapsed().as_nanos();
+            if let Some(attempt) = &peer.attempt {
+                assert_eq!(attempt.requests.load(Ordering::Relaxed), N);
+            }
+            elapsed
+        };
+        measure(false);
+        measure(true);
+        for pair in 0..12 {
+            let traced_first = pair % 2 == 1;
+            let first = measure(traced_first);
+            let second = measure(!traced_first);
+            let (plain, traced) = if traced_first {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            println!("pair={pair} requests={N} plain_ns={plain} traced_ns={traced}");
+        }
+    }
 
     #[cfg(feature = "snapshot-bench")]
     #[test]

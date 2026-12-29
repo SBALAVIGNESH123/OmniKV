@@ -35,9 +35,9 @@ def control():
 def traced_recovery():
     sends = [
         dict(peer=5, attempt_id=1, queued_ns=-6, acquired_ns=-5, finished_ns=-1,
-             was_pending=False, outcome="cancelled", requests_started=1),
+             was_pending=False, outcome="cancelled", requests_prepared=1),
         dict(peer=5, attempt_id=2, queued_ns=1, acquired_ns=2, finished_ns=10,
-             was_pending=False, outcome="completed", requests_started=3),
+             was_pending=False, outcome="completed", requests_prepared=3),
     ]
     arrivals = [dict(attempt_id=2, sequence=2, at_ns=4),
                 dict(attempt_id=1, sequence=1, at_ns=5),
@@ -52,6 +52,27 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(check_transfers(report, 1, 1), 1)
         report["peers"][0]["requests"][1]["attempt_id"] = 3
         with self.assertRaisesRegex(ValueError, "unknown request attempt"):
+            check_transfers(report, 1, 1)
+
+    def test_timed_out_request_can_arrive_after_a_successful_retry(self):
+        report = traced_recovery()
+        requests = report["peers"][0]["requests"]
+        requests.append(dict(attempt_id=2, sequence=1, at_ns=12))
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        requests[-1]["sequence"] = 3
+        with self.assertRaisesRegex(ValueError, "duplicate request"):
+            check_transfers(report, 1, 1)
+
+    def test_prepared_count_accepts_the_earlier_spelling_only_on_its_own(self):
+        report = traced_recovery()
+        send = report["transfers"][1]
+        send["requests_started"] = send.pop("requests_prepared")
+        self.assertEqual(check_transfers(report, 1, 1), 1)
+        send["requests_prepared"] = 4
+        with self.assertRaisesRegex(ValueError, "one prepared request count"):
+            check_transfers(report, 1, 1)
+        del send["requests_started"], send["requests_prepared"]
+        with self.assertRaisesRegex(ValueError, "one prepared request count"):
             check_transfers(report, 1, 1)
 
     def test_completed_send_needs_its_final_request(self):
@@ -84,7 +105,7 @@ class RecoveryTests(unittest.TestCase):
             ({"attempt_id": 1}, "duplicate attempt"),
             ({"attempt_id": 3}, "invalid or duplicate attempt"),
             ({"outcome": "unknown"}, "unknown transfer outcome"),
-            ({"requests_started": -1}, "invalid request count"),
+            ({"requests_prepared": -1}, "invalid request count"),
             ({"outcome": "failed"}, "missing completed"),
             ({"outcome": "higher_vote"}, "missing completed"),
             ({"outcome": "cancelled"}, "missing completed"),

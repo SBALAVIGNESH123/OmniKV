@@ -50,13 +50,15 @@ def check_attempts(report, learners):
     attempts = {}
     for send in report["transfers"]:
         ident = send["attempt_id"]
-        count = send["requests_started"]
+        require(("requests_prepared" in send) != ("requests_started" in send),
+                "expected one prepared request count")
+        count = send.get("requests_prepared", send.get("requests_started"))
         require(type(ident) is int and 1 <= ident <= len(report["transfers"])
                 and ident not in attempts, "invalid or duplicate attempt id")
         require(type(count) is int and count >= 0, "invalid request count")
         require(send["outcome"] in ("completed", "failed", "higher_vote", "cancelled"),
                 "unknown transfer outcome")
-        attempts[ident] = send
+        attempts[ident] = (send, count)
 
     observed = set()
     completed = set()
@@ -64,19 +66,19 @@ def check_attempts(report, learners):
         for request in peer["requests"]:
             ident, sequence = request["attempt_id"], request["sequence"]
             require(type(ident) is int and ident in attempts, "unknown request attempt")
-            send = attempts[ident]
+            send, count = attempts[ident]
             require(send["peer"] == peer["id"], "request belongs to a different learner")
-            require(type(sequence) is int and 1 <= sequence <= send["requests_started"],
+            require(type(sequence) is int and 1 <= sequence <= count,
                     "invalid request sequence")
             require((ident, sequence) not in observed, "duplicate request")
             observed.add((ident, sequence))
             require(send["acquired_ns"] <= request["at_ns"], "request before acquisition")
-            if sequence == send["requests_started"] and send["outcome"] in ("completed", "higher_vote"):
+            if sequence == count and send["outcome"] in ("completed", "higher_vote"):
                 require(request["at_ns"] < send["finished_ns"], "reply before final request")
 
-    for ident, send in attempts.items():
+    for ident, (send, count) in attempts.items():
         if send["outcome"] in ("completed", "higher_vote"):
-            require((ident, send["requests_started"]) in observed, "missing final request")
+            require((ident, count) in observed, "missing final request")
             if send["outcome"] == "completed":
                 completed.add(send["peer"])
     require(len(completed) == learners, "missing completed transfer")

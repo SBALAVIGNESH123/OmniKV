@@ -530,7 +530,7 @@ fn recovery_under_load() {
         .into_iter()
         .map(|s| {
             json!({
-                "attempt_id": s.attempt_id, "outcome": s.outcome, "requests_started": s.requests_started,
+                "attempt_id": s.attempt_id, "outcome": s.outcome, "requests_prepared": s.requests_prepared,
                 "peer": s.peer, "was_pending": s.was_pending,
                 "queued_ns": ns(s.queued), "acquired_ns": ns(s.acquired),
                 "finished_ns": ns(s.finished)
