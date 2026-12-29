@@ -13,7 +13,6 @@
 )]
 #![expect(
     clippy::doc_markdown,
-    clippy::format_push_string,
     clippy::ignored_unit_patterns,
     clippy::manual_let_else,
     clippy::missing_const_for_fn,
@@ -353,6 +352,8 @@ impl ClientListeners {
 /// (10 MiB) so a legitimate single-line SET still fits; beyond it the
 /// connection is dropped rather than absorbing unbounded memory per peer.
 const MAX_TCP_LINE: usize = 12 * 1024 * 1024;
+
+const TCP_SCAN_LIMIT: usize = 50;
 
 /// Failed AUTH attempts tolerated on one connection before it is dropped.
 /// Slows token grinding on a publicly bound interface; a legitimate client
@@ -1156,14 +1157,20 @@ fn dispatch_tcp_command(
             }
         }
         "SCAN" => {
+            use std::fmt::Write;
+
             let start = parts.next().unwrap_or("");
-            let end = parts.next().unwrap_or("\u{10ffff}");
-            let seq = db.get_seq();
-            match db.scan(start, end, seq) {
-                Ok(results) => {
-                    let mut out = format!("{} results:\n", results.len());
-                    for (k, v) in results.iter().take(50) {
-                        out.push_str(&format!("  {k} = {v}\n"));
+            match db.scan_local_limit(start, parts.next(), TCP_SCAN_LIMIT + 1) {
+                Ok(mut results) => {
+                    let suffix = if results.len() > TCP_SCAN_LIMIT {
+                        results.truncate(TCP_SCAN_LIMIT);
+                        " (truncated)"
+                    } else {
+                        ""
+                    };
+                    let mut out = format!("{} results{suffix}:\n", results.len());
+                    for (k, v) in results {
+                        writeln!(out, "  {k} = {v}").expect("writing to a string");
                     }
                     out
                 }
@@ -1809,6 +1816,50 @@ mod tests {
         let resp = run(&db, "SCAN scan:a scan:z");
         assert!(resp.starts_with("2 results:"), "got: {resp}");
         assert!(resp.contains("scan:a = 1") && resp.contains("scan:b = 2"));
+    }
+
+    #[test]
+    fn tcp_scan_marks_only_truncated_visible_ranges() {
+        use std::fmt::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest.json").to_str().unwrap(),
+            dir.path().join("wal.bin").to_str().unwrap(),
+        )
+        .unwrap();
+        let mut batch = omni_engine::WriteBatch::new();
+        for i in 0..=50 {
+            batch.set(&format!("k{i:02}"), i.to_string()).unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        db.flush_memtable_to_disk(0).unwrap();
+        let mut changes = omni_engine::WriteBatch::new();
+        changes.delete("k00").unwrap();
+        changes.set("k01", "latest".into()).unwrap();
+        changes.set("\u{10ffff}tail", "extra".into()).unwrap();
+        db.commit_batch(&changes).unwrap();
+
+        let mut rows = String::from("  k01 = latest\n");
+        for i in 2..=50 {
+            writeln!(rows, "  k{i:02} = {i}").unwrap();
+        }
+        assert_eq!(run(&db, "SCAN k00 k50"), format!("50 results:\n{rows}"));
+        let truncated = format!("50 results (truncated):\n{rows}");
+        assert_eq!(run(&db, "SCAN k00"), truncated);
+        assert_eq!(run(&db, "SCAN k50 k00"), "0 results:\n");
+
+        db.try_insert_replica_record(
+            "\u{10ffff}unreadable".as_bytes().to_vec(),
+            db.get_seq(),
+            u64::MAX / 2,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(run(&db, "SCAN k00"), truncated);
+        assert_eq!(run(&db, "SCAN k02"), "ERROR: INTERNAL\n");
     }
 
     #[test]

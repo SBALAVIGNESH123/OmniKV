@@ -4376,10 +4376,15 @@ impl OmniKV {
     /// the returned guard is dropped. SQL autocommit statements use this for
     /// statement-level snapshot consistency and compaction safety.
     pub(crate) fn snapshot_guard(self: &Arc<Self>) -> SnapshotGuard {
-        SnapshotGuard {
+        self.local_snapshot_guard()
+            .expect("FATAL: snapshot lock poisoned")
+    }
+
+    fn local_snapshot_guard(self: &Arc<Self>) -> Result<SnapshotGuard, OmniError> {
+        Ok(SnapshotGuard {
             db: self.clone(),
-            sequence: self.snapshot(),
-        }
+            sequence: self.pin_latest_snapshot()?,
+        })
     }
 
     pub fn snapshot(&self) -> u64 {
@@ -4800,6 +4805,24 @@ impl OmniKV {
     ) -> Result<Vec<(String, String)>, OmniError> {
         let end = Self::prefix_successor_str(prefix);
         self.scan_exclusive_limit(prefix, end.as_deref(), read_seq, limit)
+    }
+
+    /// Reads up to `limit` rows from one pinned local snapshot, without contacting a quorum.
+    /// Both bounds are inclusive. An omitted end leaves the range open.
+    pub fn scan_local_limit(
+        self: &Arc<Self>,
+        start: &str,
+        end: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, OmniError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let snapshot = self.local_snapshot_guard()?;
+        match end {
+            Some(end) => self.scan_limit(start, end, snapshot.sequence(), limit),
+            None => self.scan_exclusive_limit(start, None, snapshot.sequence(), limit),
+        }
     }
 
     /// Collects up to `limit` visible entries in the lexical range `[start_key, end_key]`
@@ -5427,11 +5450,7 @@ impl OmniKV {
     /// tombstones above `snapshot` until the guard is dropped.
     pub(crate) fn consistent_snapshot_guard(self: &Arc<Self>) -> Result<SnapshotGuard, OmniError> {
         self.ensure_cluster_linearizable()?;
-        let seq = self.pin_latest_snapshot()?;
-        Ok(SnapshotGuard {
-            db: self.clone(),
-            sequence: seq,
-        })
+        self.local_snapshot_guard()
     }
 
     /// Returns `Ok(true)` if any record (put or tombstone) in `[range_start, range_end)`
