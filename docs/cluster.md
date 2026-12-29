@@ -91,6 +91,8 @@ Production clusters reject `OMNIKV_TLS_INSECURE_SKIP=true`.
 ## Bootstrap
 
 Give every initial voter the same ordered list of advertised addresses.
+Fresh production voters require this list, including node 1 in a
+one-voter Raft cluster. Standalone servers without Raft are unaffected.
 Position 1 belongs to node 1, position 2 to node 2, and so on.
 
 ```bash
@@ -103,19 +105,28 @@ same spelling on every node. Only node 1 initializes membership. Other
 voters wait for replication. These checks cannot detect different lists
 on other hosts or verify reachability.
 
-For a new learner joining an existing cluster, omit both bootstrap lists
-and use the membership API. A blank node with an ID above 1 and no list
-can wait indefinitely for the leader. Check cluster status before sending
-it traffic. Initialized nodes use persisted Raft state. Editing a bootstrap
-list does not change membership.
+For a new learner joining an existing cluster, assign an unused ID above
+1, set `OMNIKV_RAFT_JOIN_AS_LEARNER=true`, and omit both bootstrap lists.
+Set its advertised address to the endpoint you pass to `add_learner`.
+The flag leaves a fresh process waiting for admission. Only the leader
+can add it to the cluster. Keep it out of client routing during recovery.
+The flag does not demote an existing voter or prevent later promotion.
+
+On upgrade, replicas with persisted membership use that state. Editing a
+bootstrap list does not change membership. A node with only a recorded
+vote still needs an explicit startup role in production. Before starting
+any replica with empty storage, check whether it belongs to a new cluster
+or needs to join an existing one. Never initialize a replacement cluster
+from an empty node 1 as a recovery procedure.
 
 `OMNIKV_RAFT_PEERS` remains available for older deployments. It lists
 the other voters in ID order. When both lists are set on a fresh node,
 a nonempty peer list must match the voter list with the local entry removed.
-With only the peer list, node 1 assigns IDs starting at 2. Other nodes
+In development with only the peer list, node 1 assigns IDs starting at 2. Other nodes
 can check the ID range from a nonempty peer list, but cannot check their
 own address against node 1's configuration. Blank followers in this mode
-log a warning.
+log a warning. A fresh production voter with only a peer list exits with
+an error. Populate the full list on all initial voters before bootstrap.
 
 Both Compose files supply the full voter list and per-node peers. The Raft
 ports stay on the private network. Prometheus targets the client HTTPS port.

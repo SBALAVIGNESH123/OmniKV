@@ -117,6 +117,9 @@ pub struct RaftConfig {
     /// Shared bootstrap roster in ID order, including this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_voters: Option<Vec<String>>,
+    /// Start a blank replica for admission through `add_learner`.
+    #[serde(default)]
+    pub join_as_learner: bool,
     /// Shared bearer token for peer RPC authentication.
     #[serde(default = "default_raft_auth_token")]
     pub auth_token: String,
@@ -137,8 +140,16 @@ pub struct RaftConfig {
 }
 
 impl RaftConfig {
-    /// Only consult the bootstrap roster on a pristine Raft store.
+    /// Check local identity before the node has learned a membership.
     pub fn validate_bootstrap(&self, id: u64, advertised: &str) -> Result<(), ConfigError> {
+        if self.join_as_learner {
+            if id <= 1 || self.bootstrap_voters.is_some() || !self.peers.is_empty() {
+                return Err(ConfigError(
+                    "OMNIKV_RAFT_JOIN_AS_LEARNER requires a node ID above 1 and no bootstrap voters or peers".into(),
+                ));
+            }
+            return bootstrap_endpoint(advertised).map(|_| ());
+        }
         let Some(voters) = &self.bootstrap_voters else {
             let last = self.peers.len() as u64 + 1;
             if id == 0 || (!self.peers.is_empty() && id > last) {
@@ -153,17 +164,7 @@ impl RaftConfig {
         }
         let mut seen = std::collections::HashSet::new();
         for voter in voters {
-            validate_raft_endpoint(voter, "raft.bootstrap_voters")?;
-            let endpoint = reqwest::Url::parse(&format!("http://{voter}"))
-                .ok()
-                .filter(|url| {
-                    !matches!(url.host_str(), None | Some("0.0.0.0" | "[::]"))
-                        && !voter.contains(['@', '/', '\\', '?', '#', '%'])
-                        && !voter.contains(char::is_whitespace)
-                        && !voter.contains(char::is_control)
-                })
-                .ok_or_else(|| ConfigError(format!("invalid bootstrap voter: {voter}")))?;
-            if !seen.insert(endpoint) {
+            if !seen.insert(bootstrap_endpoint(voter)?) {
                 return Err(ConfigError(format!("duplicate bootstrap voter: {voter}")));
             }
         }
@@ -207,6 +208,19 @@ impl RaftConfig {
     }
 }
 
+fn bootstrap_endpoint(addr: &str) -> Result<reqwest::Url, ConfigError> {
+    validate_raft_endpoint(addr, "Raft bootstrap address")?;
+    reqwest::Url::parse(&format!("http://{addr}"))
+        .ok()
+        .filter(|url| {
+            !matches!(url.host_str(), None | Some("0.0.0.0" | "[::]"))
+                && !addr.contains(['@', '/', '\\', '?', '#', '%'])
+                && !addr.contains(char::is_whitespace)
+                && !addr.contains(char::is_control)
+        })
+        .ok_or_else(|| ConfigError("invalid Raft bootstrap address".into()))
+}
+
 fn default_raft_auth_token() -> String {
     DEV_RAFT_AUTH_TOKEN.into()
 }
@@ -219,6 +233,7 @@ impl Default for RaftConfig {
             advertise_addr: None,
             peers: Vec::new(),
             bootstrap_voters: None,
+            join_as_learner: false,
             auth_token: default_raft_auth_token(),
             tls: false,
             tls_ca_path: None,
@@ -561,6 +576,14 @@ impl ServerConfig {
             self.raft.bootstrap_voters =
                 Some(voters.split(',').map(|s| s.trim().to_owned()).collect());
         }
+        if let Some(v) = std::env::var_os("OMNIKV_RAFT_JOIN_AS_LEARNER") {
+            self.raft.join_as_learner = parse_env_value(
+                "OMNIKV_RAFT_JOIN_AS_LEARNER",
+                v.to_str().ok_or_else(|| {
+                    ConfigError("OMNIKV_RAFT_JOIN_AS_LEARNER must be valid UTF-8".into())
+                })?,
+            )?;
+        }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_AUTH_TOKEN") {
             self.raft.auth_token = v;
         }
@@ -670,6 +693,11 @@ impl ServerConfig {
 
     fn validate_cluster(&self, production_mode: bool) -> Result<(), ConfigError> {
         self.raft.snapshot_chunk_bytes()?;
+        if self.raft.join_as_learner && self.raft.node_id.is_none() {
+            return Err(ConfigError(
+                "raft.join_as_learner requires a Raft node ID and address".into(),
+            ));
+        }
         if self.raft.bootstrap_voters.is_some() && self.raft.node_id.is_none() {
             return Err(ConfigError(
                 "raft.bootstrap_voters requires a Raft node ID and address".into(),

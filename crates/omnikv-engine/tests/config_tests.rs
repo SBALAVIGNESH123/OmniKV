@@ -88,6 +88,32 @@ fn bootstrap_roster_preserves_positions_and_checks_legacy_peers() {
 }
 
 #[test]
+fn learner_join_requires_an_unambiguous_identity() {
+    let mut cfg: ServerConfig =
+        toml::from_str("[raft]\npeers = []\njoin_as_learner = true").unwrap();
+    assert!(cfg.validate_runtime().is_err());
+    cfg.raft.node_id = Some(5);
+    cfg.raft.raft_addr = Some("127.0.0.1:9090".into());
+    cfg.validate_runtime().unwrap();
+    let addr = "learner:9090";
+    cfg.raft.validate_bootstrap(5, addr).unwrap();
+    for id in [0, 1] {
+        assert!(cfg.raft.validate_bootstrap(id, addr).is_err());
+    }
+    for invalid in ["learner:0", "learner/path:9090", "0.0.0.0:9090"] {
+        assert!(cfg.raft.validate_bootstrap(5, invalid).is_err());
+    }
+    cfg.raft.peers.push("node-1:9090".into());
+    assert!(cfg.raft.validate_bootstrap(5, addr).is_err());
+    cfg.raft.peers.clear();
+    cfg.raft.bootstrap_voters = Some(vec![addr.into()]);
+    assert!(cfg.raft.validate_bootstrap(5, addr).is_err());
+    with_env(&[("OMNIKV_RAFT_JOIN_AS_LEARNER", "maybe")], || {
+        assert!(cfg.apply_env().is_err());
+    });
+}
+
+#[test]
 fn blank_learners_can_join_without_an_initial_roster() {
     let cfg = omni_engine::config::RaftConfig::default();
     assert!(cfg.validate_bootstrap(0, "learner:9090").is_err());

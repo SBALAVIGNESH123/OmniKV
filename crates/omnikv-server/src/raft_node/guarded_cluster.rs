@@ -1035,6 +1035,38 @@ fn protocol_cluster_with_leader(leader: Node) -> [Node; 3] {
 }
 
 #[test]
+fn explicit_learner_waits_for_admission_and_replicates() {
+    let [leader, a, b] = protocol_cluster();
+    let mut cfg = Node::config(5, "127.0.0.1:0".parse().unwrap());
+    cfg.raft.join_as_learner = true;
+    cfg.raft.advertise_addr = Some("learner:9090".into());
+    let learner = Node::boot_config(&cfg, tempfile::tempdir().unwrap());
+    assert!(
+        !learner
+            .gateway
+            .consensus_handle
+            .block_on(learner.raft.is_initialized())
+            .unwrap()
+    );
+    let learner = join_learner(&leader, learner);
+    let mut batch = WriteBatch::new();
+    batch.set("joined", "replicated".into()).unwrap();
+    let index = leader.db.commit_batch(&batch).unwrap();
+    learner.wait_applied(index);
+    assert_eq!(
+        learner
+            .db
+            .find_latest_internal("joined")
+            .unwrap()
+            .as_deref(),
+        Some("replicated")
+    );
+    for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
 fn rejoining_a_voter_ignores_an_obsolete_bootstrap_roster() {
     let [leader, a, b] = protocol_cluster();
     let mut cfg = Node::config(b.id, b.addr);
