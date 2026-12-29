@@ -79,9 +79,7 @@ fn raft_config_from(
 /// Boots the cluster node described by `cfg.raft`, or returns `None` in
 /// single-node mode.
 ///
-/// Node 1 of a fresh cluster initializes membership; other nodes start
-/// blank and join as the leader reaches them (openraft errors on
-/// double-init, which is the guard below).
+/// Only a pristine node 1 can initialize membership.
 ///
 /// The node and listener are built ON the consensus runtime and the
 /// runtime is then adopted by the gateway, so openraft's tasks can never
@@ -124,10 +122,18 @@ fn boot_rt(
     ))?;
     let raft = Arc::new(raft);
 
-    let initialized = rt.block_on(raft.is_initialized())?;
-    let has_membership = raft.metrics().borrow().membership_config.log_id().is_some();
-    // A persisted vote alone marks OpenRaft initialized, even before it learns membership.
-    if !initialized || !has_membership {
+    let has_membership = rt.block_on(
+        raft.with_raft_state(|state| state.membership_state.effective().log_id().is_some()),
+    )?;
+    if !has_membership {
+        if node_id == 1 && rt.block_on(raft.is_initialized())? {
+            return Err(
+                "Raft node 1 cannot bootstrap with a persisted vote or log but no membership. \
+                        Preserve the data directory and verify the original storage. \
+                        See docs/cluster.md#node-1-without-membership"
+                    .into(),
+            );
+        }
         cfg.raft.validate_bootstrap(node_id, &advertise_addr)?;
         if cfg.mode == ServerMode::Production
             && cfg.raft.bootstrap_voters.is_none()
@@ -136,9 +142,9 @@ fn boot_rt(
             return Err("fresh production Raft voters require OMNIKV_RAFT_BOOTSTRAP_VOTERS including this node. For a new learner set OMNIKV_RAFT_JOIN_AS_LEARNER=true and omit both lists".into());
         }
     }
-    if initialized && has_membership {
+    if has_membership {
         tracing::info!(node_id, "Rejoining Raft using persisted state");
-    } else if node_id == 1 && !initialized {
+    } else if node_id == 1 {
         let peers = cfg
             .raft
             .bootstrap_voters

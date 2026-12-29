@@ -2,6 +2,9 @@ use std::net::{TcpListener, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use omni_engine::raft_storage::OmniRaftStorage;
+use openraft::{RaftLogReader, RaftStorage, Vote};
+
 fn server(dir: &tempfile::TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_omnikv-server"));
     cmd.current_dir(dir.path())
@@ -147,25 +150,77 @@ fn pgwire_accept_failure_stops_the_server() {
     );
 }
 
-#[test]
-fn a_saved_vote_is_not_a_bootstrap_roster() {
+fn raft_store(dir: &tempfile::TempDir) -> OmniRaftStorage {
+    let db = omni_engine::OmniKV::open(
+        dir.path().join("manifest.json").to_str().unwrap(),
+        dir.path().join("wal.bin").to_str().unwrap(),
+    )
+    .unwrap();
+    OmniRaftStorage::new(db)
+}
+
+#[tokio::test]
+async fn node_one_cannot_bootstrap_over_a_saved_vote() {
     let dir = tempfile::tempdir().unwrap();
-    {
-        let db = omni_engine::OmniKV::open(
-            dir.path().join("manifest.json").to_str().unwrap(),
-            dir.path().join("wal.bin").to_str().unwrap(),
-        )
+    let vote = Vote::new(2, 2);
+    RaftStorage::save_vote(&mut raft_store(&dir), &vote)
+        .await
         .unwrap();
-        let mut store = omni_engine::raft_storage::OmniRaftStorage::new(db);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(openraft::RaftStorage::save_vote(
-            &mut store,
-            &openraft::Vote::new(2, 1),
-        ))
+
+    let mut node = production_node(&dir, 1);
+    node.env("OMNIKV_RAFT_BOOTSTRAP_VOTERS", "node-1:9090,node-2:9090");
+    let diagnostic = "Raft node 1 cannot bootstrap with a persisted vote or log but no membership";
+    check_failure(&mut node, &dir, diagnostic);
+    check_failure(&mut production_node(&dir, 1), &dir, diagnostic);
+
+    let mut legacy = server(&dir);
+    legacy
+        .env("OMNIKV_NODE_ID", "1")
+        .env("OMNIKV_RAFT_ADDR", "127.0.0.1:0")
+        .env("OMNIKV_RAFT_PEERS", "node-2:9090");
+    check_failure(&mut legacy, &dir, diagnostic);
+
+    let mut store = raft_store(&dir);
+    assert_eq!(
+        RaftStorage::read_vote(&mut store).await.unwrap(),
+        Some(vote)
+    );
+    assert!(store.get_log_state().await.unwrap().last_log_id.is_none());
+    let (applied, membership) = store.last_applied_state().await.unwrap();
+    assert!(applied.is_none() && membership.log_id().is_none());
+}
+
+#[tokio::test]
+async fn node_one_preserves_a_log_without_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = openraft::Entry {
+        log_id: openraft::LogId::default(),
+        payload: openraft::EntryPayload::Blank,
+    };
+    raft_store(&dir)
+        .append_to_log([entry.clone()])
+        .await
         .unwrap();
-    }
+
+    let mut node = production_node(&dir, 1);
+    node.env("OMNIKV_RAFT_BOOTSTRAP_VOTERS", "node-1:9090");
+    check_failure(&mut node, &dir, "Raft node 1 cannot bootstrap");
+    let mut store = raft_store(&dir);
+    assert_eq!(
+        store.get_log_state().await.unwrap().last_log_id,
+        Some(entry.log_id)
+    );
+    assert_eq!(store.try_get_log_entries(0..1).await.unwrap(), [entry]);
+    let (applied, membership) = store.last_applied_state().await.unwrap();
+    assert!(applied.is_none() && membership.log_id().is_none());
+}
+
+#[tokio::test]
+async fn a_saved_vote_is_not_a_bootstrap_roster() {
+    let dir = tempfile::tempdir().unwrap();
+    RaftStorage::save_vote(&mut raft_store(&dir), &Vote::new(2, 1))
+        .await
+        .unwrap();
     check_failure(
         &mut production_node(&dir, 2),
         &dir,

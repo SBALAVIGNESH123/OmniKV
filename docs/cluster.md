@@ -113,11 +113,9 @@ can add it to the cluster. Keep it out of client routing during recovery.
 The flag does not demote an existing voter or prevent later promotion.
 
 On upgrade, replicas with persisted membership use that state. Editing a
-bootstrap list does not change membership. A node with only a recorded
-vote still needs an explicit startup role in production. Before starting
-any replica with empty storage, check whether it belongs to a new cluster
-or needs to join an existing one. Never initialize a replacement cluster
-from an empty node 1 as a recovery procedure.
+bootstrap list does not change membership. A production node above ID 1
+with a saved vote but no membership still needs a voter list or an explicit
+learner role. [Node 1 stops in this state](#node-1-without-membership).
 
 `OMNIKV_RAFT_PEERS` remains available for older deployments. It lists
 the other voters in ID order. When both lists are set on a fresh node,
@@ -133,6 +131,25 @@ ports stay on the private network. Prometheus targets the client HTTPS port.
 The bundled scrape configuration does not supply the admin bearer token
 required by `/metrics`. Configure authenticated scraping before relying
 on dashboards.
+
+### Node 1 without membership
+
+Node 1 exits with status 1 if Raft has a saved vote or log entries but no
+membership. It cannot initialize that store, and the other fresh voters
+wait for replication. Changing the voter list cannot repair this state.
+
+1. Stop automatic restarts. Preserve the directory, including the manifest
+   and WAL. Never clear a vote, edit Raft keys or copy a peer's store.
+2. Check the node ID, volume mount, manifest and WAL paths. If the wrong
+   volume was mounted, reconnect node 1's original intact storage with
+   membership. Ensure no other process is using that identity before
+   restarting. Verify membership and replication before routing traffic.
+3. If the original state is unavailable or the cluster history is uncertain,
+   keep node 1 offline and follow the [incident runbook](runbooks/raft-failover.md#incident-response).
+   Never bootstrap an empty node 1 to recover an existing cluster.
+4. Only for a confirmed new deployment with no prior cluster or accepted
+   writes, stop all participants and retry bootstrap with separate, unused
+   data directories for every voter. Keep the previous directories intact.
 
 ### Docker Compose TLS / mTLS certificate mounts
 
