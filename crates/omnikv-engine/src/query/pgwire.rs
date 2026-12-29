@@ -727,11 +727,7 @@ impl PgWireServer {
         Ok(())
     }
 
-    /// Accept loop over an already-bound listener.
-    ///
-    /// Split from [`Self::start`] so tests can bind to an OS-assigned port
-    /// (`127.0.0.1:0`), learn it from [`TcpListener::local_addr`], and drive
-    /// real connections against the same accept path production uses.
+    /// Serve a bound, blocking listener until it fails.
     pub fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
         // Bounded connection semaphore using a channel
         let (permit_tx, permit_rx) = std::sync::mpsc::sync_channel::<()>(self.max_connections);
@@ -745,41 +741,71 @@ impl PgWireServer {
         // send the password in the clear.
         let require_tls = self.tls_config.is_some() && !is_loopback_bind(&self.bind_addr);
 
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    // Wait for a permit (blocks if pool is full)
-                    let permit = permit_rx.recv();
-                    if permit.is_err() {
-                        break;
+        let mut retrying = false;
+        loop {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if pending_connection_error(&err) => {
+                    if retrying {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    let db = self.db.clone();
-                    let rate_limiter = self.rate_limiter.clone();
-                    let pgwire_password = self.pgwire_password.clone();
-                    let txn_manager = self.txn_manager.clone();
-                    let tls_config = self.tls_config.clone();
-                    let release_tx = permit_tx.clone();
-                    std::thread::spawn(move || {
-                        if let Err(e) = handle_connection(
-                            db,
-                            stream,
-                            rate_limiter,
-                            &pgwire_password,
-                            txn_manager,
-                            tls_config,
-                            require_tls,
-                        ) {
-                            eprintln!("[OmniKV] Connection error: {}", e);
-                        }
-                        // Release permit back to pool
-                        let _ = release_tx.send(());
-                    });
+                    retrying = true;
+                    continue;
                 }
-                Err(e) => eprintln!("[OmniKV] Accept error: {}", e),
-            }
+                Err(err) => return Err(err),
+            };
+            retrying = false;
+            permit_rx.recv().map_err(std::io::Error::other)?;
+            let db = self.db.clone();
+            let rate_limiter = self.rate_limiter.clone();
+            let pgwire_password = self.pgwire_password.clone();
+            let txn_manager = self.txn_manager.clone();
+            let tls_config = self.tls_config.clone();
+            let release_tx = permit_tx.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = handle_connection(
+                    db,
+                    stream,
+                    rate_limiter,
+                    &pgwire_password,
+                    txn_manager,
+                    tls_config,
+                    require_tls,
+                ) {
+                    eprintln!("[OmniKV] Connection error: {}", e);
+                }
+                let _ = release_tx.send(());
+            });
         }
-        Ok(())
     }
+}
+
+fn pending_connection_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, TimedOut};
+    if matches!(err.kind(), ConnectionAborted | ConnectionReset | TimedOut) {
+        return true;
+    }
+    // Linux accept(2) also reports pending network errors from the new socket.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        matches!(
+            Errno::from_io_error(err),
+            Some(
+                Errno::NETDOWN
+                    | Errno::PROTO
+                    | Errno::NOPROTOOPT
+                    | Errno::HOSTDOWN
+                    | Errno::NONET
+                    | Errno::HOSTUNREACH
+                    | Errno::OPNOTSUPP
+                    | Errno::NETUNREACH
+            )
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 fn default_pgwire_rate_limiter() -> Arc<RateLimiter> {
@@ -4489,6 +4515,24 @@ fn error_response_bytes(severity: &str, code: &str, message: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pgwire_contract_retries_only_pending_connection_errors() {
+        use std::io::ErrorKind::*;
+        for kind in [ConnectionAborted, ConnectionReset, TimedOut] {
+            assert!(pending_connection_error(&kind.into()));
+        }
+        for kind in [InvalidInput, PermissionDenied, WouldBlock, OutOfMemory] {
+            assert!(!pending_connection_error(&kind.into()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::io::Errno;
+            assert!(pending_connection_error(&Errno::PROTO.into()));
+            assert!(!pending_connection_error(&Errno::MFILE.into()));
+            assert!(!pending_connection_error(&Errno::NFILE.into()));
+        }
+    }
+
     #[test]
     fn sqlstate_undefined_column_is_42703() {
         assert_eq!(

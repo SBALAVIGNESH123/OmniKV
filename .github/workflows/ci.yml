@@ -463,6 +463,8 @@ jobs:
         if-no-files-found: error
     - name: Slow snapshot installation and timeout recovery
       run: cargo test -p omnikv-server --bin omnikv-server --features snapshot-install-tests --locked snapshot_slow_install -- --test-threads=1
+    - name: Listener failures and bootstrap identity
+      run: cargo test -p omnikv-server --test startup --locked -- --test-threads=1
     - name: Multi-process cluster failover and leader isolation
       run: cargo test -p omnikv-server --test cluster_multiprocess --locked -- --test-threads=1
     - name: Run partition and restart tests with one client runtime worker per server

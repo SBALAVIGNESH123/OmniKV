@@ -93,15 +93,11 @@ impl StorageConfig {
     }
 }
 
-/// Cluster (Raft) configuration. Absent — `raft_addr` and `node_id`
-/// both unset — the server runs as an
-/// independent single-node engine. Present, the server boots an openraft
-/// node on `raft_addr` and every write goes through consensus before it is
-/// acknowledged.
+/// Leave `raft_addr` and `node_id` unset for a standalone server.
 ///
-/// `peers` are the OTHER nodes' raft addresses ("host:port"), used only
-/// at bootstrap to seed cluster membership; a node joining an existing
-/// cluster learns the full membership from the leader.
+/// Fresh production voters use the same ordered `bootstrap_voters` list.
+/// The legacy `peers` list omits this node and can stand alone in development.
+/// New learners receive membership from the leader.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RaftConfig {
@@ -112,9 +108,14 @@ pub struct RaftConfig {
     /// Routable address peers use to reach this node. Defaults to raft_addr.
     #[serde(default)]
     pub advertise_addr: Option<String>,
-    /// The other initial members, "host:port" per entry. Empty means
-    /// single-node cluster when raft_addr is set.
+    /// Other initial members in ID order, excluding this node.
     pub peers: Vec<String>,
+    /// Shared bootstrap roster in ID order, including this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_voters: Option<Vec<String>>,
+    /// Start a blank replica for admission through `add_learner`.
+    #[serde(default)]
+    pub join_as_learner: bool,
     /// Shared bearer token for peer RPC authentication.
     #[serde(default = "default_raft_auth_token")]
     pub auth_token: String,
@@ -135,6 +136,63 @@ pub struct RaftConfig {
 }
 
 impl RaftConfig {
+    /// Check local identity before the node has learned a membership.
+    pub fn validate_bootstrap(&self, id: u64, advertised: &str) -> Result<(), ConfigError> {
+        if self.join_as_learner {
+            if id <= 1 || self.bootstrap_voters.is_some() || !self.peers.is_empty() {
+                return Err(ConfigError(
+                    "OMNIKV_RAFT_JOIN_AS_LEARNER requires a node ID above 1 and no bootstrap voters or peers".into(),
+                ));
+            }
+            return bootstrap_endpoint(advertised).map(|_| ());
+        }
+        let Some(voters) = &self.bootstrap_voters else {
+            let last = self.peers.len() as u64 + 1;
+            if id == 0 || (!self.peers.is_empty() && id > last) {
+                return Err(ConfigError(format!(
+                    "fresh Raft node ID {id} outside bootstrap range 1..={last}"
+                )));
+            }
+            return Ok(());
+        };
+        if voters.is_empty() {
+            return Err(ConfigError("raft.bootstrap_voters cannot be empty".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for voter in voters {
+            if !seen.insert(bootstrap_endpoint(voter)?) {
+                return Err(ConfigError(format!("duplicate bootstrap voter: {voter}")));
+            }
+        }
+        let expected = usize::try_from(id)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|index| voters.get(index))
+            .ok_or_else(|| {
+                ConfigError(format!(
+                    "fresh Raft node ID {id} outside bootstrap range 1..={}",
+                    voters.len()
+                ))
+            })?;
+        if advertised != expected {
+            return Err(ConfigError(format!(
+                "Raft node {id} advertises {advertised}, expected {expected} in raft.bootstrap_voters"
+            )));
+        }
+        if !self.peers.is_empty()
+            && self
+                .peers
+                .iter()
+                .ne(voters.iter().filter(|addr| *addr != expected))
+        {
+            return Err(ConfigError(
+                "OMNIKV_RAFT_PEERS must match OMNIKV_RAFT_BOOTSTRAP_VOTERS with this node omitted"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn snapshot_chunk_bytes(&self) -> Result<Option<u64>, ConfigError> {
         match self.snapshot_chunk_size_kib {
             Some(kib @ 64..=4096) => Ok(Some(u64::from(kib) * 1024)),
@@ -144,6 +202,19 @@ impl RaftConfig {
             None => Ok(None),
         }
     }
+}
+
+fn bootstrap_endpoint(addr: &str) -> Result<reqwest::Url, ConfigError> {
+    validate_raft_endpoint(addr, "Raft bootstrap address")?;
+    reqwest::Url::parse(&format!("http://{addr}"))
+        .ok()
+        .filter(|url| {
+            !matches!(url.host_str(), None | Some("0.0.0.0" | "[::]"))
+                && !addr.contains(['@', '/', '\\', '?', '#', '%'])
+                && !addr.contains(char::is_whitespace)
+                && !addr.contains(char::is_control)
+        })
+        .ok_or_else(|| ConfigError("invalid Raft bootstrap address".into()))
 }
 
 fn default_raft_auth_token() -> String {
@@ -157,6 +228,8 @@ impl Default for RaftConfig {
             raft_addr: None,
             advertise_addr: None,
             peers: Vec::new(),
+            bootstrap_voters: None,
+            join_as_learner: false,
             auth_token: default_raft_auth_token(),
             tls: false,
             tls_ca_path: None,
@@ -473,8 +546,6 @@ impl ServerConfig {
                 parse_env_value("OMNIKV_COMPACTION_CHECK_INTERVAL_MS", &v)?;
         }
 
-        // ── Cluster (Raft) ── OMNIKV_* names with the OMNI_NODE_ID /
-        // OMNI_PEERS legacy names the docker-compose files already set.
         if let Ok(v) = std::env::var("OMNIKV_RAFT_ADDR") {
             self.raft.raft_addr = if v.is_empty() { None } else { Some(v) };
         }
@@ -488,12 +559,26 @@ impl ServerConfig {
             );
         }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_PEERS").or_else(|_| std::env::var("OMNI_PEERS")) {
-            self.raft.peers = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
+            self.raft.peers = if v.trim().is_empty() {
+                Vec::new()
+            } else {
+                v.split(',').map(|s| s.trim().to_owned()).collect()
+            };
+        }
+        if let Some(v) = std::env::var_os("OMNIKV_RAFT_BOOTSTRAP_VOTERS") {
+            let voters = v.to_str().ok_or_else(|| {
+                ConfigError("OMNIKV_RAFT_BOOTSTRAP_VOTERS must be valid UTF-8".into())
+            })?;
+            self.raft.bootstrap_voters =
+                Some(voters.split(',').map(|s| s.trim().to_owned()).collect());
+        }
+        if let Some(v) = std::env::var_os("OMNIKV_RAFT_JOIN_AS_LEARNER") {
+            self.raft.join_as_learner = parse_env_value(
+                "OMNIKV_RAFT_JOIN_AS_LEARNER",
+                v.to_str().ok_or_else(|| {
+                    ConfigError("OMNIKV_RAFT_JOIN_AS_LEARNER must be valid UTF-8".into())
+                })?,
+            )?;
         }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_AUTH_TOKEN") {
             self.raft.auth_token = v;
@@ -604,6 +689,16 @@ impl ServerConfig {
 
     fn validate_cluster(&self, production_mode: bool) -> Result<(), ConfigError> {
         self.raft.snapshot_chunk_bytes()?;
+        if self.raft.join_as_learner && self.raft.node_id.is_none() {
+            return Err(ConfigError(
+                "raft.join_as_learner requires a Raft node ID and address".into(),
+            ));
+        }
+        if self.raft.bootstrap_voters.is_some() && self.raft.node_id.is_none() {
+            return Err(ConfigError(
+                "raft.bootstrap_voters requires a Raft node ID and address".into(),
+            ));
+        }
         if self.raft.node_id.is_some() != self.raft.raft_addr.is_some() {
             return Err(ConfigError(
                 "raft.node_id and raft.raft_addr must be set together (OMNIKV_NODE_ID / OMNIKV_RAFT_ADDR)".into(),

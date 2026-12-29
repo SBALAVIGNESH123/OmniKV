@@ -60,6 +60,92 @@ fn with_env_removed<F: FnOnce()>(vars: &[(&str, &str)], removed: &[&str], f: F) 
 }
 
 #[test]
+fn bootstrap_roster_preserves_positions_and_checks_legacy_peers() {
+    let mut cfg: ServerConfig = toml::from_str(
+        r#"[raft]
+        node_id = 2
+        raft_addr = "0.0.0.0:9090"
+        advertise_addr = "node-2:9090"
+        peers = []
+        bootstrap_voters = ["node-1:9090", "node-2:9090", "[::1]:9090"]"#,
+    )
+    .unwrap();
+    cfg.validate_runtime().unwrap();
+    cfg.raft.validate_bootstrap(2, "node-2:9090").unwrap();
+    cfg.raft.peers = vec!["node-1:9090".into(), "[::1]:9090".into()];
+    cfg.raft.validate_bootstrap(2, "node-2:9090").unwrap();
+    cfg.raft.peers.reverse();
+    assert!(cfg.raft.validate_bootstrap(2, "node-2:9090").is_err());
+    assert!(
+        cfg.raft
+            .validate_bootstrap(u64::MAX, "node-2:9090")
+            .is_err()
+    );
+    with_env(&[("OMNIKV_RAFT_PEERS", "node-1:9090,,node-3:9090")], || {
+        cfg.apply_env().unwrap();
+        assert!(cfg.validate_runtime().is_err());
+    });
+}
+
+#[test]
+fn only_the_matching_peer_order_is_accepted() {
+    use proptest::prelude::*;
+
+    let rosters = (2usize..=10).prop_flat_map(|size| {
+        let voters = (1..=size)
+            .map(|i| format!("node-{i}:9090"))
+            .collect::<Vec<_>>();
+        (
+            Just(voters).prop_shuffle(),
+            0..size,
+            Just((0..size - 1).collect::<Vec<_>>()).prop_shuffle(),
+        )
+    });
+    proptest!(|((voters, local, order) in rosters)| {
+        let mut cfg = ServerConfig::default().raft;
+        cfg.bootstrap_voters = Some(voters.clone());
+        let mut peers = voters;
+        let address = peers.remove(local);
+        cfg.peers = order.iter().map(|&i| peers[i].clone()).collect();
+        let id = local as u64 + 1;
+        prop_assert_eq!(cfg.validate_bootstrap(id, &address).is_ok(), cfg.peers == peers);
+    });
+}
+
+#[test]
+fn learner_join_requires_an_unambiguous_identity() {
+    let mut cfg: ServerConfig =
+        toml::from_str("[raft]\npeers = []\njoin_as_learner = true").unwrap();
+    assert!(cfg.validate_runtime().is_err());
+    cfg.raft.node_id = Some(5);
+    cfg.raft.raft_addr = Some("127.0.0.1:9090".into());
+    cfg.validate_runtime().unwrap();
+    let addr = "learner:9090";
+    cfg.raft.validate_bootstrap(5, addr).unwrap();
+    for id in [0, 1] {
+        assert!(cfg.raft.validate_bootstrap(id, addr).is_err());
+    }
+    for invalid in ["learner:0", "learner/path:9090", "0.0.0.0:9090"] {
+        assert!(cfg.raft.validate_bootstrap(5, invalid).is_err());
+    }
+    cfg.raft.peers.push("node-1:9090".into());
+    assert!(cfg.raft.validate_bootstrap(5, addr).is_err());
+    cfg.raft.peers.clear();
+    cfg.raft.bootstrap_voters = Some(vec![addr.into()]);
+    assert!(cfg.raft.validate_bootstrap(5, addr).is_err());
+    with_env(&[("OMNIKV_RAFT_JOIN_AS_LEARNER", "maybe")], || {
+        assert!(cfg.apply_env().is_err());
+    });
+}
+
+#[test]
+fn blank_learners_can_join_without_an_initial_roster() {
+    let cfg = omni_engine::config::RaftConfig::default();
+    assert!(cfg.validate_bootstrap(0, "learner:9090").is_err());
+    cfg.validate_bootstrap(5, "learner:9090").unwrap();
+}
+
+#[test]
 fn snapshot_chunk_size_bounds_and_override() {
     let config = |kib: u32| {
         toml::from_str::<ServerConfig>(&format!(
