@@ -25,6 +25,7 @@
 
 mod api;
 mod auth;
+mod https;
 mod quic_server;
 mod raft_node;
 mod raft_routes;
@@ -202,7 +203,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let router = api::build_router(app_state);
     let http = axum_server::from_tcp_rustls(listeners.http, listeners.http_tls)
-        .map_err(|err| format!("HTTP listener: {err}"))?;
+        .map_err(|err| format!("HTTP listener: {err}"))?
+        .map(|tls| tls.acceptor(https::ScanAcceptor));
     let raft = cluster.map(|node| {
         let handle = node.gateway.consensus_handle.clone();
         handle.spawn(raft_node::serve_raft_rpc(node, raft_tls))
@@ -1044,7 +1046,7 @@ async fn run_authenticated_command(
         let end = parts.next().map(str::to_owned);
         return tokio::task::spawn_blocking(move || {
             let reply = tcp_scan(&db, &start, end.as_deref(), MAX_SCAN_RESPONSE_BYTES);
-            permit.attach(reply.into_bytes())
+            permit.attach(reply.into_bytes(), None)
         })
         .await
         .unwrap_or_else(|err| {

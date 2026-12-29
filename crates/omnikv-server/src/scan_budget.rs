@@ -82,6 +82,7 @@ pub struct ScanPermit(OwnedSemaphorePermit);
 struct Reply {
     bytes: Vec<u8>,
     _slot: OwnedSemaphorePermit,
+    _deadline: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl AsRef<[u8]> for Reply {
@@ -92,8 +93,13 @@ impl AsRef<[u8]> for Reply {
 
 impl ScanPermit {
     // Hyper can retain the final frame after it drops the response body.
-    pub(crate) fn attach(self, bytes: Vec<u8>) -> Bytes {
+    pub(crate) fn attach(
+        self,
+        bytes: Vec<u8>,
+        connection: Option<crate::https::ScanConnection>,
+    ) -> Bytes {
         Bytes::from_owner(Reply {
+            _deadline: connection.map(crate::https::ScanConnection::watch),
             bytes,
             _slot: self.0,
         })

@@ -753,7 +753,11 @@ async fn batch_handler(
     }
 }
 
-async fn scan_handler(State(state): State<AppState>, Query(q): Query<ScanQuery>) -> Response {
+async fn scan_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ScanQuery>,
+    connection: Option<Extension<crate::https::ScanConnection>>,
+) -> Response {
     let limit = match bounded_rest_scan_limit(q.limit) {
         Ok(0) => return ApiResponse::ok(Vec::<KeyValue>::new()).into_response(),
         Ok(limit) => limit,
@@ -774,7 +778,14 @@ async fn scan_handler(State(state): State<AppState>, Query(q): Query<ScanQuery>)
             .into_response();
     };
     tokio::task::spawn_blocking(move || {
-        encode_scan(&state.db, &q, limit, crate::MAX_SCAN_RESPONSE_BYTES, permit)
+        encode_scan(
+            &state.db,
+            &q,
+            limit,
+            crate::MAX_SCAN_RESPONSE_BYTES,
+            permit,
+            connection.map(|Extension(c)| c),
+        )
     })
     .await
     .unwrap_or_else(|err| {
@@ -793,6 +804,7 @@ fn encode_scan(
     limit: usize,
     max_bytes: usize,
     permit: crate::scan_budget::ScanPermit,
+    connection: Option<crate::https::ScanConnection>,
 ) -> Response {
     use std::io::Write;
 
@@ -828,7 +840,7 @@ fn encode_scan(
     body.bytes.extend_from_slice(suffix);
     (
         [(header::CONTENT_TYPE, "application/json")],
-        permit.attach(body.bytes),
+        permit.attach(body.bytes, connection),
     )
         .into_response()
 }
@@ -1843,6 +1855,7 @@ mod tests {
             bounded_rest_scan_limit(q.limit).unwrap(),
             max_bytes,
             permit,
+            None,
         )
     }
 

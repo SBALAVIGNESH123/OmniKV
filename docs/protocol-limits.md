@@ -67,8 +67,11 @@ Leave extra memory for decoded values, indexes, allocator overhead,
 transport buffers and other requests. SQL and embedded scans are outside
 this pool. A cancelled request still occupies a slot while its blocking
 worker finishes. Slow readers can hold slots until the server releases
-the response bytes. Set a downstream write timeout at the HTTPS proxy
-and ensure it closes stalled upstream requests.
+the response bytes. HTTPS closes the connection if it still holds a
+scan reply five minutes after encoding. On HTTP/2 this interrupts
+other streams on the same connection. Use a separate connection for
+long scans and check the outcome of any interrupted write before retrying.
+Allow one extra socket handle per HTTPS connection for deadline enforcement.
 
 Compare `omnikv_scan_in_flight` with `omnikv_scan_slots` on `/metrics`.
 `omnikv_scan_rejections_total` counts capacity rejections by protocol
