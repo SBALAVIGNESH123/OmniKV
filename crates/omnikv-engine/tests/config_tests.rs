@@ -151,6 +151,23 @@ fn fresh_voters_require_their_own_entry_even_with_legacy_peers() {
 }
 
 #[test]
+fn follower_read_lag_accepts_zero_and_rejects_invalid_overrides() {
+    const KEY: &str = "OMNIKV_RAFT_READ_LAG_ENTRIES";
+    assert_eq!(ServerConfig::default().raft.read_lag_entries, None);
+    let mut cfg: ServerConfig = toml::from_str("[raft]\npeers = []\nread_lag_entries = 7").unwrap();
+    assert_eq!(cfg.raft.read_lag_entries, Some(7));
+    with_env(&[(KEY, "0")], || {
+        cfg.apply_env().unwrap();
+        assert_eq!(cfg.raft.read_lag_entries, Some(0));
+    });
+    for invalid in ["", "-1", "18446744073709551616"] {
+        with_env(&[(KEY, invalid)], || {
+            assert!(cfg.apply_env().unwrap_err().to_string().contains(KEY));
+        });
+    }
+}
+
+#[test]
 fn snapshot_chunk_size_bounds_and_override() {
     let config = |kib: u32| {
         toml::from_str::<ServerConfig>(&format!(

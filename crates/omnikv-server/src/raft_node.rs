@@ -34,6 +34,7 @@ pub struct ClusterNode {
     pub raft_listener: tokio::net::TcpListener,
     pub raft_addr: SocketAddr,
     pub advertise_addr: String,
+    pub read_lag_entries: u64,
     pub auth_token: String,
 }
 
@@ -105,6 +106,10 @@ fn boot_rt(
         .unwrap_or_else(|| raft_addr_str.clone());
 
     let config = raft_config_from(cfg)?;
+    let read_lag_entries = cfg
+        .raft
+        .read_lag_entries
+        .unwrap_or(config.max_payload_entries);
     let raft_listener = rt
         .block_on(tokio::net::TcpListener::bind(raft_addr))
         .map_err(|err| format!("Raft bind {raft_addr}: {err}"))?;
@@ -165,6 +170,7 @@ fn boot_rt(
         raft_listener,
         raft_addr,
         advertise_addr,
+        read_lag_entries,
         auth_token: cfg.raft.auth_token.clone(),
     }))
 }

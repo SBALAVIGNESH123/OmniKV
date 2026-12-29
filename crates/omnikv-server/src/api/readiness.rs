@@ -69,7 +69,14 @@ fn identity(state: &CommittedState, m: &Metrics, id: u64, address: &str) -> Chec
     Ok(())
 }
 
-fn routing(state: &CommittedState, m: &Metrics, id: u64, address: &str, write: bool) -> Check {
+fn routing(
+    state: &CommittedState,
+    m: &Metrics,
+    id: u64,
+    address: &str,
+    write: bool,
+    read_lag_entries: u64,
+) -> Check {
     identity(state, m, id, address)?;
     let membership = state.membership.membership();
     if membership.get_joint_config().len() != 1 {
@@ -80,8 +87,7 @@ fn routing(state: &CommittedState, m: &Metrics, id: u64, address: &str, write: b
     }
     let committed = state.log_id.ok_or("membership_pending")?;
     let applied = m.last_applied.ok_or("apply_lag")?;
-    if applied.index < committed.index || (applied.index == committed.index && applied != committed)
-    {
+    if applied.index == committed.index && applied != committed {
         return Err("apply_lag");
     }
     if !matches!(m.state, ServerState::Leader | ServerState::Follower)
@@ -92,15 +98,37 @@ fn routing(state: &CommittedState, m: &Metrics, id: u64, address: &str, write: b
     if write && (m.state != ServerState::Leader || m.current_leader != Some(id)) {
         return Err("not_leader");
     }
+    if applied.index < committed.index
+        && (write
+            || m.state != ServerState::Follower
+            || m.current_leader == Some(id)
+            || m.last_log_index < Some(committed.index)
+            || committed.index - applied.index > read_lag_entries)
+    {
+        return Err("apply_lag");
+    }
     Ok(())
 }
 
-pub async fn check_replica(gateway: &ClusterGateway, id: u64, address: &str, write: bool) -> Check {
+pub async fn check_replica(
+    gateway: &ClusterGateway,
+    id: u64,
+    address: &str,
+    write: bool,
+    read_lag_entries: u64,
+) -> Check {
     let state = gateway
         .committed_state()
         .await
         .map_err(|_| "raft_unavailable")?;
-    routing(&state, &gateway.metrics().borrow(), id, address, write)?;
+    routing(
+        &state,
+        &gateway.metrics().borrow(),
+        id,
+        address,
+        write,
+        read_lag_entries,
+    )?;
     if write {
         gateway.probe().await.map_err(|_| "quorum_unconfirmed")?;
         let verified = gateway
@@ -110,7 +138,7 @@ pub async fn check_replica(gateway: &ClusterGateway, id: u64, address: &str, wri
         if verified.membership != state.membership {
             return Err("membership_pending");
         }
-        routing(&verified, &gateway.metrics().borrow(), id, address, true)?;
+        routing(&verified, &gateway.metrics().borrow(), id, address, true, 0)?;
     }
     Ok(())
 }
@@ -170,6 +198,7 @@ async fn evaluate(app: AppState, probes: Arc<Probes>, path: &str, checks: &mut C
             app.cluster_node_id.ok_or("identity_mismatch")?,
             app.cluster_address.as_deref().ok_or("identity_mismatch")?,
             path == "/ready/write",
+            app.read_lag_entries,
         )
         .await?;
     }
@@ -221,14 +250,35 @@ mod tests {
         metrics.membership_config = Arc::new(state.membership.clone());
         metrics.current_leader = Some(1);
         metrics.state = ServerState::Follower;
-        let check = |state: &CommittedState, m: &Metrics| routing(state, m, 2, "b:9090", false);
+        let check = |state: &CommittedState, m: &Metrics| routing(state, m, 2, "b:9090", false, 1);
         assert_eq!(check(&state, &metrics), Err("membership_pending"));
         metrics.last_applied = Some(log(2));
+        assert_eq!(check(&state, &metrics), Err("apply_lag"));
+        metrics.last_log_index = Some(3);
+        assert_eq!(check(&state, &metrics), Ok(()));
+        assert_eq!(
+            routing(&state, &metrics, 2, "b:9090", false, 0),
+            Err("apply_lag")
+        );
+        state.log_id = Some(log(4));
+        metrics.last_log_index = Some(4);
+        assert_eq!(check(&state, &metrics), Err("apply_lag"));
+        state.log_id = Some(log(3));
+        metrics.state = ServerState::Leader;
+        metrics.current_leader = Some(2);
+        assert_eq!(check(&state, &metrics), Err("apply_lag"));
+        assert_eq!(
+            routing(&state, &metrics, 2, "b:9090", true, 1),
+            Err("apply_lag")
+        );
+        metrics.state = ServerState::Follower;
+        metrics.current_leader = Some(1);
+        metrics.last_applied = Some(LogId::new(CommittedLeaderId::new(2, 1), 3));
         assert_eq!(check(&state, &metrics), Err("apply_lag"));
         metrics.last_applied = Some(log(3));
         assert_eq!(check(&state, &metrics), Ok(()));
         assert_eq!(
-            routing(&state, &metrics, 2, "a:9090", false),
+            routing(&state, &metrics, 2, "a:9090", false, 1),
             Err("identity_mismatch")
         );
         metrics.current_leader = None;

@@ -1254,6 +1254,7 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         &mut self,
         entries: &[Entry<TypeConfig>],
     ) -> Result<Vec<String>, StorageError<u64>> {
+        crate::failpoints::maybe_fail("raft::before_apply").map_err(storage_write_err)?;
         if entries.iter().any(protocol_entry) {
             self.db
                 .require_raft_protocol_manifest()

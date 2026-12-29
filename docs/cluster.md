@@ -660,11 +660,21 @@ deadline. A timeout or a full pool of four probes returns 503.
 
 A Raft voter must match its ID and advertised address in locally committed,
 applied membership. Its effective configuration must match that membership,
-with a single voter set and a known leader. A learner, a pending membership
-change or lag behind the local commit position keeps it out of rotation.
-An isolated voter may have stale information. Read readiness cannot promise
-linearizable reads. A successful write probe cannot guarantee the next
-commit. Clients that bypass routing can still reach the bound listeners.
+with a single voter set and a known leader. Learners and nodes with a
+pending membership change stay out of rotation.
+
+For `/ready/read` and `/ready`, a follower that has logged all locally
+committed entries can keep serving reads while it applies them. The
+default allowance is one maximum replication payload (300 log entries).
+Set `OMNIKV_RAFT_READ_LAG_ENTRIES=0` to require full local catch-up, or
+choose a smaller positive limit to suit the workload. Leaders and
+`/ready/write` always require full local catch-up.
+
+The limit counts log entries. One entry can contain a batch of writes,
+and an isolated follower may know an old commit position. Even a limit
+of zero cannot bound staleness in seconds or guarantee linearizable
+reads. A successful write probe cannot guarantee the next commit.
+Clients that bypass routing can still reach the bound listeners.
 
 `checks.sstable_count` counts L0 files. `checks.compaction_backlog` includes
 L0 and L1. `checks.sequence_advancing` reports an increase since the last

@@ -1080,7 +1080,13 @@ fn readiness_tracks_learner_admission_and_quorum_loss() {
         node.gateway.consensus_handle.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(1),
-                check_replica(&node.gateway, node.id, &node.addr.to_string(), write),
+                check_replica(
+                    &node.gateway,
+                    node.id,
+                    &node.addr.to_string(),
+                    write,
+                    node.raft.config().max_payload_entries,
+                ),
             )
             .await
             .unwrap_or(Err("probe_timeout"))
@@ -1140,6 +1146,102 @@ fn readiness_tracks_learner_admission_and_quorum_loss() {
         std::thread::sleep(Duration::from_millis(20));
     }
     for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[cfg(feature = "snapshot-install-tests")]
+#[test]
+fn follower_readiness_during_apply() {
+    use crate::api::{AppState, build_router};
+    use axum::{body::Body, http::Request};
+    use omni_engine::failpoints::FailRegistry;
+    use tower::ServiceExt;
+
+    const POINT: &str = "raft::before_apply";
+    struct Pause(FailRegistry);
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            self.0.clear_hook(POINT);
+        }
+    }
+
+    let [leader, follower, other] = protocol_cluster();
+    let id = follower.gateway.consensus_handle.id();
+    let pause = Pause(FailRegistry::new());
+    let (started, blocked) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    pause.0.set_hook(POINT, move || {
+        if tokio::runtime::Handle::current().id() == id {
+            let _ = started.send(());
+            let _ = wait.lock().unwrap().recv_timeout(WAIT);
+        }
+    });
+    let mut batch = WriteBatch::new();
+    batch.set("delayed", "visible".into()).unwrap();
+    let index = leader.db.commit_batch(&batch).unwrap();
+    blocked.recv_timeout(WAIT).expect("follower reached apply");
+    let term = follower.raft.metrics().borrow().current_term;
+    let secret = "a".repeat(40);
+    let token = crate::auth::generate_token("ops", "cluster", &secret, 60).unwrap();
+    let router = build_router(AppState {
+        db: follower.db.clone(),
+        jwt_secret: secret,
+        bootstrap_admin_key: "b".repeat(40),
+        manifest_path: String::new(),
+        wal_path: String::new(),
+        backup_dir: String::new(),
+        rate_limiter: Arc::new(omni_engine::hardening::RateLimiter::new(1000.0, 100, 100)),
+        cluster_gateway: Some(follower.gateway.clone()),
+        cluster_node_id: Some(follower.id),
+        cluster_address: Some(follower.addr.to_string()),
+        read_lag_entries: follower.raft.config().max_payload_entries,
+    });
+    let probe = |path: &str| {
+        let request = Request::get(path)
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        follower
+            .gateway
+            .consensus_handle
+            .block_on(router.clone().oneshot(request))
+            .unwrap()
+            .status()
+    };
+    let committed = follower
+        .gateway
+        .consensus_handle
+        .block_on(follower.gateway.committed_state())
+        .unwrap();
+    assert_eq!(committed.log_id.unwrap().index, index);
+    assert!(follower.gateway.applied_index() < index);
+    assert_eq!(probe("/ready/read"), StatusCode::OK);
+    assert_eq!(probe("/ready"), StatusCode::OK);
+    assert_eq!(probe("/ready/write"), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        follower
+            .db
+            .find_latest_internal("delayed")
+            .unwrap()
+            .is_none()
+    );
+    drop(pause);
+    release.send(()).unwrap();
+    follower.wait_applied(index);
+    assert_eq!(
+        follower
+            .db
+            .find_latest_internal("delayed")
+            .unwrap()
+            .as_deref(),
+        Some("visible")
+    );
+    assert_eq!(probe("/ready/read"), StatusCode::OK);
+    assert_eq!(follower.raft.metrics().borrow().current_term, term);
+    drop(router);
+    for node in [follower, other, leader] {
         node.stop();
     }
 }

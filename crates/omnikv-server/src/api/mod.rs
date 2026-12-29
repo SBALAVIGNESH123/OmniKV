@@ -63,6 +63,7 @@ pub struct AppState {
     /// This node's openraft id when clustered.
     pub cluster_node_id: Option<u64>,
     pub cluster_address: Option<String>,
+    pub read_lag_entries: u64,
 }
 
 #[derive(Deserialize)]
@@ -1350,6 +1351,7 @@ mod tests {
             cluster_gateway: None,
             cluster_node_id: None,
             cluster_address: None,
+            read_lag_entries: 0,
         });
         (router, dir, jwt_secret, db)
     }
@@ -2177,6 +2179,7 @@ mod tests {
             cluster_gateway: None,
             cluster_node_id: None,
             cluster_address: None,
+            read_lag_entries: 0,
         });
         let token =
             crate::auth::generate_token("reader", "read", &jwt_secret, 60).expect("read token");

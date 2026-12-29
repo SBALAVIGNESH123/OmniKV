@@ -129,6 +129,9 @@ pub struct RaftConfig {
     pub heartbeat_interval_ms: Option<u64>,
     pub election_timeout_min_ms: Option<u64>,
     pub election_timeout_max_ms: Option<u64>,
+    /// Maximum local apply lag for follower reads. Defaults to one replication payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_lag_entries: Option<u64>,
     /// Per-chunk RPC budget, including storage installation on the final chunk.
     pub install_snapshot_timeout_ms: Option<std::num::NonZeroU32>,
     /// Size of each outbound OpenRaft snapshot chunk, in KiB.
@@ -233,6 +236,7 @@ impl Default for RaftConfig {
             heartbeat_interval_ms: None,
             election_timeout_min_ms: None,
             election_timeout_max_ms: None,
+            read_lag_entries: None,
             install_snapshot_timeout_ms: None,
             snapshot_chunk_size_kib: None,
         }
@@ -576,6 +580,14 @@ impl ServerConfig {
                     ConfigError("OMNIKV_RAFT_JOIN_AS_LEARNER must be valid UTF-8".into())
                 })?,
             )?;
+        }
+        if let Some(v) = std::env::var_os("OMNIKV_RAFT_READ_LAG_ENTRIES") {
+            self.raft.read_lag_entries = Some(parse_env_value(
+                "OMNIKV_RAFT_READ_LAG_ENTRIES",
+                v.to_str().ok_or_else(|| {
+                    ConfigError("OMNIKV_RAFT_READ_LAG_ENTRIES must be valid UTF-8".into())
+                })?,
+            )?);
         }
         if let Ok(v) = std::env::var("OMNIKV_RAFT_AUTH_TOKEN") {
             self.raft.auth_token = v;
