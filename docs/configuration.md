@@ -54,6 +54,7 @@ cargo run -p omnikv-server -- --config /etc/omnikv/omnikv.toml
 | `OMNIKV_TCP_BIND_PUBLIC` | `false` | Required to set a non-loopback `OMNIKV_TCP_ADDR` |
 | `OMNIKV_TCP_TLS` | `true` | TLS 1.3 on the TCP command interface; plaintext is only safe on loopback |
 | `OMNIKV_PGWIRE_TLS` | `true` | Upgrades a PgWire session to TLS when the client sends an SSLRequest |
+| `OMNI_PGWIRE_PASSWORD` | Unset | Required for PgWire sessions. Without it the listener binds but rejects connections before TLS negotiation. For Compose, explicitly supply it in the service environment if you need PgWire. |
 | `OMNIKV_JWT_SECRET` | dev default | JWT signing secret (≥ 32 chars required in production) |
 | `OMNIKV_BOOTSTRAP_ADMIN_KEY` | dev default | Bootstrap key for `POST /auth/token` (≥ 32 chars required in production) |
 | `OMNIKV_TLS_CERT_PATH` | _(none)_ | Path to TLS certificate (PEM) |
@@ -62,7 +63,8 @@ cargo run -p omnikv-server -- --config /etc/omnikv/omnikv.toml
 | `OMNIKV_NODE_ID` | _(none)_ | Raft node ID. Set together with `OMNIKV_RAFT_ADDR`. Node 1 bootstraps a fresh cluster. |
 | `OMNIKV_RAFT_ADDR` | _(none)_ | Peer listener bind IP and port |
 | `OMNIKV_RAFT_ADVERTISE_ADDR` | Bind address | Reachable peer address. Required for a wildcard bind. |
-| `OMNIKV_RAFT_PEERS` | Empty | Comma-separated peer addresses. On [initial bootstrap](cluster.md#bootstrap), node 1 assigns peer IDs starting at 2 in list order. |
+| `OMNIKV_RAFT_BOOTSTRAP_VOTERS` | Unset | Same comma-separated list on every [initial voter](cluster.md#bootstrap), starting with node 1 and including this node. In TOML use `bootstrap_voters` under `[raft]` and set `peers = []` when using just the full list. |
+| `OMNIKV_RAFT_PEERS` | Empty | Other initial voters in ID order. Leave empty for a new learner. A nonempty list must agree with the full roster when both are supplied on a fresh node. |
 | `OMNIKV_RAFT_HEARTBEAT_MS` | `500` | Server heartbeat interval in milliseconds |
 | `OMNIKV_RAFT_SNAPSHOT_CHUNK_SIZE_KIB` | `256` | Outbound snapshot chunk size in KiB (64–4096). Values above 256 also raise this node's advertised raw receive limit. |
 | `OMNIKV_RAFT_ELECTION_MIN_MS` | `1500` | Lower election timeout bound in milliseconds |

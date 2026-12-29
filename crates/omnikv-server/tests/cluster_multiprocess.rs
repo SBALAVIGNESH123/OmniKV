@@ -222,18 +222,14 @@ fn spawn_node(
             format!("127.0.0.1:{}", advertised[idx]),
         )
         .env("OMNIKV_NODE_ID", id.to_string())
+        .env("OMNIKV_RAFT_PEERS", "")
         .env(
-            "OMNIKV_RAFT_PEERS",
-            if id == 1 {
-                advertised
-                    .iter()
-                    .skip(1)
-                    .map(|port| format!("127.0.0.1:{port}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            } else {
-                String::new()
-            },
+            "OMNIKV_RAFT_BOOTSTRAP_VOTERS",
+            advertised
+                .iter()
+                .map(|port| format!("127.0.0.1:{port}"))
+                .collect::<Vec<_>>()
+                .join(","),
         )
         .env(
             "OMNIKV_MANIFEST_PATH",

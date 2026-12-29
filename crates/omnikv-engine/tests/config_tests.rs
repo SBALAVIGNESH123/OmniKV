@@ -60,6 +60,41 @@ fn with_env_removed<F: FnOnce()>(vars: &[(&str, &str)], removed: &[&str], f: F) 
 }
 
 #[test]
+fn bootstrap_roster_preserves_positions_and_checks_legacy_peers() {
+    let mut cfg: ServerConfig = toml::from_str(
+        r#"[raft]
+        node_id = 2
+        raft_addr = "0.0.0.0:9090"
+        advertise_addr = "node-2:9090"
+        peers = []
+        bootstrap_voters = ["node-1:9090", "node-2:9090", "[::1]:9090"]"#,
+    )
+    .unwrap();
+    cfg.validate_runtime().unwrap();
+    cfg.raft.validate_bootstrap(2, "node-2:9090").unwrap();
+    cfg.raft.peers = vec!["node-1:9090".into(), "[::1]:9090".into()];
+    cfg.raft.validate_bootstrap(2, "node-2:9090").unwrap();
+    cfg.raft.peers.reverse();
+    assert!(cfg.raft.validate_bootstrap(2, "node-2:9090").is_err());
+    assert!(
+        cfg.raft
+            .validate_bootstrap(u64::MAX, "node-2:9090")
+            .is_err()
+    );
+    with_env(&[("OMNIKV_RAFT_PEERS", "node-1:9090,,node-3:9090")], || {
+        cfg.apply_env().unwrap();
+        assert!(cfg.validate_runtime().is_err());
+    });
+}
+
+#[test]
+fn blank_learners_can_join_without_an_initial_roster() {
+    let cfg = omni_engine::config::RaftConfig::default();
+    assert!(cfg.validate_bootstrap(0, "learner:9090").is_err());
+    cfg.validate_bootstrap(5, "learner:9090").unwrap();
+}
+
+#[test]
 fn snapshot_chunk_size_bounds_and_override() {
     let config = |kib: u32| {
         toml::from_str::<ServerConfig>(&format!(

@@ -1035,6 +1035,29 @@ fn protocol_cluster_with_leader(leader: Node) -> [Node; 3] {
 }
 
 #[test]
+fn rejoining_a_voter_ignores_an_obsolete_bootstrap_roster() {
+    let [leader, a, b] = protocol_cluster();
+    let mut cfg = Node::config(b.id, b.addr);
+    cfg.raft.bootstrap_voters = Some(vec!["old-node:9090".into()]);
+    let restarted = Node::boot_config(&cfg, b.stop());
+    let mut batch = WriteBatch::new();
+    batch.set("after-restart", "replicated".into()).unwrap();
+    let index = leader.db.commit_batch(&batch).unwrap();
+    restarted.wait_applied(index);
+    assert_eq!(
+        restarted
+            .db
+            .find_latest_internal("after-restart")
+            .unwrap()
+            .as_deref(),
+        Some("replicated")
+    );
+    for node in [restarted, a, leader] {
+        node.stop();
+    }
+}
+
+#[test]
 fn protocol_record_retry_after_lost_reply_checks_peers_again() {
     let [leader, a, b] = protocol_cluster();
     let before = leader.gateway.applied_index();

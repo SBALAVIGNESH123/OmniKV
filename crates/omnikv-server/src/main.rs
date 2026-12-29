@@ -151,27 +151,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _compaction_handle = start_storage_maintenance(&db, &cfg)?;
     log_database_opened(&db, &cfg);
 
-    // ─── Cluster boot (issue #113): a real raft node when configured ──
-    // OMNIKV_RAFT_ADDR + OMNIKV_NODE_ID make this server a cluster
-    // member: every client write routes through consensus before it is
-    // acknowledged, and this node serves consensus RPCs for its peers.
-    // Absent, the process stays a fully independent single-node engine
-    // and none of the cluster machinery runs.
-    //
-    // Called from async main, but the boot hops off the runtime worker
-    // internally (see boot_cluster_node): the openraft node and its
-    // consensus listener are constructed on the gateway's DEDICATED
-    // consensus runtime, never the client-facing server runtime —
-    // concurrent client writes can park server workers, but never
-    // starve openraft's tasks.
-    let cluster = raft_node::boot_cluster_node(&cfg, &db)?;
-    let cluster_mode = if cluster.is_some() {
-        cfg.raft.node_id
-    } else {
-        None
-    };
-    print_banner(&cfg, cluster_mode);
-
     let rate_limiter = Arc::new(RateLimiter::new(
         cfg.rate_limit_per_sec,
         cfg.rate_limit_burst,
@@ -184,6 +163,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Shared protocol rate limiter configured"
     );
 
+    // Reserve every client socket before initializing a fresh cluster.
+    let listeners =
+        ClientListeners::bind(db.clone(), &cfg, rate_limiter.clone(), &server_tls).await?;
+    let raft_tls = if cfg.raft.node_id.is_some() && cfg.raft.tls {
+        let ca = cfg
+            .raft
+            .tls_ca_path
+            .as_deref()
+            .map(std::fs::read)
+            .transpose()?;
+        Some(raft_node::raft_server_tls_config(
+            server_tls,
+            ca.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let cluster = raft_node::boot_cluster_node(&cfg, &db)?;
+    print_banner(&cfg, cfg.raft.node_id);
     let app_state = api::AppState {
         db: db.clone(),
         jwt_secret: cfg.jwt_secret.clone(),
@@ -196,163 +194,156 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cluster_node_id: cfg.raft.node_id,
     };
 
-    let raft_tls = cluster
-        .as_ref()
-        .filter(|_| cfg.raft.tls)
-        .map(|_| server_tls.for_next_listener());
-    let raft_ca_pem = if cfg.raft.tls {
-        cfg.raft
-            .tls_ca_path
-            .as_deref()
-            .map(std::fs::read)
-            .transpose()?
-    } else {
-        None
-    };
-    let (http_handle, quic_handle, tcp_handle) =
-        spawn_protocol_servers(db, &cfg, rate_limiter, app_state, server_tls).await?;
-
-    // ─── 5. Raft consensus listener (cluster mode only) ───────
-    // Serves /raft/{append,vote,snapshot} for this node's peers on the
-    // Consensus listener on its own runtime to avoid client worker starvation.
-    // member, so its exit is handled like any other server exit below.
-    let raft_handle = cluster.map(|node| {
+    let router = api::build_router(app_state);
+    let http = axum_server::from_tcp_rustls(listeners.http, listeners.http_tls)
+        .map_err(|err| format!("HTTP listener: {err}"))?;
+    let raft = cluster.map(|node| {
         let handle = node.gateway.consensus_handle.clone();
-        handle.spawn(async move {
-            if let Err(e) = raft_node::serve_raft_rpc(node, raft_tls, raft_ca_pem).await {
-                tracing::error!("Raft consensus listener exited: {e}");
-            }
-        })
+        handle.spawn(raft_node::serve_raft_rpc(node, raft_tls))
     });
-
-    tracing::info!("All servers started. OmniKV is ready.");
-
-    // Wait for any server to exit (they should not)
-    tokio::select! {
-        _ = http_handle => tracing::error!("HTTP server exited"),
-        _ = quic_handle => tracing::error!("QUIC server exited"),
-        _ = tcp_handle => tracing::error!("TCP server exited"),
-        _ = async {
-            match raft_handle {
-                Some(handle) => handle.await.expect("raft listener task"),
-                // Single-node mode: never resolves; the other branches
-                // still decide the outcome.
-                None => std::future::pending::<()>().await,
-            }
-        } => tracing::error!("Raft consensus listener exited"),
-    }
-
-    Ok(())
+    let pgwire = start_pgwire(listeners.pgwire, listeners.pgwire_socket)?;
+    let http = tokio::spawn(async move {
+        http.serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .await
+    });
+    let tcp = tokio::spawn(run_tcp_server(
+        db.clone(),
+        listeners.tcp,
+        cfg.jwt_secret.clone(),
+        rate_limiter.clone(),
+        listeners.tcp_tls,
+    ));
+    let quic = tokio::spawn(async move {
+        quic_server::run_quic_server(listeners.quic, db, cfg.jwt_secret, rate_limiter).await;
+        Ok(())
+    });
+    tracing::info!("All listeners bound");
+    let failure = supervise(http, tcp, quic, pgwire, raft).await;
+    tracing::error!(%failure, "Listener stopped");
+    Err(failure.into())
 }
 
-/// Starts the four protocol servers (HTTP/2, QUIC, PgWire, TCP) and
-/// returns their supervision handles. Each logs its own fatal error;
-/// the caller's select treats any exit as a broken server.
-async fn spawn_protocol_servers(
-    db: Arc<OmniKV>,
-    cfg: &ServerConfig,
-    rate_limiter: Arc<RateLimiter>,
-    app_state: api::AppState,
-    server_tls: tls::ServerTls,
-) -> Result<
-    (
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-    ),
-    Box<dyn std::error::Error>,
-> {
-    let router = api::build_router(app_state);
+type ListenerTask = tokio::task::JoinHandle<std::io::Result<()>>;
+type PgWireResult = tokio::sync::oneshot::Receiver<std::io::Result<()>>;
 
-    // ─── 1. HTTP/1.1 + HTTP/2 (TLS, ALPN) ──────────────────────
-    let http_tls = server_tls.for_next_listener();
-    let tls_config = axum_server::tls_rustls::RustlsConfig::from_der(
-        http_tls.certs.iter().map(|c| c.as_ref().to_vec()).collect(),
-        http_tls.key.secret_der().to_vec(),
-    )
-    .await?;
+async fn supervise(
+    http: ListenerTask,
+    tcp: ListenerTask,
+    quic: ListenerTask,
+    pgwire: PgWireResult,
+    raft: Option<ListenerTask>,
+) -> std::io::Error {
+    tokio::select! {
+        err = listener_exit("HTTP", http) => err,
+        err = listener_exit("TCP", tcp) => err,
+        err = listener_exit("QUIC", quic) => err,
+        err = listener_exit("PgWire", pgwire) => err,
+        err = async {
+            if let Some(task) = raft {
+                listener_exit("Raft", task).await
+            } else {
+                std::future::pending().await
+            }
+        } => err,
+    }
+}
 
-    // Clone addr strings before async move closures consume cfg.
-    let http_addr_str = cfg.http_addr.clone();
-    let quic_addr_str = cfg.quic_addr.clone();
-    let pgwire_addr_str = cfg.pgwire_addr.clone();
-    let tcp_addr_str = cfg.tcp_addr.clone();
-    let http_addr: std::net::SocketAddr = http_addr_str.parse()?;
+async fn listener_exit<E: std::fmt::Display>(
+    name: &str,
+    task: impl std::future::Future<Output = Result<std::io::Result<()>, E>>,
+) -> std::io::Error {
+    match task.await {
+        Ok(Ok(())) => std::io::Error::other(format!("{name} listener returned unexpectedly")),
+        Ok(Err(err)) => std::io::Error::new(err.kind(), format!("{name} listener failed: {err}")),
+        Err(err) => std::io::Error::other(format!("{name} listener task failed: {err}")),
+    }
+}
 
-    let http_handle = tokio::spawn(async move {
-        tracing::info!("HTTP/1.1 + HTTP/2 server starting on {http_addr_str}");
-        if let Err(e) = axum_server::bind_rustls(http_addr, tls_config)
-            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .await
-        {
-            tracing::error!("HTTP server error: {e}");
-        }
-    });
+fn start_pgwire(
+    server: omni_engine::pgwire::PgWireServer,
+    socket: std::net::TcpListener,
+) -> std::io::Result<PgWireResult> {
+    // Tokio waits for blocking tasks on shutdown. This accept loop needs its own thread.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("pgwire".into())
+        .spawn(move || {
+            let _ = tx.send(server.serve(socket));
+        })
+        .map_err(|err| std::io::Error::new(err.kind(), format!("PgWire thread: {err}")))?;
+    Ok(rx)
+}
 
-    // ─── 2. QUIC/HTTP3 Binary Protocol ─────────────────────────
-    let quic_tls = server_tls.for_next_listener();
-    let quic_endpoint =
-        quic_server::create_server_endpoint(&quic_addr_str, quic_tls.certs, quic_tls.key)?;
-    let quic_db = db.clone();
-    let quic_jwt_secret = cfg.jwt_secret.clone();
-    let quic_rate_limiter = rate_limiter.clone();
-    let quic_handle = tokio::spawn(async move {
-        quic_server::run_quic_server(quic_endpoint, quic_db, quic_jwt_secret, quic_rate_limiter)
-            .await;
-    });
+struct ClientListeners {
+    http: std::net::TcpListener,
+    http_tls: axum_server::tls_rustls::RustlsConfig,
+    quic: quinn::Endpoint,
+    pgwire: omni_engine::pgwire::PgWireServer,
+    pgwire_socket: std::net::TcpListener,
+    tcp: tokio::net::TcpListener,
+    tcp_tls: Option<tokio_rustls::TlsAcceptor>,
+}
 
-    // ─── 3. PostgreSQL Wire Protocol ───────────────────────────
-    let pgwire_db = db.clone();
-    let pgwire_rate_limiter = rate_limiter.clone();
-    let pgwire_tls = if cfg.pgwire_tls {
-        let pg_tls = server_tls.for_next_listener();
-        Some(quic_server::pgwire_tls_config(pg_tls.certs, pg_tls.key)?)
-    } else {
-        None
-    };
-    let _pgwire_handle = std::thread::spawn(move || {
-        // Log before moving pgwire_addr_str into PgWireServer::new.
-        tracing::info!("PostgreSQL wire protocol starting on {pgwire_addr_str}");
-        let server = omni_engine::pgwire::PgWireServer::with_rate_limiter(
-            pgwire_db,
-            &pgwire_addr_str,
-            pgwire_rate_limiter,
+impl ClientListeners {
+    async fn bind(
+        db: Arc<OmniKV>,
+        cfg: &ServerConfig,
+        rate_limiter: Arc<RateLimiter>,
+        tls: &tls::ServerTls,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let http_tls = axum_server::tls_rustls::RustlsConfig::from_der(
+            tls.certs.iter().map(|c| c.as_ref().to_vec()).collect(),
+            tls.key.secret_der().to_vec(),
+        )
+        .await?;
+        let pgwire_tls = if cfg.pgwire_tls {
+            let material = tls.for_next_listener();
+            Some(quic_server::pgwire_tls_config(
+                material.certs,
+                material.key,
+            )?)
+        } else {
+            None
+        };
+        let pgwire = omni_engine::pgwire::PgWireServer::with_rate_limiter(
+            db,
+            &cfg.pgwire_addr,
+            rate_limiter,
         )
         .with_tls_config(pgwire_tls);
-        if let Err(e) = server.start() {
-            tracing::error!("PgWire server error: {e}");
-        }
-    });
-
-    // ─── 4. TCP Command Interface (for telnet/debug) ──────────
-    let tcp_db = db.clone();
-    let tcp_secret = cfg.jwt_secret.clone();
-    let tcp_rate_limiter = rate_limiter.clone();
-    let tcp_tls = cfg.tcp_tls;
-    let tcp_acceptor = if tcp_tls {
-        let tcp_tls_material = server_tls.for_next_listener();
-        Some(quic_server::build_tcp_tls_acceptor(
-            tcp_tls_material.certs,
-            tcp_tls_material.key,
-        )?)
-    } else {
-        None
-    };
-    let tcp_handle = tokio::spawn(async move {
-        if let Err(e) = run_tcp_server(
-            tcp_db,
-            &tcp_addr_str,
-            tcp_secret,
-            tcp_rate_limiter,
-            tcp_acceptor,
-        )
-        .await
-        {
-            tracing::error!("TCP server error: {e}");
-        }
-    });
-
-    Ok((http_handle, quic_handle, tcp_handle))
+        pgwire.validate_security_policy()?;
+        let tcp_tls = if cfg.tcp_tls {
+            let material = tls.for_next_listener();
+            Some(quic_server::build_tcp_tls_acceptor(
+                material.certs,
+                material.key,
+            )?)
+        } else {
+            None
+        };
+        let bind = |name: &str, addr: &str| {
+            std::net::TcpListener::bind(addr).map_err(|err| format!("{name} bind {addr}: {err}"))
+        };
+        let http = bind("HTTP", &cfg.http_addr)?;
+        http.set_nonblocking(true)?;
+        let pgwire_socket = bind("PgWire", &cfg.pgwire_addr)?;
+        let tcp = tokio::net::TcpListener::bind(&cfg.tcp_addr)
+            .await
+            .map_err(|err| format!("TCP bind {}: {err}", cfg.tcp_addr))?;
+        let material = tls.for_next_listener();
+        let quic =
+            quic_server::create_server_endpoint(&cfg.quic_addr, material.certs, material.key)
+                .map_err(|err| format!("QUIC listener {}: {err}", cfg.quic_addr))?;
+        Ok(Self {
+            http,
+            http_tls,
+            quic,
+            pgwire,
+            pgwire_socket,
+            tcp,
+            tcp_tls,
+        })
+    }
 }
 
 /// Upper bound on one buffered command line. Sits above `max_value_size`
@@ -478,12 +469,12 @@ async fn tcp_tls_handshake(
 
 async fn run_tcp_server(
     db: Arc<OmniKV>,
-    addr: &str,
+    listener: tokio::net::TcpListener,
     jwt_secret: String,
     rate_limiter: Arc<RateLimiter>,
     acceptor: Option<tokio_rustls::TlsAcceptor>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+) -> std::io::Result<()> {
+    let addr = listener.local_addr()?;
     match &acceptor {
         Some(_) => tracing::info!("TCP command interface on {addr} (TLS 1.3)"),
         None => tracing::warn!(
@@ -1212,6 +1203,33 @@ fn tcp_err_response(e: &omni_engine::OmniError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listener_failures_reach_the_supervisor() {
+        let running = || tokio::spawn(std::future::pending());
+        let (sender, pgwire) = tokio::sync::oneshot::channel();
+        let raft = tokio::spawn(async { Err(std::io::Error::other("injected failure")) });
+        let error = supervise(running(), running(), running(), pgwire, Some(raft)).await;
+        assert!(
+            error
+                .to_string()
+                .contains("Raft listener failed: injected failure")
+        );
+        drop(sender);
+
+        let (sender, pgwire) = tokio::sync::oneshot::channel();
+        drop(sender);
+        let error = supervise(running(), running(), running(), pgwire, None).await;
+        assert!(error.to_string().contains("PgWire listener task failed"));
+
+        let stopped = tokio::spawn(async { Ok(()) });
+        let error = listener_exit("QUIC", stopped).await;
+        assert!(error.to_string().contains("returned unexpectedly"));
+        let cancelled = running();
+        cancelled.abort();
+        let error = listener_exit("HTTP", cancelled).await;
+        assert!(error.to_string().contains("HTTP listener task failed"));
+    }
 
     /// A scratch database in a temp dir for one test.
     fn test_db() -> Arc<OmniKV> {

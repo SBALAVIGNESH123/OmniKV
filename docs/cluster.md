@@ -90,22 +90,34 @@ Production clusters reject `OMNIKV_TLS_INSECURE_SKIP=true`.
 
 ## Bootstrap
 
-Node 1 of a fresh cluster carries the complete initial membership in
-`OMNIKV_RAFT_PEERS` (peer ids are assigned 2, 3, … in declaration
-order):
+Give every initial voter the same ordered list of advertised addresses.
+Position 1 belongs to node 1, position 2 to node 2, and so on.
 
 ```bash
-export OMNIKV_RAFT_PEERS="node-2.example:9090,node-3.example:9090"
+export OMNIKV_RAFT_BOOTSTRAP_VOTERS="node-1.example:9090,node-2.example:9090,node-3.example:9090"
 ```
 
-Node 1 calls OpenRaft's `initialize` with its own advertised address
-and the addresses above. These must match the reachable endpoints of
-nodes 2 and 3 in that order. All three are initial voters. A restarting
-node loads persisted membership. Editing `OMNIKV_RAFT_PEERS` and
-restarting does not reconfigure an existing cluster.
+On a fresh store, each voter checks its ID and requires an exact match
+between its advertised address and the entry at that position. Use the
+same spelling on every node. Only node 1 initializes membership. Other
+voters wait for replication. These checks cannot detect different lists
+on other hosts or verify reachability.
 
-In `docker-compose.yml`, node 1 lists the other two voters and each
-node advertises its Compose hostname (`omni-node-N:9090`). The Raft
+For a new learner joining an existing cluster, omit both bootstrap lists
+and use the membership API. A blank node with an ID above 1 and no list
+can wait indefinitely for the leader. Check cluster status before sending
+it traffic. Initialized nodes use persisted Raft state. Editing a bootstrap
+list does not change membership.
+
+`OMNIKV_RAFT_PEERS` remains available for older deployments. It lists
+the other voters in ID order. When both lists are set on a fresh node,
+a nonempty peer list must match the voter list with the local entry removed.
+With only the peer list, node 1 assigns IDs starting at 2. Other nodes
+can check the ID range from a nonempty peer list, but cannot check their
+own address against node 1's configuration. Blank followers in this mode
+log a warning.
+
+Both Compose files supply the full voter list and per-node peers. The Raft
 ports stay on the private network. Prometheus targets the client HTTPS port.
 The bundled scrape configuration does not supply the admin bearer token
 required by `/metrics`. Configure authenticated scraping before relying
@@ -146,8 +158,16 @@ them to `/etc/omnikv/certs/...` paths (never unmounted host paths).
 `OMNIKV_RAFT_ADVERTISE_ADDR` defaults to that address. The validator
 rejects wildcard advertised addresses. For a bind like `0.0.0.0:9090`,
 set a reachable hostname or IP and port explicitly. Loopback only works
-when the peers share a network namespace. On bootstrap, node 1 obtains
-the other voters' addresses from its peer list.
+when the peers share a network namespace.
+
+### Listener failures
+
+OmniKV binds HTTP, QUIC, PgWire and TCP before starting Raft. A bind
+failure or an unexpected exit of any listener, including the Raft
+listener, ends the process with a nonzero status. A supervisor can
+restart it on failure. Check the named listener and address before
+retrying a persistent bind error. `All listeners bound` confirms socket
+setup only. Check for a leader and replication progress separately.
 
 ## The write path
 

@@ -106,7 +106,9 @@ fn boot_rt(
         .unwrap_or_else(|| raft_addr_str.clone());
 
     let config = raft_config_from(cfg)?;
-    let raft_listener = rt.block_on(tokio::net::TcpListener::bind(raft_addr))?;
+    let raft_listener = rt
+        .block_on(tokio::net::TcpListener::bind(raft_addr))
+        .map_err(|err| format!("Raft bind {raft_addr}: {err}"))?;
     tracing::info!(%raft_addr, "Raft consensus listener bound");
 
     let storage = OmniRaftStorage::new(db.clone());
@@ -119,47 +121,29 @@ fn boot_rt(
     ))?;
     let raft = Arc::new(raft);
 
-    // ── Membership bootstrap ──
-    let metrics = raft.metrics().borrow().clone();
-    let already_initialized = metrics
-        .membership_config
-        .membership()
-        .nodes()
-        .next()
-        .is_some()
-        || rt.block_on(raft.current_leader()).is_some();
-    if already_initialized {
-        tracing::info!("Node {node_id} re-joining existing cluster");
-    } else if node_id == 1 {
-        // Node 1 seeds the full membership; peers start blank and join
-        // here.
-        let mut members = BTreeMap::new();
-        members.insert(
-            node_id,
-            BasicNode {
-                addr: advertise_addr,
-            },
-        );
-        for (i, peer) in cfg.raft.peers.iter().enumerate() {
-            // Peer node ids are 2.. in declaration order — the
-            // compose file pairs OMNI_NODE_ID with OMNI_PEERS, so
-            // every node declares the same ordered peer list.
-            let peer_id: u64 = i as u64 + 2;
-            members.insert(peer_id, BasicNode { addr: peer.clone() });
-        }
-        rt.block_on(raft.initialize(members))?;
-        tracing::info!(
-            members = cfg.raft.peers.len() + 1,
-            "Raft cluster initialized"
-        );
+    if rt.block_on(raft.is_initialized())? {
+        tracing::info!(node_id, "Rejoining Raft using persisted state");
     } else {
-        // A fresh non-1 node: no local state, cluster not reachable
-        // yet. openraft leaves it a follower; it joins when the
-        // leader's RPCs (it is already in the initial membership)
-        // arrive.
-        tracing::info!(
-            "Node {node_id} starting blank; it joins the cluster as the leader reaches it"
-        );
+        cfg.raft.validate_bootstrap(node_id, &advertise_addr)?;
+        if node_id == 1 {
+            let peers = cfg
+                .raft
+                .bootstrap_voters
+                .as_deref()
+                .map_or(cfg.raft.peers.as_slice(), |voters| &voters[1..]);
+            let members: BTreeMap<_, _> = std::iter::once(advertise_addr)
+                .chain(peers.iter().cloned())
+                .enumerate()
+                .map(|(i, addr)| (i as u64 + 1, BasicNode { addr }))
+                .collect();
+            rt.block_on(raft.initialize(members))?;
+            tracing::info!(members = peers.len() + 1, "Raft cluster initialized");
+        } else if cfg.raft.bootstrap_voters.is_none() {
+            tracing::warn!(node_id, %advertise_addr,
+                "Blank Raft node awaiting replication. Set OMNIKV_RAFT_BOOTSTRAP_VOTERS on initial voters to verify their IDs and addresses");
+        } else {
+            tracing::info!(node_id, "Bootstrap voter awaiting replication");
+        }
     }
 
     // ── Write gateway + engine hooks ──
@@ -257,16 +241,14 @@ pub fn boot_cluster_node(
 /// Serves consensus RPC routes on the dedicated listener. Does not return.
 pub async fn serve_raft_rpc(
     node: ClusterNode,
-    tls: Option<ServerTls>,
-    ca_pem: Option<Vec<u8>>,
+    tls: Option<axum_server::tls_rustls::RustlsConfig>,
 ) -> std::io::Result<()> {
     let app = build_raft_router(RaftState {
         raft: node.raft.clone(),
         auth_token: node.auth_token.clone(),
     });
-    if let Some(tls) = tls {
+    if let Some(config) = tls {
         let listener = node.raft_listener.into_std()?;
-        let config = raft_server_tls_config(tls, ca_pem.as_deref())?;
         tracing::info!("Raft HTTPS consensus listener on {}", node.raft_addr);
         axum_server::from_tcp_rustls(listener, config)
             .map_err(|error| std::io::Error::other(format!("Raft TLS listener: {error}")))?
@@ -279,7 +261,7 @@ pub async fn serve_raft_rpc(
     }
 }
 
-fn raft_server_tls_config(
+pub fn raft_server_tls_config(
     tls: ServerTls,
     ca_pem: Option<&[u8]>,
 ) -> std::io::Result<axum_server::tls_rustls::RustlsConfig> {
