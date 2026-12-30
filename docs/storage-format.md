@@ -7,8 +7,9 @@ The manifest declares the minimum storage format a reader must support.
 - `MANIFEST_FORMAT_VERSION = 1` uses the caller's WAL path.
 - `MANIFEST_FORMAT_VERSION_WITH_WAL_PATH = 2` allows the manifest to bind a WAL path.
 - `MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL = 3` protects guarded Raft protocol records, with or without a bound WAL path.
+- `MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES = 4` protects the embedded namespace encoding.
 
-### Schema (v1 / v2 / v3)
+### Schema (v1 through v4)
 
 ```json
 {
@@ -34,7 +35,7 @@ The manifest declares the minimum storage format a reader must support.
 | `wal_checkpoint_seq` | `u64` | Highest sequence checkpointed into SSTables (optional, default `0`) |
 | `read_seq_floor` | `u64` | Minimum readable snapshot floor after snapshot install (optional, default `0`) |
 | `wal_path` | `string` | Manifest-bound WAL path (optional; requires `format_version >= 2`) |
-| `format_version` | `u32` | Defaults to `1`. A bound WAL requires at least `2`. Protected storage retains `3`. |
+| `format_version` | `u32` | Defaults to `1`. A bound WAL requires at least `2`. Protected storage retains its minimum reader version. |
 
 ### Version compatibility
 
@@ -43,7 +44,15 @@ The manifest declares the minimum storage format a reader must support.
 | Missing or 1 | Uses the caller's WAL path. A bound `wal_path` is invalid. |
 | 2 | A bound `wal_path` must exist on open. |
 | 3 | The same WAL rules apply. Readers supporting only v1 or v2 reject the manifest before WAL replay. |
-| Greater than 3 | Load and save return `OmniError::UnsupportedVersion`. A rejected save leaves the existing manifest intact. |
+| 4 | Readers supporting only v1 through v3 reject the manifest before WAL replay. |
+| Greater than 4 | Load and save return `OmniError::UnsupportedVersion`. A rejected save leaves the existing manifest intact. |
+
+Embedded namespace v2 stores `__omnikv_ns;<name>!<key>`. Names cannot
+contain `!`. The suffix preserves application key order. The key
+`__omnikv_ns;` holds `v2` or an in-progress migration plan fingerprint.
+The version floor alone does not establish migration completion. An
+overwrite restore retains the higher reader requirement of the backup
+and destination. See [upgrading namespaces](embedded-api.md#upgrade-existing-namespaces).
 
 Each replica publishes v3 before storing its first guarded protocol entry.
 Opening v1 or v2 storage also upgrades it if recovery finds a saved

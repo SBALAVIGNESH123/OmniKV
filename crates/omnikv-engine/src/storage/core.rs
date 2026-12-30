@@ -1799,6 +1799,8 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 pub const MANIFEST_FORMAT_VERSION_WITH_WAL_PATH: u32 = 2;
 /// Readers must understand guarded Raft protocol records before replaying the WAL.
 pub const MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL: u32 = 3;
+/// Readers must understand the disjoint embedded namespace key ranges.
+pub const MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES: u32 = 4;
 
 fn default_manifest_format_version() -> u32 {
     MANIFEST_FORMAT_VERSION
@@ -1984,10 +1986,10 @@ impl Manifest {
     }
 
     fn check_supported_version(&self) -> Result<(), OmniError> {
-        if self.format_version > MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+        if self.format_version > MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES {
             return Err(OmniError::UnsupportedVersion {
                 found: self.format_version,
-                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL,
+                supported: MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES,
             });
         }
         Ok(())
@@ -2342,6 +2344,15 @@ impl RangeCursor {
     }
 
     pub(crate) fn try_next(&mut self, db: &OmniKV) -> Result<Option<(String, String)>, OmniError> {
+        Ok(self
+            .try_next_with_expiry(db)?
+            .map(|(key, value, _)| (key, value)))
+    }
+
+    pub(crate) fn try_next_with_expiry(
+        &mut self,
+        db: &OmniKV,
+    ) -> Result<Option<(String, String, u64)>, OmniError> {
         if self.page.len() == 0 {
             let Some(start) = self.start.take() else {
                 return Ok(None);
@@ -2378,7 +2389,11 @@ impl RangeCursor {
             candidate.crc,
             self.buffer.as_mut_vec(),
         )?;
-        Ok(Some((key_to_string(&candidate.key), value)))
+        Ok(Some((
+            key_to_string(&candidate.key),
+            value,
+            candidate.expiry,
+        )))
     }
 }
 
@@ -3903,7 +3918,11 @@ impl OmniKV {
     }
 
     pub(crate) fn require_raft_protocol_manifest(&self) -> Result<(), OmniError> {
-        if self.roots.load().manifest.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+        self.require_manifest_version(MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL)
+    }
+
+    pub(crate) fn require_manifest_version(&self, minimum: u32) -> Result<(), OmniError> {
+        if self.roots.load().manifest.format_version >= minimum {
             return Ok(());
         }
         let _transition = self
@@ -3913,13 +3932,13 @@ impl OmniKV {
         let _write = self
             .write_mutex
             .lock()
-            .map_err(|_| OmniError::LockPoisoned("Raft manifest upgrade".into()))?;
+            .map_err(|_| OmniError::LockPoisoned("manifest upgrade".into()))?;
         let current = self.roots.load();
-        if current.manifest.format_version >= MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL {
+        if current.manifest.format_version >= minimum {
             return Ok(());
         }
         let mut manifest = current.manifest.as_ref().clone();
-        manifest.format_version = MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL;
+        manifest.format_version = minimum;
         self.publish_manifest_or_fence(&manifest, None)?;
         self.update_roots(|r| StorageRoots {
             manifest: Arc::new(manifest),

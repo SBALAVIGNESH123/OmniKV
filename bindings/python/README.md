@@ -1,5 +1,8 @@
 # OmniKV Python bridge
 
+For existing stores, read the [namespace upgrade guide](../../docs/embedded-api.md#upgrade-existing-namespaces)
+before upgrading the wheel. Older binaries cannot open upgraded storage.
+
 This package exposes OmniKV's stable embedded Rust API to Python.
 
 It is intentionally small and synchronous so Python applications can use the

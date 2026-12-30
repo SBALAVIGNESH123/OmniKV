@@ -1830,12 +1830,12 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
 
         OmniKV::init_empty_storage_files(&tmp_base_path, &tmp_heap_path)
             .map_err(|e| io_err(&format!("init tmp storage files: {}", e)))?;
+        let mut format_version = self.db.load_roots().manifest.format_version;
+        if envelope.guarded_protocol.is_some() {
+            format_version = format_version.max(crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL);
+        }
         let tmp_manifest = crate::Manifest {
-            format_version: if envelope.guarded_protocol.is_some() {
-                crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
-            } else {
-                self.db.load_roots().manifest.format_version
-            },
+            format_version,
             heap_path: tmp_heap_path.clone(),
             base_path: tmp_base_path.clone(),
             sstables: vec![],
@@ -2730,6 +2730,19 @@ mod tests {
                 openraft::Membership::new(vec![BTreeSet::from([1])], BTreeSet::from([3])),
             );
             assert!(!db.guarded_protocol_covers(&other, Some(id(7))).unwrap());
+
+            db.require_manifest_version(crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES)
+                .unwrap();
+            replica
+                .install_snapshot(&snapshot.meta, snapshot.snapshot)
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::Manifest::load(dest.path().join("manifest.json").to_str().unwrap())
+                    .unwrap()
+                    .format_version,
+                crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES
+            );
         }
     }
 

@@ -1,6 +1,26 @@
 import tempfile
 
 import omnikv
+import pytest
+
+
+def test_colon_namespaces_and_root_have_separate_keys(tmp_path) -> None:
+    root = omnikv.EmbeddedOmniKv.open_dir(str(tmp_path))
+    a = root.scoped("a")
+    ab = root.scoped("a:b")
+    a.put("b:k", "one")
+    ab.put("k", "two")
+    assert a.scan_prefix("b:") == [{"key": "b:k", "value": "one"}]
+    assert ab.get("k") == "two"
+    assert root.scan_prefix("__omnikv_ns") == []
+    with pytest.raises(ValueError):
+        root.put("__omnikv_ns;a:b!k", "bad")
+    a.close()
+    ab.close()
+    root.close()
+    reopened = omnikv.open_embedded(str(tmp_path), namespace="a:b")
+    assert reopened.get("k") == "two"
+    reopened.close()
 
 
 def test_prefix_limit_counts_visible_unicode_keys() -> None:

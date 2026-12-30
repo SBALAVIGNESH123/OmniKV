@@ -1,5 +1,9 @@
 # Python embedded bridge
 
+**Upgrades:** [Migrate legacy namespaces](embedded-api.md#upgrade-existing-namespaces)
+before reopening existing scoped data. The first scoped write raises the
+minimum reader version. Keep older Python wheels off upgraded stores.
+
 OmniKV ships a Python/native bridge for the stable embedded storage API. The
 bridge is intentionally thin: Python callers get a synchronous key-value handle
 over the same Rust `EmbeddedOmniKv` facade used by native integrations.

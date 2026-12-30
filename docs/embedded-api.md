@@ -20,15 +20,18 @@ let store = EmbeddedOmniKv::open(
 )?;
 ```
 
-Namespaces group key-value operations by a string prefix. Use simple names
-without colons. For example, `a` with key `b:k` and `a:b` with key `k`
-address the same record. Either handle can overwrite it. An unscoped handle
-can also access raw keys. Use separate database directories with appropriate
-access controls when tenants need isolation.
+Namespace names accept ASCII letters, digits, `-`, `_`, `.` and `:`.
+Namespace `a` with key `b:k` and namespace `a:b` with key `k` address
+different rows. Unscoped KV scans skip both namespace ranges before
+counting the limit. Unscoped point operations reject keys beginning
+with `__omnikv_ns:` or `__omnikv_ns;`.
 
-If you already use names containing colons, check for overlapping names
-before writing or renaming data. A stored key alone cannot tell you which
-handle wrote it.
+Any handle can call `scoped` with another name. SQL, backups, raw engine
+access and server interfaces do not enforce embedded scopes. Use separate
+database directories and access controls for mutually untrusted tenants.
+
+Read [the migration instructions](#upgrade-existing-namespaces) before
+upgrading an existing store. The new format prevents in-place downgrades.
 
 ```rust
 let tenant_a = store.scoped("tenant_a")?;
@@ -37,6 +40,63 @@ let tenant_b = store.scoped("tenant_b")?;
 tenant_a.put("streams/api/latest-p95", "42.5")?;
 tenant_b.put("streams/api/latest-p95", "97.2")?;
 ```
+
+## Upgrade existing namespaces
+
+Earlier releases stored `__omnikv_ns:<name>:<key>`. Both examples above
+produced `__omnikv_ns:a:b:k`. The surviving value alone cannot identify
+its owner or reconstruct an overwritten value. Check application records
+and older backups before assigning ownership.
+
+The Rust and Python facades refuse to open directories with live legacy
+rows or an unfinished migration. This includes restored older backups.
+Run the offline tool from the repository root against an embedded store
+with `manifest.json`. Keep the application stopped throughout.
+
+1. Make and verify a backup with the previous release. Rehearse on a
+   restored copy in a fresh directory. Allow space for rewritten values,
+   WAL and compaction. Never run this on a live server or a Raft replica.
+2. Inventory all historical namespaces, including retired names. Check
+   for unscoped data in both reserved ranges. If you have raw keys there,
+   export and rename them with the old application first. A raw key
+   matching a legacy namespace is indistinguishable from a scoped row.
+3. Save a plan as `owners.json`. Supply the complete list. When two
+   valid splits exist, the tool requires an explicit decision even if
+   you listed only one of the possible names.
+   Each pair in `owners` gives the entire suffix after `__omnikv_ns:`
+   followed by its chosen namespace. This example assigns the surviving
+   value to namespace `a:b`, key `k`.
+
+```json
+{"namespaces":["a","a:b"],"owners":[["a:b:k","a:b"]]}
+```
+
+4. Check the plan without moving rows. Normal engine open and WAL recovery
+   can still write to disk. The check stops at the first missing or
+   ambiguous owner, invalid decision or live destination conflict.
+
+```bash
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./data/omnikv owners.json
+```
+
+5. Review the count and decisions. Apply the changes with
+
+```bash
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./data/omnikv owners.json --apply
+```
+
+6. Verify surviving values in each namespace before resuming traffic.
+   The tool preserves absolute expirations. Each batch commits the new
+   keys and old-key deletions together. If interrupted, rerun with the
+   same plan and list order. The reported count covers remaining live
+   rows. Keep the backup until verification passes.
+
+Applying a migration or starting the first scoped write raises the
+[manifest reader requirement](storage-format.md#version-compatibility)
+to v4 before writing namespace metadata. A failed operation can leave the
+requirement in place. To return to an older binary, restore a compatible
+pre-upgrade backup into a fresh directory and reconcile subsequent writes.
+Never lower the version by editing the manifest.
 
 ## Store telemetry and sketch state
 
