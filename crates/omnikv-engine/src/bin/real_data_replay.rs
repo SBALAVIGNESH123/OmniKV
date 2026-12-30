@@ -10,8 +10,9 @@ use crc32fast::Hasher;
 use omni_engine::{OmniKV, WriteBatch};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,6 +20,7 @@ use std::time::Instant;
 type DynError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 const MARKER_FILE: &str = ".omnikv-real-data-replay";
+const MARKER: &str = "created by OmniKV real_data_replay\n";
 const DEFAULT_BATCH_SIZE: usize = 1_000;
 const DEFAULT_KEY_PREFIX: &str = "real:";
 
@@ -48,17 +50,35 @@ struct ReplayReport {
     workdir: String,
     key_mode: String,
     rows_imported: u64,
-    source_checksum: u64,
+    #[serde(flatten)]
+    source: Source,
     import_elapsed_ms: u128,
-    verify_after_import: VerifyReport,
-    verify_after_reopen: VerifyReport,
+    verify_after_import: Option<VerifyReport>,
+    verify_after_reopen: Option<VerifyReport>,
     verify_after_compaction: Option<VerifyReport>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Source {
+    input_rows: u64,
+    distinct_keys: u64,
+    collisions: u64,
+    collision_samples: Vec<Collision>,
+    #[serde(rename = "source_checksum")]
+    checksum: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Collision {
+    first_line: u64,
+    duplicate_line: u64,
 }
 
 #[derive(Debug, Serialize)]
 struct VerifyReport {
     phase: &'static str,
     rows_checked: u64,
+    stored_rows: u64,
     checksum: u64,
     mismatches: u64,
     elapsed_ms: u128,
@@ -74,65 +94,86 @@ fn main() {
 
 fn run() -> Result<(), DynError> {
     let config = parse_args(std::env::args().skip(1))?;
-    prepare_workdir(&config.workdir, config.reset)?;
-
-    let manifest_path = config.workdir.join("manifest.json");
-    let wal_path = config.workdir.join("data.wal");
-
-    let started = Instant::now();
-    let db = OmniKV::open(path_str(&manifest_path)?, path_str(&wal_path)?)?;
-    let source = import_records(&config, &db)?;
-    let import_elapsed_ms = started.elapsed().as_millis();
-    let verify_after_import = verify_records("after_import", &config, &db)?;
-    drop(db);
-
-    let db = OmniKV::open(path_str(&manifest_path)?, path_str(&wal_path)?)?;
-    let verify_after_reopen = verify_records("after_reopen", &config, &db)?;
-    let verify_after_compaction = if config.compact {
-        db.compact_sstables()?;
-        db.compact_l0_to_l1()?;
-        db.compact_l1_to_l2()?;
-        db.run_garbage_collection()?;
-        Some(verify_records("after_compaction", &config, &db)?)
-    } else {
-        None
-    };
-
-    let report = ReplayReport {
-        status: if report_passed(
-            &verify_after_import,
-            &verify_after_reopen,
-            verify_after_compaction.as_ref(),
-        ) {
-            "passed"
-        } else {
-            "failed"
-        },
+    validate_paths(&config)?;
+    let mut snapshot = snapshot_input(&config.input)?;
+    let source = preflight(&config, &mut snapshot)?;
+    let mut report = ReplayReport {
+        status: "failed",
         input: config.input.display().to_string(),
         workdir: config.workdir.display().to_string(),
         key_mode: config.key_field.as_ref().map_or_else(
             || "line-number".to_string(),
             |field| format!("json-field:{field}"),
         ),
-        rows_imported: source.rows_checked,
-        source_checksum: source.checksum,
-        import_elapsed_ms,
-        verify_after_import,
-        verify_after_reopen,
-        verify_after_compaction,
+        rows_imported: 0,
+        source,
+        import_elapsed_ms: 0,
+        verify_after_import: None,
+        verify_after_reopen: None,
+        verify_after_compaction: None,
     };
 
+    if report.source.collisions == 0 && report.source.input_rows > 0 {
+        replay(&config, &mut snapshot, &mut report)?;
+    }
     let json = serde_json::to_string_pretty(&report)?;
     if let Some(path) = &config.report {
-        fs::write(path, &json)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent_dir(path))?;
+        file.write_all(json.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path)?;
     }
     println!("{json}");
 
-    if report.status == "passed" {
+    if report.source.collisions > 0 {
+        Err(make_error(format!(
+            "{} duplicate keys, no rows imported",
+            report.source.collisions
+        )))
+    } else if report.source.input_rows == 0 {
+        Err(make_error("input contains no JSON records"))
+    } else if report.status == "passed" {
         Ok(())
     } else {
         Err(make_error("replay verification failed"))
     }
+}
+
+fn replay(config: &Config, snapshot: &mut File, report: &mut ReplayReport) -> Result<(), DynError> {
+    let _lease = prepare_workdir(&config.workdir, config.reset)?;
+    let manifest = config.workdir.join("manifest.json");
+    let wal = config.workdir.join("data.wal");
+    let started = Instant::now();
+    let db = OmniKV::open(path_str(&manifest)?, path_str(&wal)?)?;
+    report.rows_imported = import_records(config, snapshot, &db)?;
+    report.import_elapsed_ms = started.elapsed().as_millis();
+    let imported = verify_records("after_import", config, snapshot, &db)?;
+    drop(db);
+
+    let db = OmniKV::open(path_str(&manifest)?, path_str(&wal)?)?;
+    let reopened = verify_records("after_reopen", config, snapshot, &db)?;
+    let compacted = if config.compact {
+        db.compact_sstables()?;
+        db.compact_l0_to_l1()?;
+        db.compact_l1_to_l2()?;
+        db.run_garbage_collection()?;
+        Some(verify_records("after_compaction", config, snapshot, &db)?)
+    } else {
+        None
+    };
+    if report.rows_imported == report.source.input_rows
+        && imported.matches(&report.source)
+        && reopened.matches(&report.source)
+        && compacted
+            .as_ref()
+            .is_none_or(|phase| phase.matches(&report.source))
+    {
+        report.status = "passed";
+    }
+    report.verify_after_import = Some(imported);
+    report.verify_after_reopen = Some(reopened);
+    report.verify_after_compaction = compacted;
+    Ok(())
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, DynError> {
@@ -160,8 +201,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, DynError> {
             "--batch-size" => {
                 let value = take_value(&mut args, "--batch-size")?;
                 batch_size = value.parse::<usize>()?;
-                if batch_size == 0 {
-                    return Err(make_error("--batch-size must be greater than 0"));
+                if !(1..=WriteBatch::MAX_OPS).contains(&batch_size) {
+                    return Err(make_error(format!(
+                        "--batch-size must be in 1..={}",
+                        WriteBatch::MAX_OPS
+                    )));
                 }
             }
             "--no-compact" => compact = false,
@@ -199,63 +243,202 @@ fn print_usage() {
 Options:\n\
   --input PATH        JSONL input file. Each non-empty line must be valid JSON.\n\
   --workdir PATH      Fresh OmniKV work directory for replay evidence.\n\
-  --report PATH       Write the JSON report to this path as well as stdout.\n\
-  --key-field FIELD   Use a top-level JSON field as the record key.\n\
+  --report PATH       Create a new JSON report outside the workdir.\n\
+  --key-field FIELD   Use a top-level JSON field. Duplicate keys fail before import.\n\
   --key-prefix TEXT   Prefix generated keys. Default: real:\n\
-  --batch-size N      Commit every N records. Default: 1000.\n\
+  --batch-size N      Commit every N records (1-10000). Default: 1000.\n\
   --no-compact        Skip compaction and heap-GC verification.\n\
   --reset             Reuse a previously harness-marked workdir.\n\
-  --help              Show this help text."
+  --help              Show this help text.\n\n\
+With --key-field, repeated keys would overwrite earlier rows. Replay stops before\n\
+import and reports distinct_keys and collisions. Omit --key-field to keep each\n\
+line as a separate row."
     );
 }
 
-fn prepare_workdir(workdir: &Path, reset: bool) -> Result<(), DynError> {
-    if workdir.exists() {
-        let marker = workdir.join(MARKER_FILE);
-        if reset {
-            if marker.exists() || directory_is_empty(workdir)? {
-                fs::remove_dir_all(workdir)?;
-            } else {
-                return Err(make_error(format!(
-                    "refusing to reset unmarked non-empty workdir: {}",
-                    workdir.display()
-                )));
-            }
-        } else if !directory_is_empty(workdir)? {
-            return Err(make_error(format!(
-                "workdir is not empty; use a fresh directory or --reset: {}",
-                workdir.display()
-            )));
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn validate_paths(config: &Config) -> Result<(), DynError> {
+    let workdir = &config.workdir;
+    if workdir.is_symlink() || workdir.file_name().is_none() {
+        return Err(make_error(
+            "use a dedicated replay directory, not a symlink or root",
+        ));
+    }
+    let existing = workdir
+        .try_exists()?
+        .then(|| workdir.canonicalize())
+        .transpose()?;
+    if let Some(dir) = &existing
+        && (config.input.canonicalize()?.starts_with(dir)
+            || parent_dir(&config.input).canonicalize()?.starts_with(dir))
+    {
+        return Err(make_error("keep --input outside the replay workdir"));
+    }
+    if let Some(report) = &config.report {
+        if report.try_exists()? || report.is_symlink() || report.file_name().is_none() {
+            return Err(make_error("--report requires a new file"));
+        }
+        let parent = parent_dir(report).canonicalize()?;
+        if existing.is_some_and(|dir| parent.starts_with(dir))
+            || (parent_dir(workdir).try_exists()?
+                && parent_dir(workdir).canonicalize()? == parent
+                && workdir.file_name() == report.file_name())
+        {
+            return Err(make_error("keep --report outside the replay workdir"));
         }
     }
-
-    fs::create_dir_all(workdir)?;
-    fs::write(
-        workdir.join(MARKER_FILE),
-        "created by OmniKV real_data_replay\n",
-    )?;
     Ok(())
 }
 
-fn directory_is_empty(path: &Path) -> Result<bool, DynError> {
-    Ok(fs::read_dir(path)?.next().is_none())
+fn replay_file(name: &str) -> bool {
+    if matches!(
+        name,
+        MARKER_FILE
+            | "LOCK"
+            | "data.wal"
+            | "manifest.json"
+            | "manifest.json_heap.bin"
+            | "manifest.json_base.bin"
+            | "manifest.json_base.bloom"
+    ) {
+        return true;
+    }
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(3, '_');
+    let (Some(token), Some(timestamp), Some(prefix)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    token.parse::<u64>().is_ok()
+        && timestamp.parse::<u128>().is_ok()
+        && matches!(
+            (prefix, extension),
+            ("manifest.json_heap_compacted", "bin")
+                | ("manifest.json_database_compacted", "bin" | "bloom")
+                | (
+                    "manifest.json_l0_0" | "manifest.json_l1" | "manifest.json_base",
+                    "sst" | "bloom"
+                )
+        )
 }
 
-fn import_records(config: &Config, db: &Arc<OmniKV>) -> Result<VerifyReport, DynError> {
-    let started = Instant::now();
+// Hold the marker lock across the gap between closing and reopening the engine.
+fn prepare_workdir(workdir: &Path, reset: bool) -> Result<File, DynError> {
+    fs::create_dir_all(workdir)?;
+    let marker = workdir.join(MARKER_FILE);
+    if fs::read_dir(workdir)?.next().transpose()?.is_none() {
+        let mut lease = File::create_new(marker)?;
+        fs2::FileExt::try_lock_exclusive(&lease)?;
+        lease.write_all(MARKER.as_bytes())?;
+        return Ok(lease);
+    }
+    if !reset {
+        return Err(make_error(
+            "workdir is not empty, use a fresh directory or --reset",
+        ));
+    }
+    if marker.is_symlink() || !marker.is_file() {
+        return Err(make_error("refusing to reset an unmarked workdir"));
+    }
+    let mut lease = File::options().read(true).write(true).open(&marker)?;
+    fs2::FileExt::try_lock_exclusive(&lease)?;
+    let mut bytes = [0; MARKER.len()];
+    if lease.metadata()?.len() != MARKER.len() as u64
+        || lease.read_exact(&mut bytes).is_err()
+        || bytes != MARKER.as_bytes()
+    {
+        return Err(make_error("invalid replay workdir marker"));
+    }
+    let entries = fs::read_dir(workdir)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in &entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !entry.file_type()?.is_file() || !replay_file(&name) {
+            return Err(make_error(format!("unexpected workdir entry: {name}")));
+        }
+    }
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(workdir.join("LOCK"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)
+        .map_err(|e| make_error(format!("cannot lock replay workdir: {e}")))?;
+    for entry in entries {
+        if entry.file_name() != "LOCK" && entry.file_name() != MARKER_FILE {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(lease)
+}
+
+fn snapshot_input(path: &Path) -> Result<File, DynError> {
+    if !path.metadata()?.is_file() {
+        return Err(make_error("--input must be a regular JSONL file"));
+    }
+    let input = File::open(path)?;
+    let metadata = input.metadata()?;
+    let mut copy = tempfile::tempfile()?;
+    let bytes = std::io::copy(&mut (&input).take(metadata.len()), &mut copy)?;
+    let after = input.metadata()?;
+    if bytes != metadata.len()
+        || after.len() != bytes
+        || metadata.modified().ok() != after.modified().ok()
+    {
+        return Err(make_error("input changed during capture"));
+    }
+    Ok(copy)
+}
+
+fn preflight(config: &Config, snapshot: &mut File) -> Result<Source, DynError> {
+    let mut source = Source::default();
+    let mut seen = HashMap::new();
+    for record in records(config, snapshot)? {
+        let record = record?;
+        OmniKV::validate_client_key_bytes(record.key.as_bytes())
+            .map_err(|e| make_error(format!("line {}: {e}", record.line_number)))?;
+        source.input_rows += 1;
+        update_checksum(&mut source.checksum, &record.key, &record.value);
+        if config.key_field.is_some() {
+            let first = *seen.entry(record.key).or_insert(record.line_number);
+            if first != record.line_number {
+                source.collisions += 1;
+                if source.collision_samples.len() < 10 {
+                    source.collision_samples.push(Collision {
+                        first_line: first,
+                        duplicate_line: record.line_number,
+                    });
+                }
+            }
+        }
+    }
+    source.distinct_keys = source.input_rows - source.collisions;
+    Ok(source)
+}
+
+fn import_records(config: &Config, snapshot: &mut File, db: &Arc<OmniKV>) -> Result<u64, DynError> {
     let mut batch = WriteBatch::new();
     let mut rows = 0;
-    let mut checksum = 0;
+    let mut bytes = 0;
 
-    for record in records(config)? {
+    for record in records(config, snapshot)? {
         let record = record?;
-        update_checksum(&mut checksum, &record.key, &record.value);
+        bytes += record.key.len() + record.value.len();
         batch.set(&record.key, record.value)?;
         rows += 1;
 
-        if rows % config.batch_size as u64 == 0 {
+        if batch.op_count() >= config.batch_size || bytes >= 8 * 1024 * 1024 {
             db.commit_batch(&batch)?;
             batch = WriteBatch::new();
+            bytes = 0;
         }
     }
 
@@ -263,19 +446,13 @@ fn import_records(config: &Config, db: &Arc<OmniKV>) -> Result<VerifyReport, Dyn
         db.commit_batch(&batch)?;
     }
 
-    Ok(VerifyReport {
-        phase: "source_import",
-        rows_checked: rows,
-        checksum,
-        mismatches: 0,
-        elapsed_ms: started.elapsed().as_millis(),
-        samples: Vec::new(),
-    })
+    Ok(rows)
 }
 
 fn verify_records(
     phase: &'static str,
     config: &Config,
+    snapshot: &mut File,
     db: &Arc<OmniKV>,
 ) -> Result<VerifyReport, DynError> {
     let started = Instant::now();
@@ -285,10 +462,9 @@ fn verify_records(
     let mut mismatches = 0;
     let mut samples = Vec::new();
 
-    for record in records(config)? {
+    for record in records(config, snapshot)? {
         let record = record?;
         rows += 1;
-        update_checksum(&mut checksum, &record.key, &record.value);
         match db.find(&record.key, seq)? {
             Some(actual) if actual == record.value => {}
             Some(actual) => {
@@ -296,9 +472,8 @@ fn verify_records(
                 push_sample(
                     &mut samples,
                     format!(
-                        "line {} key {} value mismatch: expected {} bytes, got {} bytes",
+                        "line {} value mismatch: expected {} bytes, got {} bytes",
                         record.line_number,
-                        record.key,
                         record.value.len(),
                         actual.len()
                     ),
@@ -306,17 +481,38 @@ fn verify_records(
             }
             None => {
                 mismatches += 1;
-                push_sample(
-                    &mut samples,
-                    format!("line {} key {} missing", record.line_number, record.key),
-                );
+                push_sample(&mut samples, format!("line {} missing", record.line_number));
             }
         }
     }
 
+    let mut stored_rows = 0;
+    let mut previous: Option<String> = None;
+    let mut ordered = true;
+    db.visit_local_scan("", None, usize::MAX, |key, value| {
+        stored_rows += 1;
+        update_checksum(&mut checksum, &key, &value);
+        if previous.as_ref().is_some_and(|last| last >= &key) {
+            ordered = false;
+        }
+        previous = Some(key);
+        true
+    })?;
+    if !ordered {
+        return Err(make_error(format!(
+            "{phase}: scan returned duplicate or unordered keys"
+        )));
+    }
+    if stored_rows != rows {
+        push_sample(
+            &mut samples,
+            format!("expected {rows} rows, scanned {stored_rows}"),
+        );
+    }
     Ok(VerifyReport {
         phase,
         rows_checked: rows,
+        stored_rows,
         checksum,
         mismatches,
         elapsed_ms: started.elapsed().as_millis(),
@@ -326,32 +522,48 @@ fn verify_records(
 
 fn records(
     config: &Config,
+    snapshot: &mut File,
 ) -> Result<impl Iterator<Item = Result<ReplayRecord, DynError>>, DynError> {
-    let file = File::open(&config.input)?;
-    let reader = BufReader::new(file);
-    let key_field = config.key_field.clone();
-    let key_prefix = config.key_prefix.clone();
-
-    Ok(reader.lines().enumerate().filter_map(move |(index, line)| {
-        let line_number = index as u64 + 1;
-        Some(parse_record(
-            line_number,
-            line,
-            key_field.as_deref(),
-            &key_prefix,
-        ))
-        .filter(|result| !matches!(result, Ok(None)))
-        .map(|result| result.and_then(|record| record.ok_or_else(|| make_error("empty record"))))
+    snapshot.rewind()?;
+    let mut reader = BufReader::new(snapshot);
+    let mut line_number = 0;
+    Ok(std::iter::from_fn(move || {
+        loop {
+            line_number += 1;
+            let mut line = String::new();
+            match reader
+                .by_ref()
+                .take(omnikv_codec::MAX_VALUE_SIZE as u64 + 3)
+                .read_line(&mut line)
+            {
+                Ok(0) => return None,
+                Ok(_) => {}
+                Err(e) => return Some(Err(e.into())),
+            }
+            if line.ends_with('\n') {
+                line.pop();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+            }
+            match parse_record(line_number, line, config) {
+                Ok(None) => {}
+                result => return result.transpose(),
+            }
+        }
     }))
 }
 
 fn parse_record(
     line_number: u64,
-    line: std::io::Result<String>,
-    key_field: Option<&str>,
-    key_prefix: &str,
+    value: String,
+    config: &Config,
 ) -> Result<Option<ReplayRecord>, DynError> {
-    let value = line?.trim_end_matches('\r').to_string();
+    if value.len() > omnikv_codec::MAX_VALUE_SIZE {
+        return Err(make_error(format!(
+            "line {line_number} exceeds the value size limit"
+        )));
+    }
     if value.trim().is_empty() {
         return Ok(None);
     }
@@ -359,7 +571,13 @@ fn parse_record(
     let json: Value = serde_json::from_str(&value).map_err(|error| {
         make_error(format!("line {line_number}: invalid JSONL record: {error}"))
     })?;
-    let key = derive_key(&json, line_number, key_field, key_prefix)?;
+    let key = derive_key(
+        &json,
+        line_number,
+        config.key_field.as_deref(),
+        &config.key_prefix,
+    )
+    .map_err(|e| make_error(format!("line {line_number}: {e}")))?;
     Ok(Some(ReplayRecord {
         line_number,
         key,
@@ -405,20 +623,13 @@ fn update_checksum(checksum: &mut u64, key: &str, value: &str) {
     *checksum = checksum.wrapping_add(u64::from(hasher.finalize()));
 }
 
-fn report_passed(
-    after_import: &VerifyReport,
-    after_reopen: &VerifyReport,
-    after_compaction: Option<&VerifyReport>,
-) -> bool {
-    after_import.mismatches == 0
-        && after_reopen.mismatches == 0
-        && after_import.rows_checked == after_reopen.rows_checked
-        && after_import.checksum == after_reopen.checksum
-        && after_compaction.is_none_or(|report| {
-            report.mismatches == 0
-                && report.rows_checked == after_import.rows_checked
-                && report.checksum == after_import.checksum
-        })
+impl VerifyReport {
+    const fn matches(&self, source: &Source) -> bool {
+        self.mismatches == 0
+            && self.rows_checked == source.input_rows
+            && self.stored_rows == source.distinct_keys
+            && self.checksum == source.checksum
+    }
 }
 
 fn push_sample(samples: &mut Vec<String>, sample: String) {
@@ -434,4 +645,46 @@ fn path_str(path: &Path) -> Result<&str, DynError> {
 
 fn make_error(message: impl Into<String>) -> DynError {
     std::io::Error::other(message.into()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_checks_the_captured_source_and_all_stored_rows() -> Result<(), DynError> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input.jsonl");
+        fs::write(&input, "42\n76")?;
+        let config = parse_args(["--input".to_owned(), path_str(&input)?.to_owned()].into_iter())?;
+        let mut snapshot = snapshot_input(&input)?;
+        let source = preflight(&config, &mut snapshot)?;
+        fs::write(&input, "0")?;
+        let db = OmniKV::open(
+            path_str(&dir.path().join("manifest.json"))?,
+            path_str(&dir.path().join("data.wal"))?,
+        )?;
+        assert_eq!(import_records(&config, &mut snapshot, &db)?, 2);
+        let mut check = || verify_records("test", &config, &mut snapshot, &db);
+        assert!(check()?.matches(&source));
+
+        let mut extra = WriteBatch::new();
+        extra.set("outside-prefix", "42".into())?;
+        db.commit_batch(&extra)?;
+        let phase = check()?;
+        assert_eq!(phase.mismatches, 0);
+        assert_eq!(phase.stored_rows, 3);
+        assert!(!phase.matches(&source));
+
+        let mut replace = WriteBatch::new();
+        replace.delete("real:00000000000000000001")?;
+        replace.set("real:00000000000000000002", "77".into())?;
+        db.commit_batch(&replace)?;
+        let phase = check()?;
+        assert_eq!(phase.stored_rows, 2);
+        assert_eq!(phase.mismatches, 2);
+        assert_ne!(phase.checksum, source.checksum);
+        assert!(!phase.matches(&source));
+        Ok(())
+    }
 }

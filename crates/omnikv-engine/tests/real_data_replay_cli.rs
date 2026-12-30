@@ -1,5 +1,236 @@
 use serde_json::Value;
+use std::fs;
+use std::path::Path;
 use std::process::Command;
+
+fn command(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_real_data_replay"));
+    cmd.arg("--input")
+        .arg(root.join("events.jsonl"))
+        .arg("--workdir")
+        .arg(root.join("db"));
+    cmd
+}
+
+#[test]
+fn key_collisions_abort_before_reset_and_report_original_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("events.jsonl");
+    fs::write(&input, r#"{"id":"keep"}"#).unwrap();
+    assert!(command(root).output().unwrap().status.success());
+    let manifest = root.join("db/manifest.json");
+    let original = fs::read(&manifest).unwrap();
+    for batch in ["1", "1000"] {
+        for (n, duplicate) in [r#"{"id":1}"#, r#"{"id":1,"new":true}"#, r#"{"id":"1"}"#]
+            .iter()
+            .enumerate()
+        {
+            let report = root.join(format!("{batch}-{n}.json"));
+            let data = [r#"{"id":1}"#, "", r#"{"id":"two"}"#, duplicate, duplicate].join("\r\n");
+            fs::write(&input, &data).unwrap();
+            let output = command(root)
+                .args([
+                    "--reset",
+                    "--key-field",
+                    "id",
+                    "--batch-size",
+                    batch,
+                    "--report",
+                ])
+                .arg(&report)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                json,
+                serde_json::from_slice::<Value>(&fs::read(report).unwrap()).unwrap()
+            );
+            assert_eq!(json["status"], "failed");
+            assert_eq!(json["input_rows"], 4);
+            assert_eq!(json["rows_imported"], 0);
+            assert_eq!(json["distinct_keys"], 2);
+            assert_eq!(json["collisions"], 2);
+            assert_eq!(
+                json["collision_samples"],
+                serde_json::json!([
+                    {"first_line":1,"duplicate_line":4},{"first_line":1,"duplicate_line":5}
+                ])
+            );
+            assert!(json["verify_after_import"].is_null());
+            assert_eq!(fs::read(&manifest).unwrap(), original);
+            assert_eq!(fs::read_to_string(&input).unwrap(), data);
+        }
+    }
+}
+
+#[test]
+fn duplicate_values_in_line_number_mode_survive_reset_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("events.jsonl"), "42\n\n42\n").unwrap();
+    for _ in 0..2 {
+        let output = command(root)
+            .args(["--reset", "--no-compact"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["distinct_keys"], 2);
+        assert_eq!(json["collisions"], 0);
+        assert_eq!(json["verify_after_reopen"]["stored_rows"], 2);
+        assert!(json["verify_after_compaction"].is_null());
+    }
+}
+
+#[test]
+fn empty_or_invalid_input_cannot_discard_a_previous_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("events.jsonl");
+    fs::write(&input, "42").unwrap();
+    assert!(command(root).output().unwrap().status.success());
+    let manifest = root.join("db/manifest.json");
+    let original = fs::read(&manifest).unwrap();
+    for invalid in ["", " \r\n", "{\"id\":1}\n{", "{\"id\":1}\n{}"] {
+        fs::write(&input, invalid).unwrap();
+        let output = command(root)
+            .args(["--reset", "--key-field", "id", "--batch-size", "1"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+    }
+    fs::remove_file(input).unwrap();
+    assert!(
+        !command(root)
+            .arg("--reset")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+}
+
+#[test]
+fn report_and_reset_cannot_clobber_source_or_live_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("events.jsonl");
+    fs::write(&input, "42").unwrap();
+    for path in [&input, &root.join("db")] {
+        assert!(
+            !command(root)
+                .arg("--report")
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert_eq!(fs::read_to_string(&input).unwrap(), "42");
+    assert!(!root.join("db").exists());
+    assert!(command(root).output().unwrap().status.success());
+    let manifest = root.join("db/manifest.json");
+    let original = fs::read(&manifest).unwrap();
+    let database = omni_engine::OmniKV::open(
+        manifest.to_str().unwrap(),
+        root.join("db/data.wal").to_str().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !command(root)
+            .arg("--reset")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    drop(database);
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    let nested = root.join("db/data.wal");
+    fs::write(&nested, "123").unwrap();
+    let result = command(root)
+        .arg("--input")
+        .arg(&nested)
+        .arg("--reset")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "123");
+    fs::write(root.join("db/manifest.json_unrelated.bin"), "keep").unwrap();
+    assert!(
+        !command(root)
+            .arg("--reset")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(root.join("db/manifest.json_unrelated.bin")).unwrap(),
+        "keep"
+    );
+}
+
+#[test]
+fn refuses_reserved_keys_oversized_batches_and_reused_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("events.jsonl"), r#"{"id":"__sys__/raft/meta"}"#).unwrap();
+    for args in [
+        &["--key-field", "id", "--key-prefix", ""][..],
+        &["--batch-size", "10001"],
+        &["--batch-size", "0"],
+    ] {
+        let output = command(root).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(!root.join("db").exists());
+    }
+    let report = root.join("existing.json");
+    fs::write(&report, "previous run").unwrap();
+    assert!(
+        !command(root)
+            .arg("--report")
+            .arg(&report)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(report).unwrap(), "previous run");
+    assert!(!root.join("db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_rejects_a_symlink_to_a_marked_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("events.jsonl"), "42").unwrap();
+    assert!(command(root).output().unwrap().status.success());
+    let original = root.join("original");
+    fs::rename(root.join("db"), &original).unwrap();
+    std::os::unix::fs::symlink(&original, root.join("db")).unwrap();
+    assert!(
+        !command(root)
+            .arg("--reset")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(root.join("db").is_symlink());
+    assert!(original.join("manifest.json").is_file());
+}
 
 #[test]
 fn real_data_replay_imports_reopens_and_compacts_jsonl() {
@@ -44,6 +275,20 @@ fn real_data_replay_imports_reopens_and_compacts_jsonl() {
         serde_json::from_slice(&output.stdout).expect("stdout should be JSON report");
     assert_eq!(report_json["status"], "passed");
     assert_eq!(report_json["rows_imported"], 3);
+    assert_eq!(report_json["input_rows"], 3);
+    assert_eq!(report_json["distinct_keys"], 3);
+    assert_eq!(report_json["collisions"], 0);
+    for phase in [
+        "verify_after_import",
+        "verify_after_reopen",
+        "verify_after_compaction",
+    ] {
+        assert_eq!(report_json[phase]["stored_rows"], 3);
+        assert_eq!(
+            report_json[phase]["checksum"],
+            report_json["source_checksum"]
+        );
+    }
     assert_eq!(report_json["verify_after_import"]["mismatches"], 0);
     assert_eq!(report_json["verify_after_reopen"]["mismatches"], 0);
     assert_eq!(

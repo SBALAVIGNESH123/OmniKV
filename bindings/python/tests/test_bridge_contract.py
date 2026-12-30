@@ -1,7 +1,37 @@
+import base64
+import json
+from pathlib import Path
 import tempfile
 
 import omnikv
 import pytest
+
+
+def test_upgrade_legacy_namespaces_from_wal(tmp_path, monkeypatch) -> None:
+    # Written by the Python bridge at 54dd710 with relative manifest paths.
+    fixture = Path(__file__).with_name("legacy_store.json")
+    files = json.loads(fixture.read_text(encoding="utf-8"))
+    monkeypatch.chdir(tmp_path)
+    for name in (
+        "manifest.json",
+        "manifest.json_base.bin",
+        "manifest.json_base.bloom",
+        "manifest.json_heap.bin",
+        "wal.bin",
+    ):
+        Path(name).write_bytes(base64.b64decode(files[name], validate=True))
+
+    with pytest.raises(RuntimeError, match="require migration"):
+        omnikv.EmbeddedOmniKv.open(".", "a")
+    db = omnikv.EmbeddedOmniKv.open_upgrading(".", "a")
+    assert db.get("k") == "old"
+    assert db.get("event/1:2") is None
+    db.close()
+
+    reopened = omnikv.open_embedded(".", namespace="b")
+    assert reopened.get("event/1:2") == "second"
+    assert reopened.get("k") is None
+    reopened.close()
 
 
 def test_upgrading_open_on_fresh_and_current_stores(tmp_path) -> None:
@@ -52,9 +82,7 @@ def test_python_bridge_contract_survives_reopen() -> None:
         assert isinstance(sequence, int)
         assert sequence > 0
         assert db.get("stream/a") == "payload-1"
-        assert db.scan_prefix("stream/") == [
-            {"key": "stream/a", "value": "payload-1"}
-        ]
+        assert db.scan_prefix("stream/") == [{"key": "stream/a", "value": "payload-1"}]
         assert db.stats()["sequence"] >= sequence
 
         db.sync()

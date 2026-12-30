@@ -35,6 +35,7 @@ struct Faults {
     resume_snapshot: tokio::sync::Notify,
     lose_raw_reply: AtomicBool,
     lose_final_reply: AtomicBool,
+    raw_frames: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, bool)>>>,
     replace_stream: std::sync::Mutex<Option<std::sync::Weak<OmniRaft>>>,
     snapshot_requests: AtomicUsize,
     recovery: std::sync::OnceLock<recovery::Trace>,
@@ -47,6 +48,24 @@ struct Faults {
 }
 
 impl Faults {
+    fn drop_final_ack(&self) {
+        self.raw_frames.set(std::sync::Mutex::default()).unwrap();
+        self.lose_final_reply.store(true, Ordering::SeqCst);
+    }
+
+    fn check_final_retry(&self, chunks: usize) {
+        assert!(!self.lose_final_reply.load(Ordering::SeqCst));
+        assert_eq!(self.json_chunks.load(Ordering::SeqCst), 1);
+        let mut expected: Vec<_> = (1..chunks)
+            .map(|n| ((n * snapshot_wire::CHUNK_BYTES) as u64, n == chunks - 1))
+            .collect();
+        expected.push(*expected.last().unwrap());
+        let frames = self.raw_frames.get().unwrap().lock().unwrap();
+        assert_eq!(*frames, expected, "only the final frame should repeat");
+        assert_eq!(self.snapshot_requests.load(Ordering::SeqCst), chunks + 1);
+        assert_eq!(self.raw_replies.load(Ordering::SeqCst), chunks);
+    }
+
     fn trace_snapshots(&self) {
         let trace = recovery::Trace::new(std::time::Instant::now(), Duration::ZERO);
         assert!(self.recovery.set(trace).is_ok());
@@ -81,7 +100,7 @@ impl Faults {
         let (req, done) = if replace.is_some()
             || limited
             || self.lose_raw_reply.load(Ordering::SeqCst)
-            || self.lose_final_reply.load(Ordering::SeqCst)
+            || self.raw_frames.get().is_some()
         {
             let (parts, body) = req.into_parts();
             let bytes = axum::body::to_bytes(body, crate::raft_routes::MAX_RAFT_RPC_BODY_BYTES)
@@ -93,6 +112,9 @@ impl Faults {
             let mut frame =
                 snapshot_wire::decode_with_limit(&bytes, snapshot_wire::MAX_CHUNK_BYTES).unwrap();
             let done = frame.done;
+            if let Some(frames) = self.raw_frames.get() {
+                frames.lock().unwrap().push((frame.offset, done));
+            }
             if let Some(receiver) = replace {
                 assert_eq!(frame.offset, snapshot_wire::CHUNK_BYTES as u64);
                 // A new stream evicts the acknowledged prefix before this frame arrives.
@@ -1716,17 +1738,17 @@ fn snapshot_restarts_when_the_final_frame_has_no_stream_or_installed_tail() {
 
 #[test]
 fn snapshot_recovers_after_losing_the_final_acknowledgement() {
-    check_snapshot_transfer(TransferFault::FinalReply, 1_000);
+    check_snapshot_transfer(TransferFault::FinalReply, 5_000);
 }
 
 #[test]
 fn snapshot_retries_only_the_unacknowledged_frame_of_a_split_chunk() {
-    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 2_000, Some(1024), None);
+    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 5_000, Some(1024), None);
 }
 
 #[test]
 fn snapshot_recognizes_a_retried_tail_larger_than_the_default_limit() {
-    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 2_000, Some(1024), Some(1024));
+    check_snapshot_transfer_with_sizes(TransferFault::FinalReply, 5_000, Some(1024), Some(1024));
 }
 
 #[test]
@@ -1954,7 +1976,7 @@ fn check_snapshot_transfer_with_sizes(
             *faults.replace_stream.lock().unwrap() = Some(Arc::downgrade(&learner.raft));
         }
         TransferFault::MiddleReply => faults.lose_raw_reply.store(true, Ordering::SeqCst),
-        TransferFault::FinalReply => faults.lose_final_reply.store(true, Ordering::SeqCst),
+        TransferFault::FinalReply => faults.drop_final_ack(),
         #[cfg(feature = "snapshot-install-tests")]
         TransferFault::SlowInstall(duration) => {
             delay = Some(InstallDelay::new(duration, Arc::clone(faults)));
@@ -1992,12 +2014,7 @@ fn check_snapshot_transfer_with_sizes(
             );
             assert_eq!(faults.raw_replies.load(Ordering::SeqCst), chunks - 1);
         }
-        TransferFault::FinalReply => {
-            assert!(!faults.lose_final_reply.load(Ordering::SeqCst));
-            assert_eq!(faults.json_chunks.load(Ordering::SeqCst), 1);
-            assert_eq!(requests, chunks + 1, "only the final chunk should repeat");
-            assert_eq!(faults.raw_replies.load(Ordering::SeqCst), chunks);
-        }
+        TransferFault::FinalReply => faults.check_final_retry(chunks),
         #[cfg(feature = "snapshot-install-tests")]
         TransferFault::SlowInstall(duration) => {
             delay.as_ref().unwrap().check_installation(chunks);
