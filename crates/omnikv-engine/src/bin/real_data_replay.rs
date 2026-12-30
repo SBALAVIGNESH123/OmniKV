@@ -249,7 +249,10 @@ Options:\n\
   --batch-size N      Commit every N records (1-10000). Default: 1000.\n\
   --no-compact        Skip compaction and heap-GC verification.\n\
   --reset             Reuse a previously harness-marked workdir.\n\
-  --help              Show this help text."
+  --help              Show this help text.\n\n\
+With --key-field, repeated keys would overwrite earlier rows. Replay stops before\n\
+import and reports distinct_keys and collisions. Omit --key-field to keep each\n\
+line as a separate row."
     );
 }
 
