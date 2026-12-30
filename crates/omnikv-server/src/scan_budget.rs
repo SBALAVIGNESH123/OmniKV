@@ -221,6 +221,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn rest_contract_http2_final_frame_can_outlive_the_body() {
+        use http_body::Body;
+        use std::{future::poll_fn, pin::Pin};
+
+        let pool = ScanBudget::new(1);
+        let mut body = pool.try_rest().unwrap().http2_body(vec![7; 64]);
+        let last = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(body.is_end_stream());
+        assert!(
+            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
+        assert_eq!(pool.in_flight(), 0);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib - 1);
+        drop(body);
+        assert_eq!(pool.in_flight(), 0);
+        tokio::time::sleep(crate::TCP_REPLY_TIMEOUT * 2).await;
+        assert_eq!(last.data_ref().unwrap().as_ref(), &[7; 64]);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib - 1);
+        drop(last);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rest_contract_http2_progress_does_not_extend_the_reply_deadline() {
         use http_body::Body;
         use std::{future::poll_fn, pin::Pin, task::Context, time::Duration};
