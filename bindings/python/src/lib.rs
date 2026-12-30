@@ -48,6 +48,16 @@ impl PyEmbeddedOmniKv {
         open_embedded(data_dir, namespace)
     }
 
+    /// Upgrade unambiguous legacy rows before opening. Back up the store first.
+    #[staticmethod]
+    #[pyo3(signature = (data_dir, namespace = "sketchlog"))]
+    pub fn open_upgrading(py: Python<'_>, data_dir: &str, namespace: &str) -> PyResult<Self> {
+        let config = EmbeddedConfig::new(data_dir).namespace(namespace);
+        py.detach(move || NativeEmbeddedOmniKv::open_upgrading(config))
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
+
     /// Open an embedded `OmniKV` directory without a namespace.
     #[staticmethod]
     pub fn open_dir(data_dir: &str) -> PyResult<Self> {

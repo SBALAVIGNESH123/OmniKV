@@ -1,15 +1,16 @@
 use super::{EmbeddedError, MANIFEST_FILE, WAL_FILE, valid_name};
 use crate::{MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES as FORMAT, OmniKV, WriteBatch};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 // Adjacent ranges. '!' cannot occur in a validated namespace.
 pub(super) const LEGACY: &str = "__omnikv_ns:";
 pub(super) const PREFIX: &str = "__omnikv_ns;";
 pub(super) const RESERVED_END: &str = "__omnikv_ns<";
 const READY: &str = "v2";
-const MIGRATION_REQUIRED: &str =
-    "legacy embedded namespaces require offline migration (see docs/embedded-api.md)";
+const MIGRATION_REQUIRED: &str = "legacy embedded namespaces require migration with open_upgrading or a plan (see docs/embedded-api.md)";
 
 fn error(message: &str) -> EmbeddedError {
     EmbeddedError::Storage(message.into())
@@ -117,7 +118,7 @@ impl<'a> Owners<'a> {
                 "ambiguous legacy suffix {suffix:?}, specify its owner"
             )));
         }
-        if !self.names.contains(name) {
+        if !self.names.is_empty() && !self.names.contains(name) {
             return Err(error(&format!("undeclared namespace {name:?}")));
         }
         Ok(format!("{PREFIX}{name}!{key}"))
@@ -131,7 +132,106 @@ fn application_key<'a>(suffix: &'a str, name: &str) -> Option<&'a str> {
         .filter(|key| !key.is_empty())
 }
 
+fn open_existing(dir: &Path) -> Result<Arc<OmniKV>, EmbeddedError> {
+    let manifest = dir.join(MANIFEST_FILE);
+    if !manifest.is_file() {
+        return Err(error("expected an existing embedded manifest.json"));
+    }
+    let wal = dir.join(WAL_FILE);
+    Ok(OmniKV::open(
+        manifest
+            .to_str()
+            .ok_or_else(|| error("invalid manifest path"))?,
+        wal.to_str().ok_or_else(|| error("invalid WAL path"))?,
+    )?)
+}
+
+pub(super) fn upgrade_unique(db: &Arc<OmniKV>, apply: bool) -> Result<usize, EmbeddedError> {
+    let owners = Owners {
+        names: BTreeSet::new(),
+        decisions: BTreeMap::new(),
+    };
+    owners.run(db, "migrating:auto-v2", apply)
+}
+
 impl NamespacePlan {
+    /// Restore a backup for inspection in a new directory. Never overwrite an existing path.
+    pub fn stage_backup(
+        archive: &Path,
+        target: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<(), EmbeddedError> {
+        let archive = archive
+            .to_str()
+            .ok_or_else(|| error("invalid archive path"))?;
+        let dir = target
+            .to_str()
+            .ok_or_else(|| error("invalid target path"))?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(target)
+            .map_err(|e| EmbeddedError::Io(format!("create fresh target: {e}")))?;
+        match passphrase {
+            Some(pass) => super::restore_encrypted_backup(archive, dir, pass),
+            None => super::restore_backup(archive, dir),
+        }
+        .map_err(EmbeddedError::Backup)
+    }
+
+    /// Check or migrate only when every live legacy row has exactly one valid split.
+    pub fn migrate_unique(dir: &Path, apply: bool) -> Result<usize, EmbeddedError> {
+        upgrade_unique(&open_existing(dir)?, apply)
+    }
+
+    /// Export retained versions newest first. Stop at deletion, expiry or the readable floor.
+    /// Output includes values. Discard partial output on error.
+    pub fn export_history(
+        dir: &Path,
+        suffix: &str,
+        mut out: impl Write,
+    ) -> Result<usize, EmbeddedError> {
+        let source = format!("{LEGACY}{suffix}");
+        if source.len() > crate::MAX_KEY_SIZE
+            || !suffix
+                .match_indices(':')
+                .any(|(i, _)| i + 1 < suffix.len() && valid_name(&suffix[..i]))
+        {
+            return Err(error("invalid legacy namespace suffix"));
+        }
+        let db = open_existing(dir)?;
+        let floor = db.load_roots().manifest.read_seq_floor;
+        let snapshot = db.local_snapshot_guard()?;
+        let mut at = snapshot.sequence();
+        let mut count = 0;
+        while at >= floor {
+            let Some((sequence, value, expires_at)) = db.find_version_with_expiry(&source, at)?
+            else {
+                break;
+            };
+            if sequence < floor {
+                break;
+            }
+            let row = serde_json::json!({
+                "suffix": suffix, "sequence": sequence, "expires_at": expires_at, "value": value
+            });
+            serde_json::to_writer(&mut out, &row).map_err(|e| EmbeddedError::Io(e.to_string()))?;
+            out.write_all(b"\n")
+                .map_err(|e| EmbeddedError::Io(e.to_string()))?;
+            count += 1;
+            let Some(previous) = sequence.checked_sub(1) else {
+                break;
+            };
+            at = previous;
+        }
+        out.flush().map_err(|e| EmbeddedError::Io(e.to_string()))?;
+        Ok(count)
+    }
+
     fn pending_marker(&self) -> Result<String, EmbeddedError> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use sha2::{Digest, Sha256};
@@ -147,22 +247,16 @@ impl NamespacePlan {
     /// an interrupted migration, supply the same plan, including list order.
     pub fn migrate(&self, dir: &Path, apply: bool) -> Result<usize, EmbeddedError> {
         let owners = Owners::new(self)?;
-        let manifest = dir.join(MANIFEST_FILE);
-        if !manifest.is_file() {
-            return Err(error("expected an existing embedded manifest.json"));
-        }
-        let wal = dir.join(WAL_FILE);
-        let db = OmniKV::open(
-            manifest
-                .to_str()
-                .ok_or_else(|| error("invalid manifest path"))?,
-            wal.to_str().ok_or_else(|| error("invalid WAL path"))?,
-        )?;
-        let pending = self.pending_marker()?;
-        let state = marker(&db)?;
+        owners.run(&open_existing(dir)?, &self.pending_marker()?, apply)
+    }
+}
+
+impl Owners<'_> {
+    fn run(&self, db: &Arc<OmniKV>, pending: &str, apply: bool) -> Result<usize, EmbeddedError> {
+        let state = marker(db)?;
         if let Some(value) = &state
             && value != READY
-            && value != &pending
+            && value != pending
         {
             return Err(error(
                 "different migration plan or unknown namespace format",
@@ -173,8 +267,8 @@ impl NamespacePlan {
         let seq = snapshot.sequence();
         let mut cursor = db.prefix_cursor(LEGACY, seq)?;
         let mut count = 0;
-        while let Some((key, value, _)) = cursor.try_next_with_expiry(&db)? {
-            let dest = owners.destination(&key)?;
+        while let Some((key, value, _)) = cursor.try_next_with_expiry(db)? {
+            let dest = self.destination(&key)?;
             if value.len() > crate::MAX_VALUE_SIZE || dest.len() > crate::MAX_KEY_SIZE {
                 return Err(error("legacy record exceeds the storage limits"));
             }
@@ -185,21 +279,21 @@ impl NamespacePlan {
             }
             count += 1;
         }
-        if !apply || (count == 0 && state.as_deref() != Some(&pending)) {
+        if !apply || (count == 0 && state.as_deref() != Some(pending)) {
             return Ok(count);
         }
         let trigger = db.compaction_policy()?.l0_compaction_trigger;
         if db.sstable_count() >= trigger {
             db.compact_l0_to_l1()?;
         }
-        if state.as_deref() != Some(&pending) {
-            write_marker(&db, &pending)?;
+        if state.as_deref() != Some(pending) {
+            write_marker(db, pending)?;
         }
         cursor.reset();
         let mut batch = WriteBatch::new();
         let mut bytes = 0;
-        while let Some((key, value, expiry)) = cursor.try_next_with_expiry(&db)? {
-            let dest = owners.destination(&key)?;
+        while let Some((key, value, expiry)) = cursor.try_next_with_expiry(db)? {
+            let dest = self.destination(&key)?;
             bytes += key.len() + dest.len() + value.len();
             batch.set_with_expiry(&dest, value, expiry)?;
             batch.delete(&key)?;
@@ -222,7 +316,7 @@ impl NamespacePlan {
         if !db.scan_prefix_limit(LEGACY, db.get_seq(), 1)?.is_empty() {
             return Err(error("legacy rows remain, resume the migration"));
         }
-        activate(&db)?;
+        activate(db)?;
         Ok(count)
     }
 }
@@ -256,6 +350,42 @@ mod tests {
     }
 
     #[test]
+    fn automatic_upgrade_resumes_only_its_own_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = OmniKV::open(
+            dir.path().join(MANIFEST_FILE).to_str().unwrap(),
+            dir.path().join(WAL_FILE).to_str().unwrap(),
+        )
+        .unwrap();
+        write_marker(&db, "migrating:auto-v2").unwrap();
+        let mut batch = WriteBatch::new();
+        batch.set("__omnikv_ns;a!one", "first".into()).unwrap();
+        batch.set("__omnikv_ns:a:two", "second".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        drop(db);
+        let manual = NamespacePlan {
+            namespaces: vec!["a".into()],
+            owners: vec![],
+        };
+        assert!(manual.migrate(dir.path(), true).is_err());
+        assert_eq!(NamespacePlan::migrate_unique(dir.path(), true).unwrap(), 1);
+        let db = open_existing(dir.path()).unwrap();
+        assert!(check_open(&db).unwrap());
+        assert_eq!(
+            db.find_latest_internal("__omnikv_ns;a!one")
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            db.find_latest_internal("__omnikv_ns;a!two")
+                .unwrap()
+                .as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
     fn interrupted_migration_requires_the_same_plan_and_preserves_absolute_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let open = || {
@@ -283,6 +413,7 @@ mod tests {
             owners: vec![],
         };
         assert!(changed.migrate(dir.path(), true).is_err());
+        assert!(NamespacePlan::migrate_unique(dir.path(), true).is_err());
         assert_eq!(plan.migrate(dir.path(), true).unwrap(), 1);
         let db = open();
         let mut cursor = db.prefix_cursor("__omnikv_ns;a!", db.get_seq()).unwrap();

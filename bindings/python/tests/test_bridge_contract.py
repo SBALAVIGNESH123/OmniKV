@@ -4,6 +4,16 @@ import omnikv
 import pytest
 
 
+def test_upgrading_open_on_fresh_and_current_stores(tmp_path) -> None:
+    path = str(tmp_path)
+    db = omnikv.EmbeddedOmniKv.open_upgrading(path, "a:b")
+    db.put("k", "original")
+    db.close()
+    again = omnikv.EmbeddedOmniKv.open_upgrading(path, "a:b")
+    assert again.get("k") == "original"
+    again.close()
+
+
 def test_colon_namespaces_and_root_have_separate_keys(tmp_path) -> None:
     root = omnikv.EmbeddedOmniKv.open_dir(str(tmp_path))
     a = root.scoped("a")

@@ -273,6 +273,16 @@ pub struct EmbeddedOmniKv {
 impl EmbeddedOmniKv {
     /// Open an embedded database from config.
     pub fn open(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
+        Self::open_inner(config, false)
+    }
+
+    /// Upgrade unambiguous legacy namespace rows under the database lock before opening.
+    /// Back up first. Use only if the legacy prefix was exclusively used by scoped handles.
+    pub fn open_upgrading(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
+        Self::open_inner(config, true)
+    }
+
+    fn open_inner(config: EmbeddedConfig, upgrade: bool) -> Result<Self, EmbeddedError> {
         let namespace = validate_namespace(config.namespace)?;
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|err| EmbeddedError::Io(format!("create data dir: {err}")))?;
@@ -280,11 +290,13 @@ impl EmbeddedOmniKv {
         let manifest_path = config.data_dir.join(MANIFEST_FILE);
         let wal_path = config.data_dir.join(WAL_FILE);
         let db = OmniKV::open(&path_string(&manifest_path), &path_string(&wal_path))?;
-        let ready = namespaces::check_open(&db)?;
-
         if let Some(policy) = config.compaction_policy {
             db.set_compaction_policy(policy)?;
         }
+        if upgrade {
+            namespaces::upgrade_unique(&db, true)?;
+        }
+        let ready = namespaces::check_open(&db)?;
 
         Ok(Self {
             catalog: Arc::new(Catalog::new(db.clone())),

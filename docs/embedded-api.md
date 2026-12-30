@@ -43,53 +43,102 @@ tenant_b.put("streams/api/latest-p95", "97.2")?;
 
 ## Upgrade existing namespaces
 
-Earlier releases stored `__omnikv_ns:<name>:<key>`. Both examples above
-produced `__omnikv_ns:a:b:k`. The surviving value alone cannot identify
-its owner or reconstruct an overwritten value. Check application records
-and older backups before assigning ownership.
+Earlier releases stored `__omnikv_ns:<name>:<key>`. Both `a` + `b:k` and
+`a:b` + `k` produced `__omnikv_ns:a:b:k`. The value alone cannot identify
+its owner. Check application records and backups before assigning ownership.
 
-The Rust and Python facades refuse to open directories with live legacy
-rows or an unfinished migration. This includes restored older backups.
-Run the offline tool from the repository root against an embedded store
-with `manifest.json`. Keep the application stopped throughout.
+Ordinary Rust and Python opens refuse live legacy rows and incomplete
+migrations. Upgrades are explicit and require exclusive access. Run the
+commands below from the repository root. Never apply them to a Raft replica.
 
-1. Make and verify a backup with the previous release. Rehearse on a
-   restored copy in a fresh directory. Allow space for rewritten values,
-   WAL and compaction. Never run this on a live server or a Raft replica.
-2. Inventory all historical namespaces, including retired names. Check
-   for unscoped data in both reserved ranges. If you have raw keys there,
-   export and rename them with the old application first. A raw key
-   matching a legacy namespace is indistinguishable from a scoped row.
-3. Save a plan as `owners.json`. Supply the complete list. When two
-   valid splits exist, the tool requires an explicit decision even if
-   you listed only one of the possible names.
-   Each pair in `owners` gives the entire suffix after `__omnikv_ns:`
-   followed by its chosen namespace. This example assigns the surviving
-   value to namespace `a:b`, key `k`.
+### Rehearse on a copy
+
+Make and verify a backup with the previous release. Allow extra disk for
+the restored copy, rewritten values, WAL and compaction. The staging
+command restores a plain backup into a new directory and refuses an
+existing target. Use a trusted parent directory. For an encrypted archive,
+use `NamespacePlan::stage_backup(archive, target, Some(passphrase))` in Rust.
+
+```bash
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- --stage backup.tar.gz ./candidate
+```
+
+The source may keep serving traffic during rehearsal. For a real cutover,
+stop writes before the final backup and keep them stopped through
+verification and switching directories. Changes after the backup do not
+follow the copy. Once writes resume on the new store, going back to the
+original requires reconciling those writes.
+
+Check for unscoped data in both reserved ranges first. A raw key matching
+a legacy namespace is indistinguishable from a scoped row. Export and
+rename such keys with the old application before upgrading.
+
+### Upgrade unambiguous rows
+
+If every live legacy key has one valid split, no inventory file is needed.
+Check first, then apply. These commands still perform normal engine open
+and WAL recovery. Only the second command migrates rows.
+
+```bash
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate --auto
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate --auto --apply
+```
+
+Alternatively, Rust callers can use `EmbeddedOmniKv::open_upgrading(config)`
+and Python callers can use `omnikv.EmbeddedOmniKv.open_upgrading(path, "a")`.
+This checks and migrates the entire directory before returning a handle.
+Rerun the same operation after an interruption. If any row has multiple
+valid splits, automatic preflight stops before rewriting any namespace rows.
+
+### Inspect a collision before applying a plan
+
+Export retained versions of one legacy suffix **before migrating or
+compacting**. Use a new private file outside the database. It contains
+plaintext values even if the original backup was encrypted. Discard
+partial output on error.
+
+```bash
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate --export-history 'a:b:k' ./versions.jsonl
+```
+
+Each JSON line contains the suffix, sequence, absolute Unix expiry
+(`0` means no expiry) and value, newest first. The walk stops at a
+visible delete, expired version or the snapshot floor. Compaction can
+leave gaps or only one version. A sequence identifies a write, never
+its owner. Verify ownership against independent evidence before restoring
+an earlier value to its own key. Preserve its original expiry. If the
+version is gone, look for an earlier backup or application log.
+
+### Resolve ambiguous rows
+
+Save a plan as `owners.json`. List the historical namespaces, including
+retired names. When two valid splits exist, the tool requires an explicit
+decision even if you list only one possible name. Each pair in `owners`
+gives the entire suffix after `__omnikv_ns:` followed by the chosen
+namespace. This example assigns the current value to `a:b`, key `k`.
 
 ```json
 {"namespaces":["a","a:b"],"owners":[["a:b:k","a:b"]]}
 ```
 
-4. Check the plan without moving rows. Normal engine open and WAL recovery
-   can still write to disk. The check stops at the first missing or
-   ambiguous owner, invalid decision or live destination conflict.
+Check the plan without moving rows. The check stops at the first missing
+or ambiguous owner, invalid decision or live destination conflict.
 
 ```bash
-cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./data/omnikv owners.json
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate owners.json
 ```
 
-5. Review the count and decisions. Apply the changes with
+Review the count and decisions, then apply the plan.
 
 ```bash
-cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./data/omnikv owners.json --apply
+cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate owners.json --apply
 ```
 
-6. Verify surviving values in each namespace before resuming traffic.
-   The tool preserves absolute expirations. Each batch commits the new
-   keys and old-key deletions together. If interrupted, rerun with the
-   same plan and list order. The reported count covers remaining live
-   rows. Keep the backup until verification passes.
+Verify surviving values in each namespace before resuming traffic.
+The tool preserves absolute expirations. Each batch commits the new
+keys and old-key deletions together. If interrupted, rerun with the
+same plan and list order. The reported count covers remaining live
+rows. Keep the backup until verification passes.
 
 Applying a migration or starting the first scoped write raises the
 [manifest reader requirement](storage-format.md#version-compatibility)

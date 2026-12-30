@@ -6705,6 +6705,16 @@ impl OmniKV {
         target_key: &str,
         read_seq: u64,
     ) -> Result<Option<(u64, String)>, OmniError> {
+        Ok(self
+            .find_version_with_expiry(target_key, read_seq)?
+            .map(|(seq, value, _)| (seq, value)))
+    }
+
+    pub(crate) fn find_version_with_expiry(
+        &self,
+        target_key: &str,
+        read_seq: u64,
+    ) -> Result<Option<(u64, String, u64)>, OmniError> {
         let start_time = std::time::Instant::now();
         let target_key = string_to_key(target_key);
         let now = std::time::SystemTime::now()
@@ -6816,7 +6826,7 @@ impl OmniKV {
                 let _ = lock.record(start_time.elapsed().as_micros() as u64);
             }
             metrics_prometheus::READ_LATENCY.observe(start_time.elapsed().as_secs_f64());
-            return Ok(Some((seq, val)));
+            return Ok(Some((seq, val, expiry)));
         }
 
         metrics_prometheus::READ_LATENCY.observe(start_time.elapsed().as_secs_f64());

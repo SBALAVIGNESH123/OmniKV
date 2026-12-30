@@ -52,6 +52,112 @@ fn unscoped_reads_skip_both_reserved_ranges_before_counting_rows() {
 }
 
 #[test]
+fn staged_upgrade_keeps_source_and_backup_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let archive = work.path().join("legacy.tar.gz");
+    let staged = work.path().join("candidate");
+    let db = raw(&dir);
+    let mut batch = WriteBatch::new();
+    batch
+        .set("__omnikv_ns:a:events/key:1", "kept".into())
+        .unwrap();
+    batch.set("__omnikv_ns:b:λ", "second".into()).unwrap();
+    batch.set("plain", "root".into()).unwrap();
+    db.commit_batch(&batch).unwrap();
+    let file = dir.path().join("manifest.json");
+    omni_engine::backup::create_backup_with_wal(
+        &db,
+        file.to_str().unwrap(),
+        dir.path().join("wal.bin").to_str().unwrap(),
+        archive.to_str().unwrap(),
+    )
+    .unwrap();
+    drop(db);
+    let original = std::fs::read(&file).unwrap();
+    let backup = std::fs::read(&archive).unwrap();
+    NamespacePlan::stage_backup(&archive, &staged, None).unwrap();
+    assert!(NamespacePlan::stage_backup(&archive, &staged, None).is_err());
+    assert!(NamespacePlan::stage_backup(&archive, dir.path(), None).is_err());
+    assert_eq!(NamespacePlan::migrate_unique(&staged, false).unwrap(), 2);
+    assert!(EmbeddedOmniKv::open_dir(&staged).is_err());
+    let db = EmbeddedOmniKv::open_upgrading(EmbeddedConfig::new(&staged)).unwrap();
+    assert_eq!(db.get("plain").unwrap().as_deref(), Some("root"));
+    assert_eq!(
+        db.scoped("a")
+            .unwrap()
+            .get("events/key:1")
+            .unwrap()
+            .as_deref(),
+        Some("kept")
+    );
+    assert_eq!(
+        db.scoped("b").unwrap().get("λ").unwrap().as_deref(),
+        Some("second")
+    );
+    drop(db);
+    assert_eq!(NamespacePlan::migrate_unique(&staged, true).unwrap(), 0);
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    assert_eq!(std::fs::read(&archive).unwrap(), backup);
+    let source = raw(&dir);
+    assert_eq!(
+        source
+            .find_latest_internal("__omnikv_ns:b:λ")
+            .unwrap()
+            .as_deref(),
+        Some("second")
+    );
+    assert_eq!(source.load_roots().manifest.format_version, 1);
+}
+
+#[test]
+fn retained_versions_can_be_exported_before_migration_without_guessing_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = raw(&dir);
+    let key = "__omnikv_ns:a:b:k";
+    for value in ["one\nλ", "two"] {
+        let mut batch = WriteBatch::new();
+        batch
+            .set_with_expiry(key, value.into(), 4_102_444_800)
+            .unwrap();
+        db.commit_batch(&batch).unwrap();
+    }
+    drop(db);
+    assert!(EmbeddedOmniKv::open_upgrading(EmbeddedConfig::new(dir.path())).is_err());
+    let mut out = Vec::new();
+    assert_eq!(
+        NamespacePlan::export_history(dir.path(), "a:b:k", &mut out).unwrap(),
+        2
+    );
+    let records = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records[0]["value"], "two");
+    assert_eq!(records[1]["value"], "one\nλ");
+    assert_eq!(records[1]["expires_at"], 4_102_444_800_u64);
+    assert!(records[0]["sequence"].as_u64() > records[1]["sequence"].as_u64());
+    let db = raw(&dir);
+    assert_eq!(db.load_roots().manifest.format_version, 1);
+    let mut batch = WriteBatch::new();
+    batch.delete(key).unwrap();
+    batch
+        .set_with_expiry("__omnikv_ns:a:expired", "gone".into(), 1)
+        .unwrap();
+    db.commit_batch(&batch).unwrap();
+    drop(db);
+    assert_eq!(
+        NamespacePlan::export_history(dir.path(), "a:expired", Vec::new()).unwrap(),
+        0
+    );
+    assert_eq!(
+        NamespacePlan::export_history(dir.path(), "a:b:k", Vec::new()).unwrap(),
+        0
+    );
+}
+
+#[test]
 fn legacy_migration_checks_every_row_before_changing_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let db = raw(&dir);
@@ -73,6 +179,7 @@ fn legacy_migration_checks_every_row_before_changing_the_store() {
     drop(db);
     assert!(EmbeddedOmniKv::open_dir(dir.path()).is_err());
     assert!(EmbeddedOmniKv::open(EmbeddedConfig::new(dir.path()).namespace("a")).is_err());
+    assert!(NamespacePlan::migrate_unique(dir.path(), true).is_err());
     let mut plan = NamespacePlan {
         namespaces: vec!["a".into()],
         owners: vec![],
@@ -376,6 +483,17 @@ fn embedded_encrypted_backup_restore_roundtrip() {
         .create_encrypted_backup(&backup_path, "correct horse battery staple")
         .expect("create encrypted backup");
     drop(store);
+
+    let staged = source_dir.path().join("staged");
+    NamespacePlan::stage_backup(&backup_path, &staged, Some("correct horse battery staple"))
+        .unwrap();
+    let candidate =
+        EmbeddedOmniKv::open_upgrading(EmbeddedConfig::new(&staged).namespace("sketchlog"))
+            .unwrap();
+    assert_eq!(
+        candidate.get("sketches/api/p99").unwrap().as_deref(),
+        Some("91.4")
+    );
 
     let restored = EmbeddedOmniKv::restore_from_encrypted_backup(
         &backup_path,
