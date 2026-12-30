@@ -86,9 +86,14 @@ for caches, indexes, allocation overhead, transport buffers and other
 requests. SQL and embedded scans are outside this pool. A cancelled
 request retains its reservations while its blocking worker finishes.
 
-After encoding, the reply buffer stays charged at its capacity rounded
-up to whole MiB. HTTPS applies a five-minute deadline. HTTP/1.1 closes
-the stalled connection. Allow one extra socket handle per HTTPS connection.
+TCP and HTTPS scans have an absolute five-minute delivery deadline.
+It starts after encoding. Reading rows and building the reply have no
+five-minute time limit. Progress does not reset the timer, so even a
+client that keeps reading slowly can receive an incomplete reply.
+
+The encoded buffer stays charged at its capacity rounded up to whole MiB.
+HTTP/1.1 closes the connection on expiry. Allow one extra socket handle
+per HTTPS connection.
 HTTP/2 releases the page on expiry and returns a stream error when flow
 control allows the next body poll. Other streams can continue. At most
 one copied 16 KiB frame per scan can remain in transport, charged one
