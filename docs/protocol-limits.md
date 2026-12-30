@@ -58,14 +58,22 @@ Set `scan_memory_mib` or `OMNIKV_SCAN_MEMORY_MIB` to control the shared
 reservation budget (96 through 65,535 MiB, default 256). A REST request
 with `limit=0` bypasses both limits.
 
-Before reading storage, a scan reserves one slot and 96 MiB. This allows
-16 MiB for the reply and 80 MiB for an encoded heap record and temporary
-value copies, including UTF-8 replacement. The server processes one row
-at a time. After encoding, only the reply buffer capacity rounded up to
-whole MiB stays reserved. The defaults allow up to two simultaneous
-builders and up to eight outstanding scans in total. To allow eight
-simultaneous builders, provision enough headroom and set the budget to
-at least 768 MiB.
+Before reading rows, a scan reserves one slot and at least 96 MiB.
+The defaults allow up to two scans to build replies at once and up
+to eight outstanding scans in total.
+
+| Allocation | Included | How the estimate is calculated |
+| --- | ---: | --- |
+| Row decoding | 60 MiB | Up to 20 MiB of encoded input, 10 MiB of decoder output and 30 MiB for UTF-8 replacement. The decoder output drops before the cache copy, which is limited to 10 MiB. |
+| Reply growth | 32 MiB | The old and new buffers can overlap when growing a 16 MiB reply. |
+| Merge workspace | 4 MiB | Source iterators, heap entries, saved keys, range bounds and temporary key copies. |
+
+The server counts active and frozen memtable shards, L0 and L1 tables
+and the base table on the same snapshot it scans. It reserves any extra
+merge workspace in whole MiB before creating iterators. Each source
+allows two maximum-size keys plus a copy of the lower bound per memtable
+shard. Sparse index validation streams entries. A read buffer over 64 KiB
+does not return to the pool.
 
 When either reservation fails, the server rejects the scan immediately. REST
 returns HTTP 503 with `Retry-After: 1`, `success: false` and `data: null`.
@@ -87,7 +95,7 @@ Allow one extra socket handle per HTTPS connection for deadline enforcement.
 
 On `/metrics`, compare `omnikv_scan_in_flight` with `omnikv_scan_slots`
 and `omnikv_scan_reserved_bytes` with `omnikv_scan_memory_limit_bytes`.
-Even with free slots, a scan needs 96 MiB of available budget to start.
+Even with free slots, a scan needs at least 96 MiB of available budget to start.
 `omnikv_scan_rejections_total` counts capacity rejections by protocol
 (`rest` or `tcp`). Check for slow clients and memory pressure before
 raising the limit.

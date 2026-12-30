@@ -7,10 +7,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub const SCAN_REPLY_MIB: u16 = 16;
-// Allow for an encoded heap record and two UTF-8 strings after lossy expansion.
-pub const SCAN_RESERVATION_MIB: u16 = SCAN_REPLY_MIB
-    + (omnikv_codec::MAX_ENCODED_VALUE_SIZE + 6 * omnikv_codec::MAX_VALUE_SIZE as u64)
-        .div_ceil(1024 * 1024) as u16;
+pub const SCAN_MERGE_MIB: u16 = 4;
+// Encoded input, decoder output or cache copy, and up to three UTF-8 bytes per input byte.
+pub const SCAN_DECODE_MIB: u16 = (omnikv_codec::MAX_ENCODED_VALUE_SIZE
+    + 4 * omnikv_codec::MAX_VALUE_SIZE as u64)
+    .div_ceil(1024 * 1024) as u16;
+// A growing reply may briefly own both the old and new allocations.
+pub const SCAN_RESERVATION_MIB: u16 = 2 * SCAN_REPLY_MIB + SCAN_DECODE_MIB + SCAN_MERGE_MIB;
 
 pub const DEV_JWT_SECRET: &str = "dev-secret-do-not-use-in-production";
 pub const DEV_BOOTSTRAP_ADMIN_KEY: &str = "dev-bootstrap-admin-key-do-not-use-in-production";

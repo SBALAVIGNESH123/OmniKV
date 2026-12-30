@@ -1038,14 +1038,20 @@ async fn run_authenticated_command(
         return format!("ERR RATE_LIMITED retry_after_ms={retry_after_ms}\n").into();
     }
     if cmd == "SCAN" {
-        let Some(permit) = limits.scans.try_tcp() else {
+        let Some(mut permit) = limits.scans.try_tcp() else {
             return Bytes::from_static(b"ERROR: BUSY\n");
         };
         let db = db.clone();
         let start = parts.next().unwrap_or("").to_owned();
         let end = parts.next().map(str::to_owned);
         return tokio::task::spawn_blocking(move || {
-            let reply = tcp_scan(&db, &start, end.as_deref(), MAX_SCAN_RESPONSE_BYTES);
+            let reply = encode_tcp_scan(
+                &db,
+                &start,
+                end.as_deref(),
+                MAX_SCAN_RESPONSE_BYTES,
+                &mut permit,
+            );
             permit.attach(reply.into_bytes(), None)
         })
         .await
@@ -1215,23 +1221,38 @@ impl std::io::Write for ScanBody {
     }
 }
 
-fn tcp_scan(db: &Arc<OmniKV>, start: &str, end: Option<&str>, max_bytes: usize) -> String {
+fn encode_tcp_scan(
+    db: &Arc<OmniKV>,
+    start: &str,
+    end: Option<&str>,
+    max_bytes: usize,
+    permit: &mut scan_budget::ScanPermit,
+) -> String {
     use std::io::Write;
 
     let mut rows = ScanBody::new(max_bytes);
     let mut count = 0_usize;
     let mut oversized = false;
-    let result = db.visit_local_page(start, end, TCP_SCAN_LIMIT, |key, value| {
-        count += 1;
-        let header_len = count.ilog10() as usize + 1 + " results:\n".len();
-        rows.limit = max_bytes.saturating_sub(header_len);
-        oversized = writeln!(rows, "  {key} = {value}").is_err();
-        !oversized
-    });
+    let mut more = false;
+    let result = db.try_visit_local_rows(
+        start,
+        end,
+        TCP_SCAN_LIMIT,
+        Some(&mut more),
+        |bytes| permit.reserve_merge(bytes),
+        |key, value| {
+            count += 1;
+            let header_len = count.ilog10() as usize + 1 + " results:\n".len();
+            rows.limit = max_bytes.saturating_sub(header_len);
+            oversized = writeln!(rows, "  {key} = {value}").is_err();
+            !oversized
+        },
+    );
     let header = match result {
         Err(err) => return tcp_err_response(&err),
-        Ok(true) => format!("{count} results (truncated):\n"),
-        Ok(false) => format!("{count} results:\n"),
+        Ok(false) => return "ERROR: BUSY\n".into(),
+        Ok(true) if more => format!("{count} results (truncated):\n"),
+        Ok(true) => format!("{count} results:\n"),
     };
     if oversized || header.len() > max_bytes - rows.bytes.len() {
         return "ERROR: SCAN_RESPONSE_TOO_LARGE\n".into();
@@ -1309,6 +1330,16 @@ mod tests {
         let wal = dir.path().join("wal.bin");
         OmniKV::open(&manifest.to_string_lossy(), &wal.to_string_lossy())
             .expect("open test database")
+    }
+
+    fn tcp_scan(db: &Arc<OmniKV>, start: &str, end: Option<&str>, max_bytes: usize) -> String {
+        encode_tcp_scan(
+            db,
+            start,
+            end,
+            max_bytes,
+            &mut ScanBudget::new(1).try_tcp().unwrap(),
+        )
     }
 
     fn run(db: &Arc<OmniKV>, line: &str) -> String {

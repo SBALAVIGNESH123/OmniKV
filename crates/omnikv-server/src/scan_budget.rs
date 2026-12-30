@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use omni_engine::config::SCAN_RESERVATION_MIB;
+use omni_engine::config::{SCAN_MERGE_MIB, SCAN_RESERVATION_MIB};
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +13,8 @@ struct Pool {
     memory_mib: usize,
     slots: Arc<Semaphore>,
     capacity: usize,
-    rest_rejections: AtomicU64,
-    tcp_rejections: AtomicU64,
+    rest_rejections: Arc<AtomicU64>,
+    tcp_rejections: Arc<AtomicU64>,
 }
 
 impl ScanBudget {
@@ -31,8 +31,8 @@ impl ScanBudget {
             memory_mib,
             slots: Arc::new(Semaphore::new(capacity)),
             capacity,
-            rest_rejections: AtomicU64::new(0),
-            tcp_rejections: AtomicU64::new(0),
+            rest_rejections: Arc::default(),
+            tcp_rejections: Arc::default(),
         }))
     }
 
@@ -44,14 +44,18 @@ impl ScanBudget {
         self.acquire(&self.0.tcp_rejections)
     }
 
-    fn acquire(&self, rejected: &AtomicU64) -> Option<ScanPermit> {
+    fn acquire(&self, rejected: &Arc<AtomicU64>) -> Option<ScanPermit> {
         let reservation = self.0.slots.clone().try_acquire_owned().and_then(|slot| {
             let memory = self
                 .0
                 .memory
                 .clone()
                 .try_acquire_many_owned(u32::from(SCAN_RESERVATION_MIB))?;
-            Ok(ScanPermit { slot, memory })
+            Ok(ScanPermit {
+                slot,
+                memory,
+                rejected: rejected.clone(),
+            })
         });
         match reservation {
             Ok(permit) => Some(permit),
@@ -107,6 +111,7 @@ impl ScanBudget {
 pub struct ScanPermit {
     slot: OwnedSemaphorePermit,
     memory: OwnedSemaphorePermit,
+    rejected: Arc<AtomicU64>,
 }
 
 struct Reply {
@@ -123,6 +128,23 @@ impl AsRef<[u8]> for Reply {
 }
 
 impl ScanPermit {
+    pub(crate) fn reserve_merge(&mut self, bytes: usize) -> bool {
+        let extra = bytes
+            .div_ceil(1024 * 1024)
+            .saturating_sub(usize::from(SCAN_MERGE_MIB));
+        if extra == 0 {
+            return true;
+        }
+        if let Ok(n) = u32::try_from(extra)
+            && let Ok(permit) = self.memory.semaphore().clone().try_acquire_many_owned(n)
+        {
+            self.memory.merge(permit);
+            return true;
+        }
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
     // Hyper can retain the final frame after it drops the response body.
     pub(crate) fn attach(
         mut self,
@@ -146,6 +168,25 @@ impl ScanPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_contract_merge_top_up_does_not_wait_or_leak() {
+        let pool = ScanBudget::with_memory(2, SCAN_RESERVATION_MIB + 1);
+        let included = usize::from(SCAN_MERGE_MIB) * 1024 * 1024;
+        let mut permit = pool.try_rest().unwrap();
+        assert!(!permit.reserve_merge(usize::MAX));
+        assert_eq!(pool.0.rest_rejections.load(Ordering::Relaxed), 1);
+        drop(permit);
+        let page = {
+            let mut permit = pool.try_tcp().unwrap();
+            assert!(permit.reserve_merge(included + 1));
+            assert_eq!(pool.0.memory.available_permits(), 0);
+            permit.attach(vec![0; 64], None)
+        };
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib - 1);
+        drop(page);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib);
+    }
 
     #[test]
     fn rest_contract_scan_decoding_and_reply_reservations_are_shared() {

@@ -753,6 +753,15 @@ async fn batch_handler(
     }
 }
 
+fn scan_busy() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        ApiResponse::<Vec<KeyValue>>::err("scan capacity exhausted, retry later"),
+    )
+        .into_response()
+}
+
 async fn scan_handler(
     State(state): State<AppState>,
     Query(q): Query<ScanQuery>,
@@ -770,12 +779,7 @@ async fn scan_handler(
         }
     };
     let Some(permit) = state.scans.try_rest() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "1")],
-            ApiResponse::<Vec<KeyValue>>::err("scan capacity exhausted, retry later"),
-        )
-            .into_response();
+        return scan_busy();
     };
     tokio::task::spawn_blocking(move || {
         encode_scan(
@@ -803,7 +807,7 @@ fn encode_scan(
     q: &ScanQuery,
     limit: usize,
     max_bytes: usize,
-    permit: crate::scan_budget::ScanPermit,
+    mut permit: crate::scan_budget::ScanPermit,
     connection: Option<crate::https::ScanConnection>,
 ) -> Response {
     use std::io::Write;
@@ -813,13 +817,23 @@ fn encode_scan(
     let mut body = crate::ScanBody::new(max_bytes.saturating_sub(suffix.len()));
     let mut oversized = body.write_all(br#"{"success":true,"data":["#).is_err();
     let mut first = true;
-    let result = db.visit_local_scan(start, q.end.as_deref(), limit, |key, value| {
-        oversized = oversized
-            || (!first && body.write_all(b",").is_err())
-            || serde_json::to_writer(&mut body, &KeyValue { key, value }).is_err();
-        first = false;
-        !oversized
-    });
+    let result = db.try_visit_local_rows(
+        start,
+        q.end.as_deref(),
+        limit,
+        None,
+        |bytes| permit.reserve_merge(bytes),
+        |key, value| {
+            oversized = oversized
+                || (!first && body.write_all(b",").is_err())
+                || serde_json::to_writer(&mut body, &KeyValue { key, value }).is_err();
+            first = false;
+            !oversized
+        },
+    );
+    if matches!(result, Ok(false)) {
+        return scan_busy();
+    }
     if let Err(e) = result {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
