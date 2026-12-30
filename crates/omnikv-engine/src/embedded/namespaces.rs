@@ -213,9 +213,7 @@ impl NamespacePlan {
             else {
                 break;
             };
-            if sequence < floor {
-                break;
-            }
+            // The floor bounds the read request. Its visible row can be older.
             let row = serde_json::json!({
                 "suffix": suffix, "sequence": sequence, "expires_at": expires_at, "value": value
             });

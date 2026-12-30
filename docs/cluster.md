@@ -460,12 +460,20 @@ which copies the bytes if another reader still holds them.
 
 | Captured keys | Without a protocol record | With a protocol record |
 | --- | --- | --- |
-| No live key has an expiry | 3 | 4 |
-| At least one live key has an expiry | 5 | 6 |
+| Manifest 1–3, no live key has an expiry | 3 | 4 |
+| Manifest 1–3, at least one live key has an expiry | 5 | 6 |
+| Manifest 4, with or without expiring keys | 7 | 8 |
 
-Versions 5 and 6 store the absolute Unix deadline in seconds alongside
+Versions 5 through 8 store the absolute Unix deadline in seconds alongside
 each key and value. Zero means the key never expires. A deadline that
 passes during transfer stays expired on the receiving replica.
+
+Snapshots 7 and 8 carry the embedded namespace reader requirement.
+Installing either raises the receiving manifest to at least version 4,
+even on fresh storage. The receiver never lowers its existing requirement.
+Upgrade every replica before using storage with a version 4 manifest.
+Older replicas reject snapshots 7 and 8 and cannot catch up through them.
+Run the embedded namespace migration only on standalone embedded stores.
 
 Upgrade all replicas before relying on snapshot catch-up with expiring
 keys. Older readers reject versions 5 and 6. Older writers could omit

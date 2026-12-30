@@ -103,7 +103,9 @@ cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate 
 
 Each JSON line contains the suffix, sequence, absolute Unix expiry
 (`0` means no expiry) and value, newest first. The walk stops at a
-visible delete, expired version or the snapshot floor. Compaction can
+visible delete, expired version or the snapshot floor. A read at the
+floor includes the value visible there even if its write sequence is
+older. The exporter never requests a read below the floor. Compaction can
 leave gaps or only one version. A sequence identifies a write, never
 its owner. Verify ownership against independent evidence before restoring
 an earlier value to its own key. Preserve its original expiry. If the
