@@ -5,8 +5,10 @@ OmniKV evidence. It imports JSONL records, verifies exact reads, reopens the
 database, optionally runs compaction and heap garbage collection, then verifies
 again.
 
-Use this against exported copies or shadow data. Do not use the only copy of
-critical production data as input.
+Use a finished export or a copy of shadow data. Keep the original safe.
+The tool captures the input once in a private temporary file. It checks
+size and modification time during capture, but concurrent edits can escape
+those checks. Stop the exporter first.
 
 ## Quick start
 
@@ -30,32 +32,38 @@ cargo run -p omnikv-engine --bin real_data_replay -- \
   --report target/omnikv-real-data-replay-report.json
 ```
 
-The command prints a JSON report:
+The command prints a JSON report. A successful run includes these fields.
 
 ```json
 {
   "status": "passed",
+  "input_rows": 3,
+  "distinct_keys": 3,
+  "collisions": 0,
   "rows_imported": 3,
-  "verify_after_import": { "mismatches": 0 },
-  "verify_after_reopen": { "mismatches": 0 },
-  "verify_after_compaction": { "mismatches": 0 }
+  "verify_after_import": { "stored_rows": 3, "mismatches": 0 },
+  "verify_after_reopen": { "stored_rows": 3, "mismatches": 0 },
+  "verify_after_compaction": { "stored_rows": 3, "mismatches": 0 }
 }
 ```
 
 ## What it proves
 
-For every non-empty input line, the harness:
+Before resetting or opening the workdir, the tool validates every nonblank
+line, derives its storage key and checks uniqueness. It stores the original
+JSON text without the LF or CRLF line ending. Blank lines still count
+toward physical line numbers.
 
-1. validates that the line is valid JSON,
-2. derives a deterministic key,
-3. writes the exact raw JSON line as the OmniKV value,
-4. verifies exact read-back after import,
-5. drops and reopens the database, then verifies again,
-6. runs memtable flush, L0-to-L1 compaction, L1-to-base compaction, and heap
-   garbage collection, then verifies again.
+Each verification phase compares every captured value with a point read.
+A separate ordered scan counts all stored keys, including keys outside
+the requested prefix. The scan computes the checksum from stored keys
+and values. A pass requires exact point reads, strictly increasing scan
+keys and matching counts and checksums. An extra row can fail the run
+even when the point-read `mismatches` count is zero.
 
-The report includes row counts, checksums, elapsed timings, mismatch counts, and
-up to ten mismatch samples.
+Checks run after import and reopen, then after flush, compaction and
+heap garbage collection unless `--no-compact` is set. This is an orderly
+reopen test. The additive CRC32 checksum is a diagnostic.
 
 ## Key selection
 
@@ -79,14 +87,35 @@ event:evt-1
 event:evt-2
 ```
 
+With `--key-field`, uniqueness applies to the derived key across the
+whole file. For example, the JSON number `1` and string `"1"` both yield
+`event:1`. Identical repeated rows are also duplicates. Each occurrence
+after the first counts as one collision. Up to ten pairs of original and
+duplicate line numbers appear in `collision_samples`. Omit `--key-field`
+when repeated IDs are intentional and every line should be preserved.
+
+Duplicates and empty inputs produce a failed report with zero rows imported
+and null verification phases. Invalid input, path errors and storage errors
+can exit before producing a report. Check the exit code as well as the new
+report. A nonzero exit never certifies the run.
+
+Allow temporary disk space for the full export in addition to database
+files and compaction. The temporary copy contains plaintext. Field mode
+also needs memory for one key and first line number per distinct key
+during preflight. Line-number mode skips that index. Batches accept
+1–10,000 records and flush early after reaching 8 MiB of keys and values.
+
 ## Workdir safety
 
-The harness refuses to reuse a non-empty workdir by default. `--reset` only
-deletes a directory that is empty or already marked by this harness with
-`.omnikv-real-data-replay`.
+Use a dedicated local directory under a trusted parent. Keep input and
+reports outside it. Give each report a new filename in an existing
+directory. The tool publishes the report without replacing an existing file.
 
-This prevents accidental deletion of unrelated data while still allowing repeat
-runs in `target/omnikv-real-data-replay`.
+`--reset` replaces earlier replay data. It checks the harness marker,
+directory contents and locks before removing recognized storage files.
+It refuses unexpected files, subdirectories and symlinks. Avoid running
+other tools in this directory during replay. A failure after reset can
+leave a partial database. Use a fresh workdir to preserve earlier evidence.
 
 ## Recommended evidence ladder
 

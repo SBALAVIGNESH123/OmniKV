@@ -52,6 +52,7 @@ sha2 = "0.11.0"
 subtle = "2.6"
 prometheus = "0.14.0"
 lazy_static = "1.5.0"
+tempfile = "3.15"
 argon2 = "0.5.3"
 password-hash = "0.6.1"
 regex = "1.11"
@@ -65,7 +66,6 @@ rustix = { version = "1.1.6", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 proptest = "1.9.0"
-tempfile = "3.15"
 rcgen = "0.14.7"
 
 [[bench]]

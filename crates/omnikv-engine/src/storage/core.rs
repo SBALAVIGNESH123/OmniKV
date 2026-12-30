@@ -5414,7 +5414,8 @@ impl OmniKV {
         Ok(())
     }
 
-    pub(crate) fn validate_client_key_bytes(key: &[u8]) -> Result<(), OmniError> {
+    /// Check the key length and reserved ranges enforced by client commits.
+    pub fn validate_client_key_bytes(key: &[u8]) -> Result<(), OmniError> {
         validate_key_len(key)?;
         if key == b"__COMMIT_MARKER__"
             || key.starts_with(b"__sys__/raft/")
