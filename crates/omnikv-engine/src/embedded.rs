@@ -15,6 +15,7 @@ use crate::sql_exec::{ExecResult, SqlExecutor};
 use crate::{CompactionPolicy, OmniError, OmniKV, WriteBatch};
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -266,6 +267,11 @@ fn require_standalone(db: &OmniKV) -> Result<(), EmbeddedError> {
     Ok(())
 }
 
+struct NamespaceInit {
+    ready: AtomicBool,
+    lock: Mutex<()>,
+}
+
 /// Stable embedded database handle for standalone storage.
 #[derive(Clone)]
 pub struct EmbeddedOmniKv {
@@ -275,7 +281,7 @@ pub struct EmbeddedOmniKv {
     manifest_path: PathBuf,
     wal_path: PathBuf,
     namespace: Option<String>,
-    namespace_ready: Arc<Mutex<bool>>,
+    namespace_init: Arc<NamespaceInit>,
     query_timeout: Option<Duration>,
 }
 
@@ -317,7 +323,10 @@ impl EmbeddedOmniKv {
             manifest_path,
             wal_path,
             namespace,
-            namespace_ready: Arc::new(Mutex::new(ready)),
+            namespace_init: Arc::new(NamespaceInit {
+                ready: AtomicBool::new(ready),
+                lock: Mutex::new(()),
+            }),
             query_timeout: config.query_timeout,
         })
     }
@@ -336,7 +345,7 @@ impl EmbeddedOmniKv {
             manifest_path: self.manifest_path.clone(),
             wal_path: self.wal_path.clone(),
             namespace: validate_namespace(Some(namespace.into()))?,
-            namespace_ready: self.namespace_ready.clone(),
+            namespace_init: self.namespace_init.clone(),
             query_timeout: self.query_timeout,
         })
     }
@@ -425,14 +434,15 @@ impl EmbeddedOmniKv {
     }
 
     fn commit(&self, batch: &WriteBatch) -> Result<u64, EmbeddedError> {
-        if self.namespace.is_some() && !batch.is_empty() {
-            let mut ready = self
-                .namespace_ready
+        let init = &self.namespace_init;
+        if self.namespace.is_some() && !batch.is_empty() && !init.ready.load(Ordering::Acquire) {
+            let _guard = init
+                .lock
                 .lock()
                 .map_err(|_| EmbeddedError::Storage("namespace initialization failed".into()))?;
-            if !*ready {
+            if !init.ready.load(Ordering::Acquire) {
                 namespaces::activate(&self.db)?;
-                *ready = true;
+                init.ready.store(true, Ordering::Release);
             }
         }
         Ok(self.db.commit_batch(batch)?)

@@ -63,7 +63,9 @@ store. Check the directory's origin before using it.
 Make and verify a backup with the previous release. Allow extra disk for
 the restored copy, rewritten values, WAL and compaction. The staging
 command restores a plain backup into a new directory and refuses an
-existing target. Use a trusted parent directory. For an encrypted archive,
+existing target. A failed restore removes the new directory if empty.
+If files remain, inspect them and retry with a fresh path.
+Use a trusted parent directory. For an encrypted archive,
 use `NamespacePlan::stage_backup(archive, target, Some(passphrase))` in Rust.
 
 ```bash
@@ -133,7 +135,10 @@ namespace. This example assigns the current value to `a:b`, key `k`.
 ```
 
 Check the plan without moving rows. The check stops at the first missing
-or ambiguous owner, invalid decision or live destination conflict.
+or ambiguous owner, invalid decision or retained destination version.
+This includes deletes and expired values. Resolve conflicts using the
+original store and independent records before staging another copy.
+Compaction may have discarded older evidence of a deletion.
 
 ```bash
 cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate owners.json

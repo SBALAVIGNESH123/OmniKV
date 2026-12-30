@@ -76,6 +76,10 @@ fn staged_upgrade_keeps_source_and_backup_unchanged() {
     drop(db);
     let original = std::fs::read(&file).unwrap();
     let backup = std::fs::read(&archive).unwrap();
+    let broken = work.path().join("truncated.tar.gz");
+    std::fs::write(&broken, &backup[..backup.len() / 2]).unwrap();
+    assert!(NamespacePlan::stage_backup(&broken, &staged, None).is_err());
+    assert!(!staged.exists());
     NamespacePlan::stage_backup(&archive, &staged, None).unwrap();
     assert!(NamespacePlan::stage_backup(&archive, &staged, None).is_err());
     assert!(NamespacePlan::stage_backup(&archive, dir.path(), None).is_err());
@@ -348,6 +352,57 @@ fn migration_refuses_raw_conflicts_and_existing_destinations() {
 }
 
 #[test]
+fn migration_refuses_retained_deletes_and_expired_destinations() {
+    let plan = NamespacePlan {
+        namespaces: vec!["a".into()],
+        owners: vec![],
+    };
+    for deleted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = EmbeddedOmniKv::open_dir(dir.path()).unwrap();
+        root.scoped("a").unwrap().put("k", "previous").unwrap();
+        drop(root);
+        let db = raw(&dir);
+        let mut batch = WriteBatch::new();
+        let dest = "__omnikv_ns;a!k";
+        if deleted {
+            batch.delete(dest).unwrap();
+        } else {
+            batch.set_with_expiry(dest, "expired".into(), 1).unwrap();
+        }
+        batch.set("__omnikv_ns:a:k", "legacy".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        db.compact_sstables().unwrap();
+        assert_eq!(db.find_latest_internal(dest).unwrap(), None);
+        let version = db.get_seq_for_key(dest, db.get_seq());
+        assert_ne!(version, 0);
+        drop(db);
+        for apply in [false, true] {
+            for result in [
+                plan.migrate(dir.path(), apply),
+                NamespacePlan::migrate_unique(dir.path(), apply),
+            ] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("destination version")
+                );
+            }
+        }
+        let db = raw(&dir);
+        assert_eq!(db.get_seq_for_key(dest, db.get_seq()), version);
+        assert_eq!(db.find_latest_internal(dest).unwrap(), None);
+        assert_eq!(
+            db.find_latest_internal("__omnikv_ns:a:k")
+                .unwrap()
+                .as_deref(),
+            Some("legacy")
+        );
+    }
+}
+
+#[test]
 fn concurrent_first_writes_keep_overlapping_names_separate_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let root = EmbeddedOmniKv::open_dir(dir.path()).unwrap();
@@ -365,6 +420,11 @@ fn concurrent_first_writes_keep_overlapping_names_separate_after_reopen() {
         }
     });
     drop(root);
+    let db = raw(&dir);
+    let marker = db.get_seq_for_key("__omnikv_ns;", db.get_seq());
+    assert!(marker > 0);
+    assert_eq!(db.find("__omnikv_ns;", marker - 1).unwrap(), None);
+    drop(db);
     let root = EmbeddedOmniKv::open_dir(dir.path()).unwrap();
     for i in 1..=8 {
         let rows = root.scoped(":".repeat(i)).unwrap().scan_all(None).unwrap();
@@ -571,6 +631,8 @@ fn embedded_encrypted_backup_restore_roundtrip() {
     drop(store);
 
     let staged = source_dir.path().join("staged");
+    assert!(NamespacePlan::stage_backup(&backup_path, &staged, Some("wrong passphrase")).is_err());
+    assert!(!staged.exists());
     NamespacePlan::stage_backup(&backup_path, &staged, Some("correct horse battery staple"))
         .unwrap();
     let candidate =

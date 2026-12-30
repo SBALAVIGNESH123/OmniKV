@@ -6710,20 +6710,21 @@ impl OmniKV {
             .map(|(seq, value, _)| (seq, value)))
     }
 
-    pub(crate) fn find_version_with_expiry(
+    /// Includes retained tombstones and expired values without reading the heap.
+    pub(crate) fn has_retained_version(&self, key: &str, read_seq: u64) -> Result<bool, OmniError> {
+        Ok(self
+            .version_pointer(&self.roots.load(), key, read_seq)?
+            .is_some())
+    }
+
+    fn version_pointer(
         &self,
+        roots: &StorageRoots,
         target_key: &str,
         read_seq: u64,
-    ) -> Result<Option<(u64, String, u64)>, OmniError> {
-        let start_time = std::time::Instant::now();
+    ) -> Result<Option<(u64, ValuePointer)>, OmniError> {
         let target_key = string_to_key(target_key);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
         let shard = shard_idx(&target_key);
-        let roots = self.roots.load();
         if read_seq < roots.read_seq_floor {
             return Err(OmniError::StaleSnapshot {
                 read_seq,
@@ -6808,7 +6809,23 @@ impl OmniKV {
             }
         }
 
-        if let Some((seq, (offset, length, crc, expiry))) = best {
+        Ok(best)
+    }
+
+    pub(crate) fn find_version_with_expiry(
+        &self,
+        target_key: &str,
+        read_seq: u64,
+    ) -> Result<Option<(u64, String, u64)>, OmniError> {
+        let start_time = std::time::Instant::now();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let roots = self.roots.load();
+        if let Some((seq, (offset, length, crc, expiry))) =
+            self.version_pointer(&roots, target_key, read_seq)?
+        {
             if length == 0 {
                 return Ok(None);
             }

@@ -176,11 +176,20 @@ impl NamespacePlan {
         builder
             .create(target)
             .map_err(|e| EmbeddedError::Io(format!("create fresh target: {e}")))?;
-        match passphrase {
+        let result = match passphrase {
             Some(pass) => super::restore_encrypted_backup(archive, dir, pass),
             None => super::restore_backup(archive, dir),
-        }
-        .map_err(EmbeddedError::Backup)
+        };
+        result.map_err(|err| {
+            // Never recursively delete a published generation or another writer's files.
+            match std::fs::remove_dir(target) {
+                Ok(()) => EmbeddedError::Backup(err),
+                Err(cleanup) => EmbeddedError::Backup(format!(
+                    "{err}. Check {} before retrying ({cleanup})",
+                    target.display()
+                )),
+            }
+        })
     }
 
     /// Check or migrate a standalone store when every live legacy row has one valid split.
@@ -273,9 +282,9 @@ impl Owners<'_> {
             if value.len() > crate::MAX_VALUE_SIZE || dest.len() > crate::MAX_KEY_SIZE {
                 return Err(error("legacy record exceeds the storage limits"));
             }
-            if db.find(&dest, seq)?.is_some() {
+            if db.has_retained_version(&dest, seq)? {
                 return Err(error(
-                    "namespace migration would overwrite a live destination",
+                    "namespace migration conflicts with an existing destination version",
                 ));
             }
             count += 1;
@@ -289,6 +298,8 @@ impl Owners<'_> {
         }
         if state.as_deref() != Some(pending) {
             write_marker(db, pending)?;
+            crate::failpoints::maybe_fail("namespaces::after_pending_marker")
+                .map_err(|e| EmbeddedError::Io(e.to_string()))?;
         }
         cursor.reset();
         let commit = |batch: &WriteBatch| -> Result<(), EmbeddedError> {
@@ -450,14 +461,15 @@ mod tests {
             owners: vec![],
         };
         if let Some(dir) = std::env::var_os(DIR) {
-            crate::failpoints::FailRegistry::new().set_hook(
+            let registry = crate::failpoints::FailRegistry::new();
+            for point in [
+                "namespaces::after_pending_marker",
                 "namespaces::after_batch_commit",
-                || {
-                    std::process::exit(EXIT);
-                },
-            );
+            ] {
+                registry.set_hook(point, || std::process::exit(EXIT));
+            }
             plan.migrate(Path::new(&dir), true).unwrap();
-            panic!("migration returned without stopping after a committed batch");
+            panic!("migration returned without hitting the failure point");
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -506,8 +518,7 @@ mod tests {
             namespaces: vec!["a".into(), "b".into()],
             owners: vec![],
         };
-        // Stop once after a full batch and again after the final row, before activation.
-        for moved in [256, ROWS] {
+        for moved in [0, 256, ROWS] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
