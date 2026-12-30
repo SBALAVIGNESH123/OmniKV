@@ -101,6 +101,22 @@ Even with free slots, a scan needs at least 96 MiB of available budget.
 (`rest` or `tcp`). Check for slow clients and memory pressure before
 raising the limit.
 
+### Reproduce scan overload
+
+On Linux with Python 3.10+ and OpenSSL, run from the repository root
+
+```sh
+cargo build --locked -p omnikv-server --bin omnikv-server
+python3 scripts/scan_load.py
+```
+
+The harness uses temporary databases and certificates. Each run starts
+50 HTTPS and 50 TCP clients. Two slow readers hold 16 MiB each. The
+other 98 scans hit the memory limit (8 slots, 112 MiB) or the slot
+limit (2 slots, 256 MiB). It checks retries, point operations and full
+reservation release. RSS and point-read latency are observations.
+Allocators can keep freed pages resident.
+
 ## PostgreSQL wire protocol
 
 | Surface | Limit |
