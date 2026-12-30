@@ -46,10 +46,10 @@ fn overwrite_restore_requires_a_readable_target_version() {
     let archive = src.path().join("backup.tar.gz");
     create_backup_with_wal(&db, &manifest, &wal, archive.to_str().unwrap()).unwrap();
     let target = dst.path().join("manifest.json");
-    let unknown = br#"{"base_path":"base","heap_path":"heap","sstables":[],"format_version":4}"#;
+    let unknown = br#"{"base_path":"base","heap_path":"heap","sstables":[],"format_version":5}"#;
     std::fs::write(&target, unknown).unwrap();
     let err = restore_backup(archive.to_str().unwrap(), dst.path().to_str().unwrap()).unwrap_err();
-    assert!(err.contains("unsupported manifest version 4"), "{err}");
+    assert!(err.contains("unsupported manifest version 5"), "{err}");
     assert_eq!(std::fs::read(target).unwrap(), unknown);
 }
 

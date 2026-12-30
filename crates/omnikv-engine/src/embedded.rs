@@ -15,12 +15,15 @@ use crate::sql_exec::{ExecResult, SqlExecutor};
 use crate::{CompactionPolicy, OmniError, OmniKV, WriteBatch};
 use std::fmt::{Display, Formatter};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MANIFEST_FILE: &str = "manifest.json";
 const WAL_FILE: &str = "wal.bin";
-const NAMESPACE_PREFIX: &str = "__omnikv_ns";
+mod namespaces;
+pub use namespaces::NamespacePlan;
+use namespaces::{LEGACY, PREFIX, RESERVED_END};
 
 /// Error type exposed by the embedded API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +70,7 @@ impl From<OmniError> for EmbeddedError {
 pub struct EmbeddedConfig {
     /// Directory containing the manifest, WAL, heap, and SSTable files.
     pub data_dir: PathBuf,
-    /// Optional key namespace. Use this for product or tenant isolation.
+    /// Optional key namespace. Handles share SQL tables and administrative access.
     pub namespace: Option<String>,
     /// Optional compaction policy override.
     pub compaction_policy: Option<CompactionPolicy>,
@@ -255,7 +258,21 @@ pub struct EmbeddedStats {
     pub scan_buffer_pool_available: usize,
 }
 
-/// Stable embedded database handle.
+fn require_standalone(db: &OmniKV) -> Result<(), EmbeddedError> {
+    if db.is_clustered() || db.has_raft_records()? {
+        return Err(EmbeddedError::Storage(
+            "Raft store detected, use the cluster API instead of a local embedded handle".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct NamespaceInit {
+    ready: AtomicBool,
+    lock: Mutex<()>,
+}
+
+/// Stable embedded database handle for standalone storage.
 #[derive(Clone)]
 pub struct EmbeddedOmniKv {
     db: Arc<OmniKV>,
@@ -264,12 +281,24 @@ pub struct EmbeddedOmniKv {
     manifest_path: PathBuf,
     wal_path: PathBuf,
     namespace: Option<String>,
+    namespace_init: Arc<NamespaceInit>,
     query_timeout: Option<Duration>,
 }
 
 impl EmbeddedOmniKv {
-    /// Open an embedded database from config.
+    /// Open a standalone embedded database. Refuses stopped Raft replicas.
     pub fn open(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
+        Self::open_inner(config, false)
+    }
+
+    /// Upgrade unambiguous legacy namespace rows under the database lock before opening.
+    /// Only for standalone embedded stores. Never use on a Raft replica, even when stopped.
+    /// Back up first. Use only if the legacy prefix was exclusively used by scoped handles.
+    pub fn open_upgrading(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
+        Self::open_inner(config, true)
+    }
+
+    fn open_inner(config: EmbeddedConfig, upgrade: bool) -> Result<Self, EmbeddedError> {
         let namespace = validate_namespace(config.namespace)?;
         std::fs::create_dir_all(&config.data_dir)
             .map_err(|err| EmbeddedError::Io(format!("create data dir: {err}")))?;
@@ -277,10 +306,15 @@ impl EmbeddedOmniKv {
         let manifest_path = config.data_dir.join(MANIFEST_FILE);
         let wal_path = config.data_dir.join(WAL_FILE);
         let db = OmniKV::open(&path_string(&manifest_path), &path_string(&wal_path))?;
-
         if let Some(policy) = config.compaction_policy {
             db.set_compaction_policy(policy)?;
         }
+        if upgrade {
+            namespaces::upgrade_unique(&db, true)?;
+        } else {
+            require_standalone(&db)?;
+        }
+        let ready = namespaces::check_open(&db)?;
 
         Ok(Self {
             catalog: Arc::new(Catalog::new(db.clone())),
@@ -289,11 +323,15 @@ impl EmbeddedOmniKv {
             manifest_path,
             wal_path,
             namespace,
+            namespace_init: Arc::new(NamespaceInit {
+                ready: AtomicBool::new(ready),
+                lock: Mutex::new(()),
+            }),
             query_timeout: config.query_timeout,
         })
     }
 
-    /// Open a database in `data_dir` without a namespace.
+    /// Open a standalone database in `data_dir` without a namespace.
     pub fn open_dir(data_dir: impl Into<PathBuf>) -> Result<Self, EmbeddedError> {
         Self::open(EmbeddedConfig::new(data_dir))
     }
@@ -307,6 +345,7 @@ impl EmbeddedOmniKv {
             manifest_path: self.manifest_path.clone(),
             wal_path: self.wal_path.clone(),
             namespace: validate_namespace(Some(namespace.into()))?,
+            namespace_init: self.namespace_init.clone(),
             query_timeout: self.query_timeout,
         })
     }
@@ -335,7 +374,7 @@ impl EmbeddedOmniKv {
     pub fn put(&self, key: &str, value: impl Into<String>) -> Result<u64, EmbeddedError> {
         let mut batch = WriteBatch::new();
         batch.set(&self.storage_key(key)?, value.into())?;
-        Ok(self.db.commit_batch(&batch)?)
+        self.commit(&batch)
     }
 
     /// Put a string payload with a TTL in seconds.
@@ -347,7 +386,7 @@ impl EmbeddedOmniKv {
     ) -> Result<u64, EmbeddedError> {
         let mut batch = WriteBatch::new();
         batch.set_with_ttl(&self.storage_key(key)?, value.into(), ttl_secs)?;
-        Ok(self.db.commit_batch(&batch)?)
+        self.commit(&batch)
     }
 
     /// Get a key at the latest committed sequence.
@@ -368,7 +407,7 @@ impl EmbeddedOmniKv {
     pub fn delete(&self, key: &str) -> Result<u64, EmbeddedError> {
         let mut batch = WriteBatch::new();
         batch.delete(&self.storage_key(key)?)?;
-        Ok(self.db.commit_batch(&batch)?)
+        self.commit(&batch)
     }
 
     /// Commit an application-facing batch atomically.
@@ -391,7 +430,22 @@ impl EmbeddedOmniKv {
                 }
             }
         }
-        Ok(self.db.commit_batch(&storage_batch)?)
+        self.commit(&storage_batch)
+    }
+
+    fn commit(&self, batch: &WriteBatch) -> Result<u64, EmbeddedError> {
+        let init = &self.namespace_init;
+        if self.namespace.is_some() && !batch.is_empty() && !init.ready.load(Ordering::Acquire) {
+            let _guard = init
+                .lock
+                .lock()
+                .map_err(|_| EmbeddedError::Storage("namespace initialization failed".into()))?;
+            if !init.ready.load(Ordering::Acquire) {
+                namespaces::activate(&self.db)?;
+                init.ready.store(true, Ordering::Release);
+            }
+        }
+        Ok(self.db.commit_batch(batch)?)
     }
 
     /// Scan a half-open key range `[start, end)`.
@@ -401,8 +455,8 @@ impl EmbeddedOmniKv {
         end: &str,
         limit: Option<usize>,
     ) -> Result<Vec<KeyValue>, EmbeddedError> {
-        let raw_start = self.storage_key(start)?;
-        let raw_end = self.storage_key(end)?;
+        let raw_start = self.scan_bound(start)?;
+        let raw_end = self.scan_bound(end)?;
         self.scan_raw_range(&raw_start, Some(&raw_end), limit)
     }
 
@@ -412,7 +466,7 @@ impl EmbeddedOmniKv {
         prefix: &str,
         limit: Option<usize>,
     ) -> Result<Vec<KeyValue>, EmbeddedError> {
-        let raw_start = self.storage_key(prefix)?;
+        let raw_start = self.scan_bound(prefix)?;
         let end = OmniKV::prefix_successor_str(&raw_start);
         self.scan_raw_range(&raw_start, end.as_deref(), limit)
     }
@@ -543,16 +597,29 @@ impl EmbeddedOmniKv {
         end: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<KeyValue>, EmbeddedError> {
-        if limit == Some(0) {
+        if limit == Some(0) || end.is_some_and(|end| start >= end) {
             return Ok(Vec::new());
         }
         let snapshot = self.db.local_snapshot_guard()?;
-        let entries = self.db.scan_exclusive_limit(
-            start,
-            end,
-            snapshot.sequence(),
-            limit.unwrap_or(usize::MAX),
-        )?;
+        let limit = limit.unwrap_or(usize::MAX);
+        let scan = |lo: &str, hi: Option<&str>, count| {
+            self.db
+                .scan_exclusive_limit(lo, hi, snapshot.sequence(), count)
+        };
+        let entries =
+            if self.namespace.is_none() && start < RESERVED_END && end.is_none_or(|e| e > LEGACY) {
+                let mut entries = if start < LEGACY {
+                    scan(start, Some(LEGACY), limit)?
+                } else {
+                    Vec::new()
+                };
+                if entries.len() < limit && end.is_none_or(|e| e > RESERVED_END) {
+                    entries.extend(scan(RESERVED_END, end, limit - entries.len())?);
+                }
+                entries
+            } else {
+                scan(start, end, limit)?
+            };
         drop(snapshot);
         let namespace_prefix = self.namespace_prefix();
         let mut rows = Vec::with_capacity(entries.len());
@@ -572,6 +639,15 @@ impl EmbeddedOmniKv {
     }
 
     fn storage_key(&self, key: &str) -> Result<String, EmbeddedError> {
+        if self.namespace.is_none() && (LEGACY..RESERVED_END).contains(&key) {
+            return Err(EmbeddedError::InvalidKey(
+                "reserved embedded namespace prefix".into(),
+            ));
+        }
+        self.scan_bound(key)
+    }
+
+    fn scan_bound(&self, key: &str) -> Result<String, EmbeddedError> {
         if key.is_empty() {
             return Err(EmbeddedError::InvalidKey("key must not be empty".into()));
         }
@@ -584,7 +660,7 @@ impl EmbeddedOmniKv {
     fn namespace_prefix(&self) -> Option<String> {
         self.namespace
             .as_ref()
-            .map(|namespace| format!("{NAMESPACE_PREFIX}:{namespace}:"))
+            .map(|namespace| format!("{PREFIX}{namespace}!"))
     }
 }
 
@@ -592,14 +668,17 @@ fn validate_namespace(namespace: Option<String>) -> Result<Option<String>, Embed
     let Some(namespace) = namespace else {
         return Ok(None);
     };
-    if namespace.is_empty()
-        || !namespace
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
-    {
+    if !valid_name(&namespace) {
         return Err(EmbeddedError::InvalidNamespace(namespace));
     }
     Ok(Some(namespace))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b':'))
 }
 
 fn path_string(path: &Path) -> String {

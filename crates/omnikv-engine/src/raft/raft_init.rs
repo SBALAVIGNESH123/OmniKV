@@ -20,6 +20,9 @@ pub async fn start_node(
     network: OmniNetwork,
     mut storage: OmniRaftStorage,
 ) -> Result<Raft<TypeConfig>, Box<openraft::error::Fatal<u64>>> {
+    storage
+        .claim_raft_store()
+        .map_err(|err| openraft::error::Fatal::from(*err))?;
     let (log_store, state_machine) = Adaptor::new(storage.clone());
     let raft = Raft::new(id, config, network, log_store, state_machine).await?;
     let log = storage

@@ -202,6 +202,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let router = api::build_router(app_state);
+    let http_addr = listeners.http.local_addr()?;
+    let tcp_addr = listeners.tcp.local_addr()?;
     let http = axum_server::from_tcp_rustls(listeners.http, listeners.http_tls)
         .map_err(|err| format!("HTTP listener: {err}"))?
         .map(|tls| tls.acceptor(https::ScanAcceptor));
@@ -227,7 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         quic_server::run_quic_server(listeners.quic, db, cfg.jwt_secret, rate_limiter).await;
         Ok(())
     });
-    tracing::info!(%pgwire_addr, "All listeners bound");
+    tracing::info!(%http_addr, %tcp_addr, %pgwire_addr, "All listeners bound");
     let failure = supervise(http, tcp, quic, pgwire, raft).await;
     tracing::error!(%failure, "Listener stopped");
     Err(failure.into())

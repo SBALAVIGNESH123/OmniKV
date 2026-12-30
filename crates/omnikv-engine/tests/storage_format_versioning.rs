@@ -5,7 +5,7 @@
 use std::fs;
 
 use omni_engine::{
-    MANIFEST_FORMAT_VERSION, MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL,
+    MANIFEST_FORMAT_VERSION, MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES,
     MANIFEST_FORMAT_VERSION_WITH_WAL_PATH, Manifest, OmniError,
 };
 use tempfile::TempDir;
@@ -67,14 +67,14 @@ fn test_future_manifest_version_rejected() {
     let m = test_manifest(&dir);
     m.save(&path).expect("save");
     let raw = fs::read_to_string(&path).unwrap();
-    let patched = raw.replace("\"format_version\":1", "\"format_version\":4");
+    let patched = raw.replace("\"format_version\":1", "\"format_version\":5");
     fs::write(&path, patched).unwrap();
     let result = Manifest::load(&path);
     assert!(result.is_err(), "future version must be rejected");
     match result.unwrap_err() {
         OmniError::UnsupportedVersion { found, supported } => {
-            assert_eq!(found, 4);
-            assert_eq!(supported, MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL);
+            assert_eq!(found, 5);
+            assert_eq!(supported, MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES);
         }
         other => panic!("expected UnsupportedVersion, got {other}"),
     }
@@ -85,17 +85,17 @@ fn future_manifest_save_preserves_existing_file() {
     let dir = TempDir::new().unwrap();
     let path = manifest_path(&dir);
     let mut manifest = test_manifest(&dir);
-    manifest.format_version = MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL;
+    manifest.format_version = MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES;
     manifest.save(&path).unwrap();
     let original = fs::read(&path).unwrap();
 
-    for version in [MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL + 1, u32::MAX] {
+    for version in [MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES + 1, u32::MAX] {
         manifest.format_version = version;
         assert!(matches!(
             manifest.save(&path),
             Err(OmniError::UnsupportedVersion {
                 found,
-                supported: MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
+                supported: MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES
             }) if found == version
         ));
         assert_eq!(fs::read(&path).unwrap(), original);

@@ -14,6 +14,27 @@ import threading
 import time
 
 
+def bound_ports(process, path):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"Server exited with {process.returncode} during startup"
+            )
+        for line in path.read_bytes().splitlines():
+            try:
+                fields = json.loads(line).get("fields", {})
+            except (ValueError, AttributeError):
+                continue
+            if fields.get("message") == "All listeners bound":
+                return tuple(
+                    int(fields[key].rsplit(":", 1)[1])
+                    for key in ("http_addr", "tcp_addr")
+                )
+        time.sleep(0.1)
+    raise TimeoutError("Server did not report bound HTTPS and TCP addresses")
+
+
 def exercise(root, slots, budget):
     print(f"Testing {slots} slots, {budget} MiB")
     cert = root / "cert.pem"
@@ -28,10 +49,6 @@ def exercise(root, slots, budget):
     target = pathlib.Path(os.getenv("CARGO_TARGET_DIR", "target")).resolve()
     binary = target / "debug" / "omnikv-server"
 
-    with socket.socket() as h, socket.socket() as t:
-        for s in (h, t):
-            s.bind(("127.0.0.1", 0))
-        http_port, tcp_port = (s.getsockname()[1] for s in (h, t))
     admin = secrets.token_hex(32)
     config = dict(
         MAX_IN_FLIGHT_SCANS=str(slots),
@@ -43,8 +60,8 @@ def exercise(root, slots, budget):
         MODE="development",
         BOOTSTRAP_ADMIN_KEY=admin,
         JWT_SECRET=secrets.token_hex(32),
-        HTTP_ADDR=f"127.0.0.1:{http_port}",
-        TCP_ADDR=f"127.0.0.1:{tcp_port}",
+        HTTP_ADDR="127.0.0.1:0",
+        TCP_ADDR="127.0.0.1:0",
         QUIC_ADDR="127.0.0.1:0",
         PGWIRE_ADDR="127.0.0.1:0",
         MANIFEST_PATH=str(root / "manifest.json"),
@@ -80,6 +97,7 @@ def exercise(root, slots, budget):
             stderr=log,
         )
         try:
+            http_port, tcp_port = bound_ports(p, root / "log")
             for _ in range(100):
                 if p.poll() is not None:
                     raise RuntimeError(f"Server exited with {p.returncode}")

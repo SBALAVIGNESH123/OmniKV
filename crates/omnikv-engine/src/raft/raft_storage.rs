@@ -28,6 +28,9 @@ const SNAPSHOT_V4: u32 = 4;
 // V5 and V6 require an absolute expiry on every row. V4 and V6 require a protocol record.
 const SNAPSHOT_V5: u32 = 5;
 const SNAPSHOT_V6: u32 = 6;
+// V7 and V8 carry the v4 manifest requirement. Both use explicit expiry.
+const SNAPSHOT_V7: u32 = 7;
+const SNAPSHOT_V8: u32 = 8;
 
 #[derive(Deserialize)]
 struct SnapshotHeader {
@@ -132,6 +135,12 @@ impl GuardedProtocolRecord {
 }
 
 impl OmniKV {
+    pub(crate) fn has_raft_records(&self) -> Result<bool, crate::OmniError> {
+        Ok(!self
+            .scan_prefix_limit("__sys__/raft/", u64::MAX, 1)?
+            .is_empty())
+    }
+
     pub(crate) fn protect_existing_raft_protocol(
         &self,
         max_log_seq: Option<u64>,
@@ -244,6 +253,21 @@ impl OmniRaftStorage {
             meta: Arc::new(Mutex::new(meta)),
             current_snapshot: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
+    }
+
+    /// Persist ownership before the first vote without initializing membership.
+    pub(crate) fn claim_raft_store(&self) -> Result<(), Box<StorageError<u64>>> {
+        if self.db.has_raft_records().map_err(storage_read_err)? {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        batch
+            .set("__sys__/raft/managed", "1".into())
+            .map_err(storage_write_err)?;
+        self.db
+            .commit_batch_local(&batch)
+            .map_err(storage_write_err)?;
+        Ok(())
     }
 
     fn read_meta(db: &OmniKV) -> RaftStateMeta {
@@ -527,12 +551,16 @@ impl RaftSnapshotBuilder<TypeConfig> for OmniRaftStorage {
             entries.push((k, v, expiry));
         }
 
+        let embedded = self.db.load_roots().manifest.format_version
+            >= crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES;
         let envelope = SnapshotEnvelope {
-            version: match (has_expiry, guarded_protocol.is_some()) {
-                (false, false) => SNAPSHOT_V3,
-                (false, true) => SNAPSHOT_V4,
-                (true, false) => SNAPSHOT_V5,
-                (true, true) => SNAPSHOT_V6,
+            version: match (embedded, has_expiry, guarded_protocol.is_some()) {
+                (false, false, false) => SNAPSHOT_V3,
+                (false, false, true) => SNAPSHOT_V4,
+                (false, true, false) => SNAPSHOT_V5,
+                (false, true, true) => SNAPSHOT_V6,
+                (true, _, false) => SNAPSHOT_V7,
+                (true, _, true) => SNAPSHOT_V8,
             },
             last_log_id: snap_meta.last_log_id,
             membership: snap_meta.last_membership.clone(),
@@ -1665,11 +1693,13 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
         let envelope = match version {
             SNAPSHOT_V3 | SNAPSHOT_V4 => serde_json::from_slice::<SnapshotEnvelope>(data)
                 .map(|legacy| legacy.map_entries(|(key, value)| (key, value, 0_u64))),
-            SNAPSHOT_V5 | SNAPSHOT_V6 => serde_json::from_slice(data),
+            SNAPSHOT_V5 | SNAPSHOT_V6 | SNAPSHOT_V7 | SNAPSHOT_V8 => serde_json::from_slice(data),
             _ => return Err(io_err(&format!("Snapshot version mismatch: got {version}"))),
         }
         .map_err(|e| io_err(&format!("Snapshot deserialize: {e}")))?;
-        if matches!(version, SNAPSHOT_V4 | SNAPSHOT_V6) != envelope.guarded_protocol.is_some() {
+        if matches!(version, SNAPSHOT_V4 | SNAPSHOT_V6 | SNAPSHOT_V8)
+            != envelope.guarded_protocol.is_some()
+        {
             return Err(io_err(
                 "Snapshot version disagrees with guarded protocol record",
             ));
@@ -1830,12 +1860,14 @@ impl RaftStorage<TypeConfig> for OmniRaftStorage {
 
         OmniKV::init_empty_storage_files(&tmp_base_path, &tmp_heap_path)
             .map_err(|e| io_err(&format!("init tmp storage files: {}", e)))?;
+        let mut format_version = self.db.load_roots().manifest.format_version;
+        if matches!(version, SNAPSHOT_V7 | SNAPSHOT_V8) {
+            format_version = format_version.max(crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES);
+        } else if envelope.guarded_protocol.is_some() {
+            format_version = format_version.max(crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL);
+        }
         let tmp_manifest = crate::Manifest {
-            format_version: if envelope.guarded_protocol.is_some() {
-                crate::MANIFEST_FORMAT_VERSION_RAFT_PROTOCOL
-            } else {
-                self.db.load_roots().manifest.format_version
-            },
+            format_version,
             heap_path: tmp_heap_path.clone(),
             base_path: tmp_base_path.clone(),
             sstables: vec![],
@@ -2336,21 +2368,190 @@ mod tests {
     use super::*;
     use openraft::{CommittedLeaderId, EntryPayload, RaftStorage};
 
-    #[tokio::test]
-    async fn snapshot_preserves_absolute_expiry_across_install_and_restart() {
-        fn open(dir: &tempfile::TempDir) -> OmniRaftStorage {
-            OmniRaftStorage::new(
-                OmniKV::open(
-                    dir.path().join("manifest.json").to_str().unwrap(),
-                    dir.path().join("wal.bin").to_str().unwrap(),
-                )
-                .unwrap(),
+    fn open_snapshot_store(dir: &tempfile::TempDir) -> OmniRaftStorage {
+        OmniRaftStorage::new(
+            OmniKV::open(
+                dir.path().join("manifest.json").to_str().unwrap(),
+                dir.path().join("wal.bin").to_str().unwrap(),
             )
-        }
+            .unwrap(),
+        )
+    }
 
+    #[tokio::test]
+    async fn snapshot_history_includes_the_value_visible_at_the_floor() {
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
-        let mut source = open(&src);
+        let mut source = open_snapshot_store(&src);
+        let key = "__omnikv_ns:a:b:k";
+        let mut batch = WriteBatch::new();
+        batch
+            .set_with_expiry(key, "original".into(), 4_102_444_800)
+            .unwrap();
+        source.db.commit_batch(&batch).unwrap();
+        source
+            .apply_to_state_machine(&[Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+                payload: EntryPayload::Blank,
+            }])
+            .await
+            .unwrap();
+        let snapshot = source.build_snapshot().await.unwrap();
+        let mut replica = open_snapshot_store(&dst);
+        replica
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        let floor = replica.db.load_roots().manifest.read_seq_floor;
+        let (seq, _) = replica.db.find_version(key, floor).unwrap().unwrap();
+        assert!(seq < floor);
+        assert!(matches!(
+            replica.db.find(key, floor - 1),
+            Err(crate::OmniError::StaleSnapshot { .. })
+        ));
+        drop(replica);
+
+        let history = || {
+            let mut buf = Vec::new();
+            crate::embedded::NamespacePlan::export_history(dst.path(), "a:b:k", &mut buf).unwrap();
+            serde_json::Deserializer::from_slice(&buf)
+                .into_iter::<serde_json::Value>()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let base = serde_json::json!({"sequence": seq, "suffix": "a:b:k", "value": "original", "expires_at": 4_102_444_800_u64});
+        assert_eq!(history().as_slice(), std::slice::from_ref(&base));
+        let reopened = open_snapshot_store(&dst);
+        let mut newer = WriteBatch::new();
+        newer.set(key, "updated".into()).unwrap();
+        reopened.db.commit_batch(&newer).unwrap();
+        drop(reopened);
+        let versions = history();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0]["value"], "updated");
+        assert_eq!(versions[1], base);
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_embedded_reader_requirement_to_fresh_storage() {
+        for guarded in [false, true] {
+            let src = tempfile::tempdir().unwrap();
+            let dst = tempfile::tempdir().unwrap();
+            let scoped = crate::EmbeddedOmniKv::open_dir(src.path())
+                .unwrap()
+                .scoped("a:b")
+                .unwrap();
+            scoped.put("k", "scoped").unwrap();
+            if guarded {
+                scoped.put_with_ttl("expires", "later", 3600).unwrap();
+            }
+            drop(scoped);
+            let mut source = open_snapshot_store(&src);
+            let id = |i| LogId::new(CommittedLeaderId::new(1, 1), i);
+            let mut entries = vec![Entry {
+                log_id: id(1),
+                payload: EntryPayload::Membership(openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeSet::<u64>::new(),
+                )),
+            }];
+            if guarded {
+                entries.push(Entry {
+                    log_id: id(2),
+                    payload: EntryPayload::Normal(format!(
+                        "OMNI_PROTOCOL_V1 {}",
+                        serde_json::to_string(&id(1)).unwrap()
+                    )),
+                });
+            }
+            source.apply_to_state_machine(&entries).await.unwrap();
+            let snapshot = source.build_snapshot().await.unwrap();
+            let mut replica = open_snapshot_store(&dst);
+            let mut image: serde_json::Value =
+                serde_json::from_slice(snapshot.snapshot.get_ref()).unwrap();
+            let version = if guarded { SNAPSHOT_V8 } else { SNAPSHOT_V7 };
+            assert_eq!(image["version"], version);
+            image["version"] = if guarded { SNAPSHOT_V7 } else { SNAPSHOT_V8 }.into();
+            let invalid = Box::new(SnapshotData::new(serde_json::to_vec(&image).unwrap()));
+            assert!(
+                replica
+                    .install_snapshot(&snapshot.meta, invalid)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(replica.db.load_roots().manifest.format_version, 1);
+            replica
+                .install_snapshot(&snapshot.meta, snapshot.snapshot)
+                .await
+                .unwrap();
+            assert_eq!(
+                replica.db.load_roots().manifest.format_version,
+                crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES
+            );
+            assert_eq!(
+                replica.db.guarded_protocol_record().unwrap().is_some(),
+                guarded
+            );
+            let rebuilt = replica.build_snapshot().await.unwrap();
+            let header: SnapshotHeader =
+                serde_json::from_slice(rebuilt.snapshot.get_ref()).unwrap();
+            assert_eq!(header.version, version);
+            drop(replica);
+            let reopened = open_snapshot_store(&dst);
+            assert_eq!(
+                reopened.db.load_roots().manifest.format_version,
+                crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES
+            );
+            let read = |key| reopened.db.find_latest_internal(key).unwrap();
+            assert_eq!(read("__omnikv_ns;a:b!k").as_deref(), Some("scoped"));
+            assert_eq!(read("__omnikv_ns;a!b:k"), None);
+            if guarded {
+                assert_eq!(read("__omnikv_ns;a:b!expires").as_deref(), Some("later"));
+            }
+            drop(reopened);
+            let err = crate::EmbeddedOmniKv::open_dir(dst.path())
+                .err()
+                .expect("opened a Raft snapshot for local writes");
+            assert!(err.to_string().contains("Raft"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_does_not_infer_manifest_version_from_a_raw_key() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let mut source = open_snapshot_store(&src);
+        source
+            .apply_to_state_machine(&[Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), 1),
+                payload: EntryPayload::Normal("SET __omnikv_ns; v2".into()),
+            }])
+            .await
+            .unwrap();
+        let snapshot = source.build_snapshot().await.unwrap();
+        let mut replica = open_snapshot_store(&dst);
+        replica
+            .install_snapshot(&snapshot.meta, snapshot.snapshot)
+            .await
+            .unwrap();
+        assert_eq!(
+            replica
+                .db
+                .find_latest_internal("__omnikv_ns;")
+                .unwrap()
+                .as_deref(),
+            Some("v2")
+        );
+        assert_eq!(replica.db.load_roots().manifest.format_version, 1);
+        drop(replica);
+        assert!(crate::EmbeddedOmniKv::open_dir(dst.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_preserves_absolute_expiry_across_install_and_restart() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let mut source = open_snapshot_store(&src);
         let deadline = u64::MAX - 1;
         let mut batch = WriteBatch::new();
         batch.set_with_expiry("a", "live".into(), deadline).unwrap();
@@ -2381,7 +2582,7 @@ mod tests {
             ])
         );
 
-        let mut replica = open(&dst);
+        let mut replica = open_snapshot_store(&dst);
         let bytes = |image: &serde_json::Value| {
             Box::new(SnapshotData::new(serde_json::to_vec(image).unwrap()))
         };
@@ -2417,7 +2618,7 @@ mod tests {
             .unwrap();
         assert_eq!(replica.db.find_latest_internal("c").unwrap(), None);
         drop(replica);
-        let mut reopened = open(&dst);
+        let mut reopened = open_snapshot_store(&dst);
         assert_eq!(reopened.db.find_latest_internal("c").unwrap(), None);
         let (mut logs, mut state) = openraft::storage::Adaptor::new(reopened.clone());
         openraft::StorageHelper::new(&mut logs, &mut state)
@@ -2730,6 +2931,19 @@ mod tests {
                 openraft::Membership::new(vec![BTreeSet::from([1])], BTreeSet::from([3])),
             );
             assert!(!db.guarded_protocol_covers(&other, Some(id(7))).unwrap());
+
+            db.require_manifest_version(crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES)
+                .unwrap();
+            replica
+                .install_snapshot(&snapshot.meta, snapshot.snapshot)
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::Manifest::load(dest.path().join("manifest.json").to_str().unwrap())
+                    .unwrap()
+                    .format_version,
+                crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES
+            );
         }
     }
 

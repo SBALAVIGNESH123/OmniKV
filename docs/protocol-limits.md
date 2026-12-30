@@ -97,7 +97,9 @@ per HTTPS connection.
 HTTP/2 releases the page on expiry and returns a stream error when flow
 control allows the next body poll. Other streams can continue. At most
 one copied 16 KiB frame per scan can remain in transport, charged one
-additional MiB until released. Discard incomplete replies.
+additional MiB until released. Copying the final frame frees the page
+and slot. The transport can hold that frame past the deadline without
+keeping the page alive. Discard incomplete replies.
 
 On `/metrics`, compare `omnikv_scan_in_flight` with `omnikv_scan_slots`
 and `omnikv_scan_reserved_bytes` with `omnikv_scan_memory_limit_bytes`.

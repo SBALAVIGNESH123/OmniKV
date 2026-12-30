@@ -41,14 +41,25 @@ impl PyEmbeddedOmniKv {
 
 #[pymethods]
 impl PyEmbeddedOmniKv {
-    /// Open an embedded `OmniKV` directory with an optional namespace.
+    /// Open a standalone `OmniKV` directory with an optional namespace. Raft stores are refused.
     #[staticmethod]
     #[pyo3(signature = (data_dir, namespace = "sketchlog"))]
     pub fn open(data_dir: &str, namespace: &str) -> PyResult<Self> {
         open_embedded(data_dir, namespace)
     }
 
-    /// Open an embedded `OmniKV` directory without a namespace.
+    /// Upgrade unambiguous legacy rows before opening. Back up the store first.
+    /// Only for standalone embedded stores. Never use on a Raft replica, even when stopped.
+    #[staticmethod]
+    #[pyo3(signature = (data_dir, namespace = "sketchlog"))]
+    pub fn open_upgrading(py: Python<'_>, data_dir: &str, namespace: &str) -> PyResult<Self> {
+        let config = EmbeddedConfig::new(data_dir).namespace(namespace);
+        py.detach(move || NativeEmbeddedOmniKv::open_upgrading(config))
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
+
+    /// Open a standalone `OmniKV` directory without a namespace. Raft stores are refused.
     #[staticmethod]
     pub fn open_dir(data_dir: &str) -> PyResult<Self> {
         NativeEmbeddedOmniKv::open_dir(data_dir)
@@ -128,7 +139,7 @@ impl PyEmbeddedOmniKv {
     }
 }
 
-/// Open an embedded `OmniKV` directory with an optional namespace.
+/// Open a standalone `OmniKV` directory with an optional namespace. Raft stores are refused.
 #[pyfunction]
 #[pyo3(signature = (data_dir, namespace = "sketchlog"))]
 pub fn open_embedded(data_dir: &str, namespace: &str) -> PyResult<PyEmbeddedOmniKv> {

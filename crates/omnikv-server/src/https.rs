@@ -109,9 +109,12 @@ impl http_body::Body for Http2Scan {
             _credit: page.credit.clone(),
             _sent: tx,
         };
+        if n == self.remaining {
+            guard.take();
+        }
         drop(guard);
         self.remaining -= n;
-        self.pending = Some(rx);
+        self.pending = (self.remaining != 0).then_some(rx);
         Poll::Ready(Some(Ok(Frame::data(Bytes::from_owner(chunk)))))
     }
 }
