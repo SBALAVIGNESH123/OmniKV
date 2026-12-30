@@ -49,7 +49,11 @@ its owner. Check application records and backups before assigning ownership.
 
 Ordinary Rust and Python opens refuse live legacy rows and incomplete
 migrations. Upgrades are explicit and require exclusive access. Run the
-commands below from the repository root. Never apply them to a Raft replica.
+commands below from the repository root. Never migrate a Raft replica,
+even when stopped. Local rewrites bypass the replicated log. Preflight
+and apply refuse any live key under `__sys__/raft/`, including a raw key
+in that range. Without those records the tool cannot identify a replica.
+Verify that the directory belongs to a standalone embedded store.
 
 ### Rehearse on a copy
 

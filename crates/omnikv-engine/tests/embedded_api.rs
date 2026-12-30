@@ -110,6 +110,57 @@ fn staged_upgrade_keeps_source_and_backup_unchanged() {
     assert_eq!(source.load_roots().manifest.format_version, 1);
 }
 
+#[tokio::test]
+async fn namespace_upgrades_refuse_stopped_raft_replicas() {
+    use omni_engine::raft_storage::OmniRaftStorage;
+    use openraft::{RaftStorage, Vote};
+
+    for legacy_vote in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = raw(&dir);
+        let mut batch = WriteBatch::new();
+        batch.set("__omnikv_ns:a:k", "original".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        let mut storage = OmniRaftStorage::new(db);
+        if legacy_vote {
+            storage.save_vote(r#"{"term":1,"node_id":1}"#).unwrap();
+        } else {
+            RaftStorage::save_vote(&mut storage, &Vote::new(1, 1))
+                .await
+                .unwrap();
+        }
+        drop(storage);
+
+        let plan = NamespacePlan {
+            namespaces: vec!["a".into()],
+            owners: vec![],
+        };
+        let path = dir.path();
+        let err = EmbeddedOmniKv::open_upgrading(EmbeddedConfig::new(path))
+            .err()
+            .expect("upgraded a stopped Raft replica");
+        assert!(err.to_string().contains("Raft"));
+        for apply in [false, true] {
+            for result in [
+                plan.migrate(path, apply),
+                NamespacePlan::migrate_unique(path, apply),
+            ] {
+                assert!(result.unwrap_err().to_string().contains("Raft"));
+            }
+        }
+        let db = raw(&dir);
+        assert_eq!(
+            db.find_latest_internal("__omnikv_ns:a:k")
+                .unwrap()
+                .as_deref(),
+            Some("original")
+        );
+        assert_eq!(db.find_latest_internal("__omnikv_ns;a!k").unwrap(), None);
+        assert_eq!(db.find_latest_internal("__omnikv_ns;").unwrap(), None);
+        assert_eq!(db.load_roots().manifest.format_version, 1);
+    }
+}
+
 #[test]
 fn retained_versions_can_be_exported_before_migration_without_guessing_owners() {
     let dir = tempfile::tempdir().unwrap();

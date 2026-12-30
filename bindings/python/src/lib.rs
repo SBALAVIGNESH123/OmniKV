@@ -49,6 +49,7 @@ impl PyEmbeddedOmniKv {
     }
 
     /// Upgrade unambiguous legacy rows before opening. Back up the store first.
+    /// Only for standalone embedded stores. Never use on a Raft replica, even when stopped.
     #[staticmethod]
     #[pyo3(signature = (data_dir, namespace = "sketchlog"))]
     pub fn open_upgrading(py: Python<'_>, data_dir: &str, namespace: &str) -> PyResult<Self> {

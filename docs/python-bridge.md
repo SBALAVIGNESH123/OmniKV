@@ -5,7 +5,9 @@ before reopening existing scoped data. The first scoped write raises the
 minimum reader version. Keep older Python wheels off upgraded stores.
 For an opt-in upgrade of all unambiguous rows in a backed-up directory,
 use `omnikv.EmbeddedOmniKv.open_upgrading(path, namespace="sketchlog")`.
-This takes exclusive access until the upgrade completes.
+This takes exclusive access until the upgrade completes. Only use it on
+a standalone embedded store. Never upgrade a Raft replica, even when
+stopped. Live keys under `__sys__/raft/` cause the upgrade to fail.
 
 OmniKV ships a Python/native bridge for the stable embedded storage API. The
 bridge is intentionally thin: Python callers get a synchronous key-value handle

@@ -183,7 +183,8 @@ impl NamespacePlan {
         .map_err(EmbeddedError::Backup)
     }
 
-    /// Check or migrate only when every live legacy row has exactly one valid split.
+    /// Check or migrate a standalone store when every live legacy row has one valid split.
+    /// Never run on a Raft replica, even when stopped.
     pub fn migrate_unique(dir: &Path, apply: bool) -> Result<usize, EmbeddedError> {
         upgrade_unique(&open_existing(dir)?, apply)
     }
@@ -241,6 +242,7 @@ impl NamespacePlan {
     }
 
     /// Check every live legacy row. With `apply`, move rows in atomic batches.
+    /// Only for standalone stores. Never run on a stopped or live Raft replica.
     /// Stop other users and back up the directory before applying. To resume
     /// an interrupted migration, supply the same plan, including list order.
     pub fn migrate(&self, dir: &Path, apply: bool) -> Result<usize, EmbeddedError> {
@@ -251,6 +253,14 @@ impl NamespacePlan {
 
 impl Owners<'_> {
     fn run(&self, db: &Arc<OmniKV>, pending: &str, apply: bool) -> Result<usize, EmbeddedError> {
+        if !db
+            .scan_prefix_limit("__sys__/raft/", u64::MAX, 1)?
+            .is_empty()
+        {
+            return Err(error(
+                "found Raft records, namespace migration requires a standalone embedded store",
+            ));
+        }
         let state = marker(db)?;
         if let Some(value) = &state
             && value != READY
@@ -288,6 +298,11 @@ impl Owners<'_> {
             write_marker(db, pending)?;
         }
         cursor.reset();
+        let commit = |batch: &WriteBatch| -> Result<(), EmbeddedError> {
+            db.commit_batch(batch)?;
+            crate::failpoints::maybe_fail("namespaces::after_batch_commit")
+                .map_err(|e| EmbeddedError::Io(e.to_string()))
+        };
         let mut batch = WriteBatch::new();
         let mut bytes = 0;
         while let Some((key, value, expiry)) = cursor.try_next_with_expiry(db)? {
@@ -296,7 +311,7 @@ impl Owners<'_> {
             batch.set_with_expiry(&dest, value, expiry)?;
             batch.delete(&key)?;
             if batch.op_count() >= 512 || bytes >= 8 * 1024 * 1024 {
-                db.commit_batch(&batch)?;
+                commit(&batch)?;
                 batch = WriteBatch::new();
                 bytes = 0;
                 if db.memtable_size() >= 65_536 {
@@ -308,7 +323,7 @@ impl Owners<'_> {
             }
         }
         if !batch.is_empty() {
-            db.commit_batch(&batch)?;
+            commit(&batch)?;
         }
         drop(snapshot);
         if !db.scan_prefix_limit(LEGACY, db.get_seq(), 1)?.is_empty() {
@@ -429,5 +444,108 @@ mod tests {
         drop(db);
         assert_eq!(plan.migrate(dir.path(), true).unwrap(), 0);
         assert!(check_open(&open()).unwrap());
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn resume_after_committed_batch_exit() {
+        const DIR: &str = "OMNIKV_NAMESPACE_CRASH_DIR";
+        const EXIT: i32 = 73;
+        const ROWS: usize = 257;
+        let plan = NamespacePlan {
+            namespaces: vec!["a".into()],
+            owners: vec![],
+        };
+        if let Some(dir) = std::env::var_os(DIR) {
+            crate::failpoints::FailRegistry::new().set_hook(
+                "namespaces::after_batch_commit",
+                || {
+                    std::process::exit(EXIT);
+                },
+            );
+            plan.migrate(Path::new(&dir), true).unwrap();
+            panic!("migration returned without stopping after a committed batch");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let db = OmniKV::open(
+            path.join(MANIFEST_FILE).to_str().unwrap(),
+            path.join(WAL_FILE).to_str().unwrap(),
+        )
+        .unwrap();
+        let expiry = |i: usize| if i == 0 { 0 } else { 4_102_444_800 + i as u64 };
+        let mut batch = WriteBatch::new();
+        for i in 0..ROWS {
+            batch
+                .set_with_expiry(
+                    &format!("{LEGACY}a:{i:03}"),
+                    format!("value-{i}"),
+                    expiry(i),
+                )
+                .unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        drop(db);
+
+        let verify = |moved: usize, expected_marker: &str| {
+            let db = open_existing(path).unwrap();
+            assert_eq!(marker(&db).unwrap().as_deref(), Some(expected_marker));
+            assert_eq!(check_open(&db).is_ok(), expected_marker == READY);
+            let rows = db
+                .scan_prefix_limit("__omnikv_ns", db.get_seq(), ROWS + 2)
+                .unwrap();
+            assert_eq!(rows.len(), ROWS + 1);
+            let read = |key: &str| {
+                db.find_version_with_expiry(key, db.get_seq())
+                    .unwrap()
+                    .map(|(_, value, expires)| (value, expires))
+            };
+            for i in 0..ROWS {
+                let old = read(&format!("{LEGACY}a:{i:03}"));
+                let new = read(&format!("{PREFIX}a!{i:03}"));
+                let row = Some((format!("value-{i}"), expiry(i)));
+                let expected = if i < moved { (None, row) } else { (row, None) };
+                assert_eq!((old, new), expected, "row {i}");
+            }
+        };
+        let changed = NamespacePlan {
+            namespaces: vec!["a".into(), "b".into()],
+            owners: vec![],
+        };
+        // Stop once after a full batch and again after the final row, before activation.
+        for moved in [256, ROWS] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "embedded::namespaces::tests::resume_after_committed_batch_exit",
+                ])
+                .env(DIR, path)
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("migration child timed out after {moved} rows");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert_eq!(status.code(), Some(EXIT));
+            verify(moved, &plan.pending_marker().unwrap());
+            assert!(
+                changed
+                    .migrate(path, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("different migration plan")
+            );
+        }
+        assert_eq!(plan.migrate(path, true).unwrap(), 0);
+        verify(ROWS, READY);
     }
 }

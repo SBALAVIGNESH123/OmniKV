@@ -125,6 +125,8 @@ jobs:
         key: ${{ runner.os }}-cargo-failpoints-${{ hashFiles('**/Cargo.lock') }}
     - name: Crash consistency with failure injection enabled
       run: cargo test -p omnikv-engine --test crash_consistency --features failpoints --locked -- --test-threads=1 --nocapture
+    - name: Resume a namespace migration after a committed batch
+      run: cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- embedded::namespaces::tests::resume_after_committed_batch_exit --exact
     - name: Durability evidence with failure injection enabled
       run: cargo test -p omnikv-engine --test durability_evidence --features failpoints --locked -- --test-threads=1 --nocapture
     - name: Storage crash oracle with failure injection enabled

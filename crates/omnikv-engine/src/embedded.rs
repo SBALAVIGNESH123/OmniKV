@@ -277,6 +277,7 @@ impl EmbeddedOmniKv {
     }
 
     /// Upgrade unambiguous legacy namespace rows under the database lock before opening.
+    /// Only for standalone embedded stores. Never use on a Raft replica, even when stopped.
     /// Back up first. Use only if the legacy prefix was exclusively used by scoped handles.
     pub fn open_upgrading(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
         Self::open_inner(config, true)
