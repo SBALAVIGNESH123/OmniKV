@@ -111,6 +111,37 @@ fn staged_upgrade_keeps_source_and_backup_unchanged() {
 }
 
 #[tokio::test]
+async fn embedded_opens_refuse_a_stopped_raft_node_before_its_first_vote() {
+    use omni_engine::{
+        raft_init::start_node, raft_network::OmniNetwork, raft_storage::OmniRaftStorage,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let node = start_node(
+            2,
+            std::sync::Arc::new(openraft::Config::default().validate().unwrap()),
+            OmniNetwork::default(),
+            OmniRaftStorage::new(raw(&dir)),
+        )
+        .await
+        .unwrap();
+        assert!(!node.is_initialized().await.unwrap());
+        node.shutdown().await.unwrap();
+        drop(node);
+        let config = EmbeddedConfig::new(dir.path()).namespace("a");
+        for result in [
+            EmbeddedOmniKv::open(config.clone()),
+            EmbeddedOmniKv::open_dir(dir.path()),
+            EmbeddedOmniKv::open_upgrading(config),
+        ] {
+            let err = result.err().expect("opened a stopped Raft node");
+            assert!(err.to_string().contains("Raft"), "{err}");
+        }
+        assert_eq!(raw(&dir).load_roots().manifest.format_version, 1);
+    }
+}
+
+#[tokio::test]
 async fn namespace_upgrades_refuse_stopped_raft_replicas() {
     use omni_engine::raft_storage::OmniRaftStorage;
     use openraft::{RaftStorage, Vote};
@@ -136,6 +167,10 @@ async fn namespace_upgrades_refuse_stopped_raft_replicas() {
             owners: vec![],
         };
         let path = dir.path();
+        let err = EmbeddedOmniKv::open_dir(path)
+            .err()
+            .expect("opened a stopped Raft replica");
+        assert!(err.to_string().contains("Raft"), "{err}");
         let err = EmbeddedOmniKv::open_upgrading(EmbeddedConfig::new(path))
             .err()
             .expect("upgraded a stopped Raft replica");

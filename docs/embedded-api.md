@@ -12,6 +12,10 @@ operator-managed backup, restore, and soak-test process.
 
 ## Open a namespaced store
 
+Use a standalone directory. Rust and Python refuse to open a Raft store,
+even when the node is stopped. Local writes would bypass consensus.
+Use the cluster API to access a replica.
+
 ```rust
 use omni_engine::{EmbeddedConfig, EmbeddedOmniKv};
 
@@ -49,11 +53,10 @@ its owner. Check application records and backups before assigning ownership.
 
 Ordinary Rust and Python opens refuse live legacy rows and incomplete
 migrations. Upgrades are explicit and require exclusive access. Run the
-commands below from the repository root. Never migrate a Raft replica,
-even when stopped. Local rewrites bypass the replicated log. Preflight
-and apply refuse any live key under `__sys__/raft/`, including a raw key
-in that range. Without those records the tool cannot identify a replica.
-Verify that the directory belongs to a standalone embedded store.
+commands below from the repository root. Opens, preflight and apply
+refuse any live key under `__sys__/raft/`. An older node stopped before
+writing its first Raft record is indistinguishable from a standalone
+store. Check the directory's origin before using it.
 
 ### Rehearse on a copy
 
@@ -98,8 +101,10 @@ valid splits, automatic preflight stops before rewriting any namespace rows.
 
 Export retained versions of one legacy suffix **before migrating or
 compacting**. Use a new private file outside the database. It contains
-plaintext values even if the original backup was encrypted. Discard
-partial output on error.
+plaintext values even if the original backup was encrypted. The CLI
+publishes the file only after the export succeeds and never overwrites
+an existing file. Use a private directory. A forced process exit can
+leave a temporary file there.
 
 ```bash
 cargo run --locked -p omnikv-engine --example migrate_namespaces -- ./candidate --export-history 'a:b:k' ./versions.jsonl

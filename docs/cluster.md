@@ -90,6 +90,12 @@ Production clusters reject `OMNIKV_TLS_INSECURE_SKIP=true`.
 
 ## Bootstrap
 
+Give each node a dedicated directory. Before a node with no Raft records
+starts, OmniKV persists a local ownership marker. This prevents embedded
+opens after shutdown, even before the first vote. It creates no vote or
+membership. A snapshot install replaces the marker with Raft metadata
+that also blocks embedded opens.
+
 Give every initial voter the same ordered list of advertised addresses.
 Fresh voters require this list in development and production, including
 node 1 in a one-voter Raft cluster. Standalone servers without Raft are unaffected.

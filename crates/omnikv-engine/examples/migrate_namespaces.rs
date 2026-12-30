@@ -14,18 +14,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         [dir, flag, suffix, path] if flag == "--export-history" => {
-            let mut options = std::fs::OpenOptions::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let file = options.write(true).create_new(true).open(path)?;
+            let path = Path::new(path);
+            let parent = path.parent().ok_or("expected an export file path")?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
             let count = NamespacePlan::export_history(
                 Path::new(dir),
                 suffix.to_str().ok_or("invalid suffix")?,
-                std::io::BufWriter::new(file),
+                std::io::BufWriter::new(&mut file),
             )?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(path)?;
             println!("Exported {count} retained versions. Ownership is unknown.");
             return Ok(());
         }

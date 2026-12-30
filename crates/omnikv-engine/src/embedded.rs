@@ -257,7 +257,16 @@ pub struct EmbeddedStats {
     pub scan_buffer_pool_available: usize,
 }
 
-/// Stable embedded database handle.
+fn require_standalone(db: &OmniKV) -> Result<(), EmbeddedError> {
+    if db.is_clustered() || db.has_raft_records()? {
+        return Err(EmbeddedError::Storage(
+            "Raft store detected, use the cluster API instead of a local embedded handle".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stable embedded database handle for standalone storage.
 #[derive(Clone)]
 pub struct EmbeddedOmniKv {
     db: Arc<OmniKV>,
@@ -271,7 +280,7 @@ pub struct EmbeddedOmniKv {
 }
 
 impl EmbeddedOmniKv {
-    /// Open an embedded database from config.
+    /// Open a standalone embedded database. Refuses stopped Raft replicas.
     pub fn open(config: EmbeddedConfig) -> Result<Self, EmbeddedError> {
         Self::open_inner(config, false)
     }
@@ -296,6 +305,8 @@ impl EmbeddedOmniKv {
         }
         if upgrade {
             namespaces::upgrade_unique(&db, true)?;
+        } else {
+            require_standalone(&db)?;
         }
         let ready = namespaces::check_open(&db)?;
 
@@ -311,7 +322,7 @@ impl EmbeddedOmniKv {
         })
     }
 
-    /// Open a database in `data_dir` without a namespace.
+    /// Open a standalone database in `data_dir` without a namespace.
     pub fn open_dir(data_dir: impl Into<PathBuf>) -> Result<Self, EmbeddedError> {
         Self::open(EmbeddedConfig::new(data_dir))
     }

@@ -253,14 +253,7 @@ impl NamespacePlan {
 
 impl Owners<'_> {
     fn run(&self, db: &Arc<OmniKV>, pending: &str, apply: bool) -> Result<usize, EmbeddedError> {
-        if !db
-            .scan_prefix_limit("__sys__/raft/", u64::MAX, 1)?
-            .is_empty()
-        {
-            return Err(error(
-                "found Raft records, namespace migration requires a standalone embedded store",
-            ));
-        }
+        super::require_standalone(db)?;
         let state = marker(db)?;
         if let Some(value) = &state
             && value != READY

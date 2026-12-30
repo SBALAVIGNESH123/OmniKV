@@ -135,6 +135,12 @@ impl GuardedProtocolRecord {
 }
 
 impl OmniKV {
+    pub(crate) fn has_raft_records(&self) -> Result<bool, crate::OmniError> {
+        Ok(!self
+            .scan_prefix_limit("__sys__/raft/", u64::MAX, 1)?
+            .is_empty())
+    }
+
     pub(crate) fn protect_existing_raft_protocol(
         &self,
         max_log_seq: Option<u64>,
@@ -247,6 +253,21 @@ impl OmniRaftStorage {
             meta: Arc::new(Mutex::new(meta)),
             current_snapshot: Arc::new(arc_swap::ArcSwapOption::empty()),
         }
+    }
+
+    /// Persist ownership before the first vote without initializing membership.
+    pub(crate) fn claim_raft_store(&self) -> Result<(), Box<StorageError<u64>>> {
+        if self.db.has_raft_records().map_err(storage_read_err)? {
+            return Ok(());
+        }
+        let mut batch = WriteBatch::new();
+        batch
+            .set("__sys__/raft/managed", "1".into())
+            .map_err(storage_write_err)?;
+        self.db
+            .commit_batch_local(&batch)
+            .map_err(storage_write_err)?;
+        Ok(())
     }
 
     fn read_meta(db: &OmniKV) -> RaftStateMeta {
@@ -2476,22 +2497,22 @@ mod tests {
                 serde_json::from_slice(rebuilt.snapshot.get_ref()).unwrap();
             assert_eq!(header.version, version);
             drop(replica);
-            let root = crate::EmbeddedOmniKv::open_dir(dst.path()).unwrap();
+            let reopened = open_snapshot_store(&dst);
             assert_eq!(
-                root.scoped("a:b").unwrap().get("k").unwrap().as_deref(),
-                Some("scoped")
+                reopened.db.load_roots().manifest.format_version,
+                crate::MANIFEST_FORMAT_VERSION_EMBEDDED_NAMESPACES
             );
-            assert_eq!(root.scoped("a").unwrap().get("b:k").unwrap(), None);
+            let read = |key| reopened.db.find_latest_internal(key).unwrap();
+            assert_eq!(read("__omnikv_ns;a:b!k").as_deref(), Some("scoped"));
+            assert_eq!(read("__omnikv_ns;a!b:k"), None);
             if guarded {
-                assert_eq!(
-                    root.scoped("a:b")
-                        .unwrap()
-                        .get("expires")
-                        .unwrap()
-                        .as_deref(),
-                    Some("later")
-                );
+                assert_eq!(read("__omnikv_ns;a:b!expires").as_deref(), Some("later"));
             }
+            drop(reopened);
+            let err = crate::EmbeddedOmniKv::open_dir(dst.path())
+                .err()
+                .expect("opened a Raft snapshot for local writes");
+            assert!(err.to_string().contains("Raft"), "{err}");
         }
     }
 
