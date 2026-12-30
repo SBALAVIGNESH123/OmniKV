@@ -29,6 +29,7 @@ omni.toml
 *.py
 !scripts/ci_all_integration_tests.py
 !scripts/check_sustained_benchmark.py
+!scripts/scan_load.py
 !scripts/check_group_commit.py
 !scripts/check_raft_recovery.py
 !scripts/test_raft_recovery.py

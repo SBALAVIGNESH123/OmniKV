@@ -25,11 +25,15 @@
 
 mod api;
 mod auth;
+mod https;
 mod quic_server;
 mod raft_node;
 mod raft_routes;
+mod scan_budget;
 mod tls;
 
+use axum::body::Bytes;
+use scan_budget::ScanBudget;
 use std::sync::Arc;
 
 use omni_engine::{OmniKV, config::ServerConfig, hardening::RateLimiter};
@@ -181,7 +185,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cluster = raft_node::boot_cluster_node(&cfg, &db)?;
     print_banner(&cfg, cfg.raft.node_id);
+    let scans = ScanBudget::with_memory(cfg.max_in_flight_scans, cfg.scan_memory_mib);
     let app_state = api::AppState {
+        scans: scans.clone(),
         db: db.clone(),
         jwt_secret: cfg.jwt_secret.clone(),
         bootstrap_admin_key: cfg.bootstrap_admin_key.clone(),
@@ -197,7 +203,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let router = api::build_router(app_state);
     let http = axum_server::from_tcp_rustls(listeners.http, listeners.http_tls)
-        .map_err(|err| format!("HTTP listener: {err}"))?;
+        .map_err(|err| format!("HTTP listener: {err}"))?
+        .map(|tls| tls.acceptor(https::ScanAcceptor));
     let raft = cluster.map(|node| {
         let handle = node.gateway.consensus_handle.clone();
         handle.spawn(raft_node::serve_raft_rpc(node, raft_tls))
@@ -214,6 +221,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.jwt_secret.clone(),
         rate_limiter.clone(),
         listeners.tcp_tls,
+        scans,
     ));
     let quic = tokio::spawn(async move {
         quic_server::run_quic_server(listeners.quic, db, cfg.jwt_secret, rate_limiter).await;
@@ -354,7 +362,7 @@ impl ClientListeners {
 const MAX_TCP_LINE: usize = 12 * 1024 * 1024;
 
 const TCP_SCAN_LIMIT: usize = 50;
-const MAX_SCAN_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SCAN_RESPONSE_BYTES: usize = omni_engine::config::SCAN_REPLY_MIB as usize * 1024 * 1024;
 
 /// Failed AUTH attempts tolerated on one connection before it is dropped.
 /// Slows token grinding on a publicly bound interface; a legitimate client
@@ -382,13 +390,15 @@ const MAX_CLUSTERED_TCP_WRITES: usize = 16;
 
 struct TcpLimits {
     rate: Arc<RateLimiter>,
+    scans: ScanBudget,
     writes: tokio::sync::Semaphore,
 }
 
 impl TcpLimits {
-    fn new(rate: Arc<RateLimiter>) -> Self {
+    fn new(rate: Arc<RateLimiter>, scans: ScanBudget) -> Self {
         Self {
             rate,
+            scans,
             writes: tokio::sync::Semaphore::new(MAX_CLUSTERED_TCP_WRITES),
         }
     }
@@ -481,6 +491,7 @@ async fn run_tcp_server(
     jwt_secret: String,
     rate_limiter: Arc<RateLimiter>,
     acceptor: Option<tokio_rustls::TlsAcceptor>,
+    scans: ScanBudget,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     match &acceptor {
@@ -499,7 +510,7 @@ async fn run_tcp_server(
     // that arrives when every permit is out waits, and is served when a
     // session ends, instead of adding to the pile.
     let session_limit = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_SESSIONS));
-    let limits = Arc::new(TcpLimits::new(rate_limiter));
+    let limits = Arc::new(TcpLimits::new(rate_limiter, scans));
     let auth_failures = Arc::new(TcpAuthFailures::new());
 
     loop {
@@ -764,7 +775,7 @@ async fn handle_tcp_session<R, W>(
         // require a role for.
         let cmd = cmd.to_uppercase();
 
-        let response = match cmd.as_str() {
+        let response: Bytes = match cmd.as_str() {
             "AUTH" => {
                 match handle_tcp_auth_outcome(
                     &mut parts,
@@ -779,7 +790,7 @@ async fn handle_tcp_session<R, W>(
                     // The peer went over budget: the session is already
                     // closed and the reply already sent.
                     AuthResolution::Dropped => return,
-                    AuthResolution::Reply(reply) => reply,
+                    AuthResolution::Reply(reply) => reply.into(),
                     AuthResolution::Accepted {
                         subject,
                         role,
@@ -788,7 +799,7 @@ async fn handle_tcp_session<R, W>(
                         authenticated = true;
                         identity = format!("tcp:user:{subject}");
                         session_role = role;
-                        reply
+                        reply.into()
                     }
                 }
             }
@@ -797,13 +808,14 @@ async fn handle_tcp_session<R, W>(
                 return;
             }
             // Everything else requires an authenticated session.
-            _ if !authenticated => "ERR AUTH_REQUIRED\n".to_string(),
+            _ if !authenticated => Bytes::from_static(b"ERR AUTH_REQUIRED\n"),
             _ => {
                 run_authenticated_command(&cmd, &mut parts, &db, &identity, &session_role, &limits)
+                    .await
             }
         };
 
-        if !write_reply(&mut *write_half, response.as_bytes()).await {
+        if !write_reply(&mut *write_half, &response).await {
             return;
         }
     }
@@ -1005,48 +1017,56 @@ fn peel_line(
     }
 }
 
-/// Run one authenticated data command: the role gate first, then the
-/// shared rate limiter, then dispatch. Extracted from the connection
-/// loop so the authorization sequence has one definition and the loop
-/// stays readable.
-fn run_authenticated_command(
+async fn run_authenticated_command(
     cmd: &str,
     parts: &mut std::str::SplitN<'_, impl Fn(char) -> bool>,
     db: &Arc<OmniKV>,
     identity: &str,
     session_role: &str,
     limits: &TcpLimits,
-) -> String {
-    // The same role model the REST middleware uses: the token's role has
-    // to cover the command. Anything less and a `read` token could DELETE.
-    match required_role_for(cmd) {
-        Some(required) if !required.allows(session_role) => {
-            tracing::warn!(
-                role = session_role,
-                required = required.as_str(),
-                "TCP command refused: insufficient role"
-            );
-            "ERR FORBIDDEN insufficient role\n".to_string()
-        }
-        _ => {
-            // Same per-identity limiter the QUIC path uses: one
-            // authenticated client cannot starve the node.
-            match limits.rate.try_acquire(identity) {
-                Ok(_) if db.is_clustered() && matches!(cmd, "SET" | "DELETE") => {
-                    // Queuing behind a stalled proposal would tie up a session per waiter.
-                    let Ok(_permit) = limits.writes.try_acquire() else {
-                        return "ERROR: BUSY\n".into();
-                    };
-                    tokio::task::block_in_place(|| dispatch_tcp_command(cmd, parts, db))
-                }
-                Ok(_) => dispatch_tcp_command(cmd, parts, db),
-                Err(retry_after_ms) => {
-                    omni_engine::metrics_prometheus::record_rate_limit_rejection("tcp");
-                    format!("ERR RATE_LIMITED retry_after_ms={retry_after_ms}\n")
-                }
-            }
-        }
+) -> Bytes {
+    if let Some(required) = required_role_for(cmd).filter(|role| !role.allows(session_role)) {
+        tracing::warn!(
+            role = session_role,
+            required = required.as_str(),
+            "TCP command refused: insufficient role"
+        );
+        return Bytes::from_static(b"ERR FORBIDDEN insufficient role\n");
     }
+    if let Err(retry_after_ms) = limits.rate.try_acquire(identity) {
+        omni_engine::metrics_prometheus::record_rate_limit_rejection("tcp");
+        return format!("ERR RATE_LIMITED retry_after_ms={retry_after_ms}\n").into();
+    }
+    if cmd == "SCAN" {
+        let Some(mut permit) = limits.scans.try_tcp() else {
+            return Bytes::from_static(b"ERROR: BUSY\n");
+        };
+        let db = db.clone();
+        let start = parts.next().unwrap_or("").to_owned();
+        let end = parts.next().map(str::to_owned);
+        return tokio::task::spawn_blocking(move || {
+            let reply = encode_tcp_scan(
+                &db,
+                &start,
+                end.as_deref(),
+                MAX_SCAN_RESPONSE_BYTES,
+                &mut permit,
+            );
+            permit.attach(reply.into_bytes(), None)
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::error!(%err, "TCP scan worker failed");
+            Bytes::from_static(b"ERROR: INTERNAL\n")
+        });
+    }
+    if db.is_clustered() && matches!(cmd, "SET" | "DELETE") {
+        let Ok(_permit) = limits.writes.try_acquire() else {
+            return Bytes::from_static(b"ERROR: BUSY\n");
+        };
+        return tokio::task::block_in_place(|| dispatch_tcp_command(cmd, parts, db)).into();
+    }
+    dispatch_tcp_command(cmd, parts, db).into()
 }
 
 /// What `AUTH` decided about a session.
@@ -1113,10 +1133,6 @@ fn required_role_for(cmd: &str) -> Option<crate::auth::RequiredRole> {
     }
 }
 
-/// Run one authenticated data command against the database and return the
-/// client-facing response line. Extracted from the connection loop so the
-/// command surface (and its error sanitization) is unit-testable without
-/// a socket.
 fn dispatch_tcp_command(
     cmd: &str,
     parts: &mut std::str::SplitN<'_, impl Fn(char) -> bool>,
@@ -1165,12 +1181,6 @@ fn dispatch_tcp_command(
                 "ERROR: Missing key\n".to_string()
             }
         }
-        "SCAN" => tcp_scan(
-            db,
-            parts.next().unwrap_or(""),
-            parts.next(),
-            MAX_SCAN_RESPONSE_BYTES,
-        ),
         _ => "ERROR: Unknown command (AUTH, GET, SET, DELETE, SCAN, QUIT)\n".to_string(),
     }
 }
@@ -1194,6 +1204,14 @@ impl std::io::Write for ScanBody {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err(std::io::ErrorKind::FileTooLarge.into());
         }
+        let required = self.bytes.len() + bytes.len();
+        if required > self.bytes.capacity() {
+            let target = required
+                .max(self.bytes.capacity().saturating_mul(2))
+                .max(256)
+                .min(self.limit);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -1203,28 +1221,44 @@ impl std::io::Write for ScanBody {
     }
 }
 
-fn tcp_scan(db: &Arc<OmniKV>, start: &str, end: Option<&str>, max_bytes: usize) -> String {
+fn encode_tcp_scan(
+    db: &Arc<OmniKV>,
+    start: &str,
+    end: Option<&str>,
+    max_bytes: usize,
+    permit: &mut scan_budget::ScanPermit,
+) -> String {
     use std::io::Write;
 
     let mut rows = ScanBody::new(max_bytes);
     let mut count = 0_usize;
     let mut oversized = false;
-    let result = db.visit_local_page(start, end, TCP_SCAN_LIMIT, |key, value| {
-        count += 1;
-        let header_len = count.ilog10() as usize + 1 + " results:\n".len();
-        rows.limit = max_bytes.saturating_sub(header_len);
-        oversized = writeln!(rows, "  {key} = {value}").is_err();
-        !oversized
-    });
+    let mut more = false;
+    let result = db.try_visit_local_rows(
+        start,
+        end,
+        TCP_SCAN_LIMIT,
+        Some(&mut more),
+        |bytes| permit.reserve_merge(bytes),
+        |key, value| {
+            count += 1;
+            let header_len = count.ilog10() as usize + 1 + " results:\n".len();
+            rows.limit = max_bytes.saturating_sub(header_len);
+            oversized = writeln!(rows, "  {key} = {value}").is_err();
+            !oversized
+        },
+    );
     let header = match result {
         Err(err) => return tcp_err_response(&err),
-        Ok(true) => format!("{count} results (truncated):\n"),
-        Ok(false) => format!("{count} results:\n"),
+        Ok(false) => return "ERROR: BUSY\n".into(),
+        Ok(true) if more => format!("{count} results (truncated):\n"),
+        Ok(true) => format!("{count} results:\n"),
     };
     if oversized || header.len() > max_bytes - rows.bytes.len() {
         return "ERROR: SCAN_RESPONSE_TOO_LARGE\n".into();
     }
     let mut rows = String::from_utf8(rows.bytes).expect("formatted UTF-8 rows");
+    rows.reserve_exact(header.len());
     rows.insert_str(0, &header);
     rows
 }
@@ -1298,9 +1332,27 @@ mod tests {
             .expect("open test database")
     }
 
+    fn tcp_scan(db: &Arc<OmniKV>, start: &str, end: Option<&str>, max_bytes: usize) -> String {
+        encode_tcp_scan(
+            db,
+            start,
+            end,
+            max_bytes,
+            &mut ScanBudget::new(1).try_tcp().unwrap(),
+        )
+    }
+
     fn run(db: &Arc<OmniKV>, line: &str) -> String {
         let mut parts = line.splitn(3, char::is_whitespace);
         let cmd = parts.next().unwrap_or("");
+        if cmd == "SCAN" {
+            return tcp_scan(
+                db,
+                parts.next().unwrap_or(""),
+                parts.next(),
+                MAX_SCAN_RESPONSE_BYTES,
+            );
+        }
         dispatch_tcp_command(cmd, &mut parts, db)
     }
 
@@ -1398,7 +1450,10 @@ mod tests {
     const TEST_PEER: &str = "127.0.0.1:65530";
 
     fn test_limits() -> Arc<TcpLimits> {
-        Arc::new(TcpLimits::new(Arc::new(RateLimiter::new(100.0, 10, 100))))
+        Arc::new(TcpLimits::new(
+            Arc::new(RateLimiter::new(100.0, 10, 100)),
+            ScanBudget::new(2),
+        ))
     }
 
     /// A token signed with `secret`, carrying `role`.

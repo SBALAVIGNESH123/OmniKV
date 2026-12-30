@@ -650,6 +650,20 @@ pub fn key_to_string(key: &[u8]) -> String {
     String::from_utf8_lossy(key).to_string()
 }
 
+fn bounded_utf8(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    let mut text = String::with_capacity(3 * bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    text
+}
+
 pub use omnikv_codec::OmniRecord;
 
 /// Platform-independent fixed-width little-endian FNV-1a key hash for Bloom
@@ -2049,6 +2063,7 @@ impl Metrics {
 }
 
 const SCAN_BUFFER_INITIAL_CAPACITY: usize = 8 * 1024;
+const SCAN_BUFFER_MAX_RETAINED: usize = 64 * 1024;
 const SCAN_BUFFER_POOL_MAX_BUFFERS: usize = 64;
 
 #[derive(Default)]
@@ -2085,6 +2100,9 @@ impl ScanBufferPool {
     }
 
     fn release(&self, mut buffer: Vec<u8>) {
+        if buffer.capacity() > SCAN_BUFFER_MAX_RETAINED {
+            return;
+        }
         buffer.clear();
         if let Ok(mut buffers) = self.buffers.lock()
             && buffers.len() < SCAN_BUFFER_POOL_MAX_BUFFERS
@@ -2618,20 +2636,22 @@ impl SSTableReader {
         target: &[u8],
         allow_legacy_zero_base: bool,
     ) -> Result<(usize, usize), OmniError> {
-        let layout = Self::parse_strict_sstable_layout(data, allow_legacy_zero_base)?;
-        if layout.data_end == 0 || layout.index_entries.is_empty() {
-            return Ok((layout.data_end, 0));
-        }
-
-        let idx = layout
-            .index_entries
-            .partition_point(|(key_range, _)| &data[key_range.clone()] < target);
-        let start = if idx == 0 {
-            0
-        } else {
-            layout.index_entries[idx - 1].1
-        };
-        Ok((layout.data_end, start))
+        let mut start = 0;
+        let mut searching = true;
+        let end = omnikv_codec::validate_strict_sstable_layout_with(
+            data,
+            allow_legacy_zero_base,
+            |key, offset, _| {
+                if searching {
+                    searching = &data[key] < target;
+                    if searching {
+                        start = offset;
+                    }
+                }
+            },
+        )
+        .map_err(|msg| OmniError::IoError(msg.into()))?;
+        Ok((end, start))
     }
 
     /// Resolves `(data_end, start_offset, fallback_offsets)` for the public
@@ -3045,6 +3065,28 @@ pub struct StorageRoots {
     /// installed snapshot's floor by Raft `install_snapshot` so pre-install
     /// transactions cannot silently read records from the replacement snapshot.
     pub read_seq_floor: u64,
+}
+
+impl StorageRoots {
+    fn merge_sources(&self) -> usize {
+        (1 + self.frozen_memtables.len()) * NUM_SHARDS
+            + self.sstables.len()
+            + self.l1_sstables.len()
+            + 1
+    }
+
+    fn merge_bytes(&self, start: usize, end: usize) -> usize {
+        // Each heap candidate can coexist with one saved or peeked key.
+        let per_source =
+            size_of::<MergeSource<'_>>() + size_of::<MergeHeapEntry>() + 2 * MAX_KEY_SIZE;
+        let shards = (1 + self.frozen_memtables.len()) * NUM_SHARDS;
+        self.merge_sources()
+            .saturating_mul(per_source)
+            .saturating_add(start.saturating_mul(shards + 2))
+            .saturating_add(end)
+            // Popped and previous keys, temporary records and key conversion.
+            .saturating_add(10 * MAX_KEY_SIZE)
+    }
 }
 
 /// Pure storage recovery result — returned by recover_storage_from_path().
@@ -4832,7 +4874,8 @@ impl OmniKV {
         limit: usize,
         visit: impl FnMut(String, String) -> bool,
     ) -> Result<(), OmniError> {
-        self.visit_local_rows(start, end, limit, None, visit)
+        self.try_visit_local_rows(start, end, limit, None, |_| true, visit)
+            .map(|_| ())
     }
 
     /// Like `visit_local_scan`, but checks for another visible key after a full page.
@@ -4846,31 +4889,43 @@ impl OmniKV {
         visit: impl FnMut(String, String) -> bool,
     ) -> Result<bool, OmniError> {
         let mut more = false;
-        self.visit_local_rows(start, end, limit, Some(&mut more), visit)?;
+        self.try_visit_local_rows(start, end, limit, Some(&mut more), |_| true, visit)?;
         Ok(more)
     }
 
-    fn visit_local_rows(
+    /// Calls `admit` with merge workspace bytes for the pinned storage roots.
+    /// Returns false only if admission failed, before allocating iterators or visiting rows.
+    /// Pass `more` to check for a visible row after the page without decoding its value.
+    pub fn try_visit_local_rows(
         self: &Arc<Self>,
         start: &str,
         end: Option<&str>,
         limit: usize,
-        more: Option<&mut bool>,
+        mut more: Option<&mut bool>,
+        admit: impl FnOnce(usize) -> bool,
         visit: impl FnMut(String, String) -> bool,
-    ) -> Result<(), OmniError> {
+    ) -> Result<bool, OmniError> {
+        if let Some(flag) = more.as_deref_mut() {
+            *flag = false;
+        }
         if limit == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let snapshot = self.local_snapshot_guard()?;
+        let roots = self.roots.load();
+        if !admit(roots.merge_bytes(start.len(), end.map_or(0, str::len))) {
+            return Ok(false);
+        }
         let bound = end.map_or(ScanEnd::Unbounded, |key| ScanEnd::Inclusive(key.as_bytes()));
         self.visit_scan_bounds(
-            string_to_key(start),
-            bound,
+            &roots,
+            (string_to_key(start), bound),
             snapshot.sequence(),
             limit,
             more,
             visit,
-        )
+        )?;
+        Ok(true)
     }
 
     /// Collects up to `limit` visible entries in the lexical range `[start_key, end_key]`
@@ -4931,23 +4986,29 @@ impl OmniKV {
         limit: usize,
     ) -> Result<Vec<(String, String)>, OmniError> {
         let mut results = Vec::with_capacity(limit.min(1024));
-        self.visit_scan_bounds(start_key, end_bound, read_seq, limit, None, |key, value| {
-            results.push((key, value));
-            true
-        })?;
+        self.visit_scan_bounds(
+            &self.roots.load(),
+            (start_key, end_bound),
+            read_seq,
+            limit,
+            None,
+            |key, value| {
+                results.push((key, value));
+                true
+            },
+        )?;
         Ok(results)
     }
 
     fn visit_scan_bounds(
         &self,
-        start_key: Vec<u8>,
-        end_bound: ScanEnd<'_>,
+        roots: &StorageRoots,
+        (start_key, end_bound): (Vec<u8>, ScanEnd<'_>),
         read_seq: u64,
         mut remaining: usize,
         mut more: Option<&mut bool>,
         mut visit: impl FnMut(String, String) -> bool,
     ) -> Result<(), OmniError> {
-        let roots = self.roots.load();
         if read_seq < roots.read_seq_floor {
             return Err(OmniError::StaleSnapshot {
                 read_seq,
@@ -4963,14 +5024,14 @@ impl OmniKV {
             .as_secs();
 
         let mut read_buffer = self.scan_buffer_pool.acquire();
-        self.visit_visible(&roots, start_key, end_bound, read_seq, now, |candidate| {
+        self.visit_visible(roots, start_key, end_bound, read_seq, now, |candidate| {
             if remaining == 0 {
                 if let Some(found) = more.take() {
                     *found = true;
                 }
                 return Ok(false);
             }
-            let key = key_to_string(&candidate.key);
+            let key = bounded_utf8(&candidate.key);
             let value = self.read_from_heap_with_reader_into(
                 &roots.heap_reader,
                 roots.heap_generation,
@@ -5031,13 +5092,7 @@ impl OmniKV {
         let frozen = roots.frozen_memtables.clone();
         let mem_start = Reverse(read_seq.saturating_add(1));
 
-        let mut sources: Vec<MergeSource<'_>> = Vec::with_capacity(
-            active_mem.len()
-                + frozen.len().saturating_mul(NUM_SHARDS)
-                + roots.sstables.len()
-                + roots.l1_sstables.len()
-                + 1,
-        );
+        let mut sources: Vec<MergeSource<'_>> = Vec::with_capacity(roots.merge_sources());
         for shard in active_mem.iter() {
             sources.push(MergeSource::MemShard {
                 iter: shard.range((start_key.clone(), mem_start)..),
@@ -6549,6 +6604,9 @@ impl OmniKV {
         }
 
         buf.clear();
+        if buf.capacity() > MAX_ENCODED_VALUE_SIZE as usize / 2 {
+            buf.reserve_exact(length as usize);
+        }
         buf.resize(length as usize, 0);
 
         #[cfg(unix)]
@@ -6582,7 +6640,7 @@ impl OmniKV {
         }
 
         let result = if is_uncompressed {
-            Ok(String::from_utf8_lossy(buf.as_slice()).to_string())
+            Ok(bounded_utf8(buf))
         } else {
             let declared = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
             if declared > MAX_VALUE_SIZE {
@@ -6590,12 +6648,15 @@ impl OmniKV {
                     "corrupt heap record: decoded length {declared} exceeds maximum {MAX_VALUE_SIZE}"
                 )));
             }
-            let decompressed = lz4_flex::decompress(&buf[4..], declared)
+            let mut decompressed = vec![0; declared];
+            let written = lz4_flex::decompress_into(&buf[4..], &mut decompressed)
                 .map_err(|e| OmniError::IoError(format!("LZ4 Error: {:?}", e)))?;
-            Ok(String::from_utf8_lossy(&decompressed).to_string())
+            Ok(bounded_utf8(&decompressed[..written]))
         };
 
-        if let Ok(ref val) = result {
+        if let Ok(ref val) = result
+            && val.len() <= MAX_VALUE_SIZE
+        {
             self.block_cache.insert(cache_key, val.clone());
         }
 
@@ -8682,6 +8743,120 @@ mod tests {
             assert_eq!(actual, expected);
             cursor.reset();
         }
+    }
+
+    #[test]
+    fn scan_decode_budget_covers_maximum_compressed_and_lossy_values() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let roots = db.roots.load();
+        let mut scratch = Vec::with_capacity(MAX_ENCODED_VALUE_SIZE as usize);
+        let budget = usize::from(crate::config::SCAN_DECODE_MIB) * 1024 * 1024;
+        for byte in [b'x', 0xff] {
+            let payload = lz4_flex::compress_prepend_size(&vec![byte; MAX_VALUE_SIZE]);
+            let offset = db.append_to_heap(&payload).unwrap();
+            let crc = crc32fast::hash(&payload);
+            let len = payload.len() as u64;
+            let value = db
+                .read_from_heap_with_reader_into(
+                    &roots.heap_reader,
+                    roots.heap_generation,
+                    offset,
+                    len,
+                    crc,
+                    &mut scratch,
+                )
+                .unwrap();
+            let cached = db
+                .block_cache
+                .get(&(roots.heap_generation, offset, len, crc));
+            assert_eq!(cached.is_some(), byte == b'x');
+            let expected = if byte == b'x' {
+                'x'
+            } else {
+                char::REPLACEMENT_CHARACTER
+            };
+            assert_eq!(value.len(), MAX_VALUE_SIZE * expected.len_utf8());
+            assert!(value.chars().all(|c| c == expected));
+            let live = scratch.capacity() + value.capacity();
+            assert!(
+                live + MAX_VALUE_SIZE <= budget,
+                "decoder and string overlap"
+            );
+            assert!(
+                live + cached.as_ref().map_or(0, String::capacity) <= budget,
+                "cache copy"
+            );
+        }
+        let mixed = b"abc\xff\xe2\x82\xac\xf0\x9f";
+        assert_eq!(bounded_utf8(mixed), String::from_utf8_lossy(mixed));
+    }
+
+    #[test]
+    fn scan_merge_admission_precedes_reading_and_tracks_sources() {
+        let dir = TempDir::new().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let mut batch = WriteBatch::new();
+        batch.set("a", "value".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        let required = || {
+            let mut needed = 0;
+            let admitted = db
+                .try_visit_local_rows(
+                    "a",
+                    None,
+                    1,
+                    None,
+                    |bytes| {
+                        needed = bytes;
+                        false
+                    },
+                    |_, _| panic!("rejected scan visited a row"),
+                )
+                .unwrap();
+            assert!(!admitted);
+            needed
+        };
+        let before = required();
+        assert!(before >= (NUM_SHARDS + 1) * 2 * MAX_KEY_SIZE);
+        db.compact_sstables().unwrap();
+        assert!(required() > before);
+        assert_eq!(db.scan_buffer_pool_available(), 0);
+        let mut more = true;
+        assert!(
+            db.try_visit_local_rows(
+                "a",
+                None,
+                1,
+                Some(&mut more),
+                |_| true,
+                |k, v| {
+                    assert_eq!((k.as_str(), v.as_str()), ("a", "value"));
+                    true
+                }
+            )
+            .unwrap()
+        );
+        assert!(!more);
+    }
+
+    #[test]
+    fn scan_buffer_pool_discards_oversized_scratch() {
+        let pool = Arc::new(ScanBufferPool::default());
+        let mut buffer = pool.acquire();
+        buffer.as_mut_vec().resize(SCAN_BUFFER_MAX_RETAINED + 1, 0);
+        drop(buffer);
+        assert_eq!(pool.available(), 0);
+        drop(pool.acquire());
+        assert_eq!(pool.available(), 1);
     }
 
     #[test]

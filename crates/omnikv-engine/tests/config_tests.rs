@@ -370,6 +370,54 @@ fn test_env_override_mode_production() {
 }
 
 #[test]
+fn scan_memory_must_cover_one_complete_scan() {
+    use omni_engine::config::SCAN_RESERVATION_MIB;
+    assert_eq!(ServerConfig::default().scan_memory_mib, 256);
+    let mut cfg: ServerConfig = toml::from_str("scan_memory_mib = 128").unwrap();
+    assert_eq!(cfg.scan_memory_mib, 128);
+    with_env(&[("OMNIKV_SCAN_MEMORY_MIB", "96")], || {
+        cfg.apply_env().unwrap();
+        assert_eq!(cfg.scan_memory_mib, SCAN_RESERVATION_MIB);
+        cfg.validate_runtime().unwrap();
+    });
+    cfg.scan_memory_mib -= 1;
+    assert!(
+        cfg.validate_runtime()
+            .unwrap_err()
+            .to_string()
+            .contains("scan_memory_mib")
+    );
+    for value in ["-1", "65536", "bad"] {
+        with_env(&[("OMNIKV_SCAN_MEMORY_MIB", value)], || {
+            assert!(cfg.apply_env().is_err());
+        });
+    }
+}
+
+#[test]
+fn scan_admission_defaults_and_overrides() {
+    assert_eq!(ServerConfig::default().max_in_flight_scans, 8);
+    let mut cfg: ServerConfig = toml::from_str("max_in_flight_scans = 3").unwrap();
+    assert_eq!(cfg.max_in_flight_scans, 3);
+    with_env(&[("OMNIKV_MAX_IN_FLIGHT_SCANS", "2")], || {
+        cfg.apply_env().unwrap();
+        assert_eq!(cfg.max_in_flight_scans, 2);
+    });
+    cfg.max_in_flight_scans = 0;
+    assert!(
+        cfg.validate_runtime()
+            .unwrap_err()
+            .to_string()
+            .contains("max_in_flight_scans")
+    );
+    for value in ["-1", "65536", "bad"] {
+        with_env(&[("OMNIKV_MAX_IN_FLIGHT_SCANS", value)], || {
+            assert!(cfg.apply_env().is_err());
+        });
+    }
+}
+
+#[test]
 fn test_env_override_rate_limits() {
     with_env(
         &[

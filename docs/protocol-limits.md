@@ -49,6 +49,79 @@ TCP gives a reply five minutes to write and flush. A timeout closes
 the session. Discard incomplete replies. For a write with a missing
 reply, follow the [write recovery guidance](cluster.md#tcp-write-outcomes).
 
+## Concurrent scans
+
+Each server shares one pool between REST `GET /scan` and TCP `SCAN`.
+Set `max_in_flight_scans` at the top level of `omnikv.toml` or override it
+with `OMNIKV_MAX_IN_FLIGHT_SCANS` (1 through 65,535, default 8).
+Set `scan_memory_mib` or `OMNIKV_SCAN_MEMORY_MIB` to control the shared
+reservation budget (96 through 65,535 MiB, default 256). A REST request
+with `limit=0` bypasses both limits.
+
+Before reading rows, a scan reserves one slot and at least 96 MiB.
+The defaults allow up to two scans to build replies at once and up
+to eight outstanding scans in total.
+
+| Allocation | Included | How the estimate is calculated |
+| --- | ---: | --- |
+| Row decoding | 60 MiB | Up to 20 MiB of encoded input, 10 MiB of decoder output and 30 MiB for UTF-8 replacement. The decoder output drops before the cache copy, which is limited to 10 MiB. |
+| Reply growth | 32 MiB | The old and new buffers can overlap when growing a 16 MiB reply. |
+| Merge workspace | 4 MiB | Source iterators, heap entries, saved keys, range bounds and temporary key copies. |
+
+The server counts active and frozen memtable shards, L0 and L1 tables
+and the base table on the same snapshot it scans. It reserves any extra
+merge workspace in whole MiB before creating iterators. Each source
+allows two maximum-size keys plus a copy of the lower bound per memtable
+shard. Sparse index validation streams entries. A read buffer over 64 KiB
+does not return to the pool.
+
+When either reservation fails, the server rejects the scan immediately. REST
+returns HTTP 503 with `Retry-After: 1`, `success: false` and `data: null`.
+TCP returns `ERROR: BUSY` and keeps the session open. Retry with backoff
+and jitter. Point reads and writes use their usual limits.
+
+The default slot count allows up to 128 MiB of encoded replies per server.
+The reservation budget estimates scan working memory. Leave extra room
+for caches, indexes, allocation overhead, transport buffers and other
+requests. SQL and embedded scans are outside this pool. A cancelled
+request retains its reservations while its blocking worker finishes.
+
+TCP and HTTPS scans have an absolute five-minute delivery deadline.
+It starts after encoding. Reading rows and building the reply have no
+five-minute time limit. Progress does not reset the timer, so even a
+client that keeps reading slowly can receive an incomplete reply.
+
+The encoded buffer stays charged at its capacity rounded up to whole MiB.
+HTTP/1.1 closes the connection on expiry. Allow one extra socket handle
+per HTTPS connection.
+HTTP/2 releases the page on expiry and returns a stream error when flow
+control allows the next body poll. Other streams can continue. At most
+one copied 16 KiB frame per scan can remain in transport, charged one
+additional MiB until released. Discard incomplete replies.
+
+On `/metrics`, compare `omnikv_scan_in_flight` with `omnikv_scan_slots`
+and `omnikv_scan_reserved_bytes` with `omnikv_scan_memory_limit_bytes`.
+Even with free slots, a scan needs at least 96 MiB of available budget.
+`omnikv_scan_rejections_total` counts capacity rejections by protocol
+(`rest` or `tcp`). Check for slow clients and memory pressure before
+raising the limit.
+
+### Reproduce scan overload
+
+On Linux with Python 3.10+ and OpenSSL, run from the repository root
+
+```sh
+cargo build --locked -p omnikv-server --bin omnikv-server
+python3 scripts/scan_load.py
+```
+
+The harness uses temporary databases and certificates. Each run starts
+50 HTTPS and 50 TCP clients. Two slow readers hold 16 MiB each. The
+other 98 scans hit the memory limit (8 slots, 112 MiB) or the slot
+limit (2 slots, 256 MiB). It checks retries, point operations and full
+reservation release. RSS and point-read latency are observations.
+Allocators can keep freed pages resident.
+
 ## PostgreSQL wire protocol
 
 | Surface | Limit |
