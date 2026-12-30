@@ -86,16 +86,17 @@ for caches, indexes, allocation overhead, transport buffers and other
 requests. SQL and embedded scans are outside this pool. A cancelled
 request retains its reservations while its blocking worker finishes.
 
-Slow readers can hold slots until the server releases
-the response bytes. HTTPS closes the connection if it still holds a
-scan reply five minutes after encoding. On HTTP/2 this interrupts
-other streams on the same connection. Use a separate connection for
-long scans and check the outcome of any interrupted write before retrying.
-Allow one extra socket handle per HTTPS connection for deadline enforcement.
+After encoding, the reply buffer stays charged at its capacity rounded
+up to whole MiB. HTTPS applies a five-minute deadline. HTTP/1.1 closes
+the stalled connection. Allow one extra socket handle per HTTPS connection.
+HTTP/2 releases the page on expiry and returns a stream error when flow
+control allows the next body poll. Other streams can continue. At most
+one copied 16 KiB frame per scan can remain in transport, charged one
+additional MiB until released. Discard incomplete replies.
 
 On `/metrics`, compare `omnikv_scan_in_flight` with `omnikv_scan_slots`
 and `omnikv_scan_reserved_bytes` with `omnikv_scan_memory_limit_bytes`.
-Even with free slots, a scan needs at least 96 MiB of available budget to start.
+Even with free slots, a scan needs at least 96 MiB of available budget.
 `omnikv_scan_rejections_total` counts capacity rejections by protocol
 (`rest` or `tcp`). Check for slow clients and memory pressure before
 raising the limit.

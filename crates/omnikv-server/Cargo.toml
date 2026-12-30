@@ -18,6 +18,7 @@ axum = { version = "0.7.5", features = ["macros"] }
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 tower-http = { version = "0.5.2", features = ["cors"] }
 tower = "0.5"
+http-body = "1"
 quinn = "0.11.9"
 # >=0.23.46: RUSTSEC-2026-0285 (TLS 1.3 handshake boundary),
 # RUSTSEC-2026-0346..0349 (ECH rejection, brotli alloc, ServerHello

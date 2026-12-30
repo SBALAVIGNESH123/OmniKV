@@ -210,6 +210,17 @@ async fn https_scan_releases_capacity_on_disconnect_and_overflow() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let router = router.layer(axum::middleware::from_fn(
+        |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+         req: axum::extract::Request,
+         next: axum::middleware::Next| async move {
+            let mut response = next.run(req).await;
+            response
+                .headers_mut()
+                .insert("x-test-peer", peer.to_string().parse().unwrap());
+            response
+        },
+    ));
     let server = tokio::spawn(
         axum_server::from_tcp_rustls(listener, tls)
             .unwrap()
@@ -277,6 +288,7 @@ async fn check_https_deadline(
     for http2 in [false, true] {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .pool_idle_timeout(None)
             .resolve("localhost", addr)
             .tls_certs_only([cert.clone()]);
         let client = if http2 {
@@ -303,6 +315,10 @@ async fn check_https_deadline(
         .unwrap();
         assert_eq!(held.status(), 200);
         assert_eq!(held.version() == axum::http::Version::HTTP_2, http2);
+        let peer = held.headers()["x-test-peer"].clone();
+        if http2 {
+            check_same_connection(&client, addr, token, &peer).await;
+        }
         pause();
         advance(crate::TCP_REPLY_TIMEOUT / 2).await;
         assert_eq!(scans.in_flight(), 1);
@@ -315,11 +331,51 @@ async fn check_https_deadline(
         })
         .await
         .expect("stalled HTTPS scan retained its slot");
+        if http2 {
+            check_same_connection(&client, addr, token, &peer).await;
+        }
         assert!(
             timeout(Duration::from_secs(5), held.bytes())
                 .await
                 .unwrap()
                 .is_err()
         );
+        if http2 {
+            check_same_connection(&client, addr, token, &peer).await;
+            let retry = client
+                .get(format!(
+                    "https://localhost:{}/scan?start=b&end=b",
+                    addr.port()
+                ))
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(45))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(&retry.headers()["x-test-peer"], &peer);
+            let json: serde_json::Value = retry.json().await.unwrap();
+            let value = json["data"][0]["value"].as_str().unwrap();
+            assert_eq!(value.len(), LARGE);
+            assert!(value.bytes().all(|b| b == b'x'));
+        }
     }
+}
+
+async fn check_same_connection(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    peer: &axum::http::HeaderValue,
+) {
+    let healthy = client
+        .get(format!("https://localhost:{}/kv/a", addr.port()))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(healthy.status(), 200);
+    assert_eq!(&healthy.headers()["x-test-peer"], peer);
+    let json: serde_json::Value = healthy.json().await.unwrap();
+    assert_eq!(json["data"]["value"], "ok");
 }

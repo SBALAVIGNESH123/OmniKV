@@ -765,6 +765,7 @@ fn scan_busy() -> Response {
 async fn scan_handler(
     State(state): State<AppState>,
     Query(q): Query<ScanQuery>,
+    version: axum::http::Version,
     connection: Option<Extension<crate::https::ScanConnection>>,
 ) -> Response {
     let limit = match bounded_rest_scan_limit(q.limit) {
@@ -789,6 +790,7 @@ async fn scan_handler(
             crate::MAX_SCAN_RESPONSE_BYTES,
             permit,
             connection.map(|Extension(c)| c),
+            version,
         )
     })
     .await
@@ -809,6 +811,7 @@ fn encode_scan(
     max_bytes: usize,
     mut permit: crate::scan_budget::ScanPermit,
     connection: Option<crate::https::ScanConnection>,
+    version: axum::http::Version,
 ) -> Response {
     use std::io::Write;
 
@@ -852,11 +855,12 @@ fn encode_scan(
     }
     body.bytes.reserve_exact(suffix.len());
     body.bytes.extend_from_slice(suffix);
-    (
-        [(header::CONTENT_TYPE, "application/json")],
-        permit.attach(body.bytes, connection),
-    )
-        .into_response()
+    let reply = if version == axum::http::Version::HTTP_2 {
+        permit.http2_body(body.bytes)
+    } else {
+        axum::body::Body::from(permit.attach(body.bytes, connection))
+    };
+    ([(header::CONTENT_TYPE, "application/json")], reply).into_response()
 }
 
 fn bounded_rest_scan_limit(limit: Option<usize>) -> Result<usize, String> {
@@ -1872,6 +1876,7 @@ mod tests {
             max_bytes,
             permit,
             None,
+            axum::http::Version::HTTP_11,
         )
     }
 

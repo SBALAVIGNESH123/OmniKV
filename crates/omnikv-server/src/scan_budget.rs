@@ -128,6 +128,11 @@ impl AsRef<[u8]> for Reply {
 }
 
 impl ScanPermit {
+    pub(crate) fn http2_body(mut self, bytes: Vec<u8>) -> axum::body::Body {
+        let credit = self.memory.split(1).expect("reserved HTTP/2 frame");
+        crate::https::http2_body(self.attach(bytes, None), credit)
+    }
+
     pub(crate) fn reserve_merge(&mut self, bytes: usize) -> bool {
         let extra = bytes
             .div_ceil(1024 * 1024)
@@ -213,6 +218,36 @@ mod tests {
         drop((next, small));
         assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib);
         assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn rest_contract_http2_expiry_keeps_only_the_held_frame_charged() {
+        use http_body::Body;
+        use std::{future::poll_fn, pin::Pin};
+        tokio::time::pause();
+        let pool = ScanBudget::new(1);
+        let mut body = pool
+            .try_rest()
+            .unwrap()
+            .http2_body(vec![7; 2 * 1024 * 1024]);
+        let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.data_ref().unwrap().len(), 16 * 1024);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib - 3);
+        tokio::time::advance(crate::TCP_REPLY_TIMEOUT + std::time::Duration::from_secs(1)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert_eq!(pool.in_flight(), 0);
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib - 1);
+        drop(frame);
+        assert!(
+            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(pool.0.memory.available_permits(), pool.0.memory_mib);
     }
 
     #[tokio::test]
