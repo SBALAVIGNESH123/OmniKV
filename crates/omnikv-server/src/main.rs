@@ -1039,6 +1039,19 @@ async fn run_authenticated_command(
         omni_engine::metrics_prometheus::record_rate_limit_rejection("tcp");
         return format!("ERR RATE_LIMITED retry_after_ms={retry_after_ms}\n").into();
     }
+    let cmd = match cmd {
+        "QGET" | "QSCAN" => {
+            let unavailable = Bytes::from_static(b"ERROR: QUORUM_UNAVAILABLE\n");
+            let Some(gateway) = db.cluster_gateway() else {
+                return unavailable;
+            };
+            if gateway.quorum_read_index().await.is_none() {
+                return unavailable;
+            }
+            &cmd[1..]
+        }
+        _ => cmd,
+    };
     if cmd == "SCAN" {
         let Some(mut permit) = limits.scans.try_tcp() else {
             return Bytes::from_static(b"ERROR: BUSY\n");
@@ -1129,7 +1142,7 @@ fn handle_tcp_auth(
 /// with no data-plane effect.
 fn required_role_for(cmd: &str) -> Option<crate::auth::RequiredRole> {
     match cmd {
-        "GET" | "SCAN" => Some(crate::auth::RequiredRole::Read),
+        "GET" | "SCAN" | "QGET" | "QSCAN" => Some(crate::auth::RequiredRole::Read),
         "SET" | "DELETE" => Some(crate::auth::RequiredRole::Write),
         _ => None,
     }
@@ -1145,8 +1158,7 @@ fn dispatch_tcp_command(
     match cmd {
         "GET" => {
             if let Some(key) = parts.next() {
-                let seq = db.get_seq();
-                match db.find(key, seq) {
+                match db.find_local(key) {
                     Ok(Some(val)) => format!("OK: {val}\n"),
                     Ok(None) => "NOT_FOUND\n".to_string(),
                     Err(e) => tcp_err_response(&e),
@@ -1183,7 +1195,9 @@ fn dispatch_tcp_command(
                 "ERROR: Missing key\n".to_string()
             }
         }
-        _ => "ERROR: Unknown command (AUTH, GET, SET, DELETE, SCAN, QUIT)\n".to_string(),
+        _ => {
+            "ERROR: Unknown command (AUTH, GET, SET, DELETE, SCAN, QGET, QSCAN, QUIT)\n".to_string()
+        }
     }
 }
 
@@ -1405,6 +1419,8 @@ mod tests {
 
         assert_eq!(required_role_for("GET"), Some(RequiredRole::Read));
         assert_eq!(required_role_for("SCAN"), Some(RequiredRole::Read));
+        assert_eq!(required_role_for("QGET"), Some(RequiredRole::Read));
+        assert_eq!(required_role_for("QSCAN"), Some(RequiredRole::Read));
         assert_eq!(required_role_for("SET"), Some(RequiredRole::Write));
         assert_eq!(required_role_for("DELETE"), Some(RequiredRole::Write));
 

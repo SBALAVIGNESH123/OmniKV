@@ -38,7 +38,9 @@ If escaping makes a single JSON row too large, fetch the key
 with a point read. Upgrade older Rust clients before deploying this
 change. Older versions can interpret a failed scan as an empty page.
 
-Both protocols read a [local snapshot](cluster.md#read-semantics).
+Both protocols read a local snapshot. [Quorum scans](cluster.md#quorum-reads)
+wait for the confirmed Raft index before taking that snapshot and use
+the same scan limits.
 The byte cap applies to one encoded response. Decoding a value and
 serving concurrent requests use additional memory. Finding visible
 rows may require skipping deleted or expired keys. A damaged SSTable

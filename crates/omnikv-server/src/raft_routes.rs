@@ -3,6 +3,7 @@
 //! These routes handle the Raft consensus protocol RPCs:
 //! - POST /raft/append  — AppendEntries RPC
 //! - POST /raft/vote    — RequestVote RPC
+//! - POST /raft/read-index/v1 — quorum confirmation for a voting peer
 //! - POST /raft/snapshot — InstallSnapshot RPC
 //! - POST /raft/snapshot/v1 — raw continuation chunks
 //!
@@ -16,6 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 
+use omni_engine::raft_gateway::quorum_read;
 use omni_engine::raft_impl::{OmniRaft, TypeConfig};
 use omni_engine::raft_network::{
     GUARDED_APPEND, GUARDED_CAPABILITY, PROTOCOL_APPEND, PROTOCOL_CAPABILITY, PROTOCOL_HEADER,
@@ -58,6 +60,10 @@ pub fn build_raft_router(state: RaftState) -> axum::Router {
     let auth_token = state.auth_token.clone();
     let frame_limit = snapshot_wire::MAX_HEADER_BYTES + 1 + raw_chunk_limit(&state.raft);
     let router = axum::Router::new()
+        .route(
+            quorum_read::PATH,
+            axum::routing::post(read_index).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/raft/append", axum::routing::post(raft_append_handler))
         .route(GUARDED_APPEND, axum::routing::post(raft_append_handler))
         .route(PROTOCOL_APPEND, axum::routing::post(raft_append_handler))
@@ -71,6 +77,23 @@ pub fn build_raft_router(state: RaftState) -> axum::Router {
         )
         .with_state(state);
     apply_raft_rpc_layers(router, auth_token)
+}
+
+async fn read_index(
+    State(state): State<RaftState>,
+    Json(request): Json<quorum_read::ReadRequest>,
+) -> axum::response::Response {
+    match request.answer(&state.raft).await {
+        Some(reply) => (
+            StatusCode::NO_CONTENT,
+            [
+                (quorum_read::HEADER, reply.as_str()),
+                ("cache-control", "no-store"),
+            ],
+        )
+            .into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn guarded_capability(State(state): State<RaftState>) -> impl IntoResponse {

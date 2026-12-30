@@ -372,8 +372,7 @@ fn handle_binary_request(db: &Arc<OmniKV>, role: &str, data: &[u8]) -> Vec<u8> {
                 Ok(key) => key,
                 Err(response) => return response,
             };
-            let seq = db.get_seq();
-            match db.find(key, seq) {
+            match db.find_local(key) {
                 Ok(Some(val)) => {
                     let mut resp = vec![0x00]; // Success
                     resp.extend_from_slice(val.as_bytes());

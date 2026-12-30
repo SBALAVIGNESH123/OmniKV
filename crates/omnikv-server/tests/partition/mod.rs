@@ -517,6 +517,14 @@ fn isolated_leader_loses_its_uncommitted_write_and_catches_up() {
         assert_local(node, MINORITY, "NOT_FOUND");
     }
     assert_local(leader, "partition:during", "NOT_FOUND");
+    assert_eq!(
+        tcp_cmd_role(port, "read", "QGET partition:during").unwrap(),
+        "ERROR: QUORUM_UNAVAILABLE"
+    );
+    assert_eq!(
+        tcp_cmd_role(new_leader.tcp_port(), "read", "QGET partition:during").unwrap(),
+        "OK: two"
+    );
 
     if let Some(early) = writes.try_join_next() {
         panic!("write finished before reconnection: {early:?}");

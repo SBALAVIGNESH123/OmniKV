@@ -117,7 +117,6 @@ fn boot_rt(
 
     let storage = OmniRaftStorage::new(db.clone());
     let network = raft_network_from(cfg)?;
-    #[cfg(feature = "raft-guarded-writes")]
     let peer_network = network.clone();
 
     let raft = rt.block_on(omni_engine::raft_init::start_node(
@@ -159,7 +158,6 @@ fn boot_rt(
 
     // ── Write gateway + engine hooks ──
     let gateway = ClusterGateway::with_runtime(rt, (*raft).clone());
-    #[cfg(feature = "raft-guarded-writes")]
     let gateway = gateway.with_peer_network(peer_network);
     let gateway = Arc::new(gateway);
     db.set_cluster_gateway(gateway.clone());

@@ -150,7 +150,7 @@ impl OmniClient {
         self
     }
 
-    fn key_url(&self, key: &str) -> Result<reqwest::Url, OmniClientError> {
+    fn key_url(&self, key: &str, quorum: bool) -> Result<reqwest::Url, OmniClientError> {
         // URL normalization would discard these segments or strip characters.
         if matches!(key, "" | "." | "..") || key.contains(['\t', '\r', '\n']) {
             return Err(OmniClientError::Api(
@@ -159,17 +159,20 @@ impl OmniClient {
         }
         let invalid_url = || OmniClientError::Api("Invalid REST base URL".into());
         let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid_url())?;
-        url.path_segments_mut()
-            .map_err(|()| invalid_url())?
-            .pop_if_empty()
-            .push("kv")
-            .push(key);
+        {
+            let mut path = url.path_segments_mut().map_err(|()| invalid_url())?;
+            path.pop_if_empty();
+            if quorum {
+                path.push("quorum");
+            }
+            path.push("kv").push(key);
+        }
         Ok(url)
     }
 
     /// GET a single key.
     pub async fn get(&self, key: &str) -> Result<Option<String>, OmniClientError> {
-        let mut req = self.client.get(self.key_url(key)?);
+        let mut req = self.client.get(self.key_url(key, false)?);
         if let Some(ref t) = self.token {
             req = req.bearer_auth(t);
         }
@@ -182,6 +185,44 @@ impl OmniClient {
         } else {
             let body: ApiResponse<()> = resp.json().await?;
             Err(OmniClientError::Api(body.error.unwrap_or_default()))
+        }
+    }
+
+    async fn quorum_response(
+        &self,
+        url: reqwest::Url,
+    ) -> Result<reqwest::Response, OmniClientError> {
+        let mut request = self.write_client.get(url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await?;
+        let mut headers = response.headers().get_all("x-omnikv-read-index").iter();
+        let index = headers
+            .next()
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        if !matches!(index, Some(1..)) || headers.next().is_some() {
+            return Err(OmniClientError::Api(format!(
+                "Quorum read unconfirmed (HTTP {})",
+                response.status()
+            )));
+        }
+        Ok(response)
+    }
+
+    /// Read from a Raft voter after quorum confirmation. An unsupported route is an error.
+    pub async fn quorum_get(&self, key: &str) -> Result<Option<String>, OmniClientError> {
+        let response = self.quorum_response(self.key_url(key, true)?).await?;
+        let status = response.status();
+        let body: ApiResponse<KvPair> = response.json().await?;
+        match (status, body.success, body.data, body.error) {
+            (StatusCode::OK, true, Some(row), None) if row.key == key => Ok(Some(row.value)),
+            (StatusCode::NOT_FOUND, false, None, Some(error)) if error == "Key not found" => {
+                Ok(None)
+            }
+            _ => Err(OmniClientError::Api(format!(
+                "Invalid quorum GET response (HTTP {status})"
+            ))),
         }
     }
 
@@ -239,7 +280,7 @@ impl OmniClient {
     /// DELETE a key.
     pub async fn delete(&self, key: &str) -> Result<(), OmniClientError> {
         self.send_write(
-            self.write_client.delete(self.key_url(key)?),
+            self.write_client.delete(self.key_url(key, false)?),
             WriteKind::Delete,
         )
         .await
@@ -253,7 +294,28 @@ impl OmniClient {
         end: &str,
         limit: Option<usize>,
     ) -> Result<Vec<KvPair>, OmniClientError> {
-        let mut url = reqwest::Url::parse(&format!("{}/scan", self.base_url))
+        self.read_scan(start, end, limit, false).await
+    }
+
+    /// Scan a Raft voter after quorum confirmation. Never falls back to a local scan.
+    pub async fn quorum_scan(
+        &self,
+        start: &str,
+        end: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<KvPair>, OmniClientError> {
+        self.read_scan(start, end, limit, true).await
+    }
+
+    async fn read_scan(
+        &self,
+        start: &str,
+        end: &str,
+        limit: Option<usize>,
+        quorum: bool,
+    ) -> Result<Vec<KvPair>, OmniClientError> {
+        let path = if quorum { "quorum/scan" } else { "scan" };
+        let mut url = reqwest::Url::parse(&format!("{}/{path}", self.base_url))
             .map_err(|_| OmniClientError::Api("Invalid REST base URL".into()))?;
         url.query_pairs_mut()
             .append_pair("start", start)
@@ -262,11 +324,15 @@ impl OmniClient {
             url.query_pairs_mut()
                 .append_pair("limit", &limit.to_string());
         }
-        let mut req = self.client.get(url);
-        if let Some(ref t) = self.token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req.send().await?;
+        let resp = if quorum {
+            self.quorum_response(url).await?
+        } else {
+            let mut req = self.client.get(url);
+            if let Some(ref t) = self.token {
+                req = req.bearer_auth(t);
+            }
+            req.send().await?
+        };
         let status = resp.status();
         let body: ApiResponse<Vec<KvPair>> = resp.json().await?;
         if let Some(error) = body.error {
@@ -398,6 +464,61 @@ mod tests {
         });
 
         (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn client_contract_quorum_reads_require_a_confirmed_index() {
+        let row = r#"{"success":true,"data":{"key":"a/b","value":"read"},"error":null}"#;
+        let missing = r#"{"success":false,"data":null,"error":"Key not found"}"#;
+        let empty = r#"{"success":true,"data":[],"error":null}"#;
+        let reply = |status: &str, headers: &str, body: &str| {
+            spawn_reply(format!(
+                "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        let confirmed = "x-omnikv-read-index: 17\r\n";
+        for header in [
+            "",
+            "x-omnikv-read-index: 0\r\n",
+            "x-omnikv-read-index: invalid\r\n",
+            "x-omnikv-read-index: 2\r\nx-omnikv-read-index: 3\r\n",
+        ] {
+            for (status, body) in [("404 Not Found", missing), ("200 OK", row)] {
+                let (url, server) = reply(status, header, body).await;
+                assert!(OmniClient::new(&url).quorum_get("a/b").await.is_err());
+                server.await.unwrap();
+            }
+            let (url, server) = reply("200 OK", header, empty).await;
+            assert!(OmniClient::new(&url)
+                .quorum_scan("a", "z", None)
+                .await
+                .is_err());
+            server.await.unwrap();
+        }
+        let (url, server) = reply("200 OK", confirmed, row).await;
+        assert_eq!(
+            OmniClient::new(&url)
+                .quorum_get("a/b")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("read")
+        );
+        assert_eq!(server.await.unwrap(), "GET /quorum/kv/a%2Fb HTTP/1.1\r\n");
+        let (url, server) = reply("404 Not Found", confirmed, missing).await;
+        assert_eq!(OmniClient::new(&url).quorum_get("a/b").await.unwrap(), None);
+        server.await.unwrap();
+        let (url, server) = reply("200 OK", confirmed, empty).await;
+        assert!(OmniClient::new(&url)
+            .quorum_scan("a", "z", Some(2))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            server.await.unwrap(),
+            "GET /quorum/scan?start=a&end=z&limit=2 HTTP/1.1\r\n"
+        );
     }
 
     #[tokio::test]

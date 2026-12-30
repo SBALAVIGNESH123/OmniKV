@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+mod quorum_reads;
 mod recovery;
 
 const WAIT: Duration = Duration::from_secs(15);

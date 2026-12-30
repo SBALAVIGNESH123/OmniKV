@@ -6695,6 +6695,12 @@ impl OmniKV {
         self.scan_iter_bounds(Vec::new(), ScanEnd::Unbounded, u64::MAX)
     }
 
+    /// Pin the local committed sequence for one lookup. This does not contact Raft.
+    pub fn find_local(self: &Arc<Self>, key: &str) -> Result<Option<String>, OmniError> {
+        let snapshot = self.local_snapshot_guard()?;
+        self.find(key, snapshot.sequence())
+    }
+
     pub fn find(&self, target_key: &str, read_seq: u64) -> Result<Option<String>, OmniError> {
         Ok(self
             .find_version(target_key, read_seq)?
