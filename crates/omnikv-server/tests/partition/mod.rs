@@ -15,7 +15,7 @@ use openraft::{Entry, EntryPayload, RaftLogReader, Vote};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -24,6 +24,7 @@ use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+mod failover;
 mod history;
 
 const MINORITY: &str = "partition:minority";
@@ -39,7 +40,7 @@ enum Fault {
     HoldRead {
         reader: u64,
         confirmed: std::sync::mpsc::Sender<()>,
-        release: Arc<tokio::sync::Notify>,
+        release: tokio::sync::watch::Receiver<()>,
     },
     DelayWrite {
         leader: u64,
@@ -58,6 +59,23 @@ struct Links {
     fault: RwLock<Fault>,
     blocked_proposal: AtomicBool,
     blocked_inbound: AtomicBool,
+    blocked_index: AtomicU64,
+}
+
+#[must_use]
+struct FaultScope<'a>(&'a Links);
+
+impl Links {
+    fn inject(&self, fault: Fault) -> FaultScope<'_> {
+        *self.fault.blocking_write() = fault;
+        FaultScope(self)
+    }
+}
+
+impl Drop for FaultScope<'_> {
+    fn drop(&mut self) {
+        *self.0.fault.blocking_write() = Fault::Healthy;
+    }
 }
 
 #[derive(Clone)]
@@ -141,12 +159,16 @@ async fn forward(
     }
     if let Fault::Isolate(id) = *fault {
         if source == id {
-            if rpc
-                .as_ref()
-                .and_then(|r| r.set_entry(MINORITY, "orphan"))
-                .is_some()
-            {
-                proxy.links.blocked_proposal.store(true, Ordering::Release);
+            if let Some(rpc) = &rpc {
+                if rpc.set_entry(MINORITY, "orphan").is_some() {
+                    proxy.links.blocked_proposal.store(true, Ordering::Release);
+                }
+                if let Some(entry) = rpc.set_entry(UNANSWERED, "two") {
+                    proxy
+                        .links
+                        .blocked_index
+                        .store(entry.log_id.index, Ordering::Release);
+                }
             }
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -190,10 +212,11 @@ async fn forward(
         && uri.path() == quorum_read::PATH
         && status == StatusCode::NO_CONTENT
     {
-        let release = release.clone();
+        let mut release = release.clone();
         let _ = confirmed.send(());
         drop(fault);
-        release.notified().await;
+        // The controller drops its sender on release or unwind.
+        let _ = release.changed().await;
     } else if let Fault::HoldAppendReplies { leader, accepted } = &*fault
         && source == *leader
         && uri.path() == "/raft/append"
@@ -209,7 +232,7 @@ async fn forward(
         {
             let _ = accepted.send((proxy.destination, entry.clone())).await;
         }
-        // Suppress heartbeats and retries too, until the test reaps the leader.
+        // Withhold heartbeat and retry replies until the controller closes the channel.
         accepted.closed().await;
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -345,6 +368,48 @@ fn assert_same_entry(node: u64, expected: &Entry<TypeConfig>, actual: &Entry<Typ
     );
 }
 
+fn replicated_without_reply(
+    leader: &Node,
+    followers: &[&Node],
+    rt: &Runtime,
+    receipts: &mut mpsc::Receiver<(u64, Entry<TypeConfig>)>,
+) -> (BufReader<TcpStream>, Entry<TypeConfig>) {
+    rt.block_on(async {
+        timeout(Duration::from_secs(10), async {
+            let mut client = start_write(leader.tcp_port(), &format!("SET {UNANSWERED} two")).await;
+            let mut expected = None;
+            // Require a retry from the leader to distinguish a lost reply from one in flight.
+            for _ in 0..2 {
+                let mut pending: BTreeSet<_> = followers.iter().map(|n| n.id).collect();
+                while !pending.is_empty() {
+                    let (peer, entry) = tokio::select! {
+                        reply = client.fill_buf() => panic!("premature client result: {reply:?}"),
+                        receipt = receipts.recv() => receipt.expect("append receipt"),
+                    };
+                    if let Some(first) = &expected {
+                        assert_same_entry(peer, first, &entry);
+                    } else {
+                        expected = Some(entry);
+                    }
+                    pending.remove(&peer);
+                }
+            }
+            (client, expected.expect("replicated SET"))
+        })
+        .await
+        .expect("both followers must accept the write and a retry")
+    })
+}
+
+fn assert_pending(client: &BufReader<TcpStream>) {
+    assert!(client.buffer().is_empty(), "buffered a premature reply");
+    let mut byte = [0];
+    match client.get_ref().try_read(&mut byte) {
+        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("client should still be waiting, got {other:?}"),
+    }
+}
+
 fn crash_leader_before_reply(
     nodes: &mut Vec<Node>,
     rt: &Runtime,
@@ -365,47 +430,18 @@ fn crash_leader_before_reply(
         leader: leader_id,
         accepted,
     };
-    let (mut client, entry) = rt.block_on(async {
-        timeout(Duration::from_secs(10), async {
-            let mut client = start_write(leader.tcp_port(), &format!("SET {UNANSWERED} two")).await;
-            let mut expected = None;
-            // A retry proves we didn't just kill the leader before a normal reply arrived.
-            for _ in 0..2 {
-                let mut pending: BTreeSet<_> = followers.iter().map(|n| n.id).collect();
-                while !pending.is_empty() {
-                    let (peer, entry) = tokio::select! {
-                        reply = client.fill_buf() => panic!("premature client result: {reply:?}"),
-                        receipt = receipts.recv() => receipt.expect("append receipt"),
-                    };
-                    if let Some(first) = &expected {
-                        assert_same_entry(peer, first, &entry);
-                    } else {
-                        expected = Some(entry);
-                    }
-                    pending.remove(&peer);
-                }
-            }
-            (client, expected.expect("replicated SET"))
-        })
-        .await
-        .expect("both followers must accept the write and a retry")
-    });
-
+    let (mut client, entry) = replicated_without_reply(&leader, &followers, rt, &mut receipts);
     for node in &followers {
         assert_local(node, UNANSWERED, "NOT_FOUND");
     }
     assert_local(&leader, UNANSWERED, "NOT_FOUND");
-    assert!(client.buffer().is_empty(), "buffered a premature reply");
-    let mut byte = [0];
-    match client.get_ref().try_read(&mut byte) {
-        Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-        other => panic!("client should still be waiting, got {other:?}"),
-    }
+    assert_pending(&client);
     // Keep the followers from electing a replacement until the test reconnects them.
     *links.fault.blocking_write() = Fault::Paused;
     leader.child.kill().expect("kill leader");
     leader.child.wait().expect("reap leader");
     drop(receipts);
+    let mut byte = [0];
     let result = rt
         .block_on(async { timeout(Duration::from_secs(10), client.read(&mut byte)).await })
         .expect("client connection stayed open");
@@ -432,8 +468,9 @@ fn verify_survivors(nodes: &[Node]) {
 #[test]
 fn replicated_write_survives_leader_death_without_a_client_reply() {
     let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
+    let restore = FaultScope(&links);
     crash_leader_before_reply(&mut nodes, &rt, &links);
-    *links.fault.blocking_write() = Fault::Healthy;
+    drop(restore);
     verify_survivors(&nodes);
 }
 
@@ -488,6 +525,7 @@ fn check_recovered_entry(node: &Node, expected: &Entry<TypeConfig>, rt: &Runtime
 #[test]
 fn unanswered_write_survives_restart_of_both_followers() {
     let (mut nodes, (rt, links)) = boot_with_routes((100, 700, 1400), proxied);
+    let restore = FaultScope(&links);
     let entry = crash_leader_before_reply(&mut nodes, &rt, &links);
     for node in &mut nodes {
         node.child.kill().expect("kill follower");
@@ -532,7 +570,7 @@ fn unanswered_write_survives_restart_of_both_followers() {
         assert_local(node, "partition:before", "OK: one");
         assert_local(node, UNANSWERED, "NOT_FOUND");
     }
-    *links.fault.blocking_write() = Fault::Healthy;
+    drop(restore);
     verify_survivors(&nodes);
 }
 
@@ -544,7 +582,7 @@ fn isolated_leader_loses_its_uncommitted_write_and_catches_up() {
     wait_for_apply(&all, "partition:before", "one");
     let majority: Vec<_> = all.iter().copied().filter(|n| n.id != leader.id).collect();
 
-    *links.fault.blocking_write() = Fault::Isolate(leader.id);
+    let isolation = links.inject(Fault::Isolate(leader.id));
     let mut writes = JoinSet::new();
     let port = leader.tcp_port();
     writes.spawn_on(
@@ -602,7 +640,7 @@ fn isolated_leader_loses_its_uncommitted_write_and_catches_up() {
     if let Some(early) = writes.try_join_next() {
         panic!("write finished before reconnection: {early:?}");
     }
-    *links.fault.blocking_write() = Fault::Healthy;
+    drop(isolation);
     rt.block_on(async {
         timeout(Duration::from_secs(10), async {
             while let Some(result) = writes.join_next().await {

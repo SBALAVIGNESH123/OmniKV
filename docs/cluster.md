@@ -256,6 +256,9 @@ before the leader learns that replication succeeded. The new leader can
 then [apply it after failover](distributed-correctness.md#losing-replication-replies)
 without a client retry. A local `GET` can miss that value. Replaying
 a `SET` or `DELETE` blindly could overwrite or remove a newer value.
+Use `QGET` to check the current value. Once another writer has
+[overwritten the key](distributed-correctness.md#overlapping-writes-across-a-leader-change),
+that value alone cannot tell you whether the earlier write took effect.
 
 ## Guarded batches in the embedded engine
 
@@ -704,9 +707,11 @@ distinct from the engine's MVCC sequence. Never reuse it to authorize a
 later read. Keep intermediary caching disabled for these routes.
 
 For HTTP 400 and 503 without a read index, the Rust client can include
-the server's error message in the unconfirmed-read error. It buffers up
-to 4096 bytes for this diagnostic, including chunked bodies. A larger,
-incomplete or malformed body leaves the generic error intact.
+the server's error message in the unconfirmed-read error. After receiving
+the headers, it allows up to one second and 4096 bytes for the entire
+diagnostic body, including chunked responses. An earlier request deadline
+still applies. If either limit is reached before the body is complete,
+or the body is malformed, the client keeps the generic HTTP error.
 
 ### Cluster status
 

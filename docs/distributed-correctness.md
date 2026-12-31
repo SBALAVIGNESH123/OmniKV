@@ -99,8 +99,29 @@ All three voters must return the final value after each round.
 
 This schedule covers overlapping client requests after each election.
 The gateway still serializes proposals. The test uses one key without TTL
-and requires both write acknowledgements. It does not cover a leader
-change between these two writes or ambiguous outcomes in the history.
+and requires both write acknowledgements.
+
+### Overlapping writes across a leader change
+
+Two three-voter tests start with an acknowledged value of `one`. A client
+sends `SET partition:unanswered two` to the leader. While that request is
+still pending, the other two voters elect a leader. Both voters must
+return the expected value from `QGET` before the next write.
+
+| Where the proxy intervenes | Expected value |
+| --- | --- |
+| It isolates the leader before the write and observes the blocked proposal. | `one` |
+| Both followers accept the same entry and a retry. The proxy withholds their replies, then isolates the leader. | `two` |
+
+The new leader must acknowledge `three` at a higher log index while the
+first client is still waiting. Both majority voters must read `three`
+and the isolated leader must refuse a quorum read. The test disconnects
+the first client without a reply and restores the links. All three voters
+must return `three` on quorum reads, then retain it locally and on quorum
+reads after applying a later write to a different key.
+
+The proxy distinguishes the two outcomes. The first client sees the
+same missing reply in both cases. Neither test retries the client write.
 
 ### Losing replication replies
 
@@ -173,7 +194,7 @@ The following areas still need validation.
 - Recovery across repeated crashes, real packet loss, asymmetric network
   delays, disk stalls and combinations of these faults.
 - Jepsen-grade linearizability under process and network faults.
-- Leader leases and concurrent writes that span a leadership change.
+- Leader leases and randomized multi-key histories with ambiguous writes.
 - Long-running split-brain resistance under continuous client traffic.
 - Snapshot transfer over real network streams.
 - Monitoring for commit index, peer lag and snapshot failures.
