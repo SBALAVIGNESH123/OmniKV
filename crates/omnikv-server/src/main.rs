@@ -1042,13 +1042,13 @@ async fn run_authenticated_command(
     }
     let cmd = match cmd {
         "QGET" | "QSCAN" => {
-            if cmd == "QSCAN" && !limits.scans.preflight_tcp() {
-                return Bytes::from_static(b"ERROR: BUSY\n");
-            }
             let unavailable = Bytes::from_static(b"ERROR: QUORUM_UNAVAILABLE\n");
             let Some(gateway) = db.cluster_gateway() else {
                 return unavailable;
             };
+            if cmd == "QSCAN" && !limits.scans.preflight_tcp() {
+                return Bytes::from_static(b"ERROR: BUSY\n");
+            }
             if gateway.quorum_read_index().await.is_none() {
                 return unavailable;
             }
@@ -1397,6 +1397,32 @@ mod tests {
         assert_eq!(replies[3], "NOT_FOUND");
         assert!(replies[4].starts_with("DELETED: seq="), "{replies:?}");
         assert_eq!(replies[5], "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn tcp_dispatch_standalone_qscan_reports_missing_raft_even_when_busy() {
+        let db = test_db();
+        let limits = TcpLimits::new(
+            Arc::new(RateLimiter::new(100.0, 10, 100)),
+            ScanBudget::new(1),
+        );
+        let held = limits.scans.try_rest().unwrap();
+        for (cmd, expected) in [
+            ("QSCAN", "ERROR: QUORUM_UNAVAILABLE\n"),
+            ("SCAN", "ERROR: BUSY\n"),
+        ] {
+            let reply = run_authenticated_command(
+                cmd,
+                &mut "a".splitn(2, char::is_whitespace),
+                &db,
+                "reader",
+                "read",
+                &limits,
+            )
+            .await;
+            assert_eq!(reply, expected);
+        }
+        drop(held);
     }
 
     #[tokio::test]

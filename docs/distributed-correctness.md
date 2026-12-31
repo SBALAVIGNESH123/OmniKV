@@ -83,18 +83,24 @@ releases the reply. The pending read must return `QUORUM_UNAVAILABLE`,
 whether the old confirmation was rejected or the request timed out.
 The isolated leader must also refuse a fresh `QGET`.
 
-After reconnection the test holds another follower reply across a write
-and a read on the healthy leader. This time the follower must succeed.
-The client records invocation and completion order using one logical clock.
-One writer publishes increasing versions of one key. A successful read
-cannot predate the invocation of its write or return an older version
-than a write or read completed before it started. Overlapping reads can
-finish out of order. Every voter must return the latest version after
-each round.
+After reconnection the test holds another follower reply while two TCP
+clients update the same key. The proxies pause replication of the first
+proposal until the second client has sent its write. The first reply must
+name the log index observed by the proxy. The second index must be higher.
+The healthy leader reads the latest value before the proxy releases the
+follower reply. This time the follower read must succeed.
 
-This schedule covers a single writer and a single key without TTL.
-It leaves concurrent writers, ambiguous write outcomes in the history
-and randomized fault schedules open.
+Each write uses a distinct value. The checker maps values to acknowledged
+Raft log indexes and records client invocation and completion order with
+one logical clock. It rejects duplicate indexes, unknown values, reads
+that finish before their write starts and any operation that goes behind
+an already completed operation. Overlapping reads may finish out of order.
+All three voters must return the final value after each round.
+
+This schedule covers overlapping client requests after each election.
+The gateway still serializes proposals. The test uses one key without TTL
+and requires both write acknowledgements. It does not cover a leader
+change between these two writes or ambiguous outcomes in the history.
 
 ### Losing replication replies
 
@@ -167,7 +173,7 @@ The following areas still need validation.
 - Recovery across repeated crashes, real packet loss, asymmetric network
   delays, disk stalls and combinations of these faults.
 - Jepsen-grade linearizability under process and network faults.
-- Leader leases and multi-writer read histories under repeated elections.
+- Leader leases and concurrent writes that span a leadership change.
 - Long-running split-brain resistance under continuous client traffic.
 - Snapshot transfer over real network streams.
 - Monitoring for commit index, peer lag and snapshot failures.

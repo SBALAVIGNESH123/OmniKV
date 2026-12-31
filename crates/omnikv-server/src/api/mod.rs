@@ -833,7 +833,7 @@ async fn scan_handler<const QUORUM: bool>(
                 .into_response();
         }
     };
-    if QUORUM && limit > 0 && !state.scans.preflight_rest() {
+    if QUORUM && limit > 0 && state.db.is_clustered() && !state.scans.preflight_rest() {
         return scan_busy();
     }
     serve_read::<QUORUM>(&state.db, async {
@@ -1609,14 +1609,14 @@ mod tests {
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             assert!(!response.headers().contains_key("x-omnikv-read-index"));
         }
-        let busy = budget_get(&router, &reader, "/quorum/scan").await;
-        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
-        assert_eq!(busy.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(!busy.headers().contains_key("x-omnikv-read-index"));
+        let unavailable = budget_get(&router, &reader, "/quorum/scan").await;
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(unavailable.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!unavailable.headers().contains_key("x-omnikv-read-index"));
         assert_eq!(
-            response_json(busy).await["error"],
-            "scan capacity exhausted, retry later"
+            response_json(unavailable).await["error"],
+            "quorum read unavailable"
         );
         let empty = budget_get(&router, &reader, "/quorum/scan?limit=0").await;
         assert_eq!(

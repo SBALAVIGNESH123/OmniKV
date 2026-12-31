@@ -114,6 +114,29 @@ impl From<reqwest::Error> for OmniClientError {
     }
 }
 
+const QUORUM_ERROR_LIMIT: usize = 4096;
+
+async fn quorum_error_reason(mut response: reqwest::Response) -> Option<String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > QUORUM_ERROR_LIMIT as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::with_capacity(QUORUM_ERROR_LIMIT);
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > QUORUM_ERROR_LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let error: ApiResponse<()> = serde_json::from_slice(&body).ok()?;
+    if error.success || error.data.is_some() {
+        return None;
+    }
+    error.error.filter(|reason| !reason.trim().is_empty())
+}
+
 impl OmniClient {
     /// Create a new client pointing to the given base URL.
     pub fn new(base_url: &str) -> Self {
@@ -210,18 +233,10 @@ impl OmniClient {
             status,
             StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE
         ) && !response.headers().contains_key("x-omnikv-read-index")
-            && response.content_length().is_some_and(|len| len <= 4096)
         {
-            if let Ok(ApiResponse {
-                success: false,
-                data: None,
-                error: Some(reason),
-            }) = response.json::<ApiResponse<()>>().await
-            {
-                if !reason.trim().is_empty() {
-                    message.push_str(": ");
-                    message.push_str(&reason);
-                }
+            if let Some(reason) = quorum_error_reason(response).await {
+                message.push_str(": ");
+                message.push_str(&reason);
             }
         }
         Err(OmniClientError::Api(message))
@@ -591,6 +606,37 @@ mod tests {
                 expected.push_str(": ");
                 expected.push_str(reason);
             }
+            assert!(matches!(result, Err(OmniClientError::Api(message)) if message == expected));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn client_contract_quorum_errors_require_a_complete_bounded_body() {
+        let json = r#"{"success":false,"data":null,"error":"busy"}"#;
+        let padded = format!("{json:<4096}");
+        let generic = "Quorum read unconfirmed (HTTP 503 Service Unavailable)";
+        let detailed = format!("{generic}: busy");
+        let chunked = format!(
+            "transfer-encoding: chunked\r\n\r\n800\r\n{}\r\n800\r\n{}\r\n",
+            &padded[..2048],
+            &padded[2048..]
+        );
+        for (response, expected) in [
+            (
+                format!("content-length: 4096\r\n\r\n{padded}"),
+                detailed.as_str(),
+            ),
+            (format!("content-length: 4097\r\n\r\n{padded} "), generic),
+            (format!("{chunked}0\r\n\r\n"), detailed.as_str()),
+            (format!("{chunked}1\r\n \r\n0\r\n\r\n"), generic),
+            (chunked, generic),
+        ] {
+            let (url, server) = spawn_reply(format!(
+                "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n{response}"
+            ))
+            .await;
+            let result = OmniClient::new(&url).quorum_scan("a", "z", None).await;
             assert!(matches!(result, Err(OmniClientError::Api(message)) if message == expected));
             server.await.unwrap();
         }
