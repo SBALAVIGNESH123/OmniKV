@@ -4,12 +4,11 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
-use tokio::sync::Notify;
 
 const KEY: &str = "history:version";
 
@@ -112,13 +111,13 @@ impl History {
         second: usize,
     ) {
         let (proposed, mut gate) = tokio::sync::mpsc::channel(1);
-        *links.fault.blocking_write() = Fault::DelayWrite {
+        let _delay = links.inject(Fault::DelayWrite {
             leader: leader.id,
             key: KEY,
             value: first.to_string(),
             proposed,
-        };
-        rt.block_on(async {
+        });
+        rt.block_on(async move {
             tokio::time::timeout(Duration::from_secs(10), async {
                 let port = leader.tcp_port();
                 let a = self.tick();
@@ -144,7 +143,6 @@ impl History {
                 assert!(left < right, "expected ordered log positions, got {left} and {right}");
             }).await.expect("concurrent writes stalled");
         });
-        *links.fault.blocking_write() = Fault::Healthy;
     }
 
     fn read(&self, node: &Node) -> Option<usize> {
@@ -248,19 +246,19 @@ fn hold_read<T>(
     during_read: impl FnOnce() -> T,
 ) -> (T, Option<usize>) {
     let (confirmed, ready) = mpsc::channel();
-    let release = Arc::new(Notify::new());
-    *links.fault.blocking_write() = Fault::HoldRead {
-        reader: voter.id,
-        confirmed,
-        release: release.clone(),
-    };
     std::thread::scope(|scope| {
+        let (release, wait) = tokio::sync::watch::channel(());
+        *links.fault.blocking_write() = Fault::HoldRead {
+            reader: voter.id,
+            confirmed,
+            release: wait,
+        };
         let pending = scope.spawn(|| history.read(voter));
         ready
             .recv_timeout(Duration::from_secs(5))
             .expect("no follower read-index reply");
         let result = during_read();
-        release.notify_one();
+        drop(release);
         (result, pending.join().unwrap())
     })
 }
@@ -268,6 +266,7 @@ fn hold_read<T>(
 #[test]
 fn quorum_reads_across_repeated_elections() {
     let (nodes, (rt, links)) = boot_with_routes((100, 500, 1000), proxied);
+    let _restore = super::FaultScope(&links);
     let all: Vec<_> = nodes.iter().collect();
     let history = History::default();
     let mut leader = history.publish(&all, 1);

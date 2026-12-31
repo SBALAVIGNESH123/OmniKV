@@ -115,6 +115,7 @@ impl From<reqwest::Error> for OmniClientError {
 }
 
 const QUORUM_ERROR_LIMIT: usize = 4096;
+const QUORUM_ERROR_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn quorum_error_reason(mut response: reqwest::Response) -> Option<String> {
     if response
@@ -234,7 +235,9 @@ impl OmniClient {
             StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE
         ) && !response.headers().contains_key("x-omnikv-read-index")
         {
-            if let Some(reason) = quorum_error_reason(response).await {
+            if let Ok(Some(reason)) =
+                tokio::time::timeout(QUORUM_ERROR_TIMEOUT, quorum_error_reason(response)).await
+            {
                 message.push_str(": ");
                 message.push_str(&reason);
             }
@@ -609,6 +612,36 @@ mod tests {
             assert!(matches!(result, Err(OmniClientError::Api(message)) if message == expected));
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn client_contract_stalled_quorum_diagnostic_keeps_the_http_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader.get_mut().write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ntransfer-encoding: chunked\r\n\r\n1\r\n{\r\n"
+            ).await.unwrap();
+            wait.await.unwrap();
+        });
+        let client = OmniClient::new(&format!("http://{addr}"));
+        let result = tokio::time::timeout(Duration::from_secs(5), client.quorum_get("k"))
+            .await
+            .expect("stalled diagnostic consumed the request timeout");
+        release.send(()).unwrap();
+        server.await.unwrap();
+        assert!(matches!(result, Err(OmniClientError::Api(message))
+            if message == "Quorum read unconfirmed (HTTP 503 Service Unavailable)"));
     }
 
     #[tokio::test]
