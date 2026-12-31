@@ -380,6 +380,20 @@ fn refuses_reserved_keys_oversized_batches_and_reused_reports() {
 
 #[cfg(unix)]
 #[test]
+fn reset_installs_a_private_workdir() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("events.jsonl"), r#"{"id":"key"}"#).unwrap();
+    compacted_run(root, "first.json", 1);
+    let db = root.join("db");
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o750)).unwrap();
+    compacted_run(root, "second.json", 1);
+    assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+#[cfg(unix)]
+#[test]
 fn reset_rejects_a_symlink_to_a_marked_directory() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -576,6 +590,81 @@ mod failures {
     }
 
     #[test]
+    fn interrupted_portable_install_requires_recovery_before_restart() {
+        let dir = prior_run();
+        let root = dir.path();
+        let target = root.join("db");
+        let old = contents(&target);
+        let output = reset(root, "exit_between_renames").output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!target.exists());
+        let saved = root.join("db.omnikv-replay.previous");
+        assert_eq!(contents(&saved), old);
+        for args in [vec![], vec!["--reset"]] {
+            let retry = command(root).args(args).output().unwrap();
+            assert!(!retry.status.success());
+            assert!(String::from_utf8_lossy(&retry.stderr).contains(saved.to_str().unwrap()));
+            assert!(!target.exists());
+            assert_eq!(contents(&saved), old);
+        }
+        fs::rename(&saved, &target).unwrap();
+        assert_original(root);
+        compacted_run(root, "recovered.json", 1);
+        assert_new(root);
+    }
+
+    fn assert_new(root: &Path) {
+        let db = reopen(root);
+        assert_eq!(db.find_local("real:old").unwrap(), None);
+        assert_eq!(
+            db.find_local("real:new").unwrap().as_deref(),
+            Some(r#"{"id":"new"}"#)
+        );
+    }
+
+    #[test]
+    fn cleanup_failures_identify_installed_store_and_remaining_files() {
+        for (point, detail, removed) in [
+            ("cleanup_first", "removing 0 of", Some(0)),
+            ("cleanup_next", "removing 1 of", Some(1)),
+            ("cleanup_dir", "cannot remove directory", None),
+            ("cleanup_sync", "cleanup directory sync failed", None),
+        ] {
+            let dir = prior_run();
+            let root = dir.path();
+            let original = contents(&root.join("db"));
+            let output = reset(root, point).output().unwrap();
+            assert!(!output.status.success() && output.stdout.is_empty());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("replacement installed") && error.contains(detail),
+                "{error}"
+            );
+            assert!(error.contains(&format!("replay::{point}")), "{error}");
+            let saved = root
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.is_dir() && !path.ends_with("db"));
+            if point == "cleanup_sync" {
+                assert!(saved.is_none());
+            } else {
+                let saved = saved.unwrap();
+                assert!(error.contains(saved.to_str().unwrap()), "{error}");
+                let remaining = contents(&saved);
+                assert_eq!(remaining.len(), removed.map_or(0, |n| original.len() - n));
+                assert!(remaining.iter().all(|(k, v)| original.get(k) == Some(v)));
+            }
+            assert_new(root);
+        }
+    }
+
+    #[test]
     fn failed_install_sync_retains_previous_files() {
         let dir = prior_run();
         let root = dir.path();
@@ -592,11 +681,6 @@ mod failures {
             .unwrap();
         assert!(error.contains(saved.to_str().unwrap()));
         assert_eq!(contents(&saved), old);
-        let db = reopen(root);
-        assert_eq!(db.find_local("real:old").unwrap(), None);
-        assert_eq!(
-            db.find_local("real:new").unwrap().as_deref(),
-            Some(r#"{"id":"new"}"#)
-        );
+        assert_new(root);
     }
 }

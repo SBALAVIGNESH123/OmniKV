@@ -328,7 +328,7 @@ Options:\n\
   --key-buffer-mib N  Field-key sorting budget only, not total memory (1-1024 MiB, default 16).\n\
   --batch-size N      Commit every N records (1-10000). Default: 1000.\n\
   --no-compact        Skip compaction and heap-GC verification.\n\
-  --reset             Reuse a previously harness-marked workdir.\n\
+  --reset             Replace a marked workdir. Unix replacements use private permissions (0700).\n\
   --help              Show this help text.\n\n\
 With --key-field, repeated keys would overwrite earlier rows. Replay stops before\n\
 import and reports distinct_keys and collisions. Omit --key-field to keep each\n\

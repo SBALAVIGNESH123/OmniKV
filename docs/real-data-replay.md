@@ -114,8 +114,10 @@ Replay starts with a hash table for the first 256 KiB of distinct keys
 and entries. If the keys fit, repeated IDs add no sort or disk work.
 Otherwise the sorter takes over with each key's first line number.
 When a chunk fills, replay writes sorted runs to temporary files and
-merges them by full key and line number. The first ten duplicate lines
-still appear in input order. A short read, unexpected trailing bytes or
+merges them by full key and line number. Each chunk stores at most eleven
+occurrences of a key. Replay counts later copies immediately because ten
+earlier duplicates already exist in that chunk. The first ten duplicate
+lines still appear in input order. A short read, unexpected trailing bytes or
 a CRC32 mismatch in a run stops validation before reset. Groups of eight
 runs merge as they fill. The final merge reads the remaining runs together,
 so the number of open files grows logarithmically with the chunk count.
@@ -141,6 +143,12 @@ publication. A failed import, verification or report file operation leaves
 the previous database at its original path. An initial import into an
 empty directory has no previous database and can leave partial files.
 
+On Unix, reset installs a private directory (mode `0700` before umask)
+owned by the account running replay. It does not copy the previous
+directory's mode, ownership, ACLs, extended attributes or security
+labels. Run replay as the intended owner. Check access and reapply any
+required group or service permissions before handing off the replacement.
+
 Replay syncs the report file, publishes it without replacing another
 file and, on Unix, syncs the report directory. Only then can it install
 the replacement. **Check the exit code.** The report records verification
@@ -150,12 +158,21 @@ filesystem operations.
 
 On Linux, Android and Apple platforms the filesystem must support directory
 exchange. Elsewhere replay uses two renames and attempts rollback if the
-second fails. A crash between those renames can leave the previous files
-in a sibling ending in `.previous`. Unix builds sync the parent before
-removing the old files. If that sync fails, the command prints the location
-of the retained files. Preserve both directories for recovery. The old
-manifest refers to the original paths, so never open it in place under
-its temporary name. A cleanup or stdout error can occur after installation.
+second fails. A process exit between those renames can leave the workdir
+missing. For a workdir named `db`, replay refuses to recreate it when
+`db.omnikv-replay.previous` exists. Stop other users of the directory,
+confirm that the sibling is the intact previous run and that `db` is
+absent, then rename the sibling back to `db`. Verify it before retrying
+with a new report path. Preserve any leftover staging directory until
+recovery is verified. Never open a moved store under its temporary name,
+because its manifest refers to the original paths.
+
+Unix builds sync the parent before removing the old files. If that sync
+fails, the command prints the location of the retained files. Preserve
+both directories for recovery. A cleanup error means the replacement is
+already installed. Check the reported path and removal count before acting.
+Partially deleted files cannot serve as a backup. A final sync or stdout
+error can also occur after installation.
 
 ## Recommended evidence ladder
 

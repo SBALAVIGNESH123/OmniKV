@@ -1,5 +1,6 @@
 use super::{DynError, make_error, parent_dir, path_str};
 use omni_engine::Manifest;
+use omni_engine::failpoints::maybe_fail;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -92,7 +93,10 @@ struct Replacement {
 
 impl<'a> Workspace<'a> {
     pub(super) fn prepare(target: &'a Path, reset: bool) -> Result<Self, DynError> {
-        fs::create_dir_all(target)?;
+        if !target.try_exists()? {
+            check_previous(target)?;
+            fs::create_dir_all(target)?;
+        }
         if fs::read_dir(target)?.next().transpose()?.is_none() {
             return Ok(Self {
                 target,
@@ -159,11 +163,11 @@ impl<'a> Workspace<'a> {
         sync_dir(stage)?;
         checked_files(self.target)?;
         publish()?;
-        omni_engine::failpoints::maybe_fail("replay::before_install")?;
+        maybe_fail("replay::before_install")?;
 
         // After the exchange the old database must survive a failed parent sync.
         let old = swap(previous.stage, self.target)?;
-        omni_engine::failpoints::maybe_fail("replay::install_sync")
+        maybe_fail("replay::install_sync")
             .and_then(|()| sync_dir(parent_dir(self.target)))
             .map_err(|err| {
                 make_error(format!(
@@ -171,13 +175,47 @@ impl<'a> Workspace<'a> {
                     old.display()
                 ))
             })?;
-        for path in checked_files(&old)? {
-            fs::remove_file(path)?;
-        }
-        fs::remove_dir(&old)?;
-        sync_dir(parent_dir(self.target))?;
-        Ok(())
+        cleanup(&old)
     }
+}
+
+fn cleanup(old: &Path) -> Result<(), DynError> {
+    let files = checked_files(old).map_err(|err| {
+        make_error(format!(
+            "replacement installed, cleanup stopped before deleting files in {}: {err}",
+            old.display()
+        ))
+    })?;
+    for (removed, path) in files.iter().enumerate() {
+        let point = if removed == 0 {
+            "replay::cleanup_first"
+        } else {
+            "replay::cleanup_next"
+        };
+        let result = maybe_fail(point).and_then(|()| fs::remove_file(path));
+        if let Err(err) = result {
+            return Err(make_error(format!(
+                "replacement installed, cleanup stopped after removing {removed} of {} previous files. Cannot remove {}: {err}",
+                files.len(),
+                path.display()
+            )));
+        }
+    }
+    maybe_fail("replay::cleanup_dir")
+        .and_then(|()| fs::remove_dir(old))
+        .map_err(|err| {
+            make_error(format!(
+                "replacement installed, previous files removed, cannot remove directory {}: {err}",
+                old.display()
+            ))
+        })?;
+    let result = maybe_fail("replay::cleanup_sync").and_then(|()| sync_dir(parent_dir(old)));
+    result.map_err(|err| {
+        make_error(format!(
+            "replacement installed, previous directory {} removed, cleanup directory sync failed: {err}",
+            old.display()
+        ))
+    })
 }
 
 fn rebase_manifest(stage: &Path, target: &Path) -> Result<(), DynError> {
@@ -210,6 +248,10 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn swap(stage: TempDir, target: &Path) -> Result<PathBuf, DynError> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    #[cfg(feature = "failpoints")]
+    if maybe_fail("replay::exit_between_renames").is_err() {
+        return portable_swap(stage, target);
+    }
     renameat_with(CWD, stage.path(), CWD, target, RenameFlags::EXCHANGE)
         .map_err(|e| make_error(format!("cannot exchange replay directories: {e}")))?;
     Ok(stage.keep())
@@ -218,16 +260,32 @@ fn swap(stage: TempDir, target: &Path) -> Result<PathBuf, DynError> {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 use portable_swap as swap;
 
+fn check_previous(target: &Path) -> Result<PathBuf, DynError> {
+    let mut name = target.file_name().ok_or("missing workdir name")?.to_owned();
+    name.push(".omnikv-replay.previous");
+    let old = target.with_file_name(name);
+    match fs::symlink_metadata(&old) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(old),
+        Err(err) => Err(err.into()),
+        Ok(_) => Err(make_error(format!(
+            "possible interrupted replay at {}. Inspect the previous directory before retrying",
+            old.display()
+        ))),
+    }
+}
+
 #[cfg(any(
     test,
+    feature = "failpoints",
     not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
 ))]
 fn portable_swap(stage: TempDir, target: &Path) -> Result<PathBuf, DynError> {
-    let old = stage.path().with_extension("previous");
-    if old.try_exists()? {
-        return Err(make_error("backup path is occupied"));
-    }
+    let old = check_previous(target)?;
     fs::rename(target, &old)?;
+    #[cfg(feature = "failpoints")]
+    if maybe_fail("replay::exit_between_renames").is_err() {
+        std::process::exit(86);
+    }
     if let Err(err) = fs::rename(stage.path(), target) {
         fs::rename(&old, target).map_err(|restore| {
             make_error(format!(

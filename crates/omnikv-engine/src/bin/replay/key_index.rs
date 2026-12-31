@@ -8,6 +8,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 type Entry = (Box<[u8]>, u64);
 
 const FAN_IN: usize = 8;
+const SAMPLE_LIMIT: usize = 10;
 const PREFIX_BYTES: usize = 256 * 1024;
 
 pub struct KeyIndex {
@@ -46,7 +47,7 @@ impl KeyIndex {
                 .extend(self.prefix.take().into_iter().flatten());
         }
         if self.bytes + cost > self.limit && !self.entries.is_empty() {
-            self.spill()?;
+            self.spill(source)?;
         }
         self.entries
             .push((key.into_bytes().into_boxed_slice(), line));
@@ -54,12 +55,18 @@ impl KeyIndex {
         Ok(())
     }
 
-    fn spill(&mut self) -> io::Result<()> {
+    fn spill(&mut self, source: &mut Source) -> io::Result<()> {
         self.entries.sort_unstable();
         let mut writer = RunWriter::new()?;
-        for entry in self.entries.drain(..) {
-            writer.append(&entry)?;
+        // Eleven earlier copies guarantee ten earlier duplicates, even across runs.
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i > SAMPLE_LIMIT && self.entries[i - SAMPLE_LIMIT - 1].0 == entry.0 {
+                source.collisions += 1;
+            } else {
+                writer.append(entry)?;
+            }
         }
+        self.entries.clear();
         self.bytes = 0;
 
         // Merge equal-sized groups as they fill to limit open files.
@@ -79,6 +86,9 @@ impl KeyIndex {
     }
 
     pub(super) fn finish(mut self, source: &mut Source) -> io::Result<()> {
+        if !self.runs.is_empty() && !self.entries.is_empty() {
+            self.spill(source)?;
+        }
         let mut first: Option<Entry> = None;
         let visit = |entry: Entry| {
             if let Some((key, line)) = &first
@@ -95,9 +105,6 @@ impl KeyIndex {
             self.entries.sort_unstable();
             self.entries.into_iter().try_for_each(visit)?;
         } else {
-            if !self.entries.is_empty() {
-                self.spill()?;
-            }
             merge(self.runs, visit)?;
         }
         Ok(())
@@ -109,7 +116,7 @@ impl Source {
         self.collisions += 1;
         let samples = &mut self.collision_samples;
         let pos = samples.partition_point(|s| s.duplicate_line < duplicate_line);
-        if pos < 10 {
+        if pos < SAMPLE_LIMIT {
             samples.insert(
                 pos,
                 Collision {
@@ -117,7 +124,7 @@ impl Source {
                     duplicate_line,
                 },
             );
-            samples.truncate(10);
+            samples.truncate(SAMPLE_LIMIT);
         }
     }
 }
@@ -267,6 +274,30 @@ mod tests {
     }
 
     #[test]
+    fn spill_counts_late_repeats_without_storing_unsampled_copies() -> io::Result<()> {
+        let mut index = KeyIndex::new(32 * (size_of::<Entry>() + 4));
+        let mut source = Source::default();
+        for n in 1..=64 {
+            index.push(format!("{n:04}"), n, &mut source)?;
+        }
+        for n in 65..=128 {
+            index.push("0002".into(), n, &mut source)?;
+        }
+        assert_eq!(index.runs.len(), 3);
+        assert_eq!(index.runs[2].rows, 11);
+        index.finish(&mut source)?;
+        assert_eq!(source.collisions, 64);
+        for (i, sample) in source.collision_samples.iter().enumerate() {
+            assert_eq!(
+                (sample.first_line, sample.duplicate_line),
+                (2, 65 + i as u64)
+            );
+        }
+        assert_eq!(source.collision_samples.len(), 10);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_prefix_keys_keep_the_first_line_across_spills() -> io::Result<()> {
         let mut index = KeyIndex::new(2 * (size_of::<Entry>() + 1));
         let mut source = Source::default();
@@ -322,7 +353,7 @@ mod tests {
         for change in ["truncate", "extend", "change"] {
             let mut index = KeyIndex::new(1);
             index.push("abc".into(), 1, &mut Source::default())?;
-            index.spill()?;
+            index.spill(&mut Source::default())?;
             let file = &mut index.runs[0].file;
             match change {
                 "truncate" => file.set_len(12)?,
