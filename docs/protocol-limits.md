@@ -64,12 +64,20 @@ reply, follow the [write recovery guidance](cluster.md#tcp-write-outcomes).
 
 ## Concurrent scans
 
-Each server shares one pool between REST `GET /scan` and TCP `SCAN`.
+Each server shares one pool across REST `GET /scan`, `GET /quorum/scan`,
+TCP `SCAN` and `QSCAN`.
 Set `max_in_flight_scans` at the top level of `omnikv.toml` or override it
 with `OMNIKV_MAX_IN_FLIGHT_SCANS` (1 through 65,535, default 8).
 Set `scan_memory_mib` or `OMNIKV_SCAN_MEMORY_MIB` to control the shared
 reservation budget (96 through 65,535 MiB, default 256). A REST request
 with `limit=0` bypasses both limits.
+
+REST validates the query and row limit before asking for quorum. A valid
+zero-row quorum scan still requires confirmation. For other quorum scans,
+REST and TCP check for a free slot and enough memory for the initial
+reservation before contacting peers. The check reserves nothing. A local
+scan can take the last slot while the quorum check runs, so the server
+must still acquire capacity after confirmation.
 
 Before reading rows, a scan reserves one slot and at least 96 MiB.
 The defaults allow up to two scans to build replies at once and up

@@ -227,15 +227,12 @@ fn http_status_for_storage_err(e: &OmniError) -> StatusCode {
 
 pub fn build_router(state: AppState) -> Router {
     let quorum_routes = Router::new()
-        .route("/quorum/kv/:key", axum::routing::get(get_handler))
-        .route("/quorum/scan", axum::routing::get(scan_handler))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_quorum,
-        ));
+        .route("/quorum/kv/:key", axum::routing::get(get_handler::<true>))
+        .route("/quorum/scan", axum::routing::get(scan_handler::<true>))
+        .route_layer(middleware::map_response(no_store));
     let read_routes = Router::new()
-        .route("/kv/:key", axum::routing::get(get_handler))
-        .route("/scan", axum::routing::get(scan_handler))
+        .route("/kv/:key", axum::routing::get(get_handler::<false>))
+        .route("/scan", axum::routing::get(scan_handler::<false>))
         .merge(quorum_routes)
         .route_layer(middleware::from_fn_with_state(state.clone(), require_read));
 
@@ -593,17 +590,26 @@ async fn cluster_status_handler(
     )
 }
 
-async fn require_quorum(
-    State(state): State<AppState>,
-    request: Request,
-    next: middleware::Next,
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn serve_read<const QUORUM: bool>(
+    db: &OmniKV,
+    read: impl Future<Output = Response>,
 ) -> Response {
-    let index = match state.db.cluster_gateway() {
+    if !QUORUM {
+        return read.await;
+    }
+    let index = match db.cluster_gateway() {
         Some(gateway) => gateway.quorum_read_index().await,
         None => None,
     };
-    let mut response = if let Some(index) = index {
-        let mut reply = next.run(request).await;
+    if let Some(index) = index {
+        let mut reply = read.await;
         reply
             .headers_mut()
             .insert("x-omnikv-read-index", index.into());
@@ -615,15 +621,18 @@ async fn require_quorum(
             ApiResponse::<()>::err("quorum read unavailable"),
         )
             .into_response()
-    };
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    }
 }
 
-async fn get_handler(State(state): State<AppState>, Path(key): Path<String>) -> Response {
-    match crate::point_read::lookup(&state.db, &key).await {
+async fn get_handler<const QUORUM: bool>(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Response {
+    serve_read::<QUORUM>(&state.db, get_response(&state.db, key)).await
+}
+
+async fn get_response(db: &Arc<OmniKV>, key: String) -> Response {
+    match crate::point_read::lookup(db, &key).await {
         Ok(Some(val)) => (
             StatusCode::OK,
             ApiResponse::ok(KeyValue { key, value: val }),
@@ -808,14 +817,13 @@ fn scan_busy() -> Response {
         .into_response()
 }
 
-async fn scan_handler(
+async fn scan_handler<const QUORUM: bool>(
     State(state): State<AppState>,
     Query(q): Query<ScanQuery>,
     version: axum::http::Version,
     connection: Option<Extension<crate::https::ScanConnection>>,
 ) -> Response {
     let limit = match bounded_rest_scan_limit(q.limit) {
-        Ok(0) => return ApiResponse::ok(Vec::<KeyValue>::new()).into_response(),
         Ok(limit) => limit,
         Err(msg) => {
             return (
@@ -825,29 +833,39 @@ async fn scan_handler(
                 .into_response();
         }
     };
-    let Some(permit) = state.scans.try_rest() else {
+    if QUORUM && limit > 0 && !state.scans.preflight_rest() {
         return scan_busy();
-    };
-    tokio::task::spawn_blocking(move || {
-        encode_scan(
-            &state.db,
-            &q,
-            limit,
-            crate::MAX_SCAN_RESPONSE_BYTES,
-            permit,
-            connection.map(|Extension(c)| c),
-            version,
-        )
+    }
+    serve_read::<QUORUM>(&state.db, async {
+        if limit == 0 {
+            return ApiResponse::ok(Vec::<KeyValue>::new()).into_response();
+        }
+        let Some(permit) = state.scans.try_rest() else {
+            return scan_busy();
+        };
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || {
+            encode_scan(
+                &db,
+                &q,
+                limit,
+                crate::MAX_SCAN_RESPONSE_BYTES,
+                permit,
+                connection.map(|Extension(c)| c),
+                version,
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::error!(%err, "REST scan worker failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ApiResponse::<Vec<KeyValue>>::err("internal error"),
+            )
+                .into_response()
+        })
     })
     .await
-    .unwrap_or_else(|err| {
-        tracing::error!(%err, "REST scan worker failed");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ApiResponse::<Vec<KeyValue>>::err("internal error"),
-        )
-            .into_response()
-    })
 }
 
 fn encode_scan(
@@ -1572,6 +1590,46 @@ mod tests {
                 assert!(!response.headers().contains_key("x-omnikv-read-index"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rest_contract_quorum_scans_validate_before_confirmation() {
+        let scans = crate::ScanBudget::new(1);
+        let (router, _dir, secret, _db) = test_router_with_budget(scans.clone());
+        let reader = crate::auth::generate_token("user", "read", &secret, 60).unwrap();
+        let denied = crate::auth::generate_token("user", "backup", &secret, 60).unwrap();
+        let held = scans.try_tcp().unwrap();
+        for path in ["/quorum/scan?limit=10001", "/quorum/scan?limit=oops"] {
+            assert_eq!(
+                budget_get(&router, &denied, path).await.status(),
+                StatusCode::FORBIDDEN
+            );
+            let response = budget_get(&router, &reader, path).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!response.headers().contains_key("x-omnikv-read-index"));
+        }
+        let busy = budget_get(&router, &reader, "/quorum/scan").await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(busy.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!busy.headers().contains_key("x-omnikv-read-index"));
+        assert_eq!(
+            response_json(busy).await["error"],
+            "scan capacity exhausted, retry later"
+        );
+        let empty = budget_get(&router, &reader, "/quorum/scan?limit=0").await;
+        assert_eq!(
+            response_json(empty).await["error"],
+            "quorum read unavailable"
+        );
+        drop(held);
+        let retry = budget_get(&router, &reader, "/quorum/scan").await;
+        assert_eq!(
+            response_json(retry).await["error"],
+            "quorum read unavailable"
+        );
+        assert_eq!(scans.in_flight(), 0);
     }
 
     #[tokio::test]

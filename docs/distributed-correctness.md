@@ -20,7 +20,7 @@ The current automated evidence supports these lower-level properties:
 The multi-process suite covers leader election, consensus-gated TCP writes,
 leader death, isolation of a live leader and lost replication replies.
 The partition tests use development HTTP on loopback. They exercise
-individual writes and local reads. They do not establish serializability
+individual writes, local reads and quorum reads. They do not establish serializability
 for transactions spanning a leadership change. See [the write path](cluster.md#the-write-path)
 for how SSI history is replicated.
 
@@ -73,6 +73,28 @@ contain the earlier acknowledged values and lack the minority key.
 This schedule exercises explicit RPC failures in development mode.
 It leaves silent packet drops, asymmetric links, clock faults and
 general history checking open.
+
+### Quorum reads across repeated elections
+
+The three-process test runs three elections after startup. In each round
+the proxy holds a successful read-index reply to a follower. It isolates
+the leader, waits for the majority to acknowledge a new version and then
+releases the reply. The pending read must return `QUORUM_UNAVAILABLE`,
+whether the old confirmation was rejected or the request timed out.
+The isolated leader must also refuse a fresh `QGET`.
+
+After reconnection the test holds another follower reply across a write
+and a read on the healthy leader. This time the follower must succeed.
+The client records invocation and completion order using one logical clock.
+One writer publishes increasing versions of one key. A successful read
+cannot predate the invocation of its write or return an older version
+than a write or read completed before it started. Overlapping reads can
+finish out of order. Every voter must return the latest version after
+each round.
+
+This schedule covers a single writer and a single key without TTL.
+It leaves concurrent writers, ambiguous write outcomes in the history
+and randomized fault schedules open.
 
 ### Losing replication replies
 
@@ -134,7 +156,7 @@ and the shared proxy runtime has two.
 | Membership | add, remove, re-add, scale-out, and data-integrity scenarios |
 | Restarts | rolling restart, full cluster restart, and post-restart writes |
 | Ordering | logical Raft index ordering despite local sequence skew |
-| Quorum reads | A voter reads an acknowledged write and delete through the Rust client. TCP reads cover leader death and live isolation. |
+| Quorum reads | A voter reads an acknowledged write and delete through the Rust client. TCP reads cover leader death, isolation and a single-key history across three elections. |
 
 ## Non-goals for the current release
 
@@ -145,7 +167,7 @@ The following areas still need validation.
 - Recovery across repeated crashes, real packet loss, asymmetric network
   delays, disk stalls and combinations of these faults.
 - Jepsen-grade linearizability under process and network faults.
-- Leader leases and concurrent read-index histories under repeated elections.
+- Leader leases and multi-writer read histories under repeated elections.
 - Long-running split-brain resistance under continuous client traffic.
 - Snapshot transfer over real network streams.
 - Monitoring for commit index, peer lag and snapshot failures.
