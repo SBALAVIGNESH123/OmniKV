@@ -26,6 +26,7 @@
 mod api;
 mod auth;
 mod https;
+mod point_read;
 mod quic_server;
 mod raft_node;
 mod raft_routes;
@@ -1052,6 +1053,9 @@ async fn run_authenticated_command(
         }
         _ => cmd,
     };
+    if cmd == "GET" {
+        return tcp_get(db, parts.next()).await;
+    }
     if cmd == "SCAN" {
         let Some(mut permit) = limits.scans.try_tcp() else {
             return Bytes::from_static(b"ERROR: BUSY\n");
@@ -1148,6 +1152,19 @@ fn required_role_for(cmd: &str) -> Option<crate::auth::RequiredRole> {
     }
 }
 
+async fn tcp_get(db: &Arc<OmniKV>, key: Option<&str>) -> Bytes {
+    let Some(key) = key else {
+        return Bytes::from_static(b"ERROR: Missing key\n");
+    };
+    match point_read::lookup(db, key).await {
+        Ok(Some(val)) => format!("OK: {val}\n").into(),
+        Ok(None) => Bytes::from_static(b"NOT_FOUND\n"),
+        Err(point_read::Error::Busy) => Bytes::from_static(b"ERROR: BUSY\n"),
+        Err(point_read::Error::Storage(e)) => tcp_err_response(&e).into(),
+        Err(point_read::Error::Worker) => Bytes::from_static(b"ERROR: INTERNAL\n"),
+    }
+}
+
 fn dispatch_tcp_command(
     cmd: &str,
     parts: &mut std::str::SplitN<'_, impl Fn(char) -> bool>,
@@ -1156,17 +1173,6 @@ fn dispatch_tcp_command(
     use omni_engine::WriteBatch;
 
     match cmd {
-        "GET" => {
-            if let Some(key) = parts.next() {
-                match db.find_local(key) {
-                    Ok(Some(val)) => format!("OK: {val}\n"),
-                    Ok(None) => "NOT_FOUND\n".to_string(),
-                    Err(e) => tcp_err_response(&e),
-                }
-            } else {
-                "ERROR: Missing key\n".to_string()
-            }
-        }
         "SET" => {
             if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
                 let mut batch = WriteBatch::new();
@@ -1372,25 +1378,28 @@ mod tests {
         dispatch_tcp_command(cmd, &mut parts, db)
     }
 
-    #[test]
-    fn tcp_dispatch_set_get_delete_round_trip() {
-        let db = test_db();
-
-        let set = run(&db, "SET k1 hello");
-        assert!(set.starts_with("OK: seq="), "SET replied: {set}");
-
-        assert_eq!(run(&db, "GET k1"), "OK: hello\n");
-        assert_eq!(run(&db, "GET missing"), "NOT_FOUND\n");
-
-        let del = run(&db, "DELETE k1");
-        assert!(del.starts_with("DELETED: seq="), "DELETE replied: {del}");
-        assert_eq!(run(&db, "GET k1"), "NOT_FOUND\n");
+    #[tokio::test]
+    async fn tcp_dispatch_set_get_delete_round_trip() {
+        let secret = "unit-test-secret-0123456789abcdef";
+        let mut client = session(test_db(), secret, Arc::new(TcpAuthFailures::new())).await;
+        let token = token_for(secret, "admin");
+        let replies = client
+            .send(&format!(
+                "AUTH {token}\nSET k1 hello\nGET k1\nGET missing\nDELETE k1\nGET k1\n"
+            ))
+            .await;
+        assert_eq!(replies.len(), 6, "{replies:?}");
+        assert!(replies[1].starts_with("OK: seq="), "{replies:?}");
+        assert_eq!(replies[2], "OK: hello");
+        assert_eq!(replies[3], "NOT_FOUND");
+        assert!(replies[4].starts_with("DELETED: seq="), "{replies:?}");
+        assert_eq!(replies[5], "NOT_FOUND");
     }
 
-    #[test]
-    fn tcp_dispatch_rejects_missing_arguments() {
+    #[tokio::test]
+    async fn tcp_dispatch_rejects_missing_arguments() {
         let db = test_db();
-        assert_eq!(run(&db, "GET"), "ERROR: Missing key\n");
+        assert_eq!(tcp_get(&db, None).await, "ERROR: Missing key\n");
         assert_eq!(run(&db, "SET only-a-key"), "ERROR: SET <key> <value>\n");
         assert_eq!(run(&db, "DELETE"), "ERROR: Missing key\n");
     }

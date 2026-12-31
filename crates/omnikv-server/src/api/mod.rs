@@ -622,18 +622,31 @@ async fn require_quorum(
     response
 }
 
-async fn get_handler(State(state): State<AppState>, Path(key): Path<String>) -> impl IntoResponse {
-    match state.db.find_local(&key) {
+async fn get_handler(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+    match crate::point_read::lookup(&state.db, &key).await {
         Ok(Some(val)) => (
             StatusCode::OK,
             ApiResponse::ok(KeyValue { key, value: val }),
         ),
         Ok(None) => (StatusCode::NOT_FOUND, ApiResponse::err("Key not found")),
-        Err(e) => (
+        Err(crate::point_read::Error::Busy) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                ApiResponse::<KeyValue>::err("point read capacity exhausted, retry later"),
+            )
+                .into_response();
+        }
+        Err(crate::point_read::Error::Worker) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiResponse::err("internal error"),
+        ),
+        Err(crate::point_read::Error::Storage(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             ApiResponse::err(&sanitize_storage_err(&e)),
         ),
     }
+    .into_response()
 }
 
 async fn set_handler(

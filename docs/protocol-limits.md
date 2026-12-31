@@ -16,6 +16,17 @@ order, including both endpoints. Omit `end` to scan through the last key.
 A zero limit returns an empty list. Requests above the maximum return
 `400 Bad Request` before the storage scan runs.
 
+## Concurrent point reads
+
+REST, TCP and QUIC share 32 slots per server process for queued and running
+key lookups. Cancelling a request leaves its slot occupied until the blocking
+job exits. Quorum checks and scans have separate limits. The lookup slot is
+released before sending the reply, so it does not bound response memory.
+
+At capacity, REST returns HTTP 503 with `Retry-After: 1`, TCP returns
+`ERROR: BUSY` and QUIC returns `ERR BUSY`. Retry with the same read mode
+to preserve the requested consistency.
+
 ## TCP scans
 
 `SCAN [start [end]]` uses the same inclusive bounds. It returns up to 50

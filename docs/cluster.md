@@ -680,7 +680,10 @@ across local and forwarded checks. Storage access and delivery follow
 the check. A standalone server, learner, pending or joint membership,
 leadership change, incompatible peer, full pool or timeout can produce
 HTTP 503 or TCP `ERROR: QUORUM_UNAVAILABLE`. Retry a quorum read on a
-voter. Falling back to a local read can return stale data.
+voter. If the [point read slots](protocol-limits.md#concurrent-point-reads)
+are full after the check, REST returns HTTP 503 and TCP returns
+`ERROR: BUSY`. Retry in quorum mode. Falling back to a local read can
+return stale data.
 
 Upgrade the serving voter and leader and allow the peer route through
 any Raft proxy. For REST, require a positive `x-omnikv-read-index` on
