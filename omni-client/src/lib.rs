@@ -220,6 +220,12 @@ impl OmniClient {
             (StatusCode::NOT_FOUND, false, None, Some(error)) if error == "Key not found" => {
                 Ok(None)
             }
+            (status, false, None, Some(error))
+                if (status.is_client_error() || status.is_server_error())
+                    && !error.trim().is_empty() =>
+            {
+                Err(OmniClientError::Api(error))
+            }
             _ => Err(OmniClientError::Api(format!(
                 "Invalid quorum GET response (HTTP {status})"
             ))),
@@ -509,6 +515,26 @@ mod tests {
         let (url, server) = reply("404 Not Found", confirmed, missing).await;
         assert_eq!(OmniClient::new(&url).quorum_get("a/b").await.unwrap(), None);
         server.await.unwrap();
+        let busy =
+            r#"{"success":false,"data":null,"error":"point read capacity exhausted, retry later"}"#;
+        let (url, server) = reply("503 Service Unavailable", confirmed, busy).await;
+        assert!(matches!(
+            OmniClient::new(&url).quorum_get("a/b").await,
+            Err(OmniClientError::Api(message)) if message == "point read capacity exhausted, retry later"
+        ));
+        server.await.unwrap();
+        for (status, body, key) in [
+            ("200 OK", row, "different-key"),
+            ("200 OK", busy, "a/b"),
+            ("503 Service Unavailable", row, "a/b"),
+        ] {
+            let (url, server) = reply(status, confirmed, body).await;
+            assert!(matches!(
+                OmniClient::new(&url).quorum_get(key).await,
+                Err(OmniClientError::Api(message)) if message.starts_with("Invalid quorum GET response")
+            ));
+            server.await.unwrap();
+        }
         let (url, server) = reply("200 OK", confirmed, empty).await;
         assert!(OmniClient::new(&url)
             .quorum_scan("a", "z", Some(2))
