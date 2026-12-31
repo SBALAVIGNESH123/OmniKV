@@ -26,6 +26,7 @@
 mod api;
 mod auth;
 mod https;
+mod point_read;
 mod quic_server;
 mod raft_node;
 mod raft_routes;
@@ -1039,6 +1040,22 @@ async fn run_authenticated_command(
         omni_engine::metrics_prometheus::record_rate_limit_rejection("tcp");
         return format!("ERR RATE_LIMITED retry_after_ms={retry_after_ms}\n").into();
     }
+    let cmd = match cmd {
+        "QGET" | "QSCAN" => {
+            let unavailable = Bytes::from_static(b"ERROR: QUORUM_UNAVAILABLE\n");
+            let Some(gateway) = db.cluster_gateway() else {
+                return unavailable;
+            };
+            if gateway.quorum_read_index().await.is_none() {
+                return unavailable;
+            }
+            &cmd[1..]
+        }
+        _ => cmd,
+    };
+    if cmd == "GET" {
+        return tcp_get(db, parts.next()).await;
+    }
     if cmd == "SCAN" {
         let Some(mut permit) = limits.scans.try_tcp() else {
             return Bytes::from_static(b"ERROR: BUSY\n");
@@ -1129,9 +1146,22 @@ fn handle_tcp_auth(
 /// with no data-plane effect.
 fn required_role_for(cmd: &str) -> Option<crate::auth::RequiredRole> {
     match cmd {
-        "GET" | "SCAN" => Some(crate::auth::RequiredRole::Read),
+        "GET" | "SCAN" | "QGET" | "QSCAN" => Some(crate::auth::RequiredRole::Read),
         "SET" | "DELETE" => Some(crate::auth::RequiredRole::Write),
         _ => None,
+    }
+}
+
+async fn tcp_get(db: &Arc<OmniKV>, key: Option<&str>) -> Bytes {
+    let Some(key) = key else {
+        return Bytes::from_static(b"ERROR: Missing key\n");
+    };
+    match point_read::lookup(db, key).await {
+        Ok(Some(val)) => format!("OK: {val}\n").into(),
+        Ok(None) => Bytes::from_static(b"NOT_FOUND\n"),
+        Err(point_read::Error::Busy) => Bytes::from_static(b"ERROR: BUSY\n"),
+        Err(point_read::Error::Storage(e)) => tcp_err_response(&e).into(),
+        Err(point_read::Error::Worker) => Bytes::from_static(b"ERROR: INTERNAL\n"),
     }
 }
 
@@ -1143,18 +1173,6 @@ fn dispatch_tcp_command(
     use omni_engine::WriteBatch;
 
     match cmd {
-        "GET" => {
-            if let Some(key) = parts.next() {
-                let seq = db.get_seq();
-                match db.find(key, seq) {
-                    Ok(Some(val)) => format!("OK: {val}\n"),
-                    Ok(None) => "NOT_FOUND\n".to_string(),
-                    Err(e) => tcp_err_response(&e),
-                }
-            } else {
-                "ERROR: Missing key\n".to_string()
-            }
-        }
         "SET" => {
             if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
                 let mut batch = WriteBatch::new();
@@ -1183,7 +1201,9 @@ fn dispatch_tcp_command(
                 "ERROR: Missing key\n".to_string()
             }
         }
-        _ => "ERROR: Unknown command (AUTH, GET, SET, DELETE, SCAN, QUIT)\n".to_string(),
+        _ => {
+            "ERROR: Unknown command (AUTH, GET, SET, DELETE, SCAN, QGET, QSCAN, QUIT)\n".to_string()
+        }
     }
 }
 
@@ -1358,25 +1378,28 @@ mod tests {
         dispatch_tcp_command(cmd, &mut parts, db)
     }
 
-    #[test]
-    fn tcp_dispatch_set_get_delete_round_trip() {
-        let db = test_db();
-
-        let set = run(&db, "SET k1 hello");
-        assert!(set.starts_with("OK: seq="), "SET replied: {set}");
-
-        assert_eq!(run(&db, "GET k1"), "OK: hello\n");
-        assert_eq!(run(&db, "GET missing"), "NOT_FOUND\n");
-
-        let del = run(&db, "DELETE k1");
-        assert!(del.starts_with("DELETED: seq="), "DELETE replied: {del}");
-        assert_eq!(run(&db, "GET k1"), "NOT_FOUND\n");
+    #[tokio::test]
+    async fn tcp_dispatch_set_get_delete_round_trip() {
+        let secret = "unit-test-secret-0123456789abcdef";
+        let mut client = session(test_db(), secret, Arc::new(TcpAuthFailures::new())).await;
+        let token = token_for(secret, "admin");
+        let replies = client
+            .send(&format!(
+                "AUTH {token}\nSET k1 hello\nGET k1\nGET missing\nDELETE k1\nGET k1\n"
+            ))
+            .await;
+        assert_eq!(replies.len(), 6, "{replies:?}");
+        assert!(replies[1].starts_with("OK: seq="), "{replies:?}");
+        assert_eq!(replies[2], "OK: hello");
+        assert_eq!(replies[3], "NOT_FOUND");
+        assert!(replies[4].starts_with("DELETED: seq="), "{replies:?}");
+        assert_eq!(replies[5], "NOT_FOUND");
     }
 
-    #[test]
-    fn tcp_dispatch_rejects_missing_arguments() {
+    #[tokio::test]
+    async fn tcp_dispatch_rejects_missing_arguments() {
         let db = test_db();
-        assert_eq!(run(&db, "GET"), "ERROR: Missing key\n");
+        assert_eq!(tcp_get(&db, None).await, "ERROR: Missing key\n");
         assert_eq!(run(&db, "SET only-a-key"), "ERROR: SET <key> <value>\n");
         assert_eq!(run(&db, "DELETE"), "ERROR: Missing key\n");
     }
@@ -1405,6 +1428,8 @@ mod tests {
 
         assert_eq!(required_role_for("GET"), Some(RequiredRole::Read));
         assert_eq!(required_role_for("SCAN"), Some(RequiredRole::Read));
+        assert_eq!(required_role_for("QGET"), Some(RequiredRole::Read));
+        assert_eq!(required_role_for("QSCAN"), Some(RequiredRole::Read));
         assert_eq!(required_role_for("SET"), Some(RequiredRole::Write));
         assert_eq!(required_role_for("DELETE"), Some(RequiredRole::Write));
 

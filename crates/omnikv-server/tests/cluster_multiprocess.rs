@@ -429,6 +429,12 @@ fn clustered_empty_batch_returns_zero_through_the_rust_client() {
     let base = format!("https://127.0.0.1:{}", nodes[leader].ports.1);
     let client = omni_client::OmniClient::new_insecure_for_local_dev(&base)
         .with_token(&test_token_role("write"));
+    let follower = &nodes[(leader + 1) % nodes.len()];
+    let reader = omni_client::OmniClient::new_insecure_for_local_dev(&format!(
+        "https://127.0.0.1:{}",
+        follower.ports.1
+    ))
+    .with_token(&test_token_role("read"));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -441,6 +447,18 @@ fn clustered_empty_batch_returns_zero_through_the_rust_client() {
             value: Some("committed".into()),
         };
         assert!(client.batch(vec![op]).await.unwrap() > 0);
+        assert_eq!(
+            reader.quorum_get("batch:control").await.unwrap().as_deref(),
+            Some("committed")
+        );
+        let rows = reader
+            .quorum_scan("batch:control", "batch:control", Some(1))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "committed");
+        client.delete("batch:control").await.unwrap();
+        assert_eq!(reader.quorum_get("batch:control").await.unwrap(), None);
     });
 }
 
@@ -541,6 +559,10 @@ fn cluster_failover_kill_leader_no_data_loss() {
         .iter()
         .find(|(_, id)| *id != new_leader.1)
         .expect("other survivor");
+    assert_eq!(
+        tcp_cmd_role(other.0, "read", "QGET failover:post").unwrap(),
+        "OK: value-after-failover"
+    );
     let seen = retry_until(Instant::now() + Duration::from_secs(10), || {
         matches!(tcp_cmd(other.0, "GET failover:post"),
                  Ok(r) if r.starts_with("OK: value-after-failover"))

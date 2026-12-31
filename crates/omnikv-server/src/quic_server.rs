@@ -209,12 +209,15 @@ pub async fn run_quic_server(
                             .await
                             .unwrap_or_else(|_| Err("READ_TIMEOUT".to_string()));
                             let response = match read {
-                                Ok(frame) => handle_authenticated_request(
-                                    &db,
-                                    &frame,
-                                    &secret,
-                                    &rate_limiter,
-                                ),
+                                Ok(frame) => {
+                                    handle_authenticated_request(
+                                        &db,
+                                        &frame,
+                                        &secret,
+                                        &rate_limiter,
+                                    )
+                                    .await
+                                }
                                 Err(error) => format!("ERR {error}\n").into_bytes(),
                             };
                             let _ = send.write_all(&response).await;
@@ -289,7 +292,7 @@ async fn read_quic_exact(recv: &mut RecvStream, buf: &mut [u8]) -> Result<(), St
 /// Length-prefixing the token keeps authentication framing independent from
 /// binary payload bytes; a token or value can never be split on an accidental
 /// newline.
-fn handle_authenticated_request(
+async fn handle_authenticated_request(
     db: &Arc<OmniKV>,
     frame: &[u8],
     jwt_secret: &str,
@@ -334,7 +337,7 @@ fn handle_authenticated_request(
         return format!("ERR RATE_LIMITED retry_after_ms={retry_after_ms}\n").into_bytes();
     }
 
-    handle_binary_request(db, &claims.role, &frame[payload_start..])
+    handle_binary_request(db, &claims.role, &frame[payload_start..]).await
 }
 
 fn invalid_utf8_response() -> Vec<u8> {
@@ -353,7 +356,7 @@ fn decode_utf8_payload(payload: &[u8]) -> Result<&str, Vec<u8>> {
     std::str::from_utf8(payload).map_err(|_| invalid_utf8_response())
 }
 
-fn handle_binary_request(db: &Arc<OmniKV>, role: &str, data: &[u8]) -> Vec<u8> {
+async fn handle_binary_request(db: &Arc<OmniKV>, role: &str, data: &[u8]) -> Vec<u8> {
     if data.is_empty() {
         return invalid_frame_response();
     }
@@ -372,15 +375,15 @@ fn handle_binary_request(db: &Arc<OmniKV>, role: &str, data: &[u8]) -> Vec<u8> {
                 Ok(key) => key,
                 Err(response) => return response,
             };
-            let seq = db.get_seq();
-            match db.find(key, seq) {
+            match crate::point_read::lookup(db, key).await {
                 Ok(Some(val)) => {
                     let mut resp = vec![0x00]; // Success
                     resp.extend_from_slice(val.as_bytes());
                     resp
                 }
                 Ok(None) => vec![0x01], // Not found
-                Err(_) => vec![0xFF],   // Error
+                Err(crate::point_read::Error::Busy) => b"ERR BUSY\n".to_vec(),
+                Err(_) => vec![0xFF], // Error
             }
         }
 
@@ -481,8 +484,8 @@ mod tests {
         frame
     }
 
-    #[test]
-    fn quic_rate_limiter_rejects_abusive_authenticated_streams() {
+    #[tokio::test]
+    async fn quic_rate_limiter_rejects_abusive_authenticated_streams() {
         let (db, _dir) = open_temp_db();
         let secret = "0123456789abcdef0123456789abcdef";
         let token = crate::auth::generate_token("client-a", "write", secret, 60).expect("token");
@@ -490,15 +493,15 @@ mod tests {
         let rate_limiter = RateLimiter::new(0.01, 1, 10);
 
         assert_eq!(
-            handle_authenticated_request(&db, &frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &frame, secret, &rate_limiter).await,
             vec![OpCode::Pong as u8]
         );
-        let second = handle_authenticated_request(&db, &frame, secret, &rate_limiter);
+        let second = handle_authenticated_request(&db, &frame, secret, &rate_limiter).await;
         assert!(String::from_utf8_lossy(&second).starts_with("ERR RATE_LIMITED"));
     }
 
-    #[test]
-    fn invalid_utf8_is_rejected_instead_of_lossily_rewritten() {
+    #[tokio::test]
+    async fn invalid_utf8_is_rejected_instead_of_lossily_rewritten() {
         let (db, _dir) = open_temp_db();
         let secret = "0123456789abcdef0123456789abcdef";
         let token = crate::auth::generate_token("client-a", "write", secret, 60).expect("token");
@@ -506,13 +509,13 @@ mod tests {
         let rate_limiter = RateLimiter::new(100.0, 10, 10);
 
         assert_eq!(
-            handle_authenticated_request(&db, &frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &frame, secret, &rate_limiter).await,
             b"ERR INVALID_UTF8\n"
         );
     }
 
-    #[test]
-    fn raft_opcodes_are_rejected_as_unknown_on_the_client_transport() {
+    #[tokio::test]
+    async fn raft_opcodes_are_rejected_as_unknown_on_the_client_transport() {
         let (db, _dir) = open_temp_db();
         let secret = "0123456789abcdef0123456789abcdef";
         let token = crate::auth::generate_token("client-a", "write", secret, 60).expect("token");
@@ -520,7 +523,7 @@ mod tests {
         let rate_limiter = RateLimiter::new(100.0, 10, 10);
 
         assert_eq!(
-            handle_authenticated_request(&db, &frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &frame, secret, &rate_limiter).await,
             b"ERR UNKNOWN_OPCODE\n"
         );
     }
@@ -538,8 +541,8 @@ mod tests {
         assert!(validate_quic_frame_length(3).is_ok());
     }
 
-    #[test]
-    fn quic_enforces_rbac_roles_for_read_and_write_opcodes() {
+    #[tokio::test]
+    async fn quic_enforces_rbac_roles_for_read_and_write_opcodes() {
         let (db, _dir) = open_temp_db();
         let secret = "0123456789abcdef0123456789abcdef";
         let read_token = crate::auth::generate_token("reader", "read", secret, 60).expect("token");
@@ -555,7 +558,7 @@ mod tests {
         set_payload.extend_from_slice(b"v");
         let set_frame = authenticated_frame(&read_token, &set_payload);
         assert_eq!(
-            handle_authenticated_request(&db, &set_frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &set_frame, secret, &rate_limiter).await,
             b"ERR FORBIDDEN insufficient role\n",
             "read token must not execute QUIC SET"
         );
@@ -564,7 +567,7 @@ mod tests {
         // Positive check: write token succeeds on SET ([0x00, seq: u64 LE]).
         let write_set_frame = authenticated_frame(&write_token, &set_payload);
         let write_set_resp =
-            handle_authenticated_request(&db, &write_set_frame, secret, &rate_limiter);
+            handle_authenticated_request(&db, &write_set_frame, secret, &rate_limiter).await;
         assert_eq!(
             write_set_resp.len(),
             9,
@@ -582,7 +585,7 @@ mod tests {
         // Positive check: read token succeeds on GET ([0x00, value...]).
         let read_get_frame = authenticated_frame(&read_token, &[OpCode::Get as u8, b'k']);
         assert_eq!(
-            handle_authenticated_request(&db, &read_get_frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &read_get_frame, secret, &rate_limiter).await,
             b"\x00v",
             "read token must succeed on QUIC GET"
         );
@@ -590,7 +593,7 @@ mod tests {
         // Read token must not delete an existing key.
         let del_frame = authenticated_frame(&read_token, &[OpCode::Delete as u8, b'k']);
         assert_eq!(
-            handle_authenticated_request(&db, &del_frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &del_frame, secret, &rate_limiter).await,
             b"ERR FORBIDDEN insufficient role\n",
             "read token must not execute QUIC DELETE"
         );
@@ -602,7 +605,7 @@ mod tests {
 
         let get_frame = authenticated_frame(&backup_token, &[OpCode::Get as u8, b'k']);
         assert_eq!(
-            handle_authenticated_request(&db, &get_frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &get_frame, secret, &rate_limiter).await,
             b"ERR FORBIDDEN insufficient role\n",
             "backup token must not execute QUIC GET"
         );
@@ -610,7 +613,7 @@ mod tests {
         // Positive check: write token succeeds on DELETE ([0x00]).
         let write_del_frame = authenticated_frame(&write_token, &[OpCode::Delete as u8, b'k']);
         assert_eq!(
-            handle_authenticated_request(&db, &write_del_frame, secret, &rate_limiter),
+            handle_authenticated_request(&db, &write_del_frame, secret, &rate_limiter).await,
             vec![0x00],
             "write token must succeed on QUIC DELETE"
         );

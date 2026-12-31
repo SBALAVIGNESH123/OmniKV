@@ -20,6 +20,9 @@ use crate::raft_impl::OmniRaft;
 use crate::raft_network::{GuardedCapability, GuardedProbe};
 use std::sync::{Arc, Mutex, Weak};
 
+#[path = "quorum_read.rs"]
+pub mod quorum_read;
+
 /// Result of a write restricted to one Raft log position.
 #[cfg(feature = "raft-guarded-writes")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +104,7 @@ struct Coordination {
     #[cfg(feature = "raft-guarded-writes")]
     admission: Arc<tokio::sync::RwLock<()>>,
     flight: tokio::sync::Mutex<()>,
+    read_slots: tokio::sync::Semaphore,
 }
 
 impl Coordination {
@@ -121,6 +125,7 @@ impl Coordination {
             #[cfg(feature = "raft-guarded-writes")]
             admission: Arc::default(),
             flight: tokio::sync::Mutex::new(()),
+            read_slots: tokio::sync::Semaphore::new(32),
         });
         nodes.push(Arc::downgrade(&node));
         node
@@ -133,10 +138,9 @@ pub struct CommittedState {
     pub log_id: Option<openraft::LogId<u64>>,
 }
 
-/// The server-wide handle for cluster writes. Cheap to clone via `Arc`.
+/// Shared handle for cluster writes and quorum reads.
 pub struct ClusterGateway {
     raft: OmniRaft,
-    #[cfg(feature = "raft-guarded-writes")]
     peer_network: Option<crate::raft_network::OmniNetwork>,
     coordination: Arc<Coordination>,
     /// The DEDICATED consensus runtime. Every openraft task (heartbeats,
@@ -189,7 +193,6 @@ impl ClusterGateway {
         Self {
             coordination: Coordination::for_node(raft.metrics()),
             raft,
-            #[cfg(feature = "raft-guarded-writes")]
             peer_network: None,
             consensus_rt,
             consensus_handle,
@@ -362,8 +365,7 @@ impl ClusterGateway {
         Ok(ack.index)
     }
 
-    /// Use the same authenticated network passed to OpenRaft for capability checks.
-    #[cfg(feature = "raft-guarded-writes")]
+    /// Use the authenticated Raft transport for read indexes and capability checks.
     #[must_use]
     pub fn with_peer_network(mut self, network: crate::raft_network::OmniNetwork) -> Self {
         self.peer_network = Some(network);
@@ -941,6 +943,8 @@ mod tests {
         let first = Coordination::for_node(metrics.clone());
         let other = Coordination::for_node(channel());
         let held = first.flight.try_lock().unwrap();
+        let slots = first.read_slots.try_acquire_many(32).unwrap();
+        assert!(other.read_slots.try_acquire().is_ok());
         assert!(other.flight.try_lock().is_ok());
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -948,11 +952,14 @@ mod tests {
                     let handle = Coordination::for_node(metrics.clone());
                     assert!(Arc::ptr_eq(&first, &handle));
                     assert!(handle.flight.try_lock().is_err());
+                    assert!(handle.read_slots.try_acquire().is_err());
                 });
             }
         });
         let weak = Arc::downgrade(&first);
         drop(held);
+        drop(slots);
+        assert_eq!(first.read_slots.available_permits(), 32);
         drop(first);
         assert!(weak.upgrade().is_none());
     }

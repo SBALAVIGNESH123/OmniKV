@@ -226,9 +226,17 @@ fn http_status_for_storage_err(e: &OmniError) -> StatusCode {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let quorum_routes = Router::new()
+        .route("/quorum/kv/:key", axum::routing::get(get_handler))
+        .route("/quorum/scan", axum::routing::get(scan_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_quorum,
+        ));
     let read_routes = Router::new()
         .route("/kv/:key", axum::routing::get(get_handler))
         .route("/scan", axum::routing::get(scan_handler))
+        .merge(quorum_routes)
         .route_layer(middleware::from_fn_with_state(state.clone(), require_read));
 
     let write_routes = Router::new()
@@ -585,22 +593,60 @@ async fn cluster_status_handler(
     )
 }
 
-async fn get_handler(State(state): State<AppState>, Path(key): Path<String>) -> impl IntoResponse {
-    let seq = state.db.snapshot();
-    let result = state.db.find(&key, seq);
-    state.db.unregister_snapshot(seq);
+async fn require_quorum(
+    State(state): State<AppState>,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let index = match state.db.cluster_gateway() {
+        Some(gateway) => gateway.quorum_read_index().await,
+        None => None,
+    };
+    let mut response = if let Some(index) = index {
+        let mut reply = next.run(request).await;
+        reply
+            .headers_mut()
+            .insert("x-omnikv-read-index", index.into());
+        reply
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            ApiResponse::<()>::err("quorum read unavailable"),
+        )
+            .into_response()
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
 
-    match result {
+async fn get_handler(State(state): State<AppState>, Path(key): Path<String>) -> Response {
+    match crate::point_read::lookup(&state.db, &key).await {
         Ok(Some(val)) => (
             StatusCode::OK,
             ApiResponse::ok(KeyValue { key, value: val }),
         ),
         Ok(None) => (StatusCode::NOT_FOUND, ApiResponse::err("Key not found")),
-        Err(e) => (
+        Err(crate::point_read::Error::Busy) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                ApiResponse::<KeyValue>::err("point read capacity exhausted, retry later"),
+            )
+                .into_response();
+        }
+        Err(crate::point_read::Error::Worker) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ApiResponse::err("internal error"),
+        ),
+        Err(crate::point_read::Error::Storage(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             ApiResponse::err(&sanitize_storage_err(&e)),
         ),
     }
+    .into_response()
 }
 
 async fn set_handler(
@@ -1501,6 +1547,31 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(probe("/ready", None).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rest_contract_quorum_routes_require_read_access_and_raft() {
+        let (router, _dir, secret) = test_router();
+        for path in ["/quorum/kv/k", "/quorum/scan?start=k&limit=0"] {
+            for (role, status) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some("backup"), StatusCode::FORBIDDEN),
+                (Some("read"), StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let mut request = Request::get(path);
+                if let Some(role) = role {
+                    let token = crate::auth::generate_token("test", role, &secret, 60).unwrap();
+                    request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert!(!response.headers().contains_key("x-omnikv-read-index"));
+            }
+        }
     }
 
     #[tokio::test]

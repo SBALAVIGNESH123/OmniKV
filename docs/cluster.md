@@ -644,11 +644,56 @@ so use this guard where the caller can tolerate contention across the log.
 
 ## Read semantics
 
-TCP `GET` and `SCAN` read the responding node's local applied state.
-The REST endpoints `GET /kv/:key` and `GET /scan` do the same. These reads
-are not linearizable. A lagging follower or an isolated former leader
-can return stale data. A successful read neither confirms quorum nor
-guarantees the latest committed value.
+Use a quorum read when a lookup must include a previously acknowledged
+write, even when a load balancer routes the lookup to a different voter.
+Use a local read when a stale result is acceptable. A lagging follower or
+an isolated former leader can return stale data on a local read.
+
+| Interface | Local read | Quorum read |
+| --- | --- | --- |
+| REST | `GET /kv/:key`, `GET /scan` | `GET /quorum/kv/:key`, `GET /quorum/scan` |
+| TCP | `GET`, `SCAN` | `QGET`, `QSCAN` |
+| Rust REST client | `get`, `scan` | `quorum_get`, `quorum_scan` |
+
+Both modes use the same read permissions, key encoding, scan limits and
+response formats. QUIC GET remains local. These commands do not change
+SQL transaction isolation.
+
+```sh
+curl -i -H "Authorization: Bearer $TOKEN" "$BASE/quorum/kv/order-42"
+curl -i -H "Authorization: Bearer $TOKEN" "$BASE/quorum/scan?start=order-40&end=order-49&limit=10"
+```
+
+### Quorum reads
+
+The leader confirms its authority with a fresh OpenRaft quorum check.
+A follower uses the authenticated peer route `POST /raft/read-index/v1`
+to request the index from that leader. Only Raft metadata crosses this
+route. The serving voter waits for local application through the confirmed
+index and rechecks the vote and membership before reading a local snapshot.
+No log entry is appended. A concurrent write can appear in the snapshot.
+TTL visibility still depends on the serving node's clock. Each scan page
+has its own snapshot.
+
+The index check has a two-second deadline and shares 32 slots per node
+across local and forwarded checks. Storage access and delivery follow
+the check. A standalone server, learner, pending or joint membership,
+leadership change, incompatible peer, full pool or timeout can produce
+HTTP 503 or TCP `ERROR: QUORUM_UNAVAILABLE`. Retry a quorum read on a
+voter. If the [point read slots](protocol-limits.md#concurrent-point-reads)
+are full after the check, REST returns HTTP 503 and TCP returns
+`ERROR: BUSY`. Retry in quorum mode. Falling back to a local read can
+return stale data.
+
+Upgrade the serving voter and leader and allow the peer route through
+any Raft proxy. For REST, require a positive `x-omnikv-read-index` on
+successful responses and on a key-missing 404. An older server may return
+404 for the route itself. The Rust quorum methods check this header
+and refuse redirects. The index is a lower bound on applied Raft progress,
+distinct from the engine's MVCC sequence. Never reuse it to authorize a
+later read. Keep intermediary caching disabled for these routes.
+
+### Cluster status
 
 `GET /cluster/status` requires a `cluster` or `admin` JWT. The response's
 `data` object contains `mode`, `node_id`, `leader_id`, `term`,
@@ -718,8 +763,9 @@ the [write outcome table](#tcp-write-outcomes) and the
   cluster CA and keep the consensus port private.
 - **Write admission.** The TCP limit bounds pending writes per listener.
   It does not set a proposal deadline or reserve capacity on other protocols.
-- **Read consistency.** Local reads have no quorum check. Linearizable
-  reads through ReadIndex or leader leases remain open work.
+- **Read consistency.** Local reads have no quorum check. Use
+  [quorum reads](#quorum-reads) for fresh voter reads. Leader leases
+  are unsupported.
 - **Membership.** The engine has learner and membership helpers in
   `raft_init.rs`. The server lacks an operator workflow for changing voters.
 - **Failure coverage.** See the [remaining distributed tests](distributed-correctness.md#non-goals-for-the-current-release).

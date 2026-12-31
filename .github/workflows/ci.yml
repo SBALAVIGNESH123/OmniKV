@@ -246,6 +246,8 @@ jobs:
       run: cargo test -p omnikv-server --bin omnikv-server --locked api::tests::scan_tls -- --test-threads=1
     - name: REST API response contracts
       run: cargo test -p omnikv-server rest_contract --locked -- --test-threads=1
+    - name: Point read admission, cancellation and protocol handling
+      run: cargo test -p omnikv-server --bin omnikv-server --locked -- point_read::tests tcp_dispatch_ quic_server::tests --test-threads=1
     - name: Replica readiness and probe cancellation
       run: cargo test -p omnikv-server --bin omnikv-server --locked api::readiness -- --test-threads=1
     - name: PgWire protocol frame contracts

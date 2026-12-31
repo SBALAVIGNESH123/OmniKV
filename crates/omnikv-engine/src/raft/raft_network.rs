@@ -157,6 +157,32 @@ impl Default for OmniNetwork {
 }
 
 impl OmniNetwork {
+    pub(crate) async fn read_index(
+        &self,
+        leader: &OmniNode,
+        request: &crate::raft_gateway::quorum_read::ReadRequest,
+    ) -> Option<u64> {
+        use crate::raft_gateway::quorum_read::{HEADER, PATH};
+        let scheme = if self.tls { "https" } else { "http" };
+        let response = self
+            .client
+            .post(format!("{scheme}://{}{PATH}", leader.addr))
+            .header("x-omnikv-raft-auth", &self.auth_token)
+            .json(request)
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return None;
+        }
+        let mut values = response.headers().get_all(HEADER).iter();
+        let value = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        request.parse_reply(value)
+    }
+
     #[cfg(all(feature = "snapshot-bench", feature = "raft-guarded-writes"))]
     pub(crate) fn benchmark_snapshot_sends(
         &self,

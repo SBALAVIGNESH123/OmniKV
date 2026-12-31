@@ -16,6 +16,17 @@ order, including both endpoints. Omit `end` to scan through the last key.
 A zero limit returns an empty list. Requests above the maximum return
 `400 Bad Request` before the storage scan runs.
 
+## Concurrent point reads
+
+REST, TCP and QUIC share 32 slots per server process for queued and running
+key lookups. Cancelling a request leaves its slot occupied until the blocking
+job exits. Quorum checks and scans have separate limits. The lookup slot is
+released before sending the reply, so it does not bound response memory.
+
+At capacity, REST returns HTTP 503 with `Retry-After: 1`, TCP returns
+`ERROR: BUSY` and QUIC returns `ERR BUSY`. Retry with the same read mode
+to preserve the requested consistency.
+
 ## TCP scans
 
 `SCAN [start [end]]` uses the same inclusive bounds. It returns up to 50
@@ -38,7 +49,9 @@ If escaping makes a single JSON row too large, fetch the key
 with a point read. Upgrade older Rust clients before deploying this
 change. Older versions can interpret a failed scan as an empty page.
 
-Both protocols read a [local snapshot](cluster.md#read-semantics).
+Both protocols read a local snapshot. [Quorum scans](cluster.md#quorum-reads)
+wait for the confirmed Raft index before taking that snapshot and use
+the same scan limits.
 The byte cap applies to one encoded response. Decoding a value and
 serving concurrent requests use additional memory. Finding visible
 rows may require skipping deleted or expired keys. A damaged SSTable

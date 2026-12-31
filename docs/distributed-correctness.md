@@ -37,9 +37,9 @@ For the tested Raft path:
 - after reconciliation, all reachable nodes should agree on the committed
   key/value state for the tested key ranges.
 
-TCP and REST key reads and scans can be stale on a partitioned node,
-including a former leader. Routing to a node that believes it is leader
-does not establish [linearizability](cluster.md#read-semantics).
+Default TCP and REST key reads and scans can be stale on a partitioned
+node, including a former leader. Use [quorum reads](cluster.md#quorum-reads)
+to require fresh confirmation and local application.
 
 ## Automated evidence
 
@@ -63,6 +63,9 @@ commands, the isolated leader must reject excess writes with `BUSY`
 and still serve local reads. The other two nodes elect a leader and commit
 a different write. The isolated node can still serve its earlier value,
 but cannot see the new majority write or its own pending proposal.
+For that write, a local lookup on the isolated node returns `NOT_FOUND`.
+`QGET` returns `ERROR: QUORUM_UNAVAILABLE` there and the committed value
+on the new leader.
 
 After reconnection, all 16 pending writes must return `NOT_LEADER` within
 10 seconds. Once all nodes apply a fresh write, each must
@@ -131,6 +134,7 @@ and the shared proxy runtime has two.
 | Membership | add, remove, re-add, scale-out, and data-integrity scenarios |
 | Restarts | rolling restart, full cluster restart, and post-restart writes |
 | Ordering | logical Raft index ordering despite local sequence skew |
+| Quorum reads | A voter reads an acknowledged write and delete through the Rust client. TCP reads cover leader death and live isolation. |
 
 ## Non-goals for the current release
 
@@ -141,7 +145,7 @@ The following areas still need validation.
 - Recovery across repeated crashes, real packet loss, asymmetric network
   delays, disk stalls and combinations of these faults.
 - Jepsen-grade linearizability under process and network faults.
-- Leader leases and ReadIndex behavior.
+- Leader leases and concurrent read-index histories under repeated elections.
 - Long-running split-brain resistance under continuous client traffic.
 - Snapshot transfer over real network streams.
 - Monitoring for commit index, peer lag and snapshot failures.
