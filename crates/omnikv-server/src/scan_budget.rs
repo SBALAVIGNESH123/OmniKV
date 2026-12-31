@@ -44,6 +44,25 @@ impl ScanBudget {
         self.acquire(&self.0.tcp_rejections)
     }
 
+    pub(crate) fn preflight_rest(&self) -> bool {
+        self.preflight(&self.0.rest_rejections)
+    }
+
+    pub(crate) fn preflight_tcp(&self) -> bool {
+        self.preflight(&self.0.tcp_rejections)
+    }
+
+    // Never hold scan memory while waiting on peers. Admission still needs a permit.
+    fn preflight(&self, rejected: &AtomicU64) -> bool {
+        if self.0.slots.available_permits() == 0
+            || self.0.memory.available_permits() < usize::from(SCAN_RESERVATION_MIB)
+        {
+            rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     fn acquire(&self, rejected: &Arc<AtomicU64>) -> Option<ScanPermit> {
         let reservation = self.0.slots.clone().try_acquire_owned().and_then(|slot| {
             let memory = self
@@ -173,6 +192,24 @@ impl ScanPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_contract_scan_preflight_checks_memory_and_slots_without_reserving() {
+        let pool = ScanBudget::with_memory(2, SCAN_RESERVATION_MIB);
+        assert!(pool.preflight_rest() && pool.preflight_tcp());
+        assert_eq!(pool.in_flight(), 0);
+        let active = pool.try_rest().unwrap();
+        assert!(!pool.preflight_tcp());
+        drop(active);
+        let first = pool.try_tcp().unwrap().attach(Vec::new(), None);
+        assert!(pool.preflight_rest());
+        let second = pool.try_rest().unwrap().attach(Vec::new(), None);
+        assert!(!pool.preflight_rest());
+        drop((first, second));
+        assert!(pool.preflight_tcp());
+        assert_eq!(pool.0.rest_rejections.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.0.tcp_rejections.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn rest_contract_merge_top_up_does_not_wait_or_leak() {

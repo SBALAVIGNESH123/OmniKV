@@ -6,8 +6,12 @@ use omni_engine::raft_gateway::quorum_read::PATH;
 use tower::ServiceExt;
 
 fn reads(node: &Node) -> axum::Router {
+    reads_with_budget(node, crate::ScanBudget::new(1))
+}
+
+fn reads_with_budget(node: &Node, scans: crate::ScanBudget) -> axum::Router {
     build_router(AppState {
-        scans: crate::ScanBudget::new(1),
+        scans,
         db: node.db.clone(),
         jwt_secret: "a".repeat(40),
         bootstrap_admin_key: "b".repeat(40),
@@ -56,9 +60,18 @@ fn read(node: &Node, path: &str, expected: StatusCode) -> serde_json::Value {
 }
 
 fn tcp(node: &Node, cmd: &str, key: &str) -> axum::body::Bytes {
+    tcp_with_budget(node, cmd, key, crate::ScanBudget::new(1))
+}
+
+fn tcp_with_budget(
+    node: &Node,
+    cmd: &str,
+    key: &str,
+    scans: crate::ScanBudget,
+) -> axum::body::Bytes {
     let limits = crate::TcpLimits::new(
         Arc::new(omni_engine::hardening::RateLimiter::new(1000.0, 100, 100)),
-        crate::ScanBudget::new(1),
+        scans,
     );
     node.gateway
         .consensus_handle
@@ -179,8 +192,11 @@ fn quorum_reads_refuse_learners_and_require_peer_auth() {
     }
 }
 
-#[test]
-fn quorum_reads_recheck_membership_after_confirming_the_index() {
+fn pause_read_indexes() -> (
+    [Node; 3],
+    mpsc::Receiver<StatusCode>,
+    Arc<tokio::sync::Notify>,
+) {
     let (sent, received) = mpsc::channel();
     let resume = Arc::new(tokio::sync::Notify::new());
     let gate = resume.clone();
@@ -202,7 +218,12 @@ fn quorum_reads_recheck_membership_after_confirming_the_index() {
             },
         ))
     });
-    let [leader, a, b] = protocol_cluster_with_leader(leader);
+    (protocol_cluster_with_leader(leader), received, resume)
+}
+
+#[test]
+fn quorum_reads_recheck_membership_after_confirming_the_index() {
+    let ([leader, a, b], received, resume) = pause_read_indexes();
     let gateway = a.gateway.clone();
     let pending = a
         .gateway
@@ -214,6 +235,52 @@ fn quorum_reads_recheck_membership_after_confirming_the_index() {
     resume.notify_one();
     assert_eq!(a.gateway.consensus_handle.block_on(pending).unwrap(), None);
     for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn quorum_reads_recheck_scan_capacity_after_waiting_for_the_leader() {
+    let (nodes, received, resume) = pause_read_indexes();
+    let voter = &nodes[1];
+    let scans = crate::ScanBudget::new(1);
+    let router = reads_with_budget(voter, scans.clone());
+    let rt = &voter.gateway.consensus_handle;
+    let pending = rt.spawn(router.clone().oneshot(request("/quorum/scan?start=seed")));
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), StatusCode::NO_CONTENT);
+    let local = scans
+        .try_tcp()
+        .expect("waiting for a peer must not hold scan memory");
+    resume.notify_one();
+    let busy = rt.block_on(pending).unwrap().unwrap();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(busy.headers().contains_key("x-omnikv-read-index"));
+
+    let reply = tcp_with_budget(voter, "QSCAN", "seed", scans.clone());
+    assert_eq!(reply, "ERROR: BUSY\n");
+    for (path, status) in [
+        ("/quorum/scan?limit=10001", StatusCode::BAD_REQUEST),
+        ("/quorum/scan", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let reply = rt.block_on(router.clone().oneshot(request(path))).unwrap();
+        assert_eq!(reply.status(), status);
+        assert!(!reply.headers().contains_key("x-omnikv-read-index"));
+    }
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    drop(local);
+
+    let retry = rt.spawn(router.oneshot(request("/quorum/scan?start=seed")));
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), StatusCode::NO_CONTENT);
+    resume.notify_one();
+    let reply = rt.block_on(retry).unwrap().unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(reply.headers().contains_key("x-omnikv-read-index"));
+    drop(reply);
+    assert_eq!(scans.in_flight(), 0);
+    for node in nodes {
         node.stop();
     }
 }

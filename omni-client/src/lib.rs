@@ -197,17 +197,34 @@ impl OmniClient {
             request = request.bearer_auth(token);
         }
         let response = request.send().await?;
+        let status = response.status();
         let mut headers = response.headers().get_all("x-omnikv-read-index").iter();
         let index = headers
             .next()
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
-        if !matches!(index, Some(1..)) || headers.next().is_some() {
-            return Err(OmniClientError::Api(format!(
-                "Quorum read unconfirmed (HTTP {})",
-                response.status()
-            )));
+        if matches!(index, Some(1..)) && headers.next().is_none() {
+            return Ok(response);
         }
-        Ok(response)
+        let mut message = format!("Quorum read unconfirmed (HTTP {status})");
+        if matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE
+        ) && !response.headers().contains_key("x-omnikv-read-index")
+            && response.content_length().is_some_and(|len| len <= 4096)
+        {
+            if let Ok(ApiResponse {
+                success: false,
+                data: None,
+                error: Some(reason),
+            }) = response.json::<ApiResponse<()>>().await
+            {
+                if !reason.trim().is_empty() {
+                    message.push_str(": ");
+                    message.push_str(&reason);
+                }
+            }
+        }
+        Err(OmniClientError::Api(message))
     }
 
     /// Read from a Raft voter after quorum confirmation. An unsupported route is an error.
@@ -545,6 +562,38 @@ mod tests {
             server.await.unwrap(),
             "GET /quorum/scan?start=a&end=z&limit=2 HTTP/1.1\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn client_contract_quorum_scan_preserves_rejections_without_accepting_data() {
+        for (status, body, reason) in [
+            (
+                "400 Bad Request",
+                r#"{"success":false,"data":null,"error":"scan limit exceeded"}"#,
+                Some("scan limit exceeded"),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"success":false,"data":null,"error":"scan capacity exhausted, retry later"}"#,
+                Some("scan capacity exhausted, retry later"),
+            ),
+            (
+                "503 Service Unavailable",
+                r#"{"success":true,"data":[],"error":null}"#,
+                None,
+            ),
+            ("400 Bad Request", "invalid query", None),
+        ] {
+            let (url, server) = spawn_one_response(status, body).await;
+            let result = OmniClient::new(&url).quorum_scan("a", "z", None).await;
+            let mut expected = format!("Quorum read unconfirmed (HTTP {status})");
+            if let Some(reason) = reason {
+                expected.push_str(": ");
+                expected.push_str(reason);
+            }
+            assert!(matches!(result, Err(OmniClientError::Api(message)) if message == expected));
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

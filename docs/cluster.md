@@ -685,6 +685,12 @@ are full after the check, REST returns HTTP 503 and TCP returns
 `ERROR: BUSY`. Retry in quorum mode. Falling back to a local read can
 return stale data.
 
+Malformed scan queries and excessive row limits return HTTP 400 before
+quorum confirmation. [Scan capacity](protocol-limits.md#concurrent-scans)
+can run out before or after confirmation. Both cases return HTTP 503
+or TCP `ERROR: BUSY`. Only the latter HTTP response carries a read index.
+Retry the entire request in quorum mode.
+
 Upgrade the serving voter and leader and allow the peer route through
 any Raft proxy. For REST, require a positive `x-omnikv-read-index` on
 successful responses and on a key-missing 404. An older server may return

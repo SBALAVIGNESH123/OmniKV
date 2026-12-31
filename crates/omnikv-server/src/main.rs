@@ -1042,6 +1042,9 @@ async fn run_authenticated_command(
     }
     let cmd = match cmd {
         "QGET" | "QSCAN" => {
+            if cmd == "QSCAN" && !limits.scans.preflight_tcp() {
+                return Bytes::from_static(b"ERROR: BUSY\n");
+            }
             let unavailable = Bytes::from_static(b"ERROR: QUORUM_UNAVAILABLE\n");
             let Some(gateway) = db.cluster_gateway() else {
                 return unavailable;

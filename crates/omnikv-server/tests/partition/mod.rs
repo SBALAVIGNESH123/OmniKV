@@ -6,6 +6,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::{Router, routing::post};
 use omni_engine::raft_command::RaftCommand;
+use omni_engine::raft_gateway::quorum_read;
 use omni_engine::raft_impl::TypeConfig;
 use omni_engine::raft_storage::OmniRaftStorage;
 use omni_engine::{Manifest, OmniKV};
@@ -23,6 +24,8 @@ use tokio::sync::{RwLock, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+mod history;
+
 const MINORITY: &str = "partition:minority";
 const UNANSWERED: &str = "partition:unanswered";
 
@@ -33,6 +36,11 @@ enum Fault {
     Isolate(u64),
     Paused,
     ObserveVotes(mpsc::UnboundedSender<VoteRequest<u64>>),
+    HoldRead {
+        reader: u64,
+        confirmed: std::sync::mpsc::Sender<()>,
+        release: Arc<tokio::sync::Notify>,
+    },
     HoldAppendReplies {
         leader: u64,
         accepted: mpsc::Sender<(u64, Entry<TypeConfig>)>,
@@ -52,6 +60,11 @@ struct Proxy {
     port: u16,
     links: Arc<Links>,
     client: reqwest::Client,
+}
+
+#[derive(serde::Deserialize)]
+struct ReadIndex {
+    reader: u64,
 }
 
 // Append, vote and snapshot RPCs identify the sender in the vote.
@@ -82,9 +95,14 @@ async fn forward(
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<(StatusCode, Bytes), StatusCode> {
-    let rpc: Rpc = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let source = rpc.vote.leader_id.node_id;
+) -> Result<(StatusCode, HeaderMap, Bytes), StatusCode> {
+    let (source, rpc) = if uri.path() == quorum_read::PATH {
+        let read: ReadIndex = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        (read.reader, None)
+    } else {
+        let rpc: Rpc = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        (rpc.vote.leader_id.node_id, Some(rpc))
+    };
     // Hold the read guard through forwarding so a cut drains earlier RPCs.
     let fault = proxy.links.fault.read().await;
     if matches!(*fault, Fault::Paused) {
@@ -99,7 +117,11 @@ async fn forward(
     }
     if let Fault::Isolate(id) = *fault {
         if source == id {
-            if rpc.set_entry(MINORITY, "orphan").is_some() {
+            if rpc
+                .as_ref()
+                .and_then(|r| r.set_entry(MINORITY, "orphan"))
+                .is_some()
+            {
                 proxy.links.blocked_proposal.store(true, Ordering::Release);
             }
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -122,11 +144,28 @@ async fn forward(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let status = response.status();
+    let mut reply_headers = HeaderMap::new();
+    for value in response.headers().get_all(quorum_read::HEADER) {
+        reply_headers.append(quorum_read::HEADER, value.clone());
+    }
     let bytes = response
         .bytes()
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if let Fault::HoldAppendReplies { leader, accepted } = &*fault
+    if let Fault::HoldRead {
+        reader,
+        confirmed,
+        release,
+    } = &*fault
+        && source == *reader
+        && uri.path() == quorum_read::PATH
+        && status == StatusCode::NO_CONTENT
+    {
+        let release = release.clone();
+        let _ = confirmed.send(());
+        drop(fault);
+        release.notified().await;
+    } else if let Fault::HoldAppendReplies { leader, accepted } = &*fault
         && source == *leader
         && uri.path() == "/raft/append"
     {
@@ -137,7 +176,7 @@ async fn forward(
                 serde_json::from_slice::<AppendEntriesResponse<u64>>(&bytes),
                 Ok(AppendEntriesResponse::Success)
             )
-            && let Some(entry) = rpc.set_entry(UNANSWERED, "two")
+            && let Some(entry) = rpc.as_ref().and_then(|r| r.set_entry(UNANSWERED, "two"))
         {
             let _ = accepted.send((proxy.destination, entry.clone())).await;
         }
@@ -145,7 +184,7 @@ async fn forward(
         accepted.closed().await;
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    Ok((status, bytes))
+    Ok((status, reply_headers, bytes))
 }
 
 fn proxied(ports: &[Ports]) -> (Vec<u16>, (Runtime, Arc<Links>)) {
@@ -175,6 +214,7 @@ fn proxied(ports: &[Ports]) -> (Vec<u16>, (Runtime, Arc<Links>)) {
                 client: client.clone(),
             };
             let router = Router::new()
+                .route(quorum_read::PATH, post(forward))
                 .route("/raft/:method", post(forward))
                 .with_state(proxy);
             tokio::spawn(async move { axum::serve(listener, router).await.expect("serve proxy") });
