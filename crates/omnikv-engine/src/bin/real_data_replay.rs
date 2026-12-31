@@ -10,12 +10,14 @@ use crc32fast::Hasher;
 use omni_engine::{OmniKV, WriteBatch};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+#[path = "replay/key_index.rs"]
+mod key_index;
 
 type DynError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
@@ -23,6 +25,7 @@ const MARKER_FILE: &str = ".omnikv-real-data-replay";
 const MARKER: &str = "created by OmniKV real_data_replay\n";
 const DEFAULT_BATCH_SIZE: usize = 1_000;
 const DEFAULT_KEY_PREFIX: &str = "real:";
+const MIB: usize = 1024 * 1024;
 
 #[derive(Debug)]
 struct Config {
@@ -31,6 +34,7 @@ struct Config {
     report: Option<PathBuf>,
     key_field: Option<String>,
     key_prefix: String,
+    key_buffer_bytes: usize,
     batch_size: usize,
     compact: bool,
     reset: bool,
@@ -95,6 +99,7 @@ fn main() {
 fn run() -> Result<(), DynError> {
     let config = parse_args(std::env::args().skip(1))?;
     validate_paths(&config)?;
+    let report_file = config.report.as_deref().map(prepare_report).transpose()?;
     let mut snapshot = snapshot_input(&config.input)?;
     let source = preflight(&config, &mut snapshot)?;
     let mut report = ReplayReport {
@@ -117,11 +122,8 @@ fn run() -> Result<(), DynError> {
         replay(&config, &mut snapshot, &mut report)?;
     }
     let json = serde_json::to_string_pretty(&report)?;
-    if let Some(path) = &config.report {
-        let mut file = tempfile::NamedTempFile::new_in(parent_dir(path))?;
-        file.write_all(json.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path)?;
+    if let Some(publish) = report_file {
+        publish(json.as_bytes())?;
     }
     println!("{json}");
 
@@ -137,6 +139,40 @@ fn run() -> Result<(), DynError> {
     } else {
         Err(make_error("replay verification failed"))
     }
+}
+
+fn prepare_report(
+    path: &Path,
+) -> Result<impl FnOnce(&[u8]) -> Result<(), DynError> + '_, DynError> {
+    let parent = parent_dir(path);
+    #[cfg(unix)]
+    let directory = File::open(parent)?;
+    let file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| make_error(format!("cannot stage report in {}: {e}", parent.display())))?;
+    Ok(move |json: &[u8]| {
+        publish_report(file, path, json, || {
+            #[cfg(unix)]
+            directory.sync_all()?;
+            Ok(())
+        })
+    })
+}
+
+fn publish_report(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+    json: &[u8],
+    sync_dir: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), DynError> {
+    file.write_all(json)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)?;
+    sync_dir().map_err(|err| {
+        make_error(format!(
+            "report published at {} but directory sync failed: {err}",
+            path.display()
+        ))
+    })
 }
 
 fn replay(config: &Config, snapshot: &mut File, report: &mut ReplayReport) -> Result<(), DynError> {
@@ -182,6 +218,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, DynError> {
     let mut report = None;
     let mut key_field = None;
     let mut key_prefix = DEFAULT_KEY_PREFIX.to_string();
+    let mut key_buffer_bytes = 16 * MIB;
     let mut batch_size = DEFAULT_BATCH_SIZE;
     let mut compact = true;
     let mut reset = false;
@@ -198,6 +235,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, DynError> {
             "--report" => report = Some(PathBuf::from(take_value(&mut args, "--report")?)),
             "--key-field" => key_field = Some(take_value(&mut args, "--key-field")?),
             "--key-prefix" => key_prefix = take_value(&mut args, "--key-prefix")?,
+            "--key-buffer-mib" => {
+                let mib = take_value(&mut args, "--key-buffer-mib")?.parse::<usize>()?;
+                if !(1..=1024).contains(&mib) {
+                    return Err(make_error("--key-buffer-mib must be in 1..=1024"));
+                }
+                key_buffer_bytes = mib * MIB;
+            }
             "--batch-size" => {
                 let value = take_value(&mut args, "--batch-size")?;
                 batch_size = value.parse::<usize>()?;
@@ -221,6 +265,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Config, DynError> {
         report,
         key_field,
         key_prefix,
+        key_buffer_bytes,
         batch_size,
         compact,
         reset,
@@ -246,6 +291,7 @@ Options:\n\
   --report PATH       Create a new JSON report outside the workdir.\n\
   --key-field FIELD   Use a top-level JSON field. Duplicate keys fail before import.\n\
   --key-prefix TEXT   Prefix generated keys. Default: real:\n\
+  --key-buffer-mib N  Sort field keys in chunks of 1-1024 MiB. Default: 16.\n\
   --batch-size N      Commit every N records (1-10000). Default: 1000.\n\
   --no-compact        Skip compaction and heap-GC verification.\n\
   --reset             Reuse a previously harness-marked workdir.\n\
@@ -400,7 +446,7 @@ fn snapshot_input(path: &Path) -> Result<File, DynError> {
 
 fn preflight(config: &Config, snapshot: &mut File) -> Result<Source, DynError> {
     let mut source = Source::default();
-    let mut seen = HashMap::new();
+    let mut keys = key_index::KeyIndex::new(config.key_buffer_bytes);
     for record in records(config, snapshot)? {
         let record = record?;
         OmniKV::validate_client_key_bytes(record.key.as_bytes())
@@ -408,18 +454,10 @@ fn preflight(config: &Config, snapshot: &mut File) -> Result<Source, DynError> {
         source.input_rows += 1;
         update_checksum(&mut source.checksum, &record.key, &record.value);
         if config.key_field.is_some() {
-            let first = *seen.entry(record.key).or_insert(record.line_number);
-            if first != record.line_number {
-                source.collisions += 1;
-                if source.collision_samples.len() < 10 {
-                    source.collision_samples.push(Collision {
-                        first_line: first,
-                        duplicate_line: record.line_number,
-                    });
-                }
-            }
+            keys.push(record.key, record.line_number)?;
         }
     }
+    keys.finish(&mut source)?;
     source.distinct_keys = source.input_rows - source.collisions;
     Ok(source)
 }
@@ -650,6 +688,31 @@ fn make_error(message: impl Into<String>) -> DynError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_survives_directory_sync_failure_without_allowing_replacement() -> Result<(), DynError>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("report.json");
+        let temp = || tempfile::NamedTempFile::new_in(dir.path());
+        let json = br#"{"status":"passed"}"#;
+        let error = publish_report(temp()?, &path, json, || {
+            assert_eq!(fs::read(&path)?, json);
+            Err(std::io::Error::other("injected sync error"))
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("directory sync failed: injected sync error")
+        );
+        assert!(
+            publish_report(temp()?, &path, b"replacement", || panic!("unexpected sync")).is_err()
+        );
+        assert_eq!(fs::read(path)?, json);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn verification_checks_the_captured_source_and_all_stored_rows() -> Result<(), DynError> {

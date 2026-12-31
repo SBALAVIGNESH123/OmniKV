@@ -12,6 +12,123 @@ fn command(root: &Path) -> Command {
     cmd
 }
 
+fn reopen(root: &Path) -> std::sync::Arc<omni_engine::OmniKV> {
+    omni_engine::OmniKV::open(
+        root.join("db/manifest.json").to_str().unwrap(),
+        root.join("db/data.wal").to_str().unwrap(),
+    )
+    .unwrap()
+}
+
+fn compacted_run(root: &Path, report: &str, rows: u64) {
+    let path = root.join(report);
+    let output = command(root)
+        .args([
+            "--reset",
+            "--key-field",
+            "id",
+            "--key-buffer-mib",
+            "1",
+            "--report",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        json,
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+    );
+    assert_eq!(json["status"], "passed");
+    assert_eq!(json["rows_imported"], rows);
+    for phase in [
+        "verify_after_import",
+        "verify_after_reopen",
+        "verify_after_compaction",
+    ] {
+        assert_eq!(json[phase]["stored_rows"], rows);
+        assert_eq!(json[phase]["checksum"], json["source_checksum"]);
+        assert_eq!(json[phase]["mismatches"], 0);
+    }
+}
+
+#[test]
+fn cross_chunk_duplicate_preserves_compacted_store_until_valid_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("events.jsonl");
+    let padding = "x".repeat(1100);
+    let rows: Vec<_> = (0..1001)
+        .map(|n| format!(r#"{{"id":"{padding}{n}"}}"#))
+        .collect();
+    let mut data = rows.join("\n");
+    fs::write(&input, &data).unwrap();
+    compacted_run(root, "first.json", 1001);
+    data.push_str("\n\n");
+    data.push_str(&rows[0]);
+    fs::write(&input, data).unwrap();
+    let output = command(root)
+        .args(["--reset", "--key-field", "id", "--key-buffer-mib", "1"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["rows_imported"], 0);
+    assert_eq!(json["distinct_keys"], 1001);
+    assert_eq!(
+        json["collision_samples"],
+        serde_json::json!([{"first_line":1,"duplicate_line":1003}])
+    );
+    let previous = format!("real:{padding}0");
+    let db = reopen(root);
+    assert_eq!(db.find_local(&previous).unwrap().as_ref(), Some(&rows[0]));
+    drop(db);
+
+    fs::write(&input, "{\"id\":7}\n{\"id\":8}\n").unwrap();
+    compacted_run(root, "next.json", 2);
+    let db = reopen(root);
+    assert_eq!(db.find_local(&previous).unwrap(), None);
+    for id in [7, 8] {
+        assert_eq!(
+            db.find_local(&format!("real:{id}")).unwrap(),
+            Some(format!(r#"{{"id":{id}}}"#))
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unwritable_report_directory_fails_before_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("events.jsonl");
+    fs::write(&input, r#"{"id":"keep"}"#).unwrap();
+    compacted_run(root, "first.json", 1);
+    fs::write(&input, r#"{"id":"replace"}"#).unwrap();
+    let output = command(root)
+        .args([
+            "--reset",
+            "--key-field",
+            "id",
+            "--report",
+            "/proc/self/omnikv-replay.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let db = reopen(root);
+    assert_eq!(
+        db.find_local("real:keep").unwrap().as_deref(),
+        Some(r#"{"id":"keep"}"#)
+    );
+    assert_eq!(db.find_local("real:replace").unwrap(), None);
+}
+
 #[test]
 fn key_collisions_abort_before_reset_and_report_original_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -190,6 +307,8 @@ fn refuses_reserved_keys_oversized_batches_and_reused_reports() {
         &["--key-field", "id", "--key-prefix", ""][..],
         &["--batch-size", "10001"],
         &["--batch-size", "0"],
+        &["--key-buffer-mib", "0"],
+        &["--key-buffer-mib", "1025"],
     ] {
         let output = command(root).args(args).output().unwrap();
         assert!(!output.status.success());

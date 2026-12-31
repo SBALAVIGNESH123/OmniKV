@@ -99,23 +99,49 @@ and null verification phases. Invalid input, path errors and storage errors
 can exit before producing a report. Check the exit code as well as the new
 report. A nonzero exit never certifies the run.
 
-Allow temporary disk space for the full export in addition to database
-files and compaction. The temporary copy contains plaintext. Field mode
-also needs memory for one key and first line number per distinct key
-during preflight. Line-number mode skips that index. Batches accept
+## Memory and temporary storage
+
+With `--key-field`, replay sorts keys and line numbers in chunks. The
+default chunk size is 16 MiB. Set `--key-buffer-mib` to an integer from
+1 to 1024 to trade memory for temporary I/O. The limit counts key bytes
+and occupied entries. Allow extra memory for spare capacity, allocations,
+merge buffers, JSON parsing and the database. Line-number mode skips
+the key index.
+
+When a chunk fills, replay writes sorted runs to temporary files and
+merges them by full key and line number. The first ten duplicate lines
+still appear in input order. A short read, unexpected trailing bytes or
+a CRC32 mismatch in a run stops validation before reset.
+
+Keep the system temporary directory private. The captured export and
+temporary keys are plaintext. In addition to the full export, budget up
+to two copies of the key runs during a merge. Each copy uses the derived
+key length (including the prefix) plus ten bytes per record, before
+filesystem overhead. The runs close before the database opens. Allow
+space for database files and compaction separately. Batches accept
 1–10,000 records and flush early after reaching 8 MiB of keys and values.
 
 ## Workdir safety
 
 Use a dedicated local directory under a trusted parent. Keep input and
 reports outside it. Give each report a new filename in an existing
-directory. The tool publishes the report without replacing an existing file.
+directory. Replay creates a temporary report there before reset. If
+staging fails, the previous database stays in place.
+
+Replay syncs the finished report file and publishes it without replacing
+an existing file. On Unix it then syncs the containing directory. If that
+sync fails, the command exits with an error and leaves the report in
+place. The file may say `passed` but its directory entry might not survive
+a crash. Other platforms skip the directory sync. Check the exit status
+before using the report.
 
 `--reset` replaces earlier replay data. It checks the harness marker,
 directory contents and locks before removing recognized storage files.
 It refuses unexpected files, subdirectories and symlinks. Avoid running
 other tools in this directory during replay. A failure after reset can
-leave a partial database. Use a fresh workdir to preserve earlier evidence.
+leave a partial database. A late report error, including another process
+creating the destination first, cannot roll back the reset. Use a fresh
+workdir to preserve earlier evidence.
 
 ## Recommended evidence ladder
 
