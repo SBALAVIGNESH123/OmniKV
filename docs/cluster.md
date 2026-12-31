@@ -686,10 +686,14 @@ are full after the check, REST returns HTTP 503 and TCP returns
 return stale data.
 
 Malformed scan queries and excessive row limits return HTTP 400 before
-quorum confirmation. [Scan capacity](protocol-limits.md#concurrent-scans)
+quorum confirmation. A standalone server rejects a valid quorum scan with
+HTTP 503 (`quorum read unavailable`) or TCP `ERROR: QUORUM_UNAVAILABLE`
+even when all scan slots are busy. Direct the request to a Raft voter.
+
+On a cluster member, [scan capacity](protocol-limits.md#concurrent-scans)
 can run out before or after confirmation. Both cases return HTTP 503
-or TCP `ERROR: BUSY`. Only the latter HTTP response carries a read index.
-Retry the entire request in quorum mode.
+or TCP `ERROR: BUSY`. Only a capacity error after confirmation carries
+a read index on REST. Retry the entire request in quorum mode.
 
 Upgrade the serving voter and leader and allow the peer route through
 any Raft proxy. For REST, require a positive `x-omnikv-read-index` on
@@ -698,6 +702,11 @@ successful responses and on a key-missing 404. An older server may return
 and refuse redirects. The index is a lower bound on applied Raft progress,
 distinct from the engine's MVCC sequence. Never reuse it to authorize a
 later read. Keep intermediary caching disabled for these routes.
+
+For HTTP 400 and 503 without a read index, the Rust client can include
+the server's error message in the unconfirmed-read error. It buffers up
+to 4096 bytes for this diagnostic, including chunked bodies. A larger,
+incomplete or malformed body leaves the generic error intact.
 
 ### Cluster status
 

@@ -41,6 +41,12 @@ enum Fault {
         confirmed: std::sync::mpsc::Sender<()>,
         release: Arc<tokio::sync::Notify>,
     },
+    DelayWrite {
+        leader: u64,
+        key: &'static str,
+        value: String,
+        proposed: mpsc::Sender<u64>,
+    },
     HoldAppendReplies {
         leader: u64,
         accepted: mpsc::Sender<(u64, Entry<TypeConfig>)>,
@@ -90,6 +96,24 @@ impl Rpc {
     }
 }
 
+impl Fault {
+    async fn before_append(&self, leader_id: u64, rpc: &Rpc) {
+        if let Self::DelayWrite {
+            leader,
+            key,
+            value,
+            proposed,
+        } = self
+            && leader_id == *leader
+            && let Some(entry) = rpc.set_entry(key, value)
+        {
+            // Hold all copies, including retries, until the second client sends its write.
+            let _ = proposed.try_send(entry.log_id.index);
+            proposed.closed().await;
+        }
+    }
+}
+
 async fn forward(
     State(proxy): State<Proxy>,
     uri: Uri,
@@ -130,6 +154,11 @@ async fn forward(
             proxy.links.blocked_inbound.store(true, Ordering::Release);
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
+    }
+    if uri.path() == "/raft/append"
+        && let Some(rpc) = &rpc
+    {
+        fault.before_append(source, rpc).await;
     }
     let auth = headers
         .get("x-omnikv-raft-auth")
@@ -225,25 +254,29 @@ fn proxied(ports: &[Ports]) -> (Vec<u16>, (Runtime, Arc<Links>)) {
 }
 
 fn write<'a>(nodes: &[&'a Node], key: &str, value: &str) -> &'a Node {
+    write_with_index(nodes, key, value).0
+}
+
+fn write_with_index<'a>(nodes: &[&'a Node], key: &str, value: &str) -> (&'a Node, u64) {
     let command = format!("SET {key} {value}");
     retry_until(Instant::now() + Duration::from_secs(20), || {
-        nodes.iter().copied().find(|node| {
+        nodes.iter().copied().find_map(|node| {
             let reply = tcp_cmd(node.tcp_port(), &command).expect("write reply");
             if reply.starts_with("ERROR: NOT_LEADER") {
-                return false;
+                return None;
             }
-            assert!(
-                reply
-                    .strip_prefix("OK: seq=")
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .is_some_and(|seq| seq > 0),
-                "node {}: {command}: {reply}",
-                node.id
-            );
-            true
+            Some((node, write_index(&reply)))
         })
     })
     .unwrap_or_else(|| panic!("no quorum acknowledged {command}"))
+}
+
+fn write_index(reply: &str) -> u64 {
+    reply
+        .strip_prefix("OK: seq=")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|index| *index > 0)
+        .unwrap_or_else(|| panic!("expected a committed write, got {reply:?}"))
 }
 
 fn assert_local(node: &Node, key: &str, expected: &str) {

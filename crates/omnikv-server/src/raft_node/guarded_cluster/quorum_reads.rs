@@ -69,20 +69,30 @@ fn tcp_with_budget(
     key: &str,
     scans: crate::ScanBudget,
 ) -> axum::body::Bytes {
+    node.gateway
+        .consensus_handle
+        .block_on(tcp_request(node.db.clone(), cmd, key, scans))
+}
+
+async fn tcp_request(
+    db: Arc<OmniKV>,
+    cmd: &str,
+    key: &str,
+    scans: crate::ScanBudget,
+) -> axum::body::Bytes {
     let limits = crate::TcpLimits::new(
         Arc::new(omni_engine::hardening::RateLimiter::new(1000.0, 100, 100)),
         scans,
     );
-    node.gateway
-        .consensus_handle
-        .block_on(crate::run_authenticated_command(
-            cmd,
-            &mut key.splitn(2, char::is_whitespace),
-            &node.db,
-            "reader",
-            "read",
-            &limits,
-        ))
+    crate::run_authenticated_command(
+        cmd,
+        &mut key.splitn(2, char::is_whitespace),
+        &db,
+        "reader",
+        "read",
+        &limits,
+    )
+    .await
 }
 
 #[test]
@@ -235,6 +245,47 @@ fn quorum_reads_recheck_membership_after_confirming_the_index() {
     resume.notify_one();
     assert_eq!(a.gateway.consensus_handle.block_on(pending).unwrap(), None);
     for node in [learner, leader, a, b] {
+        node.stop();
+    }
+}
+
+#[test]
+fn quorum_reads_tcp_scan_rechecks_capacity_after_a_local_rest_scan() {
+    let (nodes, received, resume) = pause_read_indexes();
+    let voter = &nodes[1];
+    let scans = crate::ScanBudget::new(1);
+    let router = reads_with_budget(voter, scans.clone());
+    let rt = &voter.gateway.consensus_handle;
+    let start = || {
+        rt.spawn(tcp_request(
+            voter.db.clone(),
+            "QSCAN",
+            "seed seed",
+            scans.clone(),
+        ))
+    };
+    let pending = start();
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), StatusCode::NO_CONTENT);
+    let local = rt
+        .block_on(router.oneshot(request("/scan?start=seed")))
+        .unwrap();
+    assert_eq!(local.status(), StatusCode::OK);
+    assert_eq!(scans.in_flight(), 1);
+    resume.notify_one();
+    assert_eq!(rt.block_on(pending).unwrap(), "ERROR: BUSY\n");
+    assert_eq!(scans.in_flight(), 1);
+    drop(local);
+    assert_eq!(scans.in_flight(), 0);
+
+    let retry = start();
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), StatusCode::NO_CONTENT);
+    resume.notify_one();
+    let page = rt.block_on(retry).unwrap();
+    assert_eq!(page, "1 results:\n  seed = ready\n");
+    assert_eq!(scans.in_flight(), 1);
+    drop(page);
+    assert_eq!(scans.in_flight(), 0);
+    for node in nodes {
         node.stop();
     }
 }

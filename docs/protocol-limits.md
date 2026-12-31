@@ -72,9 +72,10 @@ Set `scan_memory_mib` or `OMNIKV_SCAN_MEMORY_MIB` to control the shared
 reservation budget (96 through 65,535 MiB, default 256). A REST request
 with `limit=0` bypasses both limits.
 
-REST validates the query and row limit before asking for quorum. A valid
-zero-row quorum scan still requires confirmation. For other quorum scans,
-REST and TCP check for a free slot and enough memory for the initial
+REST validates the query and row limit before asking for quorum. A standalone
+server reports quorum unavailable before checking scan capacity. A valid
+zero-row quorum scan still requires confirmation. For other quorum scans
+on a cluster member, REST and TCP check for a free slot and enough memory for the initial
 reservation before contacting peers. The check reserves nothing. A local
 scan can take the last slot while the quorum check runs, so the server
 must still acquire capacity after confirmation.
