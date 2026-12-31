@@ -1,33 +1,50 @@
 use super::{Collision, Source};
 use crc32fast::Hasher;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 
 type Entry = (Box<[u8]>, u64);
 
 const FAN_IN: usize = 8;
+const PREFIX_BYTES: usize = 256 * 1024;
 
 pub struct KeyIndex {
     limit: usize,
     bytes: usize,
+    prefix: Option<HashMap<Box<[u8]>, u64>>,
     entries: Vec<Entry>,
     runs: Vec<Run>,
 }
 
 impl KeyIndex {
-    pub(super) const fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
             bytes: 0,
+            prefix: Some(HashMap::new()),
             entries: Vec::new(),
             runs: Vec::new(),
         }
     }
 
-    pub(super) fn push(&mut self, key: String, line: u64) -> io::Result<()> {
+    pub(super) fn push(&mut self, key: String, line: u64, source: &mut Source) -> io::Result<()> {
         let cost = size_of::<Entry>() + key.len();
+        if let Some(seen) = &mut self.prefix {
+            if let Some(&first) = seen.get(key.as_bytes()) {
+                source.collision(first, line);
+                return Ok(());
+            }
+            if self.bytes + cost <= self.limit.min(PREFIX_BYTES) {
+                seen.insert(key.into_bytes().into_boxed_slice(), line);
+                self.bytes += cost;
+                return Ok(());
+            }
+            // Only first occurrences enter the sorter. Earlier duplicates are already counted.
+            self.entries
+                .extend(self.prefix.take().into_iter().flatten());
+        }
         if self.bytes + cost > self.limit && !self.entries.is_empty() {
             self.spill()?;
         }
@@ -67,19 +84,7 @@ impl KeyIndex {
             if let Some((key, line)) = &first
                 && key == &entry.0
             {
-                source.collisions += 1;
-                let samples = &mut source.collision_samples;
-                let pos = samples.partition_point(|s| s.duplicate_line < entry.1);
-                if pos < 10 {
-                    samples.insert(
-                        pos,
-                        Collision {
-                            first_line: *line,
-                            duplicate_line: entry.1,
-                        },
-                    );
-                    samples.truncate(10);
-                }
+                source.collision(*line, entry.1);
             } else {
                 first = Some(entry);
             }
@@ -96,6 +101,24 @@ impl KeyIndex {
             merge(self.runs, visit)?;
         }
         Ok(())
+    }
+}
+
+impl Source {
+    fn collision(&mut self, first_line: u64, duplicate_line: u64) {
+        self.collisions += 1;
+        let samples = &mut self.collision_samples;
+        let pos = samples.partition_point(|s| s.duplicate_line < duplicate_line);
+        if pos < 10 {
+            samples.insert(
+                pos,
+                Collision {
+                    first_line,
+                    duplicate_line,
+                },
+            );
+            samples.truncate(10);
+        }
     }
 }
 
@@ -209,8 +232,58 @@ impl RunReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use proptest::prelude::*;
     use std::io::SeekFrom;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+        #[test]
+        fn chunks_match_first_occurrence_oracle(
+            keys in prop::collection::vec(".{0,36}", 1..50),
+            choices in prop::collection::vec(0usize..500, 1..180),
+            limit in 32usize..2048,
+            frequent in 0usize..10,
+        ) {
+            let mut index = KeyIndex::new(limit);
+            let mut seen = HashMap::new();
+            let mut collisions = Vec::new();
+            let mut source = Source::default();
+            for (offset, choice) in choices.into_iter().enumerate() {
+                let key = &keys[if choice % 10 < frequent { 0 } else { choice % keys.len() }];
+                let line = offset as u64 + 1;
+                index.push(key.clone(), line, &mut source)?;
+                let first = *seen.entry(key).or_insert(line);
+                if first != line {
+                    collisions.push((first, line));
+                }
+            }
+            index.finish(&mut source)?;
+            prop_assert_eq!(source.collisions, collisions.len() as u64);
+            let samples: Vec<_> = source.collision_samples.into_iter()
+                .map(|s| (s.first_line, s.duplicate_line)).collect();
+            collisions.truncate(10);
+            prop_assert_eq!(samples, collisions);
+        }
+    }
+
+    #[test]
+    fn repeated_prefix_keys_keep_the_first_line_across_spills() -> io::Result<()> {
+        let mut index = KeyIndex::new(2 * (size_of::<Entry>() + 1));
+        let mut source = Source::default();
+        for (n, key) in ["b", "b", "a", "b", "z", "a", "b", "z"].iter().enumerate() {
+            index.push((*key).to_owned(), n as u64 + 1, &mut source)?;
+        }
+        assert!(!index.runs.is_empty());
+        index.finish(&mut source)?;
+        assert_eq!(source.collisions, 5);
+        let pairs: Vec<_> = source
+            .collision_samples
+            .iter()
+            .map(|s| (s.first_line, s.duplicate_line))
+            .collect();
+        assert_eq!(pairs, [(1, 2), (1, 4), (3, 6), (1, 7), (5, 8)]);
+        Ok(())
+    }
 
     #[test]
     fn matches_input_order_reference_across_multiple_merge_levels() -> io::Result<()> {
@@ -223,15 +296,15 @@ mod tests {
             let mut index = KeyIndex::new(limit);
             let mut seen = HashMap::new();
             let mut expected = Vec::new();
+            let mut source = Source::default();
             for (n, key) in data.iter().enumerate() {
                 let line = 3 * n as u64 + 1;
-                index.push(key.clone(), line)?;
+                index.push(key.clone(), line, &mut source)?;
                 let first = *seen.entry(key).or_insert(line);
                 if first != line {
                     expected.push((first, line));
                 }
             }
-            let mut source = Source::default();
             index.finish(&mut source)?;
             assert_eq!(source.collisions, expected.len() as u64);
             let samples: Vec<_> = source
@@ -247,8 +320,8 @@ mod tests {
     #[test]
     fn corrupt_truncated_or_extended_runs_fail_verification() -> io::Result<()> {
         for change in ["truncate", "extend", "change"] {
-            let mut index = KeyIndex::new(256);
-            index.push("abc".into(), 1)?;
+            let mut index = KeyIndex::new(1);
+            index.push("abc".into(), 1, &mut Source::default())?;
             index.spill()?;
             let file = &mut index.runs[0].file;
             match change {

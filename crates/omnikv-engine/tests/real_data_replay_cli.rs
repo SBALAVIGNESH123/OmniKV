@@ -45,6 +45,7 @@ fn compacted_run(root: &Path, report: &str, rows: u64) {
         serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
     );
     assert_eq!(json["status"], "passed");
+    assert_eq!(json["key_buffer_mib"], 1);
     assert_eq!(json["rows_imported"], rows);
     for phase in [
         "verify_after_import",
@@ -130,6 +131,45 @@ fn unwritable_report_directory_fails_before_reset() {
 }
 
 #[test]
+fn relative_reset_keeps_the_final_directory_in_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("events.jsonl");
+    fs::write(&input, r#"{"id":"old"}"#).unwrap();
+    compacted_run(root, "previous.json", 1);
+    fs::write(&input, r#"{"id":"new"}"#).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_real_data_replay"))
+        .current_dir(root)
+        .args([
+            "--input",
+            "events.jsonl",
+            "--workdir",
+            "db",
+            "--report",
+            "next.json",
+            "--key-field",
+            "id",
+            "--reset",
+            "--no-compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(root.join("db/manifest.json")).unwrap()).unwrap();
+    for field in ["heap_path", "base_path"] {
+        let path = Path::new(manifest[field].as_str().unwrap());
+        assert_eq!(path.parent(), Some(Path::new("db")));
+        assert!(root.join(path).is_file());
+    }
+    assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+}
+
+#[test]
 fn key_collisions_abort_before_reset_and_report_original_lines() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -165,6 +205,7 @@ fn key_collisions_abort_before_reset_and_report_original_lines() {
                 serde_json::from_slice::<Value>(&fs::read(report).unwrap()).unwrap()
             );
             assert_eq!(json["status"], "failed");
+            assert_eq!(json["key_buffer_mib"], 16);
             assert_eq!(json["input_rows"], 4);
             assert_eq!(json["rows_imported"], 0);
             assert_eq!(json["distinct_keys"], 2);
@@ -199,9 +240,17 @@ fn duplicate_values_in_line_number_mode_survive_reset_and_reopen() {
         );
         let json: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(json["distinct_keys"], 2);
+        assert_eq!(json["key_buffer_mib"], Value::Null);
         assert_eq!(json["collisions"], 0);
         assert_eq!(json["verify_after_reopen"]["stored_rows"], 2);
         assert!(json["verify_after_compaction"].is_null());
+        let db = reopen(root);
+        assert_eq!(
+            db.find_local("real:00000000000000000003")
+                .unwrap()
+                .as_deref(),
+            Some("42")
+        );
     }
 }
 
@@ -420,4 +469,134 @@ fn real_data_replay_imports_reopens_and_compacts_jsonl() {
         report_file.contains("\"status\": \"passed\""),
         "report file should contain passed status"
     );
+}
+
+#[cfg(feature = "failpoints")]
+mod failures {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    fn contents(dir: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    fn prior_run() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("events.jsonl");
+        fs::write(&input, r#"{"id":"old"}"#).unwrap();
+        compacted_run(dir.path(), "first.json", 1);
+        fs::write(input, r#"{"id":"new"}"#).unwrap();
+        dir
+    }
+
+    fn reset(root: &Path, point: &str) -> Command {
+        let mut cmd = command(root);
+        cmd.args(["--key-field", "id", "--reset", "--report"])
+            .arg(root.join("next.json"))
+            .env("OMNIKV_REPLAY_FAILPOINT", point);
+        cmd
+    }
+
+    fn assert_original(root: &Path) {
+        let db = reopen(root);
+        assert_eq!(
+            db.find_local("real:old").unwrap().as_deref(),
+            Some(r#"{"id":"old"}"#)
+        );
+        assert_eq!(db.find_local("real:new").unwrap(), None);
+    }
+
+    #[test]
+    fn late_report_errors_preserve_previous_files() {
+        for point in [
+            "report_write",
+            "report_sync",
+            "report_publish",
+            "directory_sync",
+            "before_install",
+        ] {
+            let dir = prior_run();
+            let root = dir.path();
+            let old = contents(&root.join("db"));
+            let output = reset(root, point).output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && output.stdout.is_empty());
+            assert!(error.contains(&format!("replay::{point}")), "{error}");
+            let published = matches!(point, "directory_sync" | "before_install");
+            assert_eq!(root.join("next.json").exists(), published);
+            assert_eq!(
+                fs::read_dir(root).unwrap().count(),
+                3 + usize::from(published)
+            );
+            assert_eq!(contents(&root.join("db")), old);
+            assert_original(root);
+        }
+    }
+
+    #[test]
+    fn racing_report_wins_without_replacing_the_database() {
+        let dir = prior_run();
+        let root = dir.path();
+        let old = contents(&root.join("db"));
+        let mut child = reset(root, "wait_before_publish")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(log.read_line(&mut line).unwrap(), 0);
+            if line.trim() == "ready to publish" {
+                break;
+            }
+        }
+        let report = root.join("next.json");
+        fs::File::create_new(&report)
+            .unwrap()
+            .write_all(b"other run")
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert_eq!(fs::read(report).unwrap(), b"other run");
+        assert_eq!(contents(&root.join("db")), old);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+        assert_original(root);
+    }
+
+    #[test]
+    fn failed_install_sync_retains_previous_files() {
+        let dir = prior_run();
+        let root = dir.path();
+        let old = contents(&root.join("db"));
+        let output = reset(root, "install_sync").output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("replay::install_sync"), "{error}");
+        let saved = root
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir() && !p.ends_with("db"))
+            .unwrap();
+        assert!(error.contains(saved.to_str().unwrap()));
+        assert_eq!(contents(&saved), old);
+        let db = reopen(root);
+        assert_eq!(db.find_local("real:old").unwrap(), None);
+        assert_eq!(
+            db.find_local("real:new").unwrap().as_deref(),
+            Some(r#"{"id":"new"}"#)
+        );
+    }
 }

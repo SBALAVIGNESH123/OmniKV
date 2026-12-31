@@ -10,7 +10,7 @@ use crc32fast::Hasher;
 use omni_engine::{OmniKV, WriteBatch};
 use serde::Serialize;
 use serde_json::Value;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,11 +18,11 @@ use std::time::Instant;
 
 #[path = "replay/key_index.rs"]
 mod key_index;
+#[path = "replay/workdir.rs"]
+mod workdir;
 
 type DynError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-const MARKER_FILE: &str = ".omnikv-real-data-replay";
-const MARKER: &str = "created by OmniKV real_data_replay\n";
 const DEFAULT_BATCH_SIZE: usize = 1_000;
 const DEFAULT_KEY_PREFIX: &str = "real:";
 const MIB: usize = 1024 * 1024;
@@ -53,6 +53,7 @@ struct ReplayReport {
     input: String,
     workdir: String,
     key_mode: String,
+    key_buffer_mib: Option<usize>,
     rows_imported: u64,
     #[serde(flatten)]
     source: Source,
@@ -89,14 +90,27 @@ struct VerifyReport {
     samples: Vec<String>,
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
         eprintln!("real_data_replay failed: {error}");
-        std::process::exit(1);
+        return std::process::ExitCode::FAILURE;
     }
+    std::process::ExitCode::SUCCESS
 }
 
 fn run() -> Result<(), DynError> {
+    #[cfg(feature = "failpoints")]
+    if let Ok(point) = std::env::var("OMNIKV_REPLAY_FAILPOINT") {
+        let registry = omni_engine::failpoints::FailRegistry::new();
+        if point == "wait_before_publish" {
+            registry.set_hook("replay::report_publish", || {
+                eprintln!("ready to publish");
+                let _ = std::io::stdin().read_exact(&mut [0]);
+            });
+        } else {
+            registry.arm(&format!("replay::{point}"));
+        }
+    }
     let config = parse_args(std::env::args().skip(1))?;
     validate_paths(&config)?;
     let report_file = config.report.as_deref().map(prepare_report).transpose()?;
@@ -111,6 +125,10 @@ fn run() -> Result<(), DynError> {
             |field| format!("json-field:{field}"),
         ),
         rows_imported: 0,
+        key_buffer_mib: config
+            .key_field
+            .as_ref()
+            .map(|_| config.key_buffer_bytes / MIB),
         source,
         import_elapsed_ms: 0,
         verify_after_import: None,
@@ -118,14 +136,21 @@ fn run() -> Result<(), DynError> {
         verify_after_compaction: None,
     };
 
-    if report.source.collisions == 0 && report.source.input_rows > 0 {
-        replay(&config, &mut snapshot, &mut report)?;
-    }
+    let workspace = if report.source.collisions == 0 && report.source.input_rows > 0 {
+        let run = workdir::Workspace::prepare(&config.workdir, config.reset)?;
+        replay(&config, run.path(), &mut snapshot, &mut report)?;
+        Some(run)
+    } else {
+        None
+    };
     let json = serde_json::to_string_pretty(&report)?;
-    if let Some(publish) = report_file {
-        publish(json.as_bytes())?;
+    let publish = || report_file.map_or(Ok(()), |save| save(json.as_bytes()));
+    if let Some(run) = workspace.filter(|_| report.status == "passed") {
+        run.install(publish)?;
+    } else {
+        publish()?;
     }
-    println!("{json}");
+    writeln!(std::io::stdout().lock(), "{json}")?;
 
     if report.source.collisions > 0 {
         Err(make_error(format!(
@@ -164,21 +189,30 @@ fn publish_report(
     json: &[u8],
     sync_dir: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<(), DynError> {
+    omni_engine::failpoints::maybe_fail("replay::report_write")?;
     file.write_all(json)?;
+    omni_engine::failpoints::maybe_fail("replay::report_sync")?;
     file.as_file().sync_all()?;
+    omni_engine::failpoints::maybe_fail("replay::report_publish")?;
     file.persist_noclobber(path)?;
-    sync_dir().map_err(|err| {
-        make_error(format!(
-            "report published at {} but directory sync failed: {err}",
-            path.display()
-        ))
-    })
+    omni_engine::failpoints::maybe_fail("replay::directory_sync")
+        .and_then(|()| sync_dir())
+        .map_err(|err| {
+            make_error(format!(
+                "report published at {} but directory sync failed: {err}",
+                path.display()
+            ))
+        })
 }
 
-fn replay(config: &Config, snapshot: &mut File, report: &mut ReplayReport) -> Result<(), DynError> {
-    let _lease = prepare_workdir(&config.workdir, config.reset)?;
-    let manifest = config.workdir.join("manifest.json");
-    let wal = config.workdir.join("data.wal");
+fn replay(
+    config: &Config,
+    workdir: &Path,
+    snapshot: &mut File,
+    report: &mut ReplayReport,
+) -> Result<(), DynError> {
+    let manifest = workdir.join("manifest.json");
+    let wal = workdir.join("data.wal");
     let started = Instant::now();
     let db = OmniKV::open(path_str(&manifest)?, path_str(&wal)?)?;
     report.rows_imported = import_records(config, snapshot, &db)?;
@@ -291,7 +325,7 @@ Options:\n\
   --report PATH       Create a new JSON report outside the workdir.\n\
   --key-field FIELD   Use a top-level JSON field. Duplicate keys fail before import.\n\
   --key-prefix TEXT   Prefix generated keys. Default: real:\n\
-  --key-buffer-mib N  Sort field keys in chunks of 1-1024 MiB. Default: 16.\n\
+  --key-buffer-mib N  Field-key sorting budget only, not total memory (1-1024 MiB, default 16).\n\
   --batch-size N      Commit every N records (1-10000). Default: 1000.\n\
   --no-compact        Skip compaction and heap-GC verification.\n\
   --reset             Reuse a previously harness-marked workdir.\n\
@@ -341,91 +375,6 @@ fn validate_paths(config: &Config) -> Result<(), DynError> {
     Ok(())
 }
 
-fn replay_file(name: &str) -> bool {
-    if matches!(
-        name,
-        MARKER_FILE
-            | "LOCK"
-            | "data.wal"
-            | "manifest.json"
-            | "manifest.json_heap.bin"
-            | "manifest.json_base.bin"
-            | "manifest.json_base.bloom"
-    ) {
-        return true;
-    }
-    let Some((stem, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    let mut parts = stem.rsplitn(3, '_');
-    let (Some(token), Some(timestamp), Some(prefix)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    token.parse::<u64>().is_ok()
-        && timestamp.parse::<u128>().is_ok()
-        && matches!(
-            (prefix, extension),
-            ("manifest.json_heap_compacted", "bin")
-                | ("manifest.json_database_compacted", "bin" | "bloom")
-                | (
-                    "manifest.json_l0_0" | "manifest.json_l1" | "manifest.json_base",
-                    "sst" | "bloom"
-                )
-        )
-}
-
-// Hold the marker lock across the gap between closing and reopening the engine.
-fn prepare_workdir(workdir: &Path, reset: bool) -> Result<File, DynError> {
-    fs::create_dir_all(workdir)?;
-    let marker = workdir.join(MARKER_FILE);
-    if fs::read_dir(workdir)?.next().transpose()?.is_none() {
-        let mut lease = File::create_new(marker)?;
-        fs2::FileExt::try_lock_exclusive(&lease)?;
-        lease.write_all(MARKER.as_bytes())?;
-        return Ok(lease);
-    }
-    if !reset {
-        return Err(make_error(
-            "workdir is not empty, use a fresh directory or --reset",
-        ));
-    }
-    if marker.is_symlink() || !marker.is_file() {
-        return Err(make_error("refusing to reset an unmarked workdir"));
-    }
-    let mut lease = File::options().read(true).write(true).open(&marker)?;
-    fs2::FileExt::try_lock_exclusive(&lease)?;
-    let mut bytes = [0; MARKER.len()];
-    if lease.metadata()?.len() != MARKER.len() as u64
-        || lease.read_exact(&mut bytes).is_err()
-        || bytes != MARKER.as_bytes()
-    {
-        return Err(make_error("invalid replay workdir marker"));
-    }
-    let entries = fs::read_dir(workdir)?.collect::<Result<Vec<_>, _>>()?;
-    for entry in &entries {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !entry.file_type()?.is_file() || !replay_file(&name) {
-            return Err(make_error(format!("unexpected workdir entry: {name}")));
-        }
-    }
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(workdir.join("LOCK"))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|e| make_error(format!("cannot lock replay workdir: {e}")))?;
-    for entry in entries {
-        if entry.file_name() != "LOCK" && entry.file_name() != MARKER_FILE {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(lease)
-}
-
 fn snapshot_input(path: &Path) -> Result<File, DynError> {
     if !path.metadata()?.is_file() {
         return Err(make_error("--input must be a regular JSONL file"));
@@ -454,7 +403,7 @@ fn preflight(config: &Config, snapshot: &mut File) -> Result<Source, DynError> {
         source.input_rows += 1;
         update_checksum(&mut source.checksum, &record.key, &record.value);
         if config.key_field.is_some() {
-            keys.push(record.key, record.line_number)?;
+            keys.push(record.key, record.line_number, &mut source)?;
         }
     }
     keys.finish(&mut source)?;
@@ -688,6 +637,7 @@ fn make_error(message: impl Into<String>) -> DynError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn report_survives_directory_sync_failure_without_allowing_replacement() -> Result<(), DynError>

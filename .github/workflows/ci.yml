@@ -127,6 +127,8 @@ jobs:
         key: ${{ runner.os }}-cargo-failpoints-${{ hashFiles('**/Cargo.lock') }}
     - name: Crash consistency with failure injection enabled
       run: cargo test -p omnikv-engine --test crash_consistency --features failpoints --locked -- --test-threads=1 --nocapture
+    - name: Preserve the previous replay on late report failures
+      run: cargo test -p omnikv-engine --test real_data_replay_cli --features failpoints --locked -- --test-threads=1
     - name: Resume a namespace migration after a committed batch
       run: cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- embedded::namespaces::tests::resume_after_committed_batch_exit --exact
     - name: Durability evidence with failure injection enabled

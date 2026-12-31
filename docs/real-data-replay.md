@@ -37,6 +37,7 @@ The command prints a JSON report. A successful run includes these fields.
 ```json
 {
   "status": "passed",
+  "key_buffer_mib": 16,
   "input_rows": 3,
   "distinct_keys": 3,
   "collisions": 0,
@@ -101,17 +102,23 @@ report. A nonzero exit never certifies the run.
 
 ## Memory and temporary storage
 
-With `--key-field`, replay sorts keys and line numbers in chunks. The
-default chunk size is 16 MiB. Set `--key-buffer-mib` to an integer from
+With `--key-field`, the report records the selected sorting budget in
+`key_buffer_mib`. Line-number mode reports `null`. The default is 16 MiB.
+Set `--key-buffer-mib` to an integer from
 1 to 1024 to trade memory for temporary I/O. The limit counts key bytes
 and occupied entries. Allow extra memory for spare capacity, allocations,
 merge buffers, JSON parsing and the database. Line-number mode skips
 the key index.
 
+Replay starts with a hash table for the first 256 KiB of distinct keys
+and entries. If the keys fit, repeated IDs add no sort or disk work.
+Otherwise the sorter takes over with each key's first line number.
 When a chunk fills, replay writes sorted runs to temporary files and
 merges them by full key and line number. The first ten duplicate lines
 still appear in input order. A short read, unexpected trailing bytes or
-a CRC32 mismatch in a run stops validation before reset.
+a CRC32 mismatch in a run stops validation before reset. Groups of eight
+runs merge as they fill. The final merge reads the remaining runs together,
+so the number of open files grows logarithmically with the chunk count.
 
 Keep the system temporary directory private. The captured export and
 temporary keys are plaintext. In addition to the full export, budget up
@@ -123,25 +130,32 @@ space for database files and compaction separately. Batches accept
 
 ## Workdir safety
 
-Use a dedicated local directory under a trusted parent. Keep input and
-reports outside it. Give each report a new filename in an existing
-directory. Replay creates a temporary report there before reset. If
-staging fails, the previous database stays in place.
+Use a dedicated local directory under a trusted, writable parent. Keep
+input and reports outside it. Give each report a new filename in an
+existing directory. Keep other tools out of the workdir during replay.
 
-Replay syncs the finished report file and publishes it without replacing
-an existing file. On Unix it then syncs the containing directory. If that
-sync fails, the command exits with an error and leaves the report in
-place. The file may say `passed` but its directory entry might not survive
-a crash. Other platforms skip the directory sync. Check the exit status
-before using the report.
+For an existing run, `--reset` checks the marker, contents and locks, then
+builds and verifies a replacement in a sibling directory. Budget space
+for both databases at once. The old database stays locked through report
+publication. A failed import, verification or report file operation leaves
+the previous database at its original path. An initial import into an
+empty directory has no previous database and can leave partial files.
 
-`--reset` replaces earlier replay data. It checks the harness marker,
-directory contents and locks before removing recognized storage files.
-It refuses unexpected files, subdirectories and symlinks. Avoid running
-other tools in this directory during replay. A failure after reset can
-leave a partial database. A late report error, including another process
-creating the destination first, cannot roll back the reset. Use a fresh
-workdir to preserve earlier evidence.
+Replay syncs the report file, publishes it without replacing another
+file and, on Unix, syncs the report directory. Only then can it install
+the replacement. **Check the exit code.** The report records verification
+of the staged data. A report saying `passed` can remain if directory sync
+or installation fails. Report and database publication are separate
+filesystem operations.
+
+On Linux, Android and Apple platforms the filesystem must support directory
+exchange. Elsewhere replay uses two renames and attempts rollback if the
+second fails. A crash between those renames can leave the previous files
+in a sibling ending in `.previous`. Unix builds sync the parent before
+removing the old files. If that sync fails, the command prints the location
+of the retained files. Preserve both directories for recovery. The old
+manifest refers to the original paths, so never open it in place under
+its temporary name. A cleanup or stdout error can occur after installation.
 
 ## Recommended evidence ladder
 
