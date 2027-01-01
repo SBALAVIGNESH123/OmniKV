@@ -1,21 +1,29 @@
-use super::{CmpOp, ColumnHistogram, DEFAULT_ROW_ESTIMATE, SqlValue, WhereExpr};
+use super::{CmpOp, ColumnHistogram, DEFAULT_ROW_ESTIMATE, IndexOption, SqlValue, WhereExpr};
 use crate::catalog::TableDef;
 use crate::sql_exec::Row;
 use crate::volcano::{ColumnTypeMap, try_eval_where_typed};
-use rand::{Rng, SeedableRng, rngs::SmallRng};
+use rand::{Rng, SeedableRng, rngs::SmallRng, seq::SliceRandom};
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Weak};
 
+const PREFIX_ROWS: usize = 1000;
 const PREFIX_BYTES: usize = 256 * 1024;
 const CACHE_TABLES: usize = 2;
 const TAIL_ROWS: usize = 256;
 const TAIL_BYTES: usize = 64 * 1024;
 
+#[derive(Default)]
+pub(super) struct ScanCounts {
+    pub filter: Option<(WhereExpr, u64)>,
+    pub index_rows: HashMap<u32, u64>,
+    pub pruned: HashSet<u32>,
+}
+
 pub(super) struct ScanStats {
     pub row_count: u64,
     pub avg_row_bytes: u64,
-    pub counts: Vec<(WhereExpr, u64)>,
+    pub counts: Option<ScanCounts>,
     pub histograms: Vec<ColumnHistogram>,
 }
 
@@ -30,9 +38,27 @@ struct CachedSample {
     roots: Weak<crate::StorageRoots>,
     seq: u64,
     revision: u64,
+    at_head: bool,
     table: String,
     uid: String,
     sample: TableSample,
+}
+
+impl CachedSample {
+    fn covers(&self, table: &TableDef, seq: u64) -> bool {
+        if self.seq == seq {
+            return true;
+        }
+        // At the original head, immutable layers could not contain future versions.
+        // A sequence rewind breaks that invariant even after the next commit.
+        if !self.at_head || self.seq > seq || self.revision != 0 {
+            return false;
+        }
+        let Some(roots) = self.roots.upgrade() else {
+            return false;
+        };
+        roots.prefix_unchanged_since(&table.row_prefix(), self.seq)
+    }
 }
 
 pub(super) struct TableSample {
@@ -61,11 +87,11 @@ impl TableSample {
         let roots = Arc::downgrade(&db.load_roots());
         let revision = db.history_revision();
         if let Some(entry) = cache.entries.borrow().iter().find(|entry| {
-            entry.seq == seq
-                && entry.revision == revision
+            entry.revision == revision
                 && entry.roots.ptr_eq(&roots)
                 && entry.table == table.name
                 && entry.uid == table.table_uid
+                && entry.covers(table, seq)
         }) {
             let result = evaluate(&entry.sample);
             if db.sample_is_current(&roots, revision) {
@@ -78,9 +104,14 @@ impl TableSample {
             return evaluate(&sample);
         }
         let (sample, cacheable) = Self::read(table, db, seq, sample_limit, true)?;
-        let result = evaluate(&sample)?;
-        if cacheable && db.sample_is_current(&roots, revision) {
+        let result = evaluate(&sample);
+        if db.sample_history_changed(&roots, revision) {
+            let (fresh, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
+            return evaluate(&fresh);
+        }
+        if result.is_ok() && cacheable && db.sample_is_current(&roots, revision) {
             let mut entries = cache.entries.borrow_mut();
+            entries.retain(|entry| entry.table != table.name);
             if entries.len() == CACHE_TABLES {
                 entries.pop_front();
             }
@@ -88,12 +119,13 @@ impl TableSample {
                 roots,
                 seq,
                 revision,
+                at_head: seq != 0 && seq.checked_add(1) == Some(db.get_seq()),
                 table: table.name.clone(),
                 uid: table.table_uid.clone(),
                 sample,
             });
         }
-        Ok(result)
+        result
     }
 
     fn read(
@@ -125,7 +157,7 @@ impl TableSample {
             };
             row_count += 1;
             cacheable &= expiry == 0;
-            if sample.len() < 1000 && bytes < PREFIX_BYTES {
+            if sample.len() < PREFIX_ROWS && bytes < PREFIX_BYTES {
                 let size = key.len().saturating_add(value.len());
                 crate::volcano::charge_work(size.saturating_mul(2).saturating_add(64))?;
                 bytes = bytes.saturating_add(size);
@@ -156,13 +188,25 @@ impl TableSample {
         &self,
         table: &TableDef,
         filter: Option<&WhereExpr>,
-        candidates: &[(&crate::secondary_index::IndexDefinition, WhereExpr)],
+        candidates: &[IndexOption<'_>],
         collect_histograms: bool,
     ) -> Result<ScanStats, String> {
         let sample = &self.prefix;
         let row_count = self.row_count;
         let truncated = self.truncated;
-        let estimate = ScanEstimate::new(table, filter, candidates);
+        let mut estimate = if truncated {
+            None
+        } else {
+            ScanEstimate::new(
+                table,
+                filter,
+                candidates,
+                sample.len() + self.tail.rows.len(),
+            )
+        };
+        if let Some(est) = &mut estimate {
+            est.narrow(self, table.row_format, candidates)?;
+        }
         let avg_row_bytes = if row_count > 0 {
             let total: u64 = sample.iter().take(100).map(|v| v.len() as u64).sum();
             let sampled = sample.len().min(100) as u64;
@@ -212,14 +256,7 @@ impl TableSample {
                 }
             }
         }
-        let counts = estimate
-            .map(|est| {
-                est.counts
-                    .into_iter()
-                    .map(|(expr, rows)| (expr.clone(), rows))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let counts = estimate.map(ScanEstimate::finish);
         let mut histograms = Vec::new();
         if collect_histograms && !sample.is_empty() {
             for col in &table.columns {
@@ -283,28 +320,35 @@ impl TailSample {
     }
 }
 
+// Count range checks, independently of the full WHERE predicate.
+const RANGE_CHECKS: usize = 8 * (PREFIX_ROWS + TAIL_ROWS);
+const PILOT_ROWS: usize = 32;
+
 struct ScanEstimate<'a> {
-    counts: Vec<(&'a WhereExpr, u64)>,
+    counts: Vec<(Option<u32>, &'a WhereExpr, u64)>,
     types: ColumnTypeMap,
     needs_histograms: bool,
+    pruned: HashSet<u32>,
 }
 
 impl<'a> ScanEstimate<'a> {
     fn new(
         table: &TableDef,
         filter: Option<&'a WhereExpr>,
-        candidates: &'a [(&crate::secondary_index::IndexDefinition, WhereExpr)],
+        candidates: &'a [IndexOption<'_>],
+        rows: usize,
     ) -> Option<Self> {
         let mut counts = Vec::new();
         let mut needs_histograms = false;
-        for expr in filter
-            .into_iter()
-            .chain(candidates.iter().map(|(_, bounds)| bounds))
-        {
-            if !can_sample(expr, &mut 32) {
+        for (id, expr) in filter.into_iter().map(|expr| (None, expr)).chain(
+            candidates
+                .iter()
+                .map(|(idx, bounds)| (Some(idx.id), bounds)),
+        ) {
+            if can_sample(expr, &mut 32) || (id.is_none() && can_sample_comparisons(expr, rows)) {
+                counts.push((id, expr, 0));
+            } else {
                 needs_histograms = true;
-            } else if !counts.iter().any(|(prev, _)| *prev == expr) {
-                counts.push((expr, 0));
             }
         }
         if counts.is_empty() {
@@ -318,11 +362,101 @@ impl<'a> ScanEstimate<'a> {
                 .map(|c| (c.name.clone(), c.col_type.clone()))
                 .collect(),
             needs_histograms,
+            pruned: HashSet::new(),
         })
     }
 
+    fn finish(self) -> ScanCounts {
+        let mut result = ScanCounts {
+            pruned: self.pruned,
+            ..ScanCounts::default()
+        };
+        for (id, expr, rows) in self.counts {
+            if let Some(id) = id {
+                result.index_rows.insert(id, rows);
+            } else {
+                result.filter = Some((expr.clone(), rows));
+            }
+        }
+        result
+    }
+
+    fn narrow(
+        &mut self,
+        sample: &TableSample,
+        format: crate::catalog::RowFormat,
+        candidates: &[IndexOption<'_>],
+    ) -> Result<(), String> {
+        let remaining = sample.row_count - sample.prefix.len() as u64;
+        if sample.tail.rows.len() < remaining.min(32) as usize {
+            return Ok(());
+        }
+        let rows = sample.prefix.len() + sample.tail.rows.len();
+        let n = self.counts.iter().filter(|(id, _, _)| id.is_some()).count();
+        if rows.saturating_mul(n) <= RANGE_CHECKS {
+            return Ok(());
+        }
+        let draws = (RANGE_CHECKS / 4 / n).min(PILOT_ROWS);
+        if draws == 0 {
+            self.needs_histograms = true;
+            self.counts.retain(|(id, _, _)| id.is_none());
+            return Ok(());
+        }
+
+        let mut rng = SmallRng::seed_from_u64(1);
+        let mut prefix: Vec<_> = sample.prefix.iter().collect();
+        let mut tail: Vec<_> = sample.tail.rows.iter().map(|(_, _, value)| value).collect();
+        prefix.shuffle(&mut rng);
+        tail.shuffle(&mut rng);
+        prefix.truncate(draws);
+        tail.truncate(draws);
+        let mut scores = HashMap::<u32, u64>::new();
+        for (values, population) in [
+            (prefix.as_slice(), sample.prefix.len() as u64),
+            (tail.as_slice(), remaining),
+        ] {
+            if values.is_empty() {
+                continue;
+            }
+            for value in values {
+                crate::volcano::check_query_deadline()?;
+                let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(value, format)
+                else {
+                    self.counts.clear();
+                    self.needs_histograms = true;
+                    return Ok(());
+                };
+                for (id, expr, hits) in &mut self.counts {
+                    if id.is_some() {
+                        *hits += u64::from(try_eval_where_typed(&row, expr, &self.types)?);
+                    }
+                }
+            }
+            for (id, _, hits) in &mut self.counts {
+                if let Some(id) = id {
+                    *scores.entry(*id).or_default() +=
+                        project(population, *hits, values.len() as u64);
+                    *hits = 0;
+                }
+            }
+        }
+        let mut ranked: Vec<_> = candidates
+            .iter()
+            .filter_map(|(idx, _)| scores.get(&idx.id).map(|score| (*score, &idx.name, idx.id)))
+            .collect();
+        let finalists = (RANGE_CHECKS - (prefix.len() + tail.len()) * n) / rows;
+        if ranked.len() > finalists {
+            ranked.select_nth_unstable(finalists);
+            self.pruned
+                .extend(ranked[finalists..].iter().map(|(_, _, id)| *id));
+            self.counts
+                .retain(|(id, _, _)| id.is_none_or(|id| !self.pruned.contains(&id)));
+        }
+        Ok(())
+    }
+
     fn observe(&mut self, row: &Row) -> Result<(), String> {
-        for (expr, count) in &mut self.counts {
+        for (_, expr, count) in &mut self.counts {
             *count += u64::from(try_eval_where_typed(row, expr, &self.types)?);
         }
         Ok(())
@@ -350,13 +484,32 @@ impl<'a> ScanEstimate<'a> {
             self.observe(&row)?;
         }
         // Only the tail is sampled. The prefix contributes its actual count.
-        for (_, hits) in &mut self.counts {
-            let projected = (u128::from(remaining) * u128::from(*hits) + u128::from(count / 2))
-                / u128::from(count);
-            *hits = projected as u64;
+        for (_, _, hits) in &mut self.counts {
+            *hits = project(remaining, *hits, count);
         }
         Ok(Some(self))
     }
+}
+
+fn project(population: u64, hits: u64, count: u64) -> u64 {
+    ((u128::from(population) * u128::from(hits) + u128::from(count / 2)) / u128::from(count)) as u64
+}
+
+// Count comparisons instead of syntax nodes for a conjunction of cheap bounds.
+fn can_sample_comparisons(expr: &WhereExpr, rows: usize) -> bool {
+    let mut left = (32 * (PREFIX_ROWS + TAIL_ROWS) / rows.max(1)).min(128);
+    let mut stack = vec![expr];
+    while let Some(term) = stack.pop() {
+        match term {
+            WhereExpr::And(a, b) if stack.len() + 2 <= left => {
+                stack.push(a);
+                stack.push(b);
+            }
+            WhereExpr::Comparison { .. } if left > 0 && can_sample(term, &mut 1) => left -= 1,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn can_sample(expr: &WhereExpr, budget: &mut usize) -> bool {
@@ -422,6 +575,20 @@ mod tests {
 
     #[test]
     fn cache_hit_rechecks_backfill_before_revision_publication() {
+        check_replica_insert(true, true);
+    }
+
+    #[test]
+    fn cache_miss_rechecks_backfill_before_revision_publication() {
+        check_replica_insert(false, true);
+    }
+
+    #[test]
+    fn cache_miss_does_not_repeat_a_scan_for_a_newer_write() {
+        check_replica_insert(false, false);
+    }
+
+    fn check_replica_insert(warm: bool, backfill: bool) {
         use std::sync::{Mutex, mpsc::channel};
         use std::time::Duration;
         let (db, table, _dir) = sample_fixture();
@@ -429,9 +596,11 @@ mod tests {
         let seq = pin.sequence();
         let cache = SampleCache::default();
         let estimate = |sample: &TableSample| sample.estimate(&table, None, &[], false);
-        let first =
-            TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate).unwrap();
-        assert_eq!(first.row_count, 1);
+        if warm {
+            let first =
+                TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate).unwrap();
+            assert_eq!(first.row_count, 1);
+        }
         let revision = db.history_revision();
         let (visible, wait_visible) = channel();
         let (resume, wait_resume) = channel();
@@ -452,35 +621,53 @@ mod tests {
             scope.spawn(move || {
                 wait_start.recv_timeout(timeout).unwrap();
                 writer
-                    .try_insert_replica_record(key, seq, 0, 0, 0, 0)
+                    .try_insert_replica_record(key, seq + u64::from(!backfill), 0, 0, 0, 0)
                     .unwrap();
             });
             let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
                 if sample.row_count == 1 {
                     start.send(()).unwrap();
                     wait_visible.recv_timeout(timeout).unwrap();
-                    assert_eq!(db.history_revision(), revision);
+                    assert_eq!(db.history_revision(), revision + u64::from(backfill));
                 }
                 estimate(sample)
             });
             resume.send(()).unwrap();
             result.unwrap()
         });
-        assert_eq!(result.row_count, 0);
+        assert_eq!(result.row_count, u64::from(!backfill));
         assert_eq!(cache.hits.get(), 0);
-        assert_ne!(db.history_revision(), revision);
+        assert_eq!(db.history_revision(), revision + 2 * u64::from(backfill));
+        assert_eq!(cache.entries.borrow().len(), usize::from(warm));
+        for expected_hits in [0, 1] {
+            let fresh =
+                TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate).unwrap();
+            assert_eq!(fresh.row_count, u64::from(!backfill));
+            assert_eq!(cache.hits.get(), expected_hits);
+        }
     }
 
     #[test]
     fn cache_hit_rechecks_replaced_roots_before_returning() {
+        check_replaced_roots(true);
+    }
+
+    #[test]
+    fn cache_miss_rechecks_replaced_roots_before_returning() {
+        check_replaced_roots(false);
+    }
+
+    fn check_replaced_roots(warm: bool) {
         let (db, table, _dir) = sample_fixture();
         let pin = db.snapshot_guard();
         let seq = pin.sequence();
         let cache = SampleCache::default();
-        TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
-            sample.estimate(&table, None, &[], false)
-        })
-        .unwrap();
+        if warm {
+            TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
+                sample.estimate(&table, None, &[], false)
+            })
+            .unwrap();
+        }
         let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -494,6 +681,103 @@ mod tests {
         });
         assert!(matches!(result, Err(error) if error.contains("storage statistics scan failed")));
         assert_eq!(cache.hits.get(), 0);
+    }
+
+    #[test]
+    fn cross_sequence_reuse_stops_at_the_memtable_budget() {
+        let (db, table, _dir) = sample_fixture();
+        let mut batch = crate::WriteBatch::new();
+        for i in 2..=1025 {
+            batch
+                .set(
+                    &format!("{}{i}", table.row_prefix()),
+                    r#"{"id":"2"}"#.into(),
+                )
+                .unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        let cache = SampleCache::default();
+        let count = || {
+            let snapshot = db.snapshot_guard();
+            let stats = TableSample::load(
+                &table,
+                &db,
+                snapshot.sequence(),
+                128,
+                Some(&cache),
+                false,
+                |sample| sample.estimate(&table, None, &[], false),
+            )
+            .unwrap();
+            assert_eq!(stats.row_count, 1025);
+        };
+        count();
+        count();
+        assert_eq!(cache.hits.get(), 1);
+        let mut batch = crate::WriteBatch::new();
+        batch.set("other", "another value".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        count();
+        assert_eq!(cache.hits.get(), 1);
+    }
+
+    #[test]
+    fn range_budget_weights_the_tail_and_breaks_ties_by_name() {
+        use crate::secondary_index::{
+            CURRENT_INDEX_ENCODING_VERSION, IndexDefinition, IndexFieldType, IndexNamespace,
+        };
+
+        let (_db, table, _dir) = sample_fixture();
+        let mut sample = TableSample {
+            prefix: vec![r#"{"id":"0"}"#.into(); 1000],
+            tail: TailSample::new(),
+            row_count: 10_000,
+            truncated: false,
+        };
+        for _ in 0..9000 {
+            sample.tail.push(r#"{"id":"1"}"#.into());
+        }
+        for (n, finalists) in [(2, 2), (8, 8), (9, 7), (24, 6), (104, 4), (3000, 0)] {
+            let indexes = (0..n)
+                .map(|id| IndexDefinition {
+                    id,
+                    name: format!("i{id:04}"),
+                    collection: table.name.clone(),
+                    fields: vec![("id".into(), IndexFieldType::Integer)],
+                    unique: false,
+                    encoding_version: CURRENT_INDEX_ENCODING_VERSION,
+                    namespace: IndexNamespace::Sql,
+                })
+                .collect::<Vec<_>>();
+            let mut options = indexes
+                .iter()
+                .map(|index| {
+                    (
+                        index,
+                        WhereExpr::Comparison {
+                            column: "id".into(),
+                            op: CmpOp::Eq,
+                            value: SqlValue::Text(if index.id == n - 1 { "0" } else { "1" }.into()),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            for _ in 0..2 {
+                let stats = sample.estimate(&table, None, &options, false).unwrap();
+                let counts = stats.counts.unwrap();
+                assert_eq!(counts.index_rows.len(), finalists, "n={n}");
+                if finalists == 0 {
+                    assert!(counts.pruned.is_empty());
+                } else {
+                    assert_eq!(counts.index_rows[&(n - 1)], 1000);
+                    assert_eq!(counts.pruned.len(), n as usize - finalists);
+                    for id in 0..(finalists - 1) as u32 {
+                        assert_eq!(counts.index_rows[&id], 9000);
+                    }
+                }
+                options.reverse();
+            }
+        }
     }
 
     #[test]
@@ -541,7 +825,8 @@ mod tests {
         }
         let filter = WhereExpr::IsNotNull("v".into());
         let estimate = ScanEstimate {
-            counts: vec![(&filter, 0)],
+            counts: vec![(None, &filter, 0)],
+            pruned: HashSet::new(),
             types: ColumnTypeMap::new(),
             needs_histograms: false,
         };
@@ -549,7 +834,7 @@ mod tests {
             .with_tail(&tail, u64::MAX, crate::catalog::RowFormat::Typed)
             .unwrap()
             .unwrap();
-        assert_eq!(projected.counts[0].1, u64::MAX);
+        assert_eq!(projected.counts[0].2, u64::MAX);
     }
 
     #[test]
@@ -559,7 +844,8 @@ mod tests {
         assert!(tail.rows.is_empty());
         let filter = WhereExpr::IsNull("v".to_string());
         let estimate = ScanEstimate {
-            counts: vec![(&filter, 0)],
+            counts: vec![(None, &filter, 0)],
+            pruned: HashSet::new(),
             types: ColumnTypeMap::new(),
             needs_histograms: false,
         };

@@ -45,7 +45,6 @@
     clippy::too_long_first_doc_paragraph,
     clippy::too_many_lines,
     clippy::uninlined_format_args,
-    clippy::unnecessary_wraps,
     clippy::unreadable_literal,
     clippy::unused_self,
     clippy::use_self,

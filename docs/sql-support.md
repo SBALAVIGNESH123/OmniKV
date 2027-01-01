@@ -103,25 +103,31 @@ transaction, exactly like PostgreSQL's transactional DDL.
 ## Planner contract
 
 The optimizer prefers a compatible primary-key lookup. For other filtered
-scans it compares a sequential scan with up to eight ready, single-column
-SQL indexes. To limit sampling work it considers equality bounds first,
-then two-sided ranges, then one-sided ranges. Within each group it uses
-index name order. This limit can exclude a more selective index. It bounds
-the number of ranges sampled. The planner still examines index metadata
-and constructs bounds for eligible comparisons before choosing eight.
+scans it compares a sequential scan with ready, single-column SQL indexes.
+It groups comparisons joined by AND by column. Equivalent indexes on the
+same column with the same field type and encoding share one candidate.
 
-The planner estimates each index's inclusive range independently. It
-uses sample counts where available and falls back to column statistics
-or default selectivity for missing counts. Even when the full filter is
-too complex to sample, its individual index ranges may still be measurable.
-The lowest estimated cost wins. Ties favor a sequential scan, then the
-first index by name. An empty table has zero sequential scan cost.
+The planner budgets 10,048 sampled index range checks per table. When
+the retained rows and ranges fit, it measures all eligible ranges on
+every retained row. Otherwise it ranks ranges on a repeatable selection
+of up to 32 rows each from the prefix and tail, weighting each part by
+its population. The remaining budget determines how many ranges it
+measures on the full sample. A selective index can be missed if this
+first pass ranks it too low. The budget covers range evaluations only.
+Catalog reads, bound construction, the full filter and table counting
+are separate work.
+
+When even one initial draw per part exceeds the first-pass allocation,
+the planner skips range sampling. Unsampled bounds use column statistics
+or default selectivity. Ties favor a sequential scan, then the first
+index by name and ID. An empty table has zero estimated scan rows and
+zero sequential scan cost.
 
 The executor can fall back to a sequential scan when a transaction has
 staged writes or an index is unavailable at the read snapshot. Check the
 scan line in `EXPLAIN ANALYZE` for the path actually used.
 
-Primary-key equality gets a one-row estimate when a direct lookup is safe.
+A direct primary-key lookup estimates one row on a nonempty table.
 If the key needs a compatibility scan, the planner estimates the filter
 like any other scan. This includes integer keys, where different stored
 representations can compare equal.
@@ -133,8 +139,24 @@ with `qty = 4` and discard them. The row estimate used to size a join counts
 only the expected output. A filtered sequential scan costs 1.1 units per
 table row. An index scan costs 1 unit plus 1.35 per candidate. For example,
 on a 100-row table a range covering 99 rows costs more than a sequential
-scan, even if another condition leaves one result. These weights do not
-predict elapsed time or account for early termination under LIMIT.
+scan, even if another condition leaves one result.
+
+For a simple streaming SELECT with LIMIT, the planner prices a sequential
+scan by the expected rows visited to produce LIMIT plus OFFSET matches.
+It assumes matches are evenly distributed. Clustering near the end can
+make this optimistic. Index scans fetch all candidates up front. Sorts,
+joins, groups, aggregates, HAVING and windows receive no discount. These
+costs are relative weights, not elapsed times.
+
+To compare forced paths on local data, run
+
+```sh
+cargo test --locked -p omnikv-engine --test sql_maturity_matrix compare_scan_costs -- --ignored --nocapture
+```
+
+This diagnostic checks results and reports candidate counts and median
+scan times for evenly spread and clustered matches. It has no timing
+threshold. Use a release build for performance studies.
 
 ### Filtered row estimates
 
@@ -155,6 +177,10 @@ The planner adds the observed matches in the first part to an estimate
 for the remaining rows. A fixed seed makes repeated plans reproducible
 for the same input order on the same build.
 
+A conjunction of simple comparisons can use up to 128 terms if the
+retained sample fits a separate budget of 40,192 comparison checks.
+Other supported expressions use a 32-node limit.
+
 If fewer than 32 later rows fit and some were omitted, the planner
 falls back to heuristics. It does the same for complex filters, LIKE
 and an optional sample that cannot be decoded. The fallback uses
@@ -166,19 +192,24 @@ comparison at 33% of non-NULL rows, so rare ranges can be overestimated.
 
 A reused embedded `SqlExecutor` keeps up to two complete statistics
 samples for autocommit reads, evicting the oldest first. It retains at most
-640 KiB of encoded row values plus metadata and allocation overhead. A hit
-requires the same table identity, MVCC sequence, storage roots and history
-revision. A write to another table can invalidate a sample. A replica
-backfill, sequence reset or storage replacement can invalidate it even
-when the sequence is unchanged. Cycling through three tables can evict
-each sample before it is reused.
+640 KiB of encoded row values plus metadata and allocation overhead.
+A hit requires the same table identity, storage roots and history
+revision. Cycling through three tables can evict each sample before reuse.
+
+After an unrelated write, a sample taken at the latest sequence can
+still be used if the mutable memtable has no newer version for the
+table, including tombstones. The planner gives up after checking 1,024
+versions. A replica backfill or sequence rewind disables this reuse
+across sequences for the rest of the open database's lifetime. Reuse
+at the same sequence remains possible.
 
 After evaluating a cached sample, the planner tries to take the storage
-write mutex briefly to recheck the roots and history revision. Replica
-backfills hold that mutex until the revision is published. If validation
-fails or the mutex is busy, the planner reads storage once and skips
-caching that retry. It uses the same check before admitting a new sample.
-No scan or predicate evaluation holds the mutex for cache validation.
+write mutex briefly to recheck the roots and history revision. If that
+fails, it reads storage once and skips caching that retry. It also
+retries a fresh sample once if the roots or history changed during the
+read or evaluation. A busy writer alone prevents cache admission without
+forcing a second fresh scan. No scan or predicate evaluation holds the
+mutex for cache validation.
 
 The planner checks each new predicate against the retained values. It
 does not cache result rows or a selected access path. A miss still needs

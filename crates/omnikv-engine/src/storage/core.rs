@@ -3083,6 +3083,25 @@ pub struct StorageRoots {
 }
 
 impl StorageRoots {
+    /// Only valid when the same roots span both snapshots and history has not changed.
+    pub(crate) fn prefix_unchanged_since(&self, prefix: &str, seq: u64) -> bool {
+        let Some(end) = OmniKV::prefix_successor_str(prefix) else {
+            return false;
+        };
+        let start = (prefix.as_bytes().to_vec(), Reverse(u64::MAX));
+        let end = (end.into_bytes(), Reverse(u64::MAX));
+        let mut budget = 1024;
+        for shard in self.memtable.iter() {
+            for entry in shard.range(start.clone()..end.clone()) {
+                if budget == 0 || entry.key().1.0 > seq {
+                    return false;
+                }
+                budget -= 1;
+            }
+        }
+        true
+    }
+
     fn merge_sources(&self) -> usize {
         (1 + self.frozen_memtables.len()) * NUM_SHARDS
             + self.sstables.len()
@@ -5195,14 +5214,21 @@ impl OmniKV {
         Ok(())
     }
 
-    fn mark_history_changed(&self) {
+    fn mark_history_changed(&self, increment: u64) {
         self.base_history_changed.store(true, Ordering::Relaxed);
-        self.history_revision.fetch_add(1, Ordering::Release);
+        self.history_revision
+            .fetch_add(increment, Ordering::Release);
     }
 
     /// Backfills and sequence resets can change what an existing sequence sees.
     pub(crate) fn history_revision(&self) -> u64 {
         self.history_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn sample_history_changed(&self, roots: &Weak<StorageRoots>, revision: u64) -> bool {
+        revision & 1 != 0
+            || self.history_revision() != revision
+            || roots.as_ptr() != Arc::as_ptr(&self.roots.load())
     }
 
     /// Replica insertion holds write_mutex from before the memtable change
@@ -5211,7 +5237,7 @@ impl OmniKV {
         let Ok(_write) = self.write_mutex.try_lock() else {
             return false;
         };
-        self.history_revision() == revision && roots.as_ptr() == Arc::as_ptr(&self.roots.load())
+        !self.sample_history_changed(roots, revision)
     }
 
     /// Sets the next sequence number. Moving it backwards invalidates a pending base merge.
@@ -5224,7 +5250,7 @@ impl OmniKV {
             .lock()
             .expect("sequence reset lock poisoned");
         if seq < self.global_seq.swap(seq, Ordering::SeqCst) {
-            self.mark_history_changed();
+            self.mark_history_changed(2);
         }
     }
 
@@ -5368,13 +5394,19 @@ impl OmniKV {
         }
         let shard = shard_idx(&key);
         let memtable = self.roots.load().memtable.clone();
+        // An odd revision spans the interval when a backfill can change a pinned read.
+        let backfill = seq < self.global_seq.load(Ordering::SeqCst);
+        if backfill {
+            self.history_revision.fetch_add(1, Ordering::AcqRel);
+        }
         memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
         #[cfg(test)]
         if let Some(hook) = self.after_replica_insert.get() {
             hook();
         }
-        if seq < self.global_seq.fetch_max(seq + 1, Ordering::SeqCst) {
-            self.mark_history_changed();
+        self.global_seq.fetch_max(seq + 1, Ordering::SeqCst);
+        if backfill {
+            self.mark_history_changed(1);
         }
         Ok(())
     }

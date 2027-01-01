@@ -645,8 +645,8 @@ impl RowIterator for IndexScanIter {
     }
 }
 
-pub(crate) fn index_bounds(
-    predicate: Option<&WhereExpr>,
+pub(crate) fn index_bounds<'a>(
+    predicates: impl IntoIterator<Item = &'a WhereExpr>,
     table_name: &str,
     field: &str,
     field_type: &crate::secondary_index::IndexFieldType,
@@ -777,7 +777,7 @@ pub(crate) fn index_bounds(
             _ => {}
         }
     }
-    if let Some(predicate) = predicate {
+    for predicate in predicates {
         visit(
             predicate,
             table_name,
