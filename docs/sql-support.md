@@ -102,12 +102,20 @@ transaction, exactly like PostgreSQL's transactional DDL.
 
 ## Planner contract
 
-The optimizer turns SQL ASTs into physical plan nodes. Current single-table
-access choices are:
+The optimizer prefers a compatible primary-key lookup. For other filtered
+scans it compares a sequential scan with up to eight ready, single-column
+SQL indexes. To limit sampling work it considers equality bounds first,
+then two-sided ranges, then one-sided ranges. Within each group it uses
+index name order. This limit can exclude a more selective index. It bounds
+the number of ranges sampled. The planner still examines index metadata
+and constructs bounds for eligible comparisons before choosing eight.
 
-- `PkLookup` for a compatible equality predicate on the declared primary key
-- `IndexScan` for eligible comparisons on the first field of a ready SQL index
-- `SeqScan` when no primary-key or secondary-index access path applies
+The planner estimates each index's inclusive range independently. It
+uses sample counts where available and falls back to column statistics
+or default selectivity for missing counts. Even when the full filter is
+too complex to sample, its individual index ranges may still be measurable.
+The lowest estimated cost wins. Ties favor a sequential scan, then the
+first index by name. An empty table has zero sequential scan cost.
 
 The executor can fall back to a sequential scan when a transaction has
 staged writes or an index is unavailable at the read snapshot. Check the
@@ -122,7 +130,11 @@ For a secondary index, the scan cost includes a seek, walking the matching
 index entries, fetching candidate rows and checking the filter. Index bounds
 are inclusive, so even a strict comparison such as `qty > 4` can fetch rows
 with `qty = 4` and discard them. The row estimate used to size a join counts
-only the expected output. Cost units are relative and do not predict time.
+only the expected output. A filtered sequential scan costs 1.1 units per
+table row. An index scan costs 1 unit plus 1.35 per candidate. For example,
+on a 100-row table a range covering 99 rows costs more than a sequential
+scan, even if another condition leaves one result. These weights do not
+predict elapsed time or account for early termination under LIMIT.
 
 ### Filtered row estimates
 
@@ -149,6 +161,31 @@ and an optional sample that cannot be decoded. The fallback uses
 distinct counts for equality and NULL fractions from the initial
 sample, which can reflect key ordering. It estimates a single range
 comparison at 33% of non-NULL rows, so rare ranges can be overestimated.
+
+### Reusing samples
+
+A reused embedded `SqlExecutor` keeps up to two complete statistics
+samples for autocommit reads, evicting the oldest first. It retains at most
+640 KiB of encoded row values plus metadata and allocation overhead. A hit
+requires the same table identity, MVCC sequence, storage roots and history
+revision. A write to another table can invalidate a sample. A replica
+backfill, sequence reset or storage replacement can invalidate it even
+when the sequence is unchanged. Cycling through three tables can evict
+each sample before it is reused.
+
+After evaluating a cached sample, the planner tries to take the storage
+write mutex briefly to recheck the roots and history revision. Replica
+backfills hold that mutex until the revision is published. If validation
+fails or the mutex is busy, the planner reads storage once and skips
+caching that retry. It uses the same check before admitting a new sample.
+No scan or predicate evaluation holds the mutex for cache validation.
+
+The planner checks each new predicate against the retained values. It
+does not cache result rows or a selected access path. A miss still needs
+a full counting pass for unrestricted queries. A hit skips that pass, so
+it does not check unread storage for new I/O faults. Explicit snapshots,
+transactions and PgWire work budgets bypass the cache. A scan that sees
+an expiring value or crosses the prefix byte limit cannot populate it.
 
 Storage read failures, malformed rows in the initial sample and malformed
 rows reached during execution still return errors.
