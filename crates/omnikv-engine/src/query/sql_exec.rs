@@ -976,14 +976,14 @@ impl SqlExecutor {
                     }
                 });
                 let plan_indexes = (!has_staged_rows).then_some(&index_catalog);
-                let stats = crate::optimizer::gather_table_stats_at(
+                let optimizer = crate::optimizer::gather_table_stats_at(
                     tables,
                     plan_indexes,
                     &self.db,
                     self.statement_read_seq(),
                     128,
+                    Some(inner),
                 )?;
-                let optimizer = crate::optimizer::Optimizer::new(stats);
                 let plan = optimizer.optimize(inner)?;
                 lines.extend(plan.to_string().lines().map(str::to_owned));
                 if having.is_some() {
@@ -2261,14 +2261,14 @@ impl SqlExecutor {
                 index_catalog.apply_overlay(overlay);
             }
         });
-        let stats = crate::optimizer::gather_table_stats_at(
+        let optimizer = crate::optimizer::gather_table_stats_at(
             tables,
             Some(&index_catalog),
             &self.db,
             self.statement_read_seq(),
             effective_limit.unwrap_or(128).clamp(1, 128),
+            Some(&stmt),
         )?;
-        let optimizer = crate::optimizer::Optimizer::new(stats);
 
         match optimizer.optimize(&stmt) {
             Ok(plan) => {
@@ -4400,6 +4400,43 @@ mod tests {
             Ok(ExecResult::Rows { rows, .. }) => rows,
             _ => panic!("expected rows for {sql:?}"),
         }
+    }
+
+    #[test]
+    fn pgwire_truncated_statistics_do_not_extrapolate_a_sorted_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+        let values = (1000..1160)
+            .map(|id| format!("({id}, {})", i32::from(id < 1128)))
+            .collect::<Vec<_>>()
+            .join(",");
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, flag INTEGER)".to_owned(),
+            format!("INSERT INTO t VALUES {values}"),
+        ] {
+            exec.execute(&parse_sql(&sql).unwrap()).unwrap();
+        }
+        let sql = "EXPLAIN ANALYZE SELECT id FROM t WHERE flag = 1";
+        let scan = |expected| {
+            let plan = rows(&exec, sql);
+            assert!(
+                plan.iter()
+                    .flatten()
+                    .flatten()
+                    .any(|line| line.contains(&format!(
+                        "Scan on t (est. rows={expected}, actual rows=128,"
+                    ))),
+                "{plan:?}"
+            );
+        };
+        scan(128);
+        exec.set_result_budget(10000, 32 * 1024 * 1024);
+        scan(100);
     }
 
     #[test]

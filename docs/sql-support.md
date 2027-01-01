@@ -15,12 +15,12 @@ testing. It is not yet a complete PostgreSQL, MySQL, or SQLite replacement.
 | Table DDL | `CREATE TABLE`, `CREATE TABLE IF NOT EXISTS`, `DROP TABLE`, `DROP TABLE IF EXISTS`, `SHOW TABLES` | Table definitions are stored through the catalog layer. |
 | Inserts | `INSERT INTO table (...) VALUES (...)` | Single-row and multi-row `VALUES` are supported by the parser and executor. |
 | Reads | `SELECT *`, named columns, qualified columns, `FROM table` | Single-table reads are the most mature path. |
-| Predicates | `=`, `!=`, `<>`, `>`, `<`, `>=`, `<=`, `LIKE`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `IN (...)` | Predicates are represented in the AST and are regression-tested. |
+| Predicates | `=`, `!=`, `<>`, `>`, `<`, `>=`, `<=`, `LIKE`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`, `IN (...)` | Execution tests check typed comparisons, escaped patterns and three-valued logic. Only TRUE passes a filter. |
 | Ordering and pagination | `ORDER BY`, `ORDER BY ... DESC`, `LIMIT`, `OFFSET` | Pagination behavior is covered by integration tests. |
-| Aggregates | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING` | Aggregate parsing and common execution paths are tested. |
-| Joins | `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN` | Join planning uses hash-join plan nodes. Complex multi-join optimization is still future work. |
+| Aggregates | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING` | Execution tests check NULL handling, integer sums, typed extrema and HAVING before LIMIT. |
+| Joins | `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN` | Two-table hash joins. Execution tests check qualified columns and unmatched rows with either build side. |
 | Set operations | `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT` | Parsed into the SQL AST and covered by SQL feature tests. |
-| Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK` with `OVER (ORDER BY ...)` | Basic parsing and execution paths are covered by SQL feature tests. |
+| Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK` with `OVER (ORDER BY ...)` | Execution tests check ties, multiple window orderings and the final query ordering. |
 | Explain | `EXPLAIN`, `EXPLAIN ANALYZE` | Supports table queries, literal projections and set operations. Only queries may be analyzed. |
 | Mutations | `UPDATE ... SET ... WHERE ...`, `DELETE FROM ... WHERE ...` | Common single-table mutation paths are covered by integration tests. |
 
@@ -105,15 +105,63 @@ transaction, exactly like PostgreSQL's transactional DDL.
 The optimizer turns SQL ASTs into physical plan nodes. Current single-table
 access choices are:
 
-- `PkLookup` for equality predicates on `id`
-- `IndexScan` when table statistics contain a matching secondary index prefix
+- `PkLookup` for a compatible equality predicate on the declared primary key
+- `IndexScan` for eligible comparisons on the first field of a ready SQL index
 - `SeqScan` when no primary-key or secondary-index access path applies
 
-The cost model uses table row-count estimates, average row size, simple
-predicate selectivity, and index metadata. It is deliberately lightweight today;
-future work should make selectivity estimates histogram-aware across more
-predicate types and should connect `IndexScan` execution directly to the
-secondary-index lookup APIs.
+The executor can fall back to a sequential scan when a transaction has
+staged writes or an index is unavailable at the read snapshot. Check the
+scan line in `EXPLAIN ANALYZE` for the path actually used.
+
+Primary-key equality gets a one-row estimate when a direct lookup is safe.
+If the key needs a compatibility scan, the planner estimates the filter
+like any other scan. This includes integer keys, where different stored
+representations can compare equal.
+
+For a secondary index, the scan cost includes a seek, walking the matching
+index entries, fetching candidate rows and checking the filter. Index bounds
+are inclusive, so even a strict comparison such as `qty > 4` can fetch rows
+with `qty = 4` and discard them. The row estimate used to size a join counts
+only the expected output. Cost units are relative and do not predict time.
+
+### Filtered row estimates
+
+The planner estimates each scan at the statement's read sequence. For
+simple comparisons, NULL checks, short IN lists and boolean combinations,
+it evaluates the whole scan predicate on the same rows. This accounts for
+correlation between columns, such as a region and its postal codes. The
+estimated sizes help choose which input to build a hash table from.
+
+The statistics scan keeps an initial sample until it reaches 1,000 rows
+or 256 KiB of keys and values. The last row can cross the byte threshold.
+When the scan continues to count the table, it also samples up to 256
+later rows with a separate 64 KiB limit on retained encoded values.
+The widest row seen after the initial sample determines how many slots
+fit. All rows in that part compete for the same slots by random priority,
+regardless of their own size. A single wide row can reduce the sample.
+The planner adds the observed matches in the first part to an estimate
+for the remaining rows. A fixed seed makes repeated plans reproducible
+for the same input order on the same build.
+
+If fewer than 32 later rows fit and some were omitted, the planner
+falls back to heuristics. It does the same for complex filters, LIKE
+and an optional sample that cannot be decoded. The fallback uses
+distinct counts for equality and NULL fractions from the initial
+sample, which can reflect key ordering. It estimates a single range
+comparison at 33% of non-NULL rows, so rare ranges can be overestimated.
+
+Storage read failures, malformed rows in the initial sample and malformed
+rows reached during execution still return errors.
+
+PgWire limits statistics reads to at most 128 rows and can stop earlier
+for a small LIMIT or the byte threshold. If that budget stops the scan,
+the planner uses the default table size of 1,000 and heuristic selectivity.
+It does not extrapolate from the first keys. Estimates have a one-row floor.
+They can miss rare values and exclude staged writes. Execution still
+checks the predicate on the transaction's visible rows.
+
+Compare estimated and actual scan rows without LIMIT when testing accuracy.
+The join output and number of groups still use separate heuristics.
 
 ## Unsupported or limited SQL
 
@@ -140,6 +188,11 @@ The SQL contract is guarded by:
 - prepared plan-cache invalidation tests
 - SQL integration tests for pagination, aggregation, joins, window functions,
   mutations, and set operations
+
+The [SQL maturity tests](../crates/omnikv-engine/tests/sql_maturity_matrix.rs)
+compare plans and results across skewed data, snapshots and access paths.
+The [SQL oracle](../crates/omnikv-engine/tests/sqlancer_oracle.rs) checks
+generated predicates and indexed queries against independent expectations.
 
 Every new SQL feature should update this matrix and add either an execution
 test or an explicit parser/planner regression test.

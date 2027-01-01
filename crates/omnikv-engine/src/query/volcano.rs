@@ -645,7 +645,7 @@ impl RowIterator for IndexScanIter {
     }
 }
 
-fn index_bounds(
+pub(crate) fn index_bounds(
     predicate: Option<&WhereExpr>,
     table_name: &str,
     field: &str,
