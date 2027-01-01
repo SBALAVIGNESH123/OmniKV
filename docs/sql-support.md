@@ -125,15 +125,27 @@ The statistics scan keeps an initial sample until it reaches 1,000 rows
 or 256 KiB of keys and values. The last row can cross the byte threshold.
 When the scan continues to count the table, it also samples up to 256
 later rows with a separate 64 KiB limit on retained encoded values.
-It adds the observed matches in the first part to an estimate for the
-remaining rows. The sample uses a fixed seed so unchanged input in the
-same order gives repeatable results on the same build.
+The widest row seen after the initial sample determines how many slots
+fit. All rows in that part compete for the same slots by random priority,
+regardless of their own size. A single wide row can reduce the sample.
+The planner adds the observed matches in the first part to an estimate
+for the remaining rows. A fixed seed makes repeated plans reproducible
+for the same input order on the same build.
+
+If fewer than 32 later rows fit and some were omitted, the planner
+falls back to heuristics. It does the same for complex filters, LIKE
+and an optional sample that cannot be decoded. The fallback uses
+distinct counts for equality and NULL fractions from the initial
+sample, which can reflect key ordering. It estimates a single range
+comparison at 33% of non-NULL rows, so rare ranges can be overestimated.
+
+Storage read failures, malformed rows in the initial sample and malformed
+rows reached during execution still return errors.
 
 PgWire limits statistics reads to at most 128 rows and can stop earlier
 for a small LIMIT or the byte threshold. If that budget stops the scan,
 the planner uses the default table size of 1,000 and heuristic selectivity.
-It does not extrapolate from the first keys. Complex filters, LIKE and
-insufficient samples also use heuristics. Estimates have a one-row floor.
+It does not extrapolate from the first keys. Estimates have a one-row floor.
 They can miss rare values and exclude staged writes. Execution still
 checks the predicate on the transaction's visible rows.
 

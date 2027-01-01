@@ -31,10 +31,11 @@ pub(super) fn sample_table(
         )
     };
     let mut cursor = db.prefix_cursor(&prefix, seq).map_err(scan_error)?;
-    let mut estimate = filter.and_then(|expr| ScanEstimate::new(table, expr));
+    let estimate = filter.and_then(|expr| ScanEstimate::new(table, expr));
     let mut tail = TailSample::new();
     let mut sample = Vec::new();
     let mut row_count = 0u64;
+    let mut truncated = false;
     let mut bytes = 0usize;
     loop {
         crate::volcano::check_query_deadline()?;
@@ -53,7 +54,7 @@ pub(super) fn sample_table(
         if crate::volcano::work_limited() && (sample.len() >= sample_limit || bytes >= 256 * 1024) {
             // A truncated prefix is not a table count. Use the planner fallback.
             row_count = DEFAULT_ROW_ESTIMATE;
-            estimate = None;
+            truncated = true;
             break;
         }
     }
@@ -76,6 +77,15 @@ pub(super) fn sample_table(
             },
         )
     };
+    let mut estimate = if truncated {
+        None
+    } else if let Some(est) = estimate {
+        est.with_tail(tail, row_count - sample.len() as u64, table.row_format)?
+    } else {
+        None
+    };
+    let collect_histograms =
+        collect_histograms || (!truncated && filter.is_some() && estimate.is_none());
     let mut columns = HashMap::<String, (HashSet<String>, usize)>::new();
     for value in &sample {
         crate::volcano::check_query_deadline()?;
@@ -93,10 +103,7 @@ pub(super) fn sample_table(
             }
         }
     }
-    let filtered_rows = match estimate {
-        Some(est) => est.finish(tail, row_count - sample.len() as u64, decode)?,
-        None => None,
-    };
+    let filtered_rows = estimate.map(|est| est.matches);
     let mut histograms = Vec::new();
     if collect_histograms && !sample.is_empty() {
         for col in &table.columns {
@@ -117,12 +124,11 @@ pub(super) fn sample_table(
     })
 }
 
-// Keep the lowest random priorities. A discarded row must never be
-// replaced by a higher priority just because the latter takes fewer bytes.
+// The widest row in the entire tail sets k, independently of which rows win.
 struct TailSample {
-    rows: BinaryHeap<(u64, String)>,
-    bytes: usize,
-    cutoff: u64,
+    rows: BinaryHeap<(u64, u64, String)>,
+    slots: usize,
+    seen: u64,
     rng: SmallRng,
 }
 
@@ -130,26 +136,33 @@ impl TailSample {
     fn new() -> Self {
         Self {
             rows: BinaryHeap::new(),
-            bytes: 0,
-            cutoff: u64::MAX,
+            slots: TAIL_ROWS,
+            seen: 0,
             rng: SmallRng::seed_from_u64(0),
         }
     }
 
     fn push(&mut self, value: String) {
-        let priority = self.rng.next_u64();
-        if priority >= self.cutoff {
+        self.slots = self.slots.min(TAIL_BYTES / value.len().max(1));
+        while self.rows.len() > self.slots {
+            self.rows.pop();
+        }
+        if self.slots == 0 {
             return;
         }
-        self.bytes += value.len();
-        self.rows.push((priority, value));
-        while self.bytes > TAIL_BYTES || self.rows.len() > TAIL_ROWS {
-            let Some((priority, value)) = self.rows.pop() else {
-                break;
-            };
-            self.cutoff = priority;
-            self.bytes -= value.len();
+        self.seen += 1;
+        let priority = self.rng.next_u64();
+        if self.rows.len() == self.slots {
+            if self
+                .rows
+                .peek()
+                .is_some_and(|(worst, _, _)| priority >= *worst)
+            {
+                return;
+            }
+            self.rows.pop();
         }
+        self.rows.push((priority, self.seen, value));
     }
 }
 
@@ -180,32 +193,33 @@ impl<'a> ScanEstimate<'a> {
         Ok(())
     }
 
-    fn finish(
-        self,
+    fn with_tail(
+        mut self,
         tail: TailSample,
         remaining: u64,
-        decode: impl Fn(&str) -> Result<Row, String>,
-    ) -> Result<Option<u64>, String> {
+        format: crate::catalog::RowFormat,
+    ) -> Result<Option<Self>, String> {
         if remaining == 0 {
-            return Ok(Some(self.matches));
+            return Ok(Some(self));
         }
         let count = tail.rows.len() as u64;
         if count < remaining.min(32) {
             return Ok(None);
         }
         let mut hits = 0u64;
-        for (_, value) in tail.rows {
+        for (_, _, value) in tail.rows {
             crate::volcano::check_query_deadline()?;
-            hits += u64::from(try_eval_where_typed(
-                &decode(&value)?,
-                self.filter,
-                &self.types,
-            )?);
+            // Optional sampling must not fail a LIMIT that stops before this row.
+            let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(&value, format) else {
+                return Ok(None);
+            };
+            hits += u64::from(try_eval_where_typed(&row, self.filter, &self.types)?);
         }
         // Only the tail is sampled. The prefix contributes its actual count.
         let projected =
             (u128::from(remaining) * u128::from(hits) + u128::from(count / 2)) / u128::from(count);
-        Ok(Some(self.matches + projected as u64))
+        self.matches += projected as u64;
+        Ok(Some(self))
     }
 }
 
@@ -252,18 +266,35 @@ mod tests {
             let mut tail = TailSample::new();
             for i in 0..10_000 {
                 tail.push(format!("{i}:{}", "x".repeat(i % 1024)));
-                assert!(tail.bytes <= TAIL_BYTES);
+                let bytes = tail.rows.iter().map(|(_, _, v)| v.len()).sum::<usize>();
+                assert!(bytes <= TAIL_BYTES);
                 assert!(tail.rows.len() <= TAIL_ROWS);
             }
-            assert_eq!(
-                tail.bytes,
-                tail.rows.iter().map(|(_, v)| v.len()).sum::<usize>()
-            );
             tail.rows.into_sorted_vec()
         };
         let first = sample();
         assert!((32..TAIL_ROWS).contains(&first.len()));
         assert_eq!(first, sample());
+    }
+
+    #[test]
+    fn sample_matches_sorted_priorities_even_when_the_widest_row_arrives_last() {
+        for (width, count) in [(128, TAIL_ROWS), (1024, 64), (2048, 32)] {
+            let mut rng = SmallRng::seed_from_u64(0);
+            let mut priorities = Vec::new();
+            let mut tail = TailSample::new();
+            for i in 1..=4096 {
+                let value = if i == 4096 {
+                    "x".repeat(width)
+                } else {
+                    i.to_string()
+                };
+                priorities.push((rng.next_u64(), i, value.clone()));
+                tail.push(value);
+            }
+            priorities.sort_unstable();
+            assert_eq!(tail.rows.into_sorted_vec(), priorities[..count]);
+        }
     }
 
     #[test]
@@ -275,13 +306,13 @@ mod tests {
         let estimate = ScanEstimate {
             filter: &filter,
             types: ColumnTypeMap::new(),
-            matches: 7,
+            matches: 0,
         };
-        assert_eq!(
+        assert!(
             estimate
-                .finish(tail, 1, |_| panic!("empty sample"))
-                .unwrap(),
-            None
+                .with_tail(tail, 1, crate::catalog::RowFormat::Typed)
+                .unwrap()
+                .is_none()
         );
     }
 }

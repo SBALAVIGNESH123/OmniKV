@@ -320,6 +320,129 @@ fn estimates_include_matches_past_the_first_thousand_keys() {
 }
 
 #[test]
+fn complex_filter_uses_distinct_counts_when_sampling_is_disabled() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    run(
+        &exec,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, kind INTEGER)",
+    );
+    run(
+        &exec,
+        "INSERT INTO items VALUES (1,1),(2,1),(3,1),(4,2),(5,2),(6,2),(7,NULL),(8,NULL)",
+    );
+    let predicate = format!("kind = 1{}", " AND id IS NOT NULL".repeat(16));
+    let analyzed = plan(
+        &exec,
+        &format!("EXPLAIN ANALYZE SELECT id FROM items WHERE {predicate}"),
+    );
+    assert!(
+        analyzed.contains("Scan on items (est. rows=3, actual rows=3,"),
+        "{analyzed}"
+    );
+}
+
+#[test]
+fn malformed_optional_tail_does_not_break_a_limited_scan() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, flag INTEGER)",
+    );
+    let prefix = exec.catalog.get_table("events").unwrap().row_prefix();
+    let mut batch = omni_engine::WriteBatch::new();
+    for id in 10000..11000 {
+        batch
+            .set(
+                &format!("{prefix}{id}"),
+                format!(r#"{{"id":"{id}","flag":"1"}}"#),
+            )
+            .unwrap();
+    }
+    batch
+        .set(&format!("{prefix}11000"), "invalid JSON".to_string())
+        .unwrap();
+    db.commit_batch(&batch).unwrap();
+    let query = "SELECT id FROM events WHERE flag = 1";
+    assert_eq!(
+        rows(&exec, &format!("{query} LIMIT 1")),
+        [vec![Some("10000".into())]]
+    );
+    let Err(error) = exec.execute(&parse_sql(query).unwrap()) else {
+        panic!("full scan missed a malformed row");
+    };
+    assert!(error.contains("row decode failed"), "{error}");
+    let mut corrupt = omni_engine::WriteBatch::new();
+    corrupt
+        .set(&format!("{prefix}10000"), "invalid JSON".to_string())
+        .unwrap();
+    db.commit_batch(&corrupt).unwrap();
+    let Err(error) = exec.execute(&parse_sql(&format!("{query} LIMIT 1")).unwrap()) else {
+        panic!("prefix corruption must fail planning");
+    };
+    assert!(error.contains("during statistics collection"), "{error}");
+}
+
+#[test]
+fn tail_estimate_is_independent_of_which_category_has_wide_rows() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    let estimate = |table: &str, wide: usize| {
+        run(
+            &exec,
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, flag INTEGER, payload TEXT)"),
+        );
+        let prefix = exec.catalog.get_table(table).unwrap().row_prefix();
+        let mut batch = omni_engine::WriteBatch::new();
+        let padding = "x".repeat(960);
+        for i in 0..5000 {
+            let id = i + 10000;
+            let flag = i % 2;
+            let payload = if i >= 1000 && flag == wide {
+                &padding[..]
+            } else {
+                ""
+            };
+            batch
+                .set(
+                    &format!("{prefix}{id}"),
+                    format!(r#"{{"id":"{id}","flag":"{flag}","payload":"{payload}"}}"#),
+                )
+                .unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        [
+            ("flag = 1", 2500),
+            ("id >= 12500", 2500),
+            ("flag = 1 OR id < 14900", 4950),
+        ]
+        .map(|(predicate, actual)| {
+            let sql = format!("EXPLAIN ANALYZE SELECT id FROM {table} WHERE {predicate}");
+            let analyzed = plan(&exec, &sql);
+            let scan = analyzed
+                .lines()
+                .find(|line| line.contains("Scan on"))
+                .unwrap();
+            assert!(scan.contains(&format!("actual rows={actual},")), "{scan}");
+            let predicted = scan
+                .split_once("est. rows=")
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            eprintln!("{table} {predicate}: estimated {predicted}, returned {actual}");
+            assert!(predicted.abs_diff(actual) <= 1000, "{scan}");
+            predicted
+        })
+    };
+    assert_eq!(estimate("wide_hits", 1), estimate("narrow_hits", 0));
+}
+
+#[test]
 fn sql_ast_golden_outputs_cover_common_statement_paths() {
     let cases = [
         (
