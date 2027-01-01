@@ -79,10 +79,34 @@ fn database_lock(dir: &Path) -> Result<File, DynError> {
     Ok(lock)
 }
 
+#[cfg(windows)]
+fn replay_lock(target: &Path) -> Result<File, DynError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let mut name = target.file_name().ok_or("missing workdir name")?.to_owned();
+    name.push(".omnikv-replay.lock");
+    let path = target.with_file_name(name);
+    fs::create_dir_all(parent_dir(target))?;
+    File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)
+        .map_err(|err| {
+            make_error(format!(
+                "cannot reserve replay workdir via {}: {err}",
+                path.display()
+            ))
+        })
+}
+
 pub struct Workspace<'a> {
     target: &'a Path,
     _marker: File,
     replacement: Option<Replacement>,
+    #[cfg(windows)]
+    _replay_lock: File,
 }
 
 struct Replacement {
@@ -93,6 +117,8 @@ struct Replacement {
 
 impl<'a> Workspace<'a> {
     pub(super) fn prepare(target: &'a Path, reset: bool) -> Result<Self, DynError> {
+        #[cfg(windows)]
+        let _replay_lock = replay_lock(target)?;
         if !target.try_exists()? {
             check_previous(target)?;
             fs::create_dir_all(target)?;
@@ -102,6 +128,8 @@ impl<'a> Workspace<'a> {
                 target,
                 _marker: new_marker(target)?,
                 replacement: None,
+                #[cfg(windows)]
+                _replay_lock,
             });
         }
         if !reset {
@@ -141,6 +169,8 @@ impl<'a> Workspace<'a> {
                 _old_lock: lock,
                 stage,
             }),
+            #[cfg(windows)]
+            _replay_lock,
         })
     }
 
@@ -163,9 +193,16 @@ impl<'a> Workspace<'a> {
         sync_dir(stage)?;
         checked_files(self.target)?;
         publish()?;
-        maybe_fail("replay::before_install")?;
 
-        // After the exchange the old database must survive a failed parent sync.
+        // Windows requires closed child handles. The sibling lock spans both renames.
+        #[cfg(windows)]
+        drop((
+            self._marker,
+            _lock,
+            previous._old_marker,
+            previous._old_lock,
+        ));
+        maybe_fail("replay::before_install")?;
         let old = swap(previous.stage, self.target)?;
         maybe_fail("replay::install_sync")
             .and_then(|()| sync_dir(parent_dir(self.target)))
@@ -249,7 +286,9 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 fn swap(stage: TempDir, target: &Path) -> Result<PathBuf, DynError> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     #[cfg(feature = "failpoints")]
-    if maybe_fail("replay::exit_between_renames").is_err() {
+    if maybe_fail("replay::exit_between_renames").is_err()
+        || maybe_fail("replay::portable_swap").is_err()
+    {
         return portable_swap(stage, target);
     }
     renameat_with(CWD, stage.path(), CWD, target, RenameFlags::EXCHANGE)
@@ -281,19 +320,44 @@ fn check_previous(target: &Path) -> Result<PathBuf, DynError> {
 ))]
 fn portable_swap(stage: TempDir, target: &Path) -> Result<PathBuf, DynError> {
     let old = check_previous(target)?;
-    fs::rename(target, &old)?;
-    #[cfg(feature = "failpoints")]
-    if maybe_fail("replay::exit_between_renames").is_err() {
-        std::process::exit(86);
-    }
-    if let Err(err) = fs::rename(stage.path(), target) {
-        fs::rename(&old, target).map_err(|restore| {
-            make_error(format!(
-                "install failed: {err}, rollback failed: {restore}. Previous files at {}",
-                old.display()
-            ))
-        })?;
-        return Err(err.into());
+    let parent = parent_dir(target);
+    fs::rename(target, &old).map_err(|err| {
+        make_error(format!(
+            "cannot move previous workdir to {}: {err}",
+            old.display()
+        ))
+    })?;
+    let install = || -> Result<(), DynError> {
+        maybe_fail("replay::backup_sync")
+            .and_then(|()| sync_dir(parent))
+            .map_err(|err| make_error(format!("previous directory sync failed: {err}")))?;
+        #[cfg(feature = "failpoints")]
+        if maybe_fail("replay::exit_between_renames").is_err() {
+            std::process::exit(86);
+        }
+        maybe_fail("replay::install_rename")
+            .and_then(|()| fs::rename(stage.path(), target))
+            .map_err(|err| make_error(format!("replacement rename failed: {err}")))
+    };
+    if let Err(err) = install() {
+        maybe_fail("replay::rollback_rename")
+            .and_then(|()| fs::rename(&old, target))
+            .map_err(|restore| {
+                make_error(format!(
+                    "{err}. Rollback failed: {restore}. Previous files at {}",
+                    old.display()
+                ))
+            })?;
+        maybe_fail("replay::rollback_sync")
+            .and_then(|()| sync_dir(parent))
+            .map_err(|sync| make_error(format!(
+                "{err}. Previous directory restored at {} but rollback sync failed: {sync}. Durability unknown",
+                target.display()
+            )))?;
+        return Err(make_error(format!(
+            "{err}. Previous directory restored at {}",
+            target.display()
+        )));
     }
     let _ = stage.keep();
     Ok(old)

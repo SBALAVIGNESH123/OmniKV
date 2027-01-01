@@ -102,13 +102,20 @@ fn run() -> Result<(), DynError> {
     #[cfg(feature = "failpoints")]
     if let Ok(point) = std::env::var("OMNIKV_REPLAY_FAILPOINT") {
         let registry = omni_engine::failpoints::FailRegistry::new();
-        if point == "wait_before_publish" {
-            registry.set_hook("replay::report_publish", || {
-                eprintln!("ready to publish");
+        let pause = match point.as_str() {
+            "wait_before_publish" => Some("replay::report_publish"),
+            "wait_before_install" => Some("replay::before_install"),
+            _ => None,
+        };
+        if let Some(name) = pause {
+            registry.set_hook(name, move || {
+                eprintln!("paused at {name}");
                 let _ = std::io::stdin().read_exact(&mut [0]);
             });
         } else {
-            registry.arm(&format!("replay::{point}"));
+            for name in point.split(',') {
+                registry.arm(&format!("replay::{name}"));
+            }
         }
     }
     let config = parse_args(std::env::args().skip(1))?;

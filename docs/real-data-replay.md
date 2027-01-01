@@ -105,10 +105,10 @@ report. A nonzero exit never certifies the run.
 With `--key-field`, the report records the selected sorting budget in
 `key_buffer_mib`. Line-number mode reports `null`. The default is 16 MiB.
 Set `--key-buffer-mib` to an integer from
-1 to 1024 to trade memory for temporary I/O. The limit counts key bytes
-and occupied entries. Allow extra memory for spare capacity, allocations,
-merge buffers, JSON parsing and the database. Line-number mode skips
-the key index.
+1 to 1024 to trade memory for temporary I/O. The limit counts retained
+key bytes and occupied entry slots. Allow extra memory for unused capacity,
+allocator overhead, merge buffers, JSON parsing and the database.
+Line-number mode skips the key index.
 
 Replay starts with a hash table for the first 256 KiB of distinct keys
 and entries. If the keys fit, repeated IDs add no sort or disk work.
@@ -156,10 +156,27 @@ of the staged data. A report saying `passed` can remain if directory sync
 or installation fails. Report and database publication are separate
 filesystem operations.
 
-On Linux, Android and Apple platforms the filesystem must support directory
-exchange. Elsewhere replay uses two renames and attempts rollback if the
-second fails. A process exit between those renames can leave the workdir
-missing. For a workdir named `db`, replay refuses to recreate it when
+On Linux, Android and Apple platforms the filesystem must support atomic
+directory exchange. Other platforms use two separate renames. Replay
+first moves the previous workdir aside, then installs the replacement.
+On Unix it syncs the parent after the first move. If that sync or the
+second rename fails, replay tries to restore the original name and syncs
+the parent again on Unix. If rollback sync fails, the old directory is
+visible but its name may not survive power loss. Preserve the files and
+verify the database before retrying.
+
+On Windows, replay reserves a sibling file such as `db.omnikv-replay.lock`
+until the run ends. This keeps other replay processes out while Windows
+requires the files inside both directories to be closed for renaming.
+An existing lock file blocks replay. Never remove it during a run.
+Stop database clients before reset. They do not use this sibling lock.
+
+On Windows and other non-Unix systems replay does not sync directories.
+Rollback there covers process errors only. Neither a successful rename
+nor a successful rollback guarantees the names will survive power loss.
+
+A process exit between the two renames can leave the workdir missing.
+For a workdir named `db`, replay refuses to recreate it when
 `db.omnikv-replay.previous` exists. Stop other users of the directory,
 confirm that the sibling is the intact previous run and that `db` is
 absent, then rename the sibling back to `db`. Verify it before retrying

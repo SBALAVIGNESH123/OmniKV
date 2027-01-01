@@ -555,12 +555,8 @@ mod failures {
         }
     }
 
-    #[test]
-    fn racing_report_wins_without_replacing_the_database() {
-        let dir = prior_run();
-        let root = dir.path();
-        let old = contents(&root.join("db"));
-        let mut child = reset(root, "wait_before_publish")
+    fn paused_reset(root: &Path, point: &str) -> std::process::Child {
+        let mut child = reset(root, point)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
@@ -570,11 +566,62 @@ mod failures {
         let mut line = String::new();
         loop {
             line.clear();
-            assert_ne!(log.read_line(&mut line).unwrap(), 0);
-            if line.trim() == "ready to publish" {
+            assert_ne!(
+                log.read_line(&mut line).unwrap(),
+                0,
+                "replay exited before {point}: {}",
+                child.wait().unwrap()
+            );
+            if line.starts_with("paused at replay::") {
                 break;
             }
         }
+        child.stderr = Some(log.into_inner());
+        child
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reset_never_deletes_an_existing_sibling_lock_file() {
+        let dir = prior_run();
+        let root = dir.path();
+        let lock = root.join("db.omnikv-replay.lock");
+        fs::write(&lock, b"keep").unwrap();
+        let output = command(root).arg("--reset").output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(fs::read(lock).unwrap(), b"keep");
+        assert_original(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn competing_reset_cannot_take_over_after_child_handles_close() {
+        let dir = prior_run();
+        let root = dir.path();
+        let old = contents(&root.join("db"));
+        let mut child = paused_reset(root, "wait_before_install");
+        let other = command(root).arg("--reset").output().unwrap();
+        assert!(!other.status.success());
+        let error = String::from_utf8_lossy(&other.stderr);
+        assert!(error.contains("cannot reserve replay workdir"), "{error}");
+        assert_eq!(contents(&root.join("db")), old);
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!root.join("db.omnikv-replay.lock").exists());
+        assert_new(root);
+    }
+
+    #[test]
+    fn racing_report_wins_without_replacing_the_database() {
+        let dir = prior_run();
+        let root = dir.path();
+        let old = contents(&root.join("db"));
+        let mut child = paused_reset(root, "wait_before_publish");
         let report = root.join("next.json");
         fs::File::create_new(&report)
             .unwrap()
@@ -587,6 +634,51 @@ mod failures {
         assert_eq!(contents(&root.join("db")), old);
         assert_eq!(fs::read_dir(root).unwrap().count(), 4);
         assert_original(root);
+    }
+
+    #[test]
+    fn portable_install_restores_old_data_on_sync_or_rename_failure() {
+        for failure in ["backup_sync", "install_rename"] {
+            for rollback in ["", "rollback_sync", "rollback_rename"] {
+                let dir = prior_run();
+                let root = dir.path();
+                let target = root.join("db");
+                let saved = root.join("db.omnikv-replay.previous");
+                let original = contents(&target);
+                let mut points = format!("portable_swap,{failure}");
+                if !rollback.is_empty() {
+                    points.push(',');
+                    points.push_str(rollback);
+                }
+                let output = reset(root, &points).output().unwrap();
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success() && output.stdout.is_empty(),
+                    "{points}"
+                );
+                assert!(error.contains(&format!("replay::{failure}")), "{error}");
+                if !rollback.is_empty() {
+                    assert!(error.contains(&format!("replay::{rollback}")), "{error}");
+                }
+                if rollback == "rollback_rename" {
+                    assert!(error.contains("Rollback failed"), "{error}");
+                    assert!(error.contains(saved.to_str().unwrap()), "{error}");
+                    assert!(!target.exists());
+                    assert_eq!(contents(&saved), original);
+                    fs::rename(&saved, &target).unwrap();
+                } else {
+                    assert!(error.contains("Previous directory restored"), "{error}");
+                    assert!(error.contains(target.to_str().unwrap()), "{error}");
+                    assert_eq!(
+                        error.contains("Durability unknown"),
+                        rollback == "rollback_sync"
+                    );
+                }
+                assert!(!saved.exists());
+                assert_eq!(contents(&target), original);
+                assert_original(root);
+            }
+        }
     }
 
     #[test]
