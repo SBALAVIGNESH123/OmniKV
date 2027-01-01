@@ -42,6 +42,21 @@ jobs:
     - name: Build all targets
       run: cargo build --workspace --all-targets --locked
 
+  replay-windows:
+    name: Replay reset and recovery on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@1.100.0
+    - name: Test replay, directory replacement and rollback
+      run: cargo test --locked -p omnikv-engine --bin real_data_replay --test real_data_replay_cli --features failpoints -- --test-threads=1
+
   test-storage:
     name: Storage Tests
     runs-on: ubuntu-latest
@@ -127,6 +142,8 @@ jobs:
         key: ${{ runner.os }}-cargo-failpoints-${{ hashFiles('**/Cargo.lock') }}
     - name: Crash consistency with failure injection enabled
       run: cargo test -p omnikv-engine --test crash_consistency --features failpoints --locked -- --test-threads=1 --nocapture
+    - name: Preserve the previous replay on late report failures
+      run: cargo test -p omnikv-engine --test real_data_replay_cli --features failpoints --locked -- --test-threads=1
     - name: Resume a namespace migration after a committed batch
       run: cargo test -p omnikv-engine --lib --features failpoints,commit-timing --locked -- embedded::namespaces::tests::resume_after_committed_batch_exit --exact
     - name: Durability evidence with failure injection enabled

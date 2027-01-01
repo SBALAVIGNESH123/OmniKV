@@ -37,6 +37,7 @@ The command prints a JSON report. A successful run includes these fields.
 ```json
 {
   "status": "passed",
+  "key_buffer_mib": 16,
   "input_rows": 3,
   "distinct_keys": 3,
   "collisions": 0,
@@ -99,23 +100,96 @@ and null verification phases. Invalid input, path errors and storage errors
 can exit before producing a report. Check the exit code as well as the new
 report. A nonzero exit never certifies the run.
 
-Allow temporary disk space for the full export in addition to database
-files and compaction. The temporary copy contains plaintext. Field mode
-also needs memory for one key and first line number per distinct key
-during preflight. Line-number mode skips that index. Batches accept
+## Memory and temporary storage
+
+With `--key-field`, the report records the selected sorting budget in
+`key_buffer_mib`. Line-number mode reports `null`. The default is 16 MiB.
+Set `--key-buffer-mib` to an integer from
+1 to 1024 to trade memory for temporary I/O. The limit counts retained
+key bytes and occupied entry slots. Allow extra memory for unused capacity,
+allocator overhead, merge buffers, JSON parsing and the database.
+Line-number mode skips the key index.
+
+Replay starts with a hash table for the first 256 KiB of distinct keys
+and entries. If the keys fit, repeated IDs add no sort or disk work.
+Otherwise the sorter takes over with each key's first line number.
+When a chunk fills, replay writes sorted runs to temporary files and
+merges them by full key and line number. Each chunk stores at most eleven
+occurrences of a key. Replay counts later copies immediately because ten
+earlier duplicates already exist in that chunk. The first ten duplicate
+lines still appear in input order. A short read, unexpected trailing bytes or
+a CRC32 mismatch in a run stops validation before reset. Groups of eight
+runs merge as they fill. The final merge reads the remaining runs together,
+so the number of open files grows logarithmically with the chunk count.
+
+Keep the system temporary directory private. The captured export and
+temporary keys are plaintext. In addition to the full export, budget up
+to two copies of the key runs during a merge. Each copy uses the derived
+key length (including the prefix) plus ten bytes per record, before
+filesystem overhead. The runs close before the database opens. Allow
+space for database files and compaction separately. Batches accept
 1–10,000 records and flush early after reaching 8 MiB of keys and values.
 
 ## Workdir safety
 
-Use a dedicated local directory under a trusted parent. Keep input and
-reports outside it. Give each report a new filename in an existing
-directory. The tool publishes the report without replacing an existing file.
+Use a dedicated local directory under a trusted, writable parent. Keep
+input and reports outside it. Give each report a new filename in an
+existing directory. Keep other tools out of the workdir during replay.
 
-`--reset` replaces earlier replay data. It checks the harness marker,
-directory contents and locks before removing recognized storage files.
-It refuses unexpected files, subdirectories and symlinks. Avoid running
-other tools in this directory during replay. A failure after reset can
-leave a partial database. Use a fresh workdir to preserve earlier evidence.
+For an existing run, `--reset` checks the marker, contents and locks, then
+builds and verifies a replacement in a sibling directory. Budget space
+for both databases at once. The old database stays locked through report
+publication. A failed import, verification or report file operation leaves
+the previous database at its original path. An initial import into an
+empty directory has no previous database and can leave partial files.
+
+On Unix, reset installs a private directory (mode `0700` before umask)
+owned by the account running replay. It does not copy the previous
+directory's mode, ownership, ACLs, extended attributes or security
+labels. Run replay as the intended owner. Check access and reapply any
+required group or service permissions before handing off the replacement.
+
+Replay syncs the report file, publishes it without replacing another
+file and, on Unix, syncs the report directory. Only then can it install
+the replacement. **Check the exit code.** The report records verification
+of the staged data. A report saying `passed` can remain if directory sync
+or installation fails. Report and database publication are separate
+filesystem operations.
+
+On Linux, Android and Apple platforms the filesystem must support atomic
+directory exchange. Other platforms use two separate renames. Replay
+first moves the previous workdir aside, then installs the replacement.
+On Unix it syncs the parent after the first move. If that sync or the
+second rename fails, replay tries to restore the original name and syncs
+the parent again on Unix. If rollback sync fails, the old directory is
+visible but its name may not survive power loss. Preserve the files and
+verify the database before retrying.
+
+On Windows, replay reserves a sibling file such as `db.omnikv-replay.lock`
+until the run ends. This keeps other replay processes out while Windows
+requires the files inside both directories to be closed for renaming.
+An existing lock file blocks replay. Never remove it during a run.
+Stop database clients before reset. They do not use this sibling lock.
+
+On Windows and other non-Unix systems replay does not sync directories.
+Rollback there covers process errors only. Neither a successful rename
+nor a successful rollback guarantees the names will survive power loss.
+
+A process exit between the two renames can leave the workdir missing.
+For a workdir named `db`, replay refuses to recreate it when
+`db.omnikv-replay.previous` exists. Stop other users of the directory,
+confirm that the sibling is the intact previous run and that `db` is
+absent, then rename the sibling back to `db`. Verify it before retrying
+with a new report path. Preserve any leftover staging directory until
+recovery is verified. Never open a moved store under its temporary name,
+because its manifest refers to the original paths.
+
+Unix builds sync the parent before removing the old files. If that sync
+fails, the command prints the location of the retained files. Preserve
+both directories for recovery. A cleanup error means the replacement is
+already installed. Check the reported path and removal count before acting.
+Partially deleted files cannot serve as a backup. A final sync or stdout
+error can also occur after installation.
 
 ## Recommended evidence ladder
 
