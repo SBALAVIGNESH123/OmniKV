@@ -128,26 +128,6 @@ pub(crate) fn gather_table_stats_at(
                 }) => scan_filter(from, &table.name, where_clause.as_ref()),
                 _ => None,
             };
-            let filter = filter.filter(|predicate| {
-                Optimizer::extract_pk_lookup(&table.name, &table.primary_key, predicate).is_none()
-            });
-            let ScanStats {
-                row_count,
-                avg_row_bytes,
-                histograms,
-                filtered_rows,
-            } = sample_table(
-                &table,
-                db,
-                seq,
-                sample_limit,
-                filter.as_deref(),
-                query.is_none(),
-            )?;
-            if let (Some(expr), Some(rows)) = (filter, filtered_rows) {
-                estimates.insert(table_name.clone(), (expr.into_owned(), rows));
-            }
-
             let indexes: Vec<IndexDefinition> = if let Some(ic) = index_catalog {
                 ic.indexes_for_namespace(
                     &table.name,
@@ -192,6 +172,36 @@ pub(crate) fn gather_table_stats_at(
                 .iter()
                 .find(|col| col.name.eq_ignore_ascii_case(&table.primary_key))
                 .map(|col| col.col_type.clone());
+            let filter = filter.filter(|predicate| {
+                Optimizer::point_lookup(
+                    &table.name,
+                    &table.primary_key,
+                    pk_type.as_ref(),
+                    table.row_format,
+                    predicate,
+                )
+                .is_none()
+            });
+            let candidates = filter.as_deref().and_then(|expr| {
+                index_access(&indexes, &table.name, expr).map(|(_, bounds)| bounds)
+            });
+            let ScanStats {
+                row_count,
+                avg_row_bytes,
+                histograms,
+                counts,
+            } = sample_table(
+                &table,
+                db,
+                seq,
+                sample_limit,
+                filter.as_deref(),
+                candidates.as_ref(),
+                query.is_none(),
+            )?;
+            if !counts.is_empty() {
+                estimates.insert(table_name.clone(), counts);
+            }
             entry.insert(TableStats {
                 table_name,
                 row_count,
@@ -382,6 +392,7 @@ impl PlanNode {
 // ─── Cost Model Constants ───────────────────────────────────────────────────
 
 const SEQ_SCAN_COST_PER_ROW: f64 = 1.0;
+const INDEX_SEEK_COST: f64 = 1.0;
 const INDEX_SCAN_COST_PER_ROW: f64 = 0.25;
 const PK_LOOKUP_COST: f64 = 1.0;
 const HASH_BUILD_COST_PER_ROW: f64 = 2.0;
@@ -584,7 +595,7 @@ pub fn extract_needed_columns(
 /// The query optimizer. Transforms SQL ASTs into physical plans.
 pub struct Optimizer {
     stats: std::collections::HashMap<String, TableStats>,
-    estimates: HashMap<String, (WhereExpr, u64)>,
+    estimates: HashMap<String, Vec<(WhereExpr, u64)>>,
 }
 
 impl Optimizer {
@@ -795,7 +806,7 @@ impl Optimizer {
         let filtered_rows = |expr: &WhereExpr| {
             self.estimates
                 .get(&table_name.to_lowercase())
-                .filter(|(predicate, _)| predicate == expr)
+                .and_then(|counts| counts.iter().find(|(predicate, _)| predicate == expr))
                 .map_or_else(
                     || {
                         (row_count as f64 * estimate_selectivity_with_stats(expr, stats)).round()
@@ -807,37 +818,33 @@ impl Optimizer {
         };
 
         if let Some(expr) = where_clause {
-            if let Some(pk_val) =
-                stats.and_then(|s| Self::extract_pk_lookup(table_name, &s.primary_key, expr))
-            {
-                let canonical_pk = match stats.and_then(|s| s.pk_type.as_ref()) {
-                    Some(pk_type) => pk_type.canonicalize(&pk_val),
-                    None => pk_val.clone(),
-                };
-                let needs_scan = stats.is_none_or(|s| {
-                    crate::volcano::pk_lookup_needs_scan_parts(
-                        s.row_format,
-                        s.pk_type.as_ref(),
-                        &canonical_pk,
-                    )
+            if let Some(pk_val) = stats.and_then(|s| {
+                Self::point_lookup(
+                    table_name,
+                    &s.primary_key,
+                    s.pk_type.as_ref(),
+                    s.row_format,
+                    expr,
+                )
+            }) {
+                return Ok(PlanNode::Scan {
+                    table: table_name.to_string(),
+                    access: AccessMethod::PkLookup { key_value: pk_val },
+                    filter: Some(expr.clone()),
+                    estimated_rows: 1,
+                    estimated_cost: PK_LOOKUP_COST,
                 });
-                if !needs_scan {
-                    // The fetched row still has to satisfy the rest of the
-                    // predicate.
-                    return Ok(PlanNode::Scan {
-                        table: table_name.to_string(),
-                        access: AccessMethod::PkLookup { key_value: pk_val },
-                        filter: Some(expr.clone()),
-                        estimated_rows: 1,
-                        estimated_cost: PK_LOOKUP_COST,
-                    });
-                }
             }
 
-            // Check for index scan opportunity
-            if let Some(idx) = self.find_best_index(table_name, expr) {
-                let est_rows = filtered_rows(expr);
-                let cost = est_rows as f64 * INDEX_SCAN_COST_PER_ROW;
+            if let Some((idx, bounds)) =
+                stats.and_then(|s| index_access(&s.indexes, table_name, expr))
+            {
+                // The index fetches every candidate before the executor checks the filter.
+                let candidates = filtered_rows(&bounds);
+                let est_rows = filtered_rows(expr).min(candidates);
+                let cost = INDEX_SEEK_COST
+                    + candidates as f64
+                        * (INDEX_SCAN_COST_PER_ROW + PK_LOOKUP_COST + FILTER_COST_PER_ROW);
                 return Ok(PlanNode::Scan {
                     table: table_name.to_string(),
                     access: AccessMethod::IndexScan {
@@ -868,9 +875,18 @@ impl Optimizer {
         })
     }
 
-    /// Check if WHERE has an equality on the table's primary key.
-    ///
-    /// Only the declared key qualifies — a column named `id` need not be it.
+    fn point_lookup(
+        table_name: &str,
+        pk: &str,
+        pk_type: Option<&ColumnType>,
+        format: RowFormat,
+        expr: &WhereExpr,
+    ) -> Option<String> {
+        let value = Self::extract_pk_lookup(table_name, pk, expr)?;
+        let canonical = pk_type?.canonicalize(&value);
+        (!crate::volcano::pk_lookup_needs_scan_parts(format, pk_type, &canonical)).then_some(value)
+    }
+
     fn extract_pk_lookup(table_name: &str, pk: &str, expr: &WhereExpr) -> Option<String> {
         match expr {
             WhereExpr::Comparison {
@@ -901,45 +917,65 @@ impl Optimizer {
         }
     }
 
-    /// Find the best index for a WHERE predicate.
-    fn find_best_index(&self, table_name: &str, expr: &WhereExpr) -> Option<IndexDefinition> {
-        let stats = self.table_stats(table_name)?;
-        let conjuncts = split_conjuncts(expr);
-        let mut candidates: Vec<&IndexDefinition> = stats
-            .indexes
-            .iter()
-            .filter(|index| {
-                index.fields.len() == 1
-                    && conjuncts.iter().any(|conjunct| {
-                        let WhereExpr::Comparison { column, op, value } = conjunct else {
-                            return false;
-                        };
-                        let (field, field_type) = &index.fields[0];
-                        let qualified = crate::sql::split_unquoted_dot(column)
-                            .is_none_or(|(table, _)| table.eq_ignore_ascii_case(table_name));
-                        qualified
-                            && bare_name(column).eq_ignore_ascii_case(field)
-                            && matches!(
-                                op,
-                                CmpOp::Eq | CmpOp::Gt | CmpOp::Gte | CmpOp::Lt | CmpOp::Lte
-                            )
-                            && crate::secondary_index::sql_index_bound_for_version(
-                                value,
-                                field_type,
-                                index.encoding_version,
-                            )
-                            .is_some()
-                    })
-            })
-            .collect();
-        candidates.sort_by_key(|idx| &idx.name);
-        candidates.first().copied().cloned()
-    }
-
     /// Check if filter was already pushed into scan node.
     fn filter_pushed_to_scan(&self, from: &FromClause, _expr: &WhereExpr) -> bool {
-        matches!(from, FromClause::Table(_)) // single-table scans absorb the filter
+        matches!(from, FromClause::Table(_))
     }
+}
+
+fn index_access<'a>(
+    indexes: &'a [IndexDefinition],
+    table: &str,
+    predicate: &WhereExpr,
+) -> Option<(&'a IndexDefinition, WhereExpr)> {
+    // Index metadata can spell the field differently from the stored SQL column.
+    fn column_name<'a>(expr: &'a WhereExpr, field: &str) -> Option<&'a str> {
+        match expr {
+            WhereExpr::And(a, b) => column_name(a, field).or_else(|| column_name(b, field)),
+            WhereExpr::Comparison { column, .. }
+                if bare_name(column).eq_ignore_ascii_case(field) =>
+            {
+                Some(bare_name(column))
+            }
+            _ => None,
+        }
+    }
+
+    indexes
+        .iter()
+        .filter_map(|index| {
+            let [(field, ty)] = index.fields.as_slice() else {
+                return None;
+            };
+            let field = column_name(predicate, field)?;
+            let (lower, upper) = crate::volcano::index_bounds(
+                Some(predicate),
+                table,
+                field,
+                ty,
+                index.encoding_version,
+            );
+            let bound = |op, value: &str| WhereExpr::Comparison {
+                column: field.to_owned(),
+                op,
+                value: SqlValue::Text(value.to_owned()),
+            };
+            let range = match (
+                lower.as_ref().and_then(serde_json::Value::as_str),
+                upper.as_ref().and_then(serde_json::Value::as_str),
+            ) {
+                (Some(lo), Some(hi)) if lo == hi => bound(CmpOp::Eq, lo),
+                (Some(lo), Some(hi)) => WhereExpr::And(
+                    Box::new(bound(CmpOp::Gte, lo)),
+                    Box::new(bound(CmpOp::Lte, hi)),
+                ),
+                (Some(lo), None) => bound(CmpOp::Gte, lo),
+                (None, Some(hi)) => bound(CmpOp::Lte, hi),
+                (None, None) => return None,
+            };
+            Some((index, range))
+        })
+        .min_by_key(|(index, _)| &index.name)
 }
 
 /// Extract column names referenced in a WHERE expression.

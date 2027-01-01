@@ -11,7 +11,7 @@ const TAIL_BYTES: usize = 64 * 1024;
 pub(super) struct ScanStats {
     pub row_count: u64,
     pub avg_row_bytes: u64,
-    pub filtered_rows: Option<u64>,
+    pub counts: Vec<(WhereExpr, u64)>,
     pub histograms: Vec<ColumnHistogram>,
 }
 
@@ -21,6 +21,7 @@ pub(super) fn sample_table(
     seq: u64,
     sample_limit: usize,
     filter: Option<&WhereExpr>,
+    candidates: Option<&WhereExpr>,
     collect_histograms: bool,
 ) -> Result<ScanStats, String> {
     let prefix = table.row_prefix();
@@ -31,7 +32,7 @@ pub(super) fn sample_table(
         )
     };
     let mut cursor = db.prefix_cursor(&prefix, seq).map_err(scan_error)?;
-    let estimate = filter.and_then(|expr| ScanEstimate::new(table, expr));
+    let estimate = ScanEstimate::new(table, filter, candidates);
     let mut tail = TailSample::new();
     let mut sample = Vec::new();
     let mut row_count = 0u64;
@@ -84,8 +85,10 @@ pub(super) fn sample_table(
     } else {
         None
     };
-    let collect_histograms =
-        collect_histograms || (!truncated && filter.is_some() && estimate.is_none());
+    let collect_histograms = collect_histograms
+        || (!truncated
+            && filter.is_some()
+            && estimate.as_ref().is_none_or(|est| est.needs_histograms));
     let mut columns = HashMap::<String, (HashSet<String>, usize)>::new();
     for value in &sample {
         crate::volcano::check_query_deadline()?;
@@ -103,7 +106,14 @@ pub(super) fn sample_table(
             }
         }
     }
-    let filtered_rows = estimate.map(|est| est.matches);
+    let counts = estimate
+        .map(|est| {
+            est.counts
+                .into_iter()
+                .map(|(expr, rows)| (expr.clone(), rows))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut histograms = Vec::new();
     if collect_histograms && !sample.is_empty() {
         for col in &table.columns {
@@ -119,7 +129,7 @@ pub(super) fn sample_table(
     Ok(ScanStats {
         row_count,
         avg_row_bytes,
-        filtered_rows,
+        counts,
         histograms,
     })
 }
@@ -167,29 +177,44 @@ impl TailSample {
 }
 
 struct ScanEstimate<'a> {
-    filter: &'a WhereExpr,
+    counts: Vec<(&'a WhereExpr, u64)>,
     types: ColumnTypeMap,
-    matches: u64,
+    needs_histograms: bool,
 }
 
 impl<'a> ScanEstimate<'a> {
-    fn new(table: &TableDef, filter: &'a WhereExpr) -> Option<Self> {
-        if !can_sample(filter, &mut 32) {
+    fn new(
+        table: &TableDef,
+        filter: Option<&'a WhereExpr>,
+        candidates: Option<&'a WhereExpr>,
+    ) -> Option<Self> {
+        let mut counts = Vec::new();
+        let mut needs_histograms = false;
+        for expr in [filter, candidates].into_iter().flatten() {
+            if !can_sample(expr, &mut 32) {
+                needs_histograms = true;
+            } else if !counts.iter().any(|(prev, _)| *prev == expr) {
+                counts.push((expr, 0));
+            }
+        }
+        if counts.is_empty() {
             return None;
         }
         Some(Self {
-            filter,
+            counts,
             types: table
                 .columns
                 .iter()
                 .map(|c| (c.name.clone(), c.col_type.clone()))
                 .collect(),
-            matches: 0,
+            needs_histograms,
         })
     }
 
     fn observe(&mut self, row: &Row) -> Result<(), String> {
-        self.matches += u64::from(try_eval_where_typed(row, self.filter, &self.types)?);
+        for (expr, count) in &mut self.counts {
+            *count += u64::from(try_eval_where_typed(row, expr, &self.types)?);
+        }
         Ok(())
     }
 
@@ -206,19 +231,20 @@ impl<'a> ScanEstimate<'a> {
         if count < remaining.min(32) {
             return Ok(None);
         }
-        let mut hits = 0u64;
         for (_, _, value) in tail.rows {
             crate::volcano::check_query_deadline()?;
             // Optional sampling must not fail a LIMIT that stops before this row.
             let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(&value, format) else {
                 return Ok(None);
             };
-            hits += u64::from(try_eval_where_typed(&row, self.filter, &self.types)?);
+            self.observe(&row)?;
         }
         // Only the tail is sampled. The prefix contributes its actual count.
-        let projected =
-            (u128::from(remaining) * u128::from(hits) + u128::from(count / 2)) / u128::from(count);
-        self.matches += projected as u64;
+        for (_, hits) in &mut self.counts {
+            let projected = (u128::from(remaining) * u128::from(*hits) + u128::from(count / 2))
+                / u128::from(count);
+            *hits = projected as u64;
+        }
         Ok(Some(self))
     }
 }
@@ -304,9 +330,9 @@ mod tests {
         assert!(tail.rows.is_empty());
         let filter = WhereExpr::IsNull("v".to_string());
         let estimate = ScanEstimate {
-            filter: &filter,
+            counts: vec![(&filter, 0)],
             types: ColumnTypeMap::new(),
-            matches: 0,
+            needs_histograms: false,
         };
         assert!(
             estimate

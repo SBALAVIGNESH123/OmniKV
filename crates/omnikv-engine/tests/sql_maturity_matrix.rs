@@ -243,6 +243,110 @@ fn scan_estimates_change_the_build_side_without_changing_outer_join_results() {
 }
 
 #[test]
+fn primary_key_scan_fallback_keeps_the_filter_estimate() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, label TEXT)",
+    );
+    let values = (1..=100)
+        .map(|id| format!("({id},'event')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    run(&exec, "CREATE TABLE labels (keyval TEXT PRIMARY KEY)");
+    run(&exec, "INSERT INTO labels VALUES ('abc'),('def')");
+    for (sql, path) in [
+        ("SELECT id FROM events WHERE id = 42", "Seq Scan on events"),
+        (
+            "SELECT keyval FROM labels WHERE keyval = 'abc'",
+            "PK Lookup on labels",
+        ),
+    ] {
+        let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        let scan = analyzed
+            .lines()
+            .find(|line| line.starts_with(path))
+            .unwrap_or_else(|| panic!("{analyzed}"));
+        assert!(scan.contains("est. rows=1, actual rows=1,"), "{scan}");
+    }
+}
+
+#[test]
+fn index_cost_tracks_inclusive_candidates_before_filtering() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, category INTEGER, status INTEGER)",
+    );
+    let values = (1..=100)
+        .map(|id| {
+            format!(
+                "({id},{},{})",
+                if id == 100 { 2 } else { 1 },
+                i32::from(id == 42)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    let manager = omni_engine::secondary_index::IndexManager::new(db.clone());
+    manager
+        .create_index(
+            "category_idx",
+            "events",
+            vec![("CATEGORY".into(), IndexFieldType::Integer)],
+            false,
+        )
+        .unwrap();
+    manager.rebuild_index("category_idx").unwrap();
+    let indexed = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    let cost = |filter: &str, expected: usize| {
+        let sql = format!("SELECT id FROM events WHERE {filter}");
+        let explained = plan(&indexed, &format!("EXPLAIN {sql}"));
+        let scan = explained
+            .lines()
+            .find(|line| line.contains("Index Scan (category_idx)"))
+            .unwrap_or_else(|| panic!("{explained}"));
+        assert!(scan.contains(&format!("rows={expected},")), "{scan}");
+        let analyzed = plan(&indexed, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            analyzed.contains(&format!(
+                "Index Scan (category_idx) on events (est. rows={expected}, actual rows={expected},"
+            )),
+            "{analyzed}"
+        );
+        scan.split_once("cost=")
+            .unwrap()
+            .1
+            .trim_end_matches(')')
+            .parse::<f64>()
+            .unwrap()
+    };
+    let common = cost("category = 1", 99);
+    let rare = cost("category = 2", 1);
+    assert!(common > rare);
+    assert_eq!(common, cost("category = 1 AND status = 1", 1));
+    assert_eq!(common, cost("events.category = 1 AND status = 1", 1));
+    assert_eq!(
+        common,
+        cost("category >= 1 AND category <= 1 AND status = 1", 1)
+    );
+    assert_eq!(cost("category >= 1", 100), cost("category > 1", 1));
+    let complex = format!("category = 2{}", " AND id IS NOT NULL".repeat(16));
+    assert_eq!(rare, cost(&complex, 1));
+    assert_eq!(
+        rows(
+            &indexed,
+            "SELECT id FROM events WHERE category = 1 AND status = 1"
+        ),
+        [vec![Some("42".into())]]
+    );
+}
+
+#[test]
 fn indexed_and_sequential_scans_agree_on_filtered_rows() {
     let (db, _dir) = open_temp_db();
     let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));

@@ -113,6 +113,17 @@ The executor can fall back to a sequential scan when a transaction has
 staged writes or an index is unavailable at the read snapshot. Check the
 scan line in `EXPLAIN ANALYZE` for the path actually used.
 
+Primary-key equality gets a one-row estimate when a direct lookup is safe.
+If the key needs a compatibility scan, the planner estimates the filter
+like any other scan. This includes integer keys, where different stored
+representations can compare equal.
+
+For a secondary index, the scan cost includes a seek, walking the matching
+index entries, fetching candidate rows and checking the filter. Index bounds
+are inclusive, so even a strict comparison such as `qty > 4` can fetch rows
+with `qty = 4` and discard them. The row estimate used to size a join counts
+only the expected output. Cost units are relative and do not predict time.
+
 ### Filtered row estimates
 
 The planner estimates each scan at the statement's read sequence. For
