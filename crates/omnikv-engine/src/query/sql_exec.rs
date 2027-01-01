@@ -4,7 +4,7 @@
 //! GROUP BY aggregation, and ORDER BY sorting.
 
 use crate::catalog::{Catalog, Column, ColumnType, TableDef};
-use crate::optimizer::extract_where_columns;
+use crate::optimizer::{SampleCache, extract_where_columns};
 use crate::sql::{
     AggFunc, FromClause, JoinType, OrderByItem, SelectColumn, SetOpType, SqlColumnDef,
     SqlStatement, SqlValue, WhereExpr, WindowFuncType,
@@ -99,6 +99,7 @@ pub enum ExecResult {
 pub struct SqlExecutor {
     pub db: Arc<OmniKV>,
     pub catalog: Arc<Catalog>,
+    scan_samples: SampleCache,
     /// If set, all reads use this MVCC snapshot instead of the current seq.
     /// Used by PgWire transaction blocks for snapshot isolation.
     snapshot_seq: Option<u64>,
@@ -156,6 +157,7 @@ impl SqlExecutor {
             db,
             catalog,
             snapshot_seq: None,
+            scan_samples: SampleCache::default(),
             statement_seq: std::cell::RefCell::new(None),
             statement_snapshot: std::cell::RefCell::new(None),
             pending_reads: std::cell::RefCell::new(None),
@@ -174,6 +176,7 @@ impl SqlExecutor {
             db,
             catalog,
             snapshot_seq: Some(seq),
+            scan_samples: SampleCache::default(),
             statement_seq: std::cell::RefCell::new(None),
             statement_snapshot: std::cell::RefCell::new(None),
             pending_reads: std::cell::RefCell::new(None),
@@ -233,6 +236,7 @@ impl SqlExecutor {
             db,
             catalog,
             snapshot_seq: Some(read_seq),
+            scan_samples: SampleCache::default(),
             statement_seq: std::cell::RefCell::new(None),
             statement_snapshot: std::cell::RefCell::new(None),
             pending_reads: std::cell::RefCell::new(Some(crate::volcano::ReadCollector::default())),
@@ -983,6 +987,10 @@ impl SqlExecutor {
                     self.statement_read_seq(),
                     128,
                     Some(inner),
+                    self.statement_snapshot
+                        .borrow()
+                        .as_ref()
+                        .map(|_| &self.scan_samples),
                 )?;
                 let plan = optimizer.optimize(inner)?;
                 lines.extend(plan.to_string().lines().map(str::to_owned));
@@ -2268,6 +2276,10 @@ impl SqlExecutor {
             self.statement_read_seq(),
             effective_limit.unwrap_or(128).clamp(1, 128),
             Some(&stmt),
+            self.statement_snapshot
+                .borrow()
+                .as_ref()
+                .map(|_| &self.scan_samples),
         )?;
 
         match optimizer.optimize(&stmt) {
@@ -4402,6 +4414,119 @@ mod tests {
         }
     }
 
+    fn sample_executor() -> (SqlExecutor, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, flag INTEGER)",
+            "INSERT INTO t VALUES (1,1),(2,1),(3,0)",
+        ] {
+            exec.execute(&parse_sql(sql).unwrap()).unwrap();
+        }
+        (exec, dir)
+    }
+
+    #[test]
+    fn samples_recheck_predicates_and_follow_storage_changes() {
+        let (exec, _dir) = sample_executor();
+        let check = |flag, expected, hits| {
+            let plan = rows(
+                &exec,
+                &format!("EXPLAIN SELECT id FROM t WHERE flag = {flag}"),
+            );
+            assert!(
+                plan.iter()
+                    .flatten()
+                    .flatten()
+                    .any(|line| line.contains("Scan on t ")
+                        && line.contains(&format!("(rows={expected},"))),
+                "{plan:?}"
+            );
+            assert_eq!(exec.scan_samples.hits.get(), hits);
+        };
+        check(1, 2, 0);
+        check(0, 1, 1);
+        assert_eq!(
+            rows(&exec, "SELECT id FROM t WHERE flag = 0"),
+            [vec![Some("3".into())]]
+        );
+        assert_eq!(exec.scan_samples.hits.get(), 2);
+        exec.execute(&parse_sql("INSERT INTO t VALUES (4,0)").unwrap())
+            .unwrap();
+        check(0, 2, 2);
+        check(1, 2, 3);
+        exec.db.update_roots(Clone::clone);
+        check(1, 2, 3);
+        check(1, 2, 4);
+        let next = exec.db.get_seq();
+        exec.db.set_global_seq(next - 1);
+        exec.db.set_global_seq(next);
+        check(1, 2, 4);
+        let key = format!("{}4", exec.catalog.get_table("t").unwrap().row_prefix());
+        exec.db
+            .try_insert_replica_record(key.into_bytes(), next - 1, u64::MAX, 1, 0, 0)
+            .unwrap();
+        assert_eq!(exec.db.get_seq(), next);
+        let result = exec.execute(&parse_sql("EXPLAIN SELECT id FROM t WHERE flag = 0").unwrap());
+        assert!(matches!(result, Err(e) if e.contains("storage statistics scan failed")));
+        assert_eq!(exec.scan_samples.hits.get(), 4);
+    }
+
+    #[test]
+    fn samples_skip_explicit_snapshots_ttl_and_oversized_prefixes() {
+        let (exec, _dir) = sample_executor();
+        let sql = "EXPLAIN SELECT id FROM t WHERE flag = 1";
+        let snapshot = exec.db.snapshot_guard();
+        let pinned =
+            SqlExecutor::with_snapshot(exec.db.clone(), exec.catalog.clone(), snapshot.sequence());
+        rows(&pinned, sql);
+        rows(&pinned, sql);
+        assert_eq!(pinned.scan_samples.hits.get(), 0);
+        let key = format!("{}4", exec.catalog.get_table("t").unwrap().row_prefix());
+        let mut batch = WriteBatch::new();
+        batch
+            .set_with_ttl(&key, r#"{"id":"4","flag":"1"}"#.into(), 3600)
+            .unwrap();
+        exec.db.commit_batch(&batch).unwrap();
+        rows(&exec, sql);
+        rows(&exec, sql);
+        assert_eq!(exec.scan_samples.hits.get(), 0);
+        let mut batch = WriteBatch::new();
+        batch
+            .set(
+                &key,
+                format!(
+                    r#"{{"id":"4","flag":"1","pad":"{}"}}"#,
+                    "x".repeat(256 * 1024)
+                ),
+            )
+            .unwrap();
+        exec.db.commit_batch(&batch).unwrap();
+        rows(&exec, sql);
+        rows(&exec, sql);
+        assert_eq!(exec.scan_samples.hits.get(), 0);
+    }
+
+    #[test]
+    fn sample_cache_evicts_the_oldest_table() {
+        let (exec, _dir) = sample_executor();
+        for name in ["a", "b"] {
+            exec.execute(
+                &parse_sql(&format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY)")).unwrap(),
+            )
+            .unwrap();
+        }
+        for (name, hits) in [("t", 0), ("a", 0), ("b", 0), ("a", 1), ("t", 1)] {
+            rows(&exec, &format!("EXPLAIN SELECT id FROM {name}"));
+            assert_eq!(exec.scan_samples.hits.get(), hits);
+        }
+    }
+
     #[test]
     fn pgwire_truncated_statistics_do_not_extrapolate_a_sorted_prefix() {
         let dir = tempfile::tempdir().unwrap();
@@ -4437,6 +4562,7 @@ mod tests {
         scan(128);
         exec.set_result_budget(10000, 32 * 1024 * 1024);
         scan(100);
+        assert_eq!(exec.scan_samples.hits.get(), 0);
     }
 
     #[test]

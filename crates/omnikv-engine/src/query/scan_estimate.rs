@@ -3,8 +3,12 @@ use crate::catalog::TableDef;
 use crate::sql_exec::Row;
 use crate::volcano::{ColumnTypeMap, try_eval_where_typed};
 use rand::{Rng, SeedableRng, rngs::SmallRng};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Weak};
 
+const PREFIX_BYTES: usize = 256 * 1024;
+const CACHE_TABLES: usize = 2;
 const TAIL_ROWS: usize = 256;
 const TAIL_BYTES: usize = 64 * 1024;
 
@@ -15,123 +19,223 @@ pub(super) struct ScanStats {
     pub histograms: Vec<ColumnHistogram>,
 }
 
-pub(super) fn sample_table(
-    table: &TableDef,
-    db: &crate::OmniKV,
+#[derive(Default)]
+pub struct SampleCache {
+    entries: RefCell<VecDeque<CachedSample>>,
+    #[cfg(test)]
+    pub hits: std::cell::Cell<usize>,
+}
+
+struct CachedSample {
+    roots: Weak<crate::StorageRoots>,
     seq: u64,
-    sample_limit: usize,
-    filter: Option<&WhereExpr>,
-    candidates: Option<&WhereExpr>,
-    collect_histograms: bool,
-) -> Result<ScanStats, String> {
-    let prefix = table.row_prefix();
-    let scan_error = |error| {
-        format!(
-            "storage statistics scan failed for table '{}': {error}",
-            table.name
-        )
-    };
-    let mut cursor = db.prefix_cursor(&prefix, seq).map_err(scan_error)?;
-    let estimate = ScanEstimate::new(table, filter, candidates);
-    let mut tail = TailSample::new();
-    let mut sample = Vec::new();
-    let mut row_count = 0u64;
-    let mut truncated = false;
-    let mut bytes = 0usize;
-    loop {
+    revision: u64,
+    table: String,
+    uid: String,
+    sample: TableSample,
+}
+
+pub(super) struct TableSample {
+    prefix: Vec<String>,
+    tail: TailSample,
+    row_count: u64,
+    truncated: bool,
+}
+
+impl TableSample {
+    pub(super) fn load(
+        table: &TableDef,
+        db: &crate::OmniKV,
+        seq: u64,
+        sample_limit: usize,
+        cache: Option<&SampleCache>,
+        has_filter: bool,
+        evaluate: impl FnOnce(&Self) -> Result<ScanStats, String>,
+    ) -> Result<ScanStats, String> {
         crate::volcano::check_query_deadline()?;
-        let Some((key, value)) = cursor.try_next(db).map_err(scan_error)? else {
-            break;
+        let Some(cache) = cache.filter(|_| !crate::volcano::work_limited()) else {
+            let (sample, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
+            return evaluate(&sample);
         };
-        row_count += 1;
-        if sample.len() < 1000 && bytes < 256 * 1024 {
-            let size = key.len().saturating_add(value.len());
-            crate::volcano::charge_work(size.saturating_mul(2).saturating_add(64))?;
-            bytes = bytes.saturating_add(size);
-            sample.push(value);
-        } else if estimate.is_some() {
-            tail.push(value);
+        // A weak reference distinguishes replaced storage without pinning a heap.
+        let roots = Arc::downgrade(&db.load_roots());
+        let revision = db.history_revision();
+        if let Some(entry) = cache.entries.borrow().iter().find(|entry| {
+            entry.seq == seq
+                && entry.revision == revision
+                && entry.roots.ptr_eq(&roots)
+                && entry.table == table.name
+                && entry.uid == table.table_uid
+        }) {
+            #[cfg(test)]
+            cache.hits.set(cache.hits.get() + 1);
+            return evaluate(&entry.sample);
         }
-        if crate::volcano::work_limited() && (sample.len() >= sample_limit || bytes >= 256 * 1024) {
-            // A truncated prefix is not a table count. Use the planner fallback.
-            row_count = DEFAULT_ROW_ESTIMATE;
-            truncated = true;
-            break;
+        let (sample, cacheable) = Self::read(table, db, seq, sample_limit, true)?;
+        let result = evaluate(&sample)?;
+        if cacheable
+            && revision == db.history_revision()
+            && roots.as_ptr() == Arc::as_ptr(&db.load_roots())
+        {
+            let mut entries = cache.entries.borrow_mut();
+            if entries.len() == CACHE_TABLES {
+                entries.pop_front();
+            }
+            entries.push_back(CachedSample {
+                roots,
+                seq,
+                revision,
+                table: table.name.clone(),
+                uid: table.table_uid.clone(),
+                sample,
+            });
         }
+        Ok(result)
     }
 
-    let avg_row_bytes = if row_count > 0 {
-        let total: u64 = sample.iter().take(100).map(|v| v.len() as u64).sum();
-        let sampled = sample.len().min(100) as u64;
-        total.checked_div(sampled).unwrap_or(128)
-    } else {
-        128
-    };
-
-    let decode = |value: &str| {
-        crate::plan_exec::PlanExecutor::deserialize_row_checked(value, table.row_format).map_err(
-            |error| {
-                format!(
-                    "table '{}' row decode failed during statistics collection: {error}",
-                    table.name
-                )
-            },
-        )
-    };
-    let mut estimate = if truncated {
-        None
-    } else if let Some(est) = estimate {
-        est.with_tail(tail, row_count - sample.len() as u64, table.row_format)?
-    } else {
-        None
-    };
-    let collect_histograms = collect_histograms
-        || (!truncated
-            && filter.is_some()
-            && estimate.as_ref().is_none_or(|est| est.needs_histograms));
-    let mut columns = HashMap::<String, (HashSet<String>, usize)>::new();
-    for value in &sample {
-        crate::volcano::check_query_deadline()?;
-        let row = decode(value)?;
-        if let Some(est) = &mut estimate {
-            est.observe(&row)?;
+    fn read(
+        table: &TableDef,
+        db: &crate::OmniKV,
+        seq: u64,
+        sample_limit: usize,
+        sample_tail: bool,
+    ) -> Result<(Self, bool), String> {
+        let prefix = table.row_prefix();
+        let scan_error = |error| {
+            format!(
+                "storage statistics scan failed for table '{}': {error}",
+                table.name
+            )
+        };
+        let mut cursor = db.prefix_cursor(&prefix, seq).map_err(scan_error)?;
+        let mut cacheable = true;
+        let mut tail = TailSample::new();
+        let mut sample = Vec::new();
+        let mut row_count = 0u64;
+        let mut truncated = false;
+        let mut bytes = 0usize;
+        loop {
+            crate::volcano::check_query_deadline()?;
+            let Some((key, value, expiry)) = cursor.try_next_with_expiry(db).map_err(scan_error)?
+            else {
+                break;
+            };
+            row_count += 1;
+            cacheable &= expiry == 0;
+            if sample.len() < 1000 && bytes < PREFIX_BYTES {
+                let size = key.len().saturating_add(value.len());
+                crate::volcano::charge_work(size.saturating_mul(2).saturating_add(64))?;
+                bytes = bytes.saturating_add(size);
+                sample.push(value);
+            } else if sample_tail {
+                tail.push(value);
+            }
+            if crate::volcano::work_limited()
+                && (sample.len() >= sample_limit || bytes >= PREFIX_BYTES)
+            {
+                // A truncated prefix is not a table count. Use the planner fallback.
+                row_count = DEFAULT_ROW_ESTIMATE;
+                truncated = true;
+                break;
+            }
         }
-        if collect_histograms {
-            for (name, value) in row {
-                if let Some(value) = value {
-                    let (values, present) = columns.entry(name).or_default();
-                    values.insert(value);
-                    *present += 1;
+
+        let sample = Self {
+            prefix: sample,
+            tail,
+            row_count,
+            truncated,
+        };
+        Ok((sample, cacheable && !truncated && bytes <= PREFIX_BYTES))
+    }
+
+    pub(super) fn estimate(
+        &self,
+        table: &TableDef,
+        filter: Option<&WhereExpr>,
+        candidates: &[(&crate::secondary_index::IndexDefinition, WhereExpr)],
+        collect_histograms: bool,
+    ) -> Result<ScanStats, String> {
+        let sample = &self.prefix;
+        let row_count = self.row_count;
+        let truncated = self.truncated;
+        let estimate = ScanEstimate::new(table, filter, candidates);
+        let avg_row_bytes = if row_count > 0 {
+            let total: u64 = sample.iter().take(100).map(|v| v.len() as u64).sum();
+            let sampled = sample.len().min(100) as u64;
+            total.checked_div(sampled).unwrap_or(128)
+        } else {
+            128
+        };
+
+        let decode = |value: &str| {
+            crate::plan_exec::PlanExecutor::deserialize_row_checked(value, table.row_format)
+                .map_err(|error| {
+                    format!(
+                        "table '{}' row decode failed during statistics collection: {error}",
+                        table.name
+                    )
+                })
+        };
+        let mut estimate = if truncated {
+            None
+        } else if let Some(est) = estimate {
+            est.with_tail(
+                &self.tail,
+                row_count - sample.len() as u64,
+                table.row_format,
+            )?
+        } else {
+            None
+        };
+        let collect_histograms = collect_histograms
+            || (!truncated
+                && filter.is_some()
+                && estimate.as_ref().is_none_or(|est| est.needs_histograms));
+        let mut columns = HashMap::<String, (HashSet<String>, usize)>::new();
+        for value in sample {
+            crate::volcano::check_query_deadline()?;
+            let row = decode(value)?;
+            if let Some(est) = &mut estimate {
+                est.observe(&row)?;
+            }
+            if collect_histograms {
+                for (name, value) in row {
+                    if let Some(value) = value {
+                        let (values, present) = columns.entry(name).or_default();
+                        values.insert(value);
+                        *present += 1;
+                    }
                 }
             }
         }
-    }
-    let counts = estimate
-        .map(|est| {
-            est.counts
-                .into_iter()
-                .map(|(expr, rows)| (expr.clone(), rows))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut histograms = Vec::new();
-    if collect_histograms && !sample.is_empty() {
-        for col in &table.columns {
-            let (values, present) = columns.remove(&col.name).unwrap_or_default();
-            histograms.push(ColumnHistogram {
-                column: col.name.clone(),
-                distinct_count: values.len() as u64,
-                null_fraction: (sample.len() - present) as f64 / sample.len() as f64,
-                most_common: vec![],
-            });
+        let counts = estimate
+            .map(|est| {
+                est.counts
+                    .into_iter()
+                    .map(|(expr, rows)| (expr.clone(), rows))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut histograms = Vec::new();
+        if collect_histograms && !sample.is_empty() {
+            for col in &table.columns {
+                let (values, present) = columns.remove(&col.name).unwrap_or_default();
+                histograms.push(ColumnHistogram {
+                    column: col.name.clone(),
+                    distinct_count: values.len() as u64,
+                    null_fraction: (sample.len() - present) as f64 / sample.len() as f64,
+                    most_common: vec![],
+                });
+            }
         }
+        Ok(ScanStats {
+            row_count,
+            avg_row_bytes,
+            counts,
+            histograms,
+        })
     }
-    Ok(ScanStats {
-        row_count,
-        avg_row_bytes,
-        counts,
-        histograms,
-    })
 }
 
 // The widest row in the entire tail sets k, independently of which rows win.
@@ -186,11 +290,14 @@ impl<'a> ScanEstimate<'a> {
     fn new(
         table: &TableDef,
         filter: Option<&'a WhereExpr>,
-        candidates: Option<&'a WhereExpr>,
+        candidates: &'a [(&crate::secondary_index::IndexDefinition, WhereExpr)],
     ) -> Option<Self> {
         let mut counts = Vec::new();
         let mut needs_histograms = false;
-        for expr in [filter, candidates].into_iter().flatten() {
+        for expr in filter
+            .into_iter()
+            .chain(candidates.iter().map(|(_, bounds)| bounds))
+        {
             if !can_sample(expr, &mut 32) {
                 needs_histograms = true;
             } else if !counts.iter().any(|(prev, _)| *prev == expr) {
@@ -220,7 +327,7 @@ impl<'a> ScanEstimate<'a> {
 
     fn with_tail(
         mut self,
-        tail: TailSample,
+        tail: &TailSample,
         remaining: u64,
         format: crate::catalog::RowFormat,
     ) -> Result<Option<Self>, String> {
@@ -231,10 +338,10 @@ impl<'a> ScanEstimate<'a> {
         if count < remaining.min(32) {
             return Ok(None);
         }
-        for (_, _, value) in tail.rows {
+        for (_, _, value) in &tail.rows {
             crate::volcano::check_query_deadline()?;
             // Optional sampling must not fail a LIMIT that stops before this row.
-            let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(&value, format) else {
+            let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(value, format) else {
                 return Ok(None);
             };
             self.observe(&row)?;
@@ -324,6 +431,25 @@ mod tests {
     }
 
     #[test]
+    fn tail_projection_fits_even_at_the_largest_row_count() {
+        let mut tail = TailSample::new();
+        for _ in 0..TAIL_ROWS {
+            tail.push(r#"{"v":"1"}"#.into());
+        }
+        let filter = WhereExpr::IsNotNull("v".into());
+        let estimate = ScanEstimate {
+            counts: vec![(&filter, 0)],
+            types: ColumnTypeMap::new(),
+            needs_histograms: false,
+        };
+        let projected = estimate
+            .with_tail(&tail, u64::MAX, crate::catalog::RowFormat::Typed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected.counts[0].1, u64::MAX);
+    }
+
+    #[test]
     fn oversized_tail_falls_back_without_decoding_or_counting_only_small_rows() {
         let mut tail = TailSample::new();
         tail.push("x".repeat(TAIL_BYTES + 1));
@@ -336,7 +462,7 @@ mod tests {
         };
         assert!(
             estimate
-                .with_tail(tail, 1, crate::catalog::RowFormat::Typed)
+                .with_tail(&tail, 1, crate::catalog::RowFormat::Typed)
                 .unwrap()
                 .is_none()
         );

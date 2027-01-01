@@ -1335,7 +1335,7 @@ fn assert_differential_oracle_plans(indexed_exec: &SqlExecutor) {
     assert!(
         explain_plan(
             indexed_exec,
-            "EXPLAIN SELECT id FROM users WHERE score >= 1.5"
+            "EXPLAIN SELECT id FROM users WHERE score >= 10.0"
         )
         .contains("users_score_float_idx"),
         "ready FLOAT index must be selected by optimizer"
@@ -1343,11 +1343,18 @@ fn assert_differential_oracle_plans(indexed_exec: &SqlExecutor) {
     assert!(
         explain_plan(
             indexed_exec,
-            "EXPLAIN SELECT id FROM users WHERE tag >= 'a'"
+            "EXPLAIN SELECT id FROM users WHERE tag >= 'b'"
         )
         .contains("users_tag_str_idx"),
         "ready String index must be selected by optimizer"
     );
+    for predicate in ["score >= 1.5", "tag >= 'a'"] {
+        let plan = explain_plan(
+            indexed_exec,
+            &format!("EXPLAIN SELECT id FROM users WHERE {predicate}"),
+        );
+        assert!(plan.contains("Seq Scan"), "{plan}");
+    }
     let orders_plan = explain_plan(indexed_exec, "EXPLAIN SELECT id FROM orders WHERE age >= 2");
     assert!(
         !orders_plan.contains("legacy_wrong_orders_age_idx"),
@@ -1412,6 +1419,10 @@ fn sql_differential_oracle_indexed_vs_unindexed_matches_across_types_bounds_join
         "SELECT id, age FROM users WHERE age = 20 AND age = 30 ORDER BY id",
         "SELECT id, age FROM users WHERE age > 25 AND age < 15 ORDER BY id",
         "SELECT id, age FROM users WHERE age < 0 ORDER BY id",
+        "SELECT id, score FROM users WHERE score >= 10.0 ORDER BY id",
+        "SELECT id, score FROM users WHERE score >= 1.5 ORDER BY id",
+        "SELECT id, tag FROM users WHERE tag >= 'b' ORDER BY id",
+        "SELECT id, tag FROM users WHERE tag >= 'a' ORDER BY id",
         "SELECT id, score FROM users WHERE score >= -2.0 AND score <= 10.0 ORDER BY id",
         "SELECT id, tag FROM users WHERE tag >= 'a' AND tag <= 'ab' ORDER BY id",
         "SELECT id, tag FROM users WHERE tag >= '' AND tag <= 'b' ORDER BY id",
@@ -4057,7 +4068,10 @@ fn legacy_both_index_blocks_cross_namespace_collision_and_explicit_doc_index_coe
         &executor,
         "CREATE TABLE shared_dom (id INTEGER PRIMARY KEY, code TEXT)",
     );
-    execute(&executor, "INSERT INTO shared_dom VALUES (1, 'alpha')");
+    execute(
+        &executor,
+        "INSERT INTO shared_dom VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')",
+    );
 
     // Seed a pre-upgrade legacy index without `namespace` (loads as `Both`),
     // plus a coexisting document row under the same collection & PK.
@@ -4109,7 +4123,7 @@ fn legacy_both_index_blocks_cross_namespace_collision_and_explicit_doc_index_coe
         idx_mgr
             .bind_index_namespace("legacy_shared_code_idx", IndexNamespace::Sql)
             .unwrap(),
-        1
+        3
     );
     let plan_after = explain_plan(
         &executor,

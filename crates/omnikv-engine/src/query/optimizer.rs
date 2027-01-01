@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 #[path = "scan_estimate.rs"]
 mod scan_estimate;
-use scan_estimate::{ScanStats, sample_table};
+pub(crate) use scan_estimate::SampleCache;
+use scan_estimate::{ScanStats, TableSample};
 
 // ─── Table Statistics ───────────────────────────────────────────────────────
 
@@ -104,7 +105,7 @@ pub fn gather_stats_at_checked(
         .list_tables()
         .into_iter()
         .filter_map(|name| catalog.get_table(&name));
-    Ok(gather_table_stats_at(tables, index_catalog, db, seq, 128, None)?.stats)
+    Ok(gather_table_stats_at(tables, index_catalog, db, seq, 128, None, None)?.stats)
 }
 
 const DEFAULT_ROW_ESTIMATE: u64 = 1000;
@@ -116,6 +117,7 @@ pub(crate) fn gather_table_stats_at(
     seq: u64,
     sample_limit: usize,
     query: Option<&SqlStatement>,
+    cache: Option<&SampleCache>,
 ) -> Result<Optimizer, String> {
     let mut stats = HashMap::new();
     let mut estimates = HashMap::new();
@@ -182,22 +184,23 @@ pub(crate) fn gather_table_stats_at(
                 )
                 .is_none()
             });
-            let candidates = filter.as_deref().and_then(|expr| {
-                index_access(&indexes, &table.name, expr).map(|(_, bounds)| bounds)
-            });
+            let candidates = filter
+                .as_deref()
+                .map(|expr| index_options(&indexes, &table.name, expr))
+                .unwrap_or_default();
             let ScanStats {
                 row_count,
                 avg_row_bytes,
                 histograms,
                 counts,
-            } = sample_table(
+            } = TableSample::load(
                 &table,
                 db,
                 seq,
                 sample_limit,
-                filter.as_deref(),
-                candidates.as_ref(),
-                query.is_none(),
+                cache,
+                filter.is_some(),
+                |sample| sample.estimate(&table, filter.as_deref(), &candidates, query.is_none()),
             )?;
             if !counts.is_empty() {
                 estimates.insert(table_name.clone(), counts);
@@ -391,14 +394,20 @@ impl PlanNode {
 
 // ─── Cost Model Constants ───────────────────────────────────────────────────
 
-const SEQ_SCAN_COST_PER_ROW: f64 = 1.0;
-const INDEX_SEEK_COST: f64 = 1.0;
-const INDEX_SCAN_COST_PER_ROW: f64 = 0.25;
-const PK_LOOKUP_COST: f64 = 1.0;
+// Compare scan costs in hundredths so rounding cannot break ties.
+const SEQ_SCAN_COST_PER_ROW: u128 = 100;
+const INDEX_SEEK_COST: u128 = 100;
+const INDEX_SCAN_COST_PER_ROW: u128 = 25;
+const PK_LOOKUP_COST: u128 = 100;
+const FILTER_COST_PER_ROW: u128 = 10;
+
+fn cost_units(hundredths: u128) -> f64 {
+    hundredths as f64 / 100.0
+}
+
 const HASH_BUILD_COST_PER_ROW: f64 = 2.0;
 const HASH_PROBE_COST_PER_ROW: f64 = 0.1;
 const SORT_COST_FACTOR: f64 = 2.0; // N * log2(N) * factor
-const FILTER_COST_PER_ROW: f64 = 0.1;
 
 // ─── Selectivity Estimation ─────────────────────────────────────────────────
 
@@ -650,7 +659,8 @@ impl Optimizer {
             let sel = estimate_selectivity(expr);
             let est_rows = (input_rows as f64 * sel) as u64;
             plan = PlanNode::Filter {
-                estimated_cost: plan.estimated_cost() + input_rows as f64 * FILTER_COST_PER_ROW,
+                estimated_cost: plan.estimated_cost()
+                    + cost_units(u128::from(input_rows) * FILTER_COST_PER_ROW),
                 child: Box::new(plan),
                 predicate: expr.clone(),
                 estimated_rows: est_rows.max(1),
@@ -803,19 +813,27 @@ impl Optimizer {
     ) -> Result<PlanNode, String> {
         let stats = self.table_stats(table_name);
         let row_count = stats.map(|s| s.row_count).unwrap_or(DEFAULT_ROW_ESTIMATE);
-        let filtered_rows = |expr: &WhereExpr| {
-            self.estimates
-                .get(&table_name.to_lowercase())
+        let counts = self.estimates.get(&table_name.to_lowercase());
+        let measured = |expr: &WhereExpr| {
+            counts
                 .and_then(|counts| counts.iter().find(|(predicate, _)| predicate == expr))
-                .map_or_else(
-                    || {
-                        (row_count as f64 * estimate_selectivity_with_stats(expr, stats)).round()
-                            as u64
-                    },
-                    |(_, count)| *count,
-                )
+                .map(|(_, rows)| *rows)
+        };
+        let filtered_rows = |expr: &WhereExpr| {
+            measured(expr)
+                .unwrap_or_else(|| {
+                    (row_count as f64 * estimate_selectivity_with_stats(expr, stats)).round() as u64
+                })
                 .clamp(1, row_count.max(1))
         };
+
+        let seq_cost = u128::from(row_count)
+            * (SEQ_SCAN_COST_PER_ROW
+                + if where_clause.is_some() {
+                    FILTER_COST_PER_ROW
+                } else {
+                    0
+                });
 
         if let Some(expr) = where_clause {
             if let Some(pk_val) = stats.and_then(|s| {
@@ -832,34 +850,41 @@ impl Optimizer {
                     access: AccessMethod::PkLookup { key_value: pk_val },
                     filter: Some(expr.clone()),
                     estimated_rows: 1,
-                    estimated_cost: PK_LOOKUP_COST,
+                    estimated_cost: cost_units(PK_LOOKUP_COST),
                 });
             }
 
-            if let Some((idx, bounds)) =
-                stats.and_then(|s| index_access(&s.indexes, table_name, expr))
-            {
-                // The index fetches every candidate before the executor checks the filter.
-                let candidates = filtered_rows(&bounds);
-                let est_rows = filtered_rows(expr).min(candidates);
-                let cost = INDEX_SEEK_COST
-                    + candidates as f64
-                        * (INDEX_SCAN_COST_PER_ROW + PK_LOOKUP_COST + FILTER_COST_PER_ROW);
-                return Ok(PlanNode::Scan {
-                    table: table_name.to_string(),
-                    access: AccessMethod::IndexScan {
-                        index_name: idx.name.clone(),
-                        index_id: idx.id,
-                    },
-                    filter: Some(expr.clone()),
-                    estimated_rows: est_rows.max(1),
-                    estimated_cost: cost,
-                });
+            if let Some(stats) = stats {
+                let mut options = index_options(&stats.indexes, table_name, expr);
+                let comparable =
+                    row_count > 0 && options.iter().all(|(_, bounds)| measured(bounds).is_some());
+                if !comparable {
+                    options.truncate(1);
+                }
+                let best = options
+                    .into_iter()
+                    .map(|(index, bounds)| (index, filtered_rows(&bounds)))
+                    .min_by_key(|(_, candidates)| *candidates);
+                if let Some((idx, candidates)) = best {
+                    let cost = INDEX_SEEK_COST
+                        + u128::from(candidates)
+                            * (INDEX_SCAN_COST_PER_ROW + PK_LOOKUP_COST + FILTER_COST_PER_ROW);
+                    if !comparable || cost < seq_cost {
+                        return Ok(PlanNode::Scan {
+                            table: table_name.to_owned(),
+                            access: AccessMethod::IndexScan {
+                                index_name: idx.name.clone(),
+                                index_id: idx.id,
+                            },
+                            filter: Some(expr.clone()),
+                            estimated_rows: filtered_rows(expr).min(candidates),
+                            estimated_cost: cost_units(cost),
+                        });
+                    }
+                }
             }
         }
 
-        // Default: sequential scan
-        let cost = row_count as f64 * SEQ_SCAN_COST_PER_ROW;
         let (est_rows, filter) = if let Some(expr) = where_clause {
             (filtered_rows(expr), Some(expr.clone()))
         } else {
@@ -871,7 +896,7 @@ impl Optimizer {
             access: AccessMethod::SeqScan,
             filter,
             estimated_rows: est_rows.max(1),
-            estimated_cost: cost,
+            estimated_cost: cost_units(seq_cost),
         })
     }
 
@@ -923,11 +948,13 @@ impl Optimizer {
     }
 }
 
-fn index_access<'a>(
+const MAX_INDEX_OPTIONS: usize = 8;
+
+fn index_options<'a>(
     indexes: &'a [IndexDefinition],
     table: &str,
     predicate: &WhereExpr,
-) -> Option<(&'a IndexDefinition, WhereExpr)> {
+) -> Vec<(&'a IndexDefinition, WhereExpr)> {
     // Index metadata can spell the field differently from the stored SQL column.
     fn column_name<'a>(expr: &'a WhereExpr, field: &str) -> Option<&'a str> {
         match expr {
@@ -941,8 +968,10 @@ fn index_access<'a>(
         }
     }
 
-    indexes
-        .iter()
+    let mut ordered: Vec<_> = indexes.iter().collect();
+    ordered.sort_unstable_by_key(|index| (&index.name, index.id));
+    ordered
+        .into_iter()
         .filter_map(|index| {
             let [(field, ty)] = index.fields.as_slice() else {
                 return None;
@@ -975,7 +1004,8 @@ fn index_access<'a>(
             };
             Some((index, range))
         })
-        .min_by_key(|(index, _)| &index.name)
+        .take(MAX_INDEX_OPTIONS)
+        .collect()
 }
 
 /// Extract column names referenced in a WHERE expression.
@@ -1324,7 +1354,7 @@ mod tests {
                 "pk_type={pk_type:?} must not advertise PK Lookup: {display}"
             );
             assert!(
-                plan.estimated_cost() >= 10_000.0 * SEQ_SCAN_COST_PER_ROW,
+                plan.estimated_cost() >= cost_units(10_000 * SEQ_SCAN_COST_PER_ROW),
                 "pk_type={pk_type:?} must carry Seq Scan cost, got {}",
                 plan.estimated_cost()
             );

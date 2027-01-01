@@ -274,6 +274,160 @@ fn primary_key_scan_fallback_keeps_the_filter_estimate() {
 }
 
 #[test]
+fn scan_choice_uses_candidate_rows_across_indexes() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, category INTEGER, status INTEGER)",
+    );
+    let values = (1..=100)
+        .map(|id| format!("({id},{},{})", i32::from(id <= 99), i32::from(id == 42)))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    let add_index = |name: &str, field: &str| {
+        manager
+            .create_index(
+                name,
+                "events",
+                vec![(field.into(), IndexFieldType::Integer)],
+                false,
+            )
+            .unwrap();
+        manager.rebuild_index(name).unwrap();
+    };
+    add_index("a_category", "category");
+    let check = |filter: &str, method: &str, count: usize| {
+        let query = format!("SELECT id FROM events WHERE {filter} ORDER BY id");
+        let expected = format!("{method} on events");
+        let explain = plan(&exec, &format!("EXPLAIN {query}"));
+        assert!(explain.contains(&expected), "{explain}");
+        let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {query}"));
+        assert!(
+            analyzed.contains(&format!(
+                "{expected} (est. rows={count}, actual rows={count},"
+            )),
+            "{analyzed}"
+        );
+        assert_eq!(rows(&exec, &query).len(), count);
+    };
+    check("category = 1", "Seq Scan", 99);
+    check("category = 0", "Index Scan (a_category)", 1);
+    check("category = 1 AND status = 1", "Seq Scan", 1);
+    check("category < 1", "Seq Scan", 1);
+    add_index("z_status", "status");
+    check("category = 1 AND status = 1", "Index Scan (z_status)", 1);
+    check("status = 0 AND category = 0", "Index Scan (a_category)", 1);
+    let tied = plan(
+        &exec,
+        "EXPLAIN SELECT id FROM events WHERE status = 1 AND category = 0",
+    );
+    assert!(tied.contains("Index Scan (a_category)"), "{tied}");
+    assert_eq!(
+        rows(
+            &exec,
+            "SELECT id FROM events WHERE status = 1 AND category = 0"
+        ),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    check("category = 1 AND status = 0", "Seq Scan", 98);
+    assert_eq!(
+        rows(
+            &exec,
+            "SELECT id FROM events WHERE category = 1 AND status = 1"
+        ),
+        [vec![Some("42".into())]]
+    );
+}
+
+#[test]
+fn sequential_scan_wins_an_exact_cost_tie() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, qty INTEGER)",
+    );
+    let values = (1..=50)
+        .map(|id| format!("({id},{id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    manager
+        .create_index(
+            "qty_idx",
+            "events",
+            vec![("qty".into(), IndexFieldType::Integer)],
+            false,
+        )
+        .unwrap();
+    manager.rebuild_index("qty_idx").unwrap();
+    for (limit, method) in [
+        (39, "Index Scan (qty_idx)"),
+        (40, "Seq Scan"),
+        (41, "Seq Scan"),
+    ] {
+        let query = format!("SELECT id FROM events WHERE qty <= {limit}");
+        let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {query}"));
+        assert!(
+            analyzed.contains(&format!(
+                "{method} on events (est. rows={limit}, actual rows={limit},"
+            )),
+            "{analyzed}"
+        );
+    }
+}
+
+#[test]
+fn correlated_matches_in_the_tail_are_estimated_together() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, region TEXT, postal_group TEXT)",
+    );
+    for batch in 0..40 {
+        let values = (0..100)
+            .map(|i| {
+                let id = 10000 + batch * 100 + i;
+                if batch >= 10 && i % 3 == 0 {
+                    format!("({id},'south','S')")
+                } else {
+                    format!("({id},'north','N')")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    }
+    let query = "SELECT id FROM events WHERE region = 'south' AND postal_group = 'S'";
+    let actual = rows(&exec, query).len();
+    assert_eq!(actual, 1020);
+    let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {query}"));
+    let scan = analyzed
+        .lines()
+        .find(|s| s.contains("Scan on events"))
+        .unwrap();
+    let estimate = scan
+        .split_once("est. rows=")
+        .unwrap()
+        .1
+        .split(',')
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let independent = actual * actual / 4000;
+    assert!(
+        estimate.abs_diff(actual) < independent.abs_diff(actual) / 2,
+        "{scan}"
+    );
+}
+
+#[test]
 fn index_cost_tracks_inclusive_candidates_before_filtering() {
     let (db, _dir) = open_temp_db();
     let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
@@ -285,7 +439,7 @@ fn index_cost_tracks_inclusive_candidates_before_filtering() {
         .map(|id| {
             format!(
                 "({id},{},{})",
-                if id == 100 { 2 } else { 1 },
+                if id == 100 { 2 } else { i32::from(id <= 50) },
                 i32::from(id == 42)
             )
         })
@@ -325,7 +479,7 @@ fn index_cost_tracks_inclusive_candidates_before_filtering() {
             .parse::<f64>()
             .unwrap()
     };
-    let common = cost("category = 1", 99);
+    let common = cost("category = 1", 50);
     let rare = cost("category = 2", 1);
     assert!(common > rare);
     assert_eq!(common, cost("category = 1 AND status = 1", 1));
@@ -334,7 +488,7 @@ fn index_cost_tracks_inclusive_candidates_before_filtering() {
         common,
         cost("category >= 1 AND category <= 1 AND status = 1", 1)
     );
-    assert_eq!(cost("category >= 1", 100), cost("category > 1", 1));
+    assert_eq!(cost("category >= 1", 51), cost("category > 1", 1));
     let complex = format!("category = 2{}", " AND id IS NOT NULL".repeat(16));
     assert_eq!(rare, cost(&complex, 1));
     assert_eq!(
@@ -356,7 +510,7 @@ fn indexed_and_sequential_scans_agree_on_filtered_rows() {
     );
     run(
         &exec,
-        "INSERT INTO sales VALUES (1,5,'A'),(2,4,'A'),(3,5,'B'),(4,5,'A'),(5,NULL,'A'),(6,4,'A')",
+        "INSERT INTO sales VALUES (1,5,'A'),(2,4,'A'),(3,5,'B'),(4,5,'A'),(5,NULL,'A'),(6,4,'A'),(7,1,'B'),(8,2,'B'),(9,3,'A')",
     );
     let sql = "SELECT id FROM sales WHERE qty >= 4 AND label = 'A' ORDER BY id";
     let expected = ["1", "2", "4", "6"].map(|id| vec![Some(id.to_string())]);
