@@ -74,6 +74,251 @@ fn open_temp_db() -> (Arc<OmniKV>, TempDir) {
     (db, dir)
 }
 
+fn run(exec: &SqlExecutor, sql: &str) -> ExecResult {
+    exec.execute(&parse_sql(sql).unwrap_or_else(|err| panic!("{sql}: {err}")))
+        .unwrap_or_else(|err| panic!("{sql}: {err}"))
+}
+
+fn rows(exec: &SqlExecutor, sql: &str) -> Vec<Vec<Option<String>>> {
+    let ExecResult::Rows { rows, .. } = run(exec, sql) else {
+        panic!("expected rows from {sql}")
+    };
+    rows
+}
+
+fn plan(exec: &SqlExecutor, sql: &str) -> String {
+    rows(exec, sql)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn supplied_histograms_distinguish_nulls_from_values() {
+    let (db, _dir) = open_temp_db();
+    let catalog = Arc::new(Catalog::new(db.clone()));
+    let exec = SqlExecutor::new(db.clone(), catalog.clone());
+    run(
+        &exec,
+        "CREATE TABLE obs (id INTEGER PRIMARY KEY, v INTEGER, missing TEXT)",
+    );
+    run(
+        &exec,
+        "INSERT INTO obs VALUES (1,1,NULL),(2,1,NULL),(3,2,NULL),(4,2,NULL),(5,NULL,NULL),(6,NULL,NULL)",
+    );
+    let stats =
+        omni_engine::optimizer::gather_stats_at_checked(&catalog, None, &db, db.get_seq()).unwrap();
+    let optimizer = Optimizer::new(stats);
+    for (predicate, count) in [
+        ("v = 1", 2),
+        ("v <> 1", 2),
+        ("NOT (v = 1)", 2),
+        ("v IS NULL", 2),
+        ("missing IS NULL", 6),
+    ] {
+        let sql = format!("SELECT id FROM obs WHERE {predicate}");
+        let plan = optimizer.optimize(&parse_sql(&sql).unwrap()).unwrap();
+        assert_eq!(plan.estimated_rows(), count, "{sql}");
+        assert_eq!(rows(&exec, &sql).len() as u64, count);
+    }
+}
+
+#[test]
+fn estimates_follow_correlated_values_and_the_statement_snapshot() {
+    let (db, _dir) = open_temp_db();
+    let catalog = Arc::new(Catalog::new(db.clone()));
+    let exec = SqlExecutor::new(db.clone(), catalog.clone());
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, tag TEXT, score INTEGER)",
+    );
+    run(
+        &exec,
+        "INSERT INTO events VALUES (1,'10',10),(2,'10',10),(3,'10',10),(4,'2',2),(5,NULL,NULL),(6,'NULL',NULL)",
+    );
+    let seq = db.snapshot();
+    let snapshot = SqlExecutor::with_snapshot(db.clone(), catalog, seq);
+    let query = "SELECT id FROM events WHERE tag < '2' AND score >= 10 ORDER BY id";
+    for (filter, expected) in [
+        ("tag = '10'", 3),
+        ("events.tag <> '10'", 2),
+        ("score IS NULL", 2),
+        ("NOT (score = 2)", 3),
+        ("tag IN ('10', '10', NULL)", 3),
+        ("tag = '10' OR score = 10", 3),
+        ("score IS NOT NULL", 4),
+    ] {
+        let sql = format!("SELECT id FROM events WHERE {filter}");
+        let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            analyzed.contains(&format!(
+                "Scan on events (est. rows={expected}, actual rows={expected},"
+            )),
+            "{analyzed}"
+        );
+    }
+    let original = rows(&exec, query);
+    assert_eq!(
+        original,
+        ["1", "2", "3"].map(|id| vec![Some(id.to_string())])
+    );
+    run(&exec, "DELETE FROM events WHERE id = 1");
+    for (view, expected) in [(&snapshot, 3), (&exec, 2)] {
+        let explanation = plan(view, &format!("EXPLAIN {query}"));
+        assert!(
+            explanation.contains(&format!("Scan on events  (rows={expected},")),
+            "{explanation}"
+        );
+        assert_eq!(rows(view, query).len(), expected);
+    }
+    db.unregister_snapshot(seq);
+    run(&exec, "DROP TABLE events");
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, tag TEXT, score INTEGER)",
+    );
+    run(
+        &exec,
+        "INSERT INTO events VALUES (7,'10',10),(8,'10',10),(9,'10',10),(10,'10',10)",
+    );
+    let after = plan(&exec, &format!("EXPLAIN ANALYZE {query}"));
+    assert!(
+        after.contains("Scan on events (est. rows=4, actual rows=4,"),
+        "{after}"
+    );
+}
+
+#[test]
+fn scan_estimates_change_the_build_side_without_changing_outer_join_results() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    for sql in [
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, tier INTEGER)",
+        "CREATE TABLE prices (id INTEGER PRIMARY KEY, tier INTEGER)",
+        "INSERT INTO orders VALUES (1,7),(2,7),(3,7),(4,7),(5,8),(6,8)",
+        "INSERT INTO prices VALUES (1,10),(4,40),(5,50)",
+    ] {
+        run(&exec, sql);
+    }
+    let query = |from: &str, tier: usize| {
+        format!(
+            "SELECT orders.id, prices.tier FROM {from} ON orders.id = prices.id WHERE orders.tier = {tier} ORDER BY orders.id"
+        )
+    };
+    for from in ["orders LEFT JOIN prices", "prices RIGHT JOIN orders"] {
+        let common = query(from, 7);
+        let rare = query(from, 8);
+        for (sql, build) in [(&common, "prices"), (&rare, "orders")] {
+            let explained = plan(&exec, &format!("EXPLAIN {sql}"));
+            let first = explained
+                .lines()
+                .find(|line| line.contains("Scan on"))
+                .unwrap();
+            assert!(first.contains(build), "{explained}");
+        }
+        assert_eq!(
+            rows(&exec, &common),
+            [
+                vec![Some("1".into()), Some("10".into())],
+                vec![Some("2".into()), None],
+                vec![Some("3".into()), None],
+                vec![Some("4".into()), Some("40".into())],
+            ]
+        );
+        assert_eq!(
+            rows(&exec, &rare),
+            [
+                vec![Some("5".into()), Some("50".into())],
+                vec![Some("6".into()), None],
+            ]
+        );
+    }
+    let anti = "SELECT orders.id FROM orders LEFT JOIN prices ON orders.id = prices.id WHERE orders.tier = 7 AND prices.tier IS NULL ORDER BY orders.id";
+    assert_eq!(
+        rows(&exec, anti),
+        [vec![Some("2".into())], vec![Some("3".into())]]
+    );
+}
+
+#[test]
+fn indexed_and_sequential_scans_agree_on_filtered_rows() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE sales (id INTEGER PRIMARY KEY, qty INTEGER, label TEXT)",
+    );
+    run(
+        &exec,
+        "INSERT INTO sales VALUES (1,5,'A'),(2,4,'A'),(3,5,'B'),(4,5,'A'),(5,NULL,'A'),(6,4,'A')",
+    );
+    let sql = "SELECT id FROM sales WHERE qty >= 4 AND label = 'A' ORDER BY id";
+    let expected = ["1", "2", "4", "6"].map(|id| vec![Some(id.to_string())]);
+    let check = |view: &SqlExecutor, path: &str| {
+        let analyzed = plan(view, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            analyzed.contains(&format!("{path} on sales (est. rows=4, actual rows=4,")),
+            "{analyzed}"
+        );
+        assert_eq!(rows(view, sql), expected);
+    };
+    check(&exec, "Seq Scan");
+    let manager = omni_engine::secondary_index::IndexManager::new(db.clone());
+    manager
+        .create_index(
+            "qty_idx",
+            "sales",
+            vec![("qty".into(), IndexFieldType::Integer)],
+            false,
+        )
+        .unwrap();
+    manager.rebuild_index("qty_idx").unwrap();
+    let indexed = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    check(&indexed, "Index Scan (qty_idx)");
+}
+
+#[test]
+fn estimates_include_matches_past_the_first_thousand_keys() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, flag INTEGER)",
+    );
+    for batch in 0..20 {
+        let values = (0..100)
+            .map(|i| format!("({},{})", 10000 + batch * 100 + i, i32::from(batch >= 10)))
+            .collect::<Vec<_>>()
+            .join(",");
+        run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    }
+    let query = "SELECT id FROM events WHERE flag = 1";
+    let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {query}"));
+    assert!(
+        analyzed.contains("Scan on events (est. rows=1000, actual rows=1000,"),
+        "{analyzed}"
+    );
+    let mixed = "EXPLAIN SELECT id FROM events WHERE flag = 0 OR id >= 11500";
+    let first = plan(&exec, mixed);
+    assert_eq!(first, plan(&exec, mixed));
+    let estimated: usize = first
+        .split_once("rows=")
+        .unwrap()
+        .1
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1350..=1650).contains(&estimated), "{first}");
+    assert_eq!(
+        rows(&exec, mixed.strip_prefix("EXPLAIN ").unwrap()).len(),
+        1500
+    );
+}
+
 #[test]
 fn sql_ast_golden_outputs_cover_common_statement_paths() {
     let cases = [

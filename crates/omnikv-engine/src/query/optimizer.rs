@@ -16,8 +16,14 @@ use crate::sql::{
     WhereExpr, parse_sql,
 };
 use crate::volcano::ColumnTypeMap;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+
+#[path = "scan_estimate.rs"]
+mod scan_estimate;
+use scan_estimate::{ScanStats, sample_table};
 
 // ─── Table Statistics ───────────────────────────────────────────────────────
 
@@ -98,7 +104,7 @@ pub fn gather_stats_at_checked(
         .list_tables()
         .into_iter()
         .filter_map(|name| catalog.get_table(&name));
-    gather_table_stats_at(tables, index_catalog, db, seq, 128)
+    Ok(gather_table_stats_at(tables, index_catalog, db, seq, 128, None)?.stats)
 }
 
 const DEFAULT_ROW_ESTIMATE: u64 = 1000;
@@ -109,50 +115,38 @@ pub(crate) fn gather_table_stats_at(
     db: &crate::OmniKV,
     seq: u64,
     sample_limit: usize,
-) -> Result<std::collections::HashMap<String, TableStats>, String> {
-    let mut stats = std::collections::HashMap::new();
+    query: Option<&SqlStatement>,
+) -> Result<Optimizer, String> {
+    let mut stats = HashMap::new();
+    let mut estimates = HashMap::new();
     for table in tables {
         let table_name = table.name.to_lowercase();
         if let std::collections::hash_map::Entry::Vacant(entry) = stats.entry(table_name.clone()) {
-            let prefix = table.row_prefix();
-            let scan_error = |error| {
-                format!(
-                    "storage statistics scan failed for table '{}': {error}",
-                    table.name
-                )
+            let filter = match query {
+                Some(SqlStatement::Select {
+                    from, where_clause, ..
+                }) => scan_filter(from, &table.name, where_clause.as_ref()),
+                _ => None,
             };
-            let mut cursor = db.prefix_cursor(&prefix, seq).map_err(scan_error)?;
-            let mut sample = Vec::new();
-            let mut row_count = 0u64;
-            let mut bytes = 0usize;
-            loop {
-                crate::volcano::check_query_deadline()?;
-                let Some((key, value)) = cursor.try_next(db).map_err(scan_error)? else {
-                    break;
-                };
-                row_count += 1;
-                if sample.len() < 1000 && bytes < 256 * 1024 {
-                    let size = key.len().saturating_add(value.len());
-                    crate::volcano::charge_work(size.saturating_mul(2).saturating_add(64))?;
-                    bytes = bytes.saturating_add(size);
-                    sample.push((key, value));
-                }
-                if crate::volcano::work_limited()
-                    && (sample.len() >= sample_limit || bytes >= 256 * 1024)
-                {
-                    // A truncated prefix is not a table count. Use the planner fallback.
-                    row_count = DEFAULT_ROW_ESTIMATE;
-                    break;
-                }
+            let filter = filter.filter(|predicate| {
+                Optimizer::extract_pk_lookup(&table.name, &table.primary_key, predicate).is_none()
+            });
+            let ScanStats {
+                row_count,
+                avg_row_bytes,
+                histograms,
+                filtered_rows,
+            } = sample_table(
+                &table,
+                db,
+                seq,
+                sample_limit,
+                filter.as_deref(),
+                query.is_none(),
+            )?;
+            if let (Some(expr), Some(rows)) = (filter, filtered_rows) {
+                estimates.insert(table_name.clone(), (expr.into_owned(), rows));
             }
-
-            let avg_row_bytes = if row_count > 0 {
-                let total: u64 = sample.iter().take(100).map(|(_, v)| v.len() as u64).sum();
-                let sampled = sample.len().min(100) as u64;
-                total.checked_div(sampled).unwrap_or(128)
-            } else {
-                128
-            };
 
             let indexes: Vec<IndexDefinition> = if let Some(ic) = index_catalog {
                 ic.indexes_for_namespace(
@@ -193,53 +187,6 @@ pub(crate) fn gather_table_stats_at(
                 vec![]
             };
 
-            // Build histograms from sampled data
-            let mut histograms = Vec::new();
-            if row_count > 0 {
-                let mut col_values: std::collections::HashMap<
-                    String,
-                    std::collections::HashSet<String>,
-                > = std::collections::HashMap::new();
-                let mut col_nulls: std::collections::HashMap<String, u64> =
-                    std::collections::HashMap::new();
-                let sample_size = sample.len().min(1000);
-                for (_, value) in sample.iter().take(sample_size) {
-                    // Decode with the table's own row format: a typed row
-                    // carries NULL as a JSON null, a legacy one as "NULL".
-                    let row = crate::plan_exec::PlanExecutor::deserialize_row_checked(
-                        value,
-                        table.row_format,
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "table '{}' row decode failed during statistics collection: {error}",
-                            table.name
-                        )
-                    })?;
-                    for (col, val) in &row {
-                        match val {
-                            None => *col_nulls.entry(col.clone()).or_default() += 1,
-                            Some(v) => {
-                                col_values.entry(col.clone()).or_default().insert(v.clone());
-                            }
-                        }
-                    }
-                }
-                for (col, vals) in &col_values {
-                    let null_count = col_nulls.get(col).copied().unwrap_or(0);
-                    histograms.push(ColumnHistogram {
-                        column: col.clone(),
-                        distinct_count: vals.len() as u64,
-                        null_fraction: if sample_size > 0 {
-                            null_count as f64 / sample_size as f64
-                        } else {
-                            0.0
-                        },
-                        most_common: vec![],
-                    });
-                }
-            }
-
             let pk_type = table
                 .columns
                 .iter()
@@ -257,7 +204,7 @@ pub(crate) fn gather_table_stats_at(
             });
         }
     }
-    Ok(stats)
+    Ok(Optimizer { stats, estimates })
 }
 
 // ─── Query Plan Nodes ───────────────────────────────────────────────────────
@@ -451,64 +398,72 @@ pub fn estimate_selectivity(expr: &WhereExpr) -> f64 {
 
 /// Estimate selectivity using histogram when available.
 pub fn estimate_selectivity_with_stats(expr: &WhereExpr, stats: Option<&TableStats>) -> f64 {
+    truth_fractions(expr, stats).0.clamp(0.0, 1.0)
+}
+
+// Track TRUE and FALSE separately. UNKNOWN stays UNKNOWN under NOT.
+fn truth_fractions(expr: &WhereExpr, stats: Option<&TableStats>) -> (f64, f64) {
+    let histogram = |column: &str| {
+        stats.and_then(|st| st.histograms.iter().find(|h| h.column == bare_name(column)))
+    };
     match expr {
-        WhereExpr::Comparison { column, op, .. } => {
-            // Use histogram NDV if available
-            if let Some(st) = stats
-                && let Some(ndv) = st.ndv(bare_name(column))
-                && ndv > 0
-            {
-                return match op {
-                    CmpOp::Eq => 1.0 / ndv as f64, // exact: 1/NDV
-                    CmpOp::Ne => 1.0 - (1.0 / ndv as f64),
-                    CmpOp::Lt | CmpOp::Gt => 1.0 / 3.0,
-                    CmpOp::Lte | CmpOp::Gte => 1.0 / 3.0,
-                    CmpOp::Like => 0.25,
-                };
+        WhereExpr::Comparison { column, op, value } => {
+            if matches!(value, SqlValue::Null) {
+                return (0.0, 0.0);
             }
-            // Fallback: hardcoded estimates
-            match op {
-                CmpOp::Eq => 0.1,
-                CmpOp::Ne => 0.9,
-                CmpOp::Lt | CmpOp::Gt => 0.33,
-                CmpOp::Lte | CmpOp::Gte => 0.33,
+            let h = histogram(column);
+            let present = h.map_or(1.0, |h| 1.0 - h.null_fraction);
+            let frequency = h.map_or(0.1, |h| 1.0 / h.distinct_count.max(1) as f64);
+            let fraction = match op {
+                CmpOp::Eq => frequency,
+                CmpOp::Ne => 1.0 - frequency,
+                CmpOp::Lt | CmpOp::Gt | CmpOp::Lte | CmpOp::Gte => 0.33,
                 CmpOp::Like => 0.25,
-            }
+            };
+            (present * fraction, present * (1.0 - fraction))
         }
         WhereExpr::And(a, b) => {
-            estimate_selectivity_with_stats(a, stats) * estimate_selectivity_with_stats(b, stats)
+            let (at, af) = truth_fractions(a, stats);
+            let (bt, bf) = truth_fractions(b, stats);
+            (at * bt, af + bf - af * bf)
         }
         WhereExpr::Or(a, b) => {
-            let sa = estimate_selectivity_with_stats(a, stats);
-            let sb = estimate_selectivity_with_stats(b, stats);
-            (sa + sb - sa * sb).min(1.0)
+            let (at, af) = truth_fractions(a, stats);
+            let (bt, bf) = truth_fractions(b, stats);
+            (at + bt - at * bt, af * bf)
         }
-        WhereExpr::Not(inner) => 1.0 - estimate_selectivity_with_stats(inner, stats),
-        WhereExpr::IsNull(col) => {
-            // Use null_fraction from histogram if available
-            if let Some(st) = stats
-                && let Some(h) = st
-                    .histograms
-                    .iter()
-                    .find(|h| h.column.eq_ignore_ascii_case(bare_name(col)))
-            {
-                return h.null_fraction;
+        WhereExpr::Not(inner) => {
+            let (yes, no) = truth_fractions(inner, stats);
+            (no, yes)
+        }
+        WhereExpr::IsNull(col) | WhereExpr::IsNotNull(col) => {
+            let nulls = histogram(col).map_or(0.05, |h| h.null_fraction);
+            if matches!(expr, WhereExpr::IsNull(_)) {
+                (nulls, 1.0 - nulls)
+            } else {
+                (1.0 - nulls, nulls)
             }
-            0.05
         }
-        WhereExpr::IsNotNull(col) => {
-            if let Some(st) = stats
-                && let Some(h) = st
-                    .histograms
-                    .iter()
-                    .find(|h| h.column.eq_ignore_ascii_case(bare_name(col)))
-            {
-                return 1.0 - h.null_fraction;
+        WhereExpr::In(col, values) => {
+            if values.is_empty() {
+                return (0.0, 1.0);
             }
-            0.95
+            let present = histogram(col).map_or(1.0, |h| 1.0 - h.null_fraction);
+            let count = values
+                .iter()
+                .filter(|v| !matches!(v, SqlValue::Null))
+                .count();
+            let yes = present * (count as f64 * 0.1).min(0.8);
+            (
+                yes,
+                if count == values.len() {
+                    present - yes
+                } else {
+                    0.0
+                },
+            )
         }
-        WhereExpr::In(_, vals) => (vals.len() as f64 * 0.1).min(0.8),
-        WhereExpr::InSubquery(_, _) => 0.5,
+        WhereExpr::InSubquery(_, _) => (0.5, 0.5),
     }
 }
 
@@ -563,6 +518,34 @@ fn conjuncts_owned_by(where_clause: Option<&WhereExpr>, table: &str) -> Option<W
     conjuncts_to_expr(&owned)
 }
 
+// Pushing a predicate into the nullable side of an outer join changes IS NULL results.
+fn scan_filter<'a>(
+    from: &FromClause,
+    table: &str,
+    filter: Option<&'a WhereExpr>,
+) -> Option<Cow<'a, WhereExpr>> {
+    match from {
+        FromClause::Table(_) => filter.map(Cow::Borrowed),
+        FromClause::Join {
+            left,
+            right,
+            join_type,
+            ..
+        } => {
+            let preserved = match join_type {
+                JoinType::Inner => true,
+                JoinType::Left => table.eq_ignore_ascii_case(left),
+                JoinType::Right => table.eq_ignore_ascii_case(right),
+            };
+            if preserved {
+                conjuncts_owned_by(filter, table).map(Cow::Owned)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Extract all column names needed by a SELECT query.
 pub fn extract_needed_columns(
     columns: &[SelectColumn],
@@ -601,11 +584,15 @@ pub fn extract_needed_columns(
 /// The query optimizer. Transforms SQL ASTs into physical plans.
 pub struct Optimizer {
     stats: std::collections::HashMap<String, TableStats>,
+    estimates: HashMap<String, (WhereExpr, u64)>,
 }
 
 impl Optimizer {
     pub fn new(stats: std::collections::HashMap<String, TableStats>) -> Self {
-        Self { stats }
+        Self {
+            stats,
+            estimates: HashMap::new(),
+        }
     }
 
     /// Optimize a SELECT statement into a physical plan.
@@ -725,30 +712,10 @@ impl Optimizer {
                 on_left,
                 on_right,
             } => {
-                // Each side only evaluates the conjuncts qualified to it;
-                // the rest ride above the join, where the combined row's
-                // qualified keys resolve them. On an outer join only the
-                // preserved side may keep its predicates: the other side's
-                // rows arrive NULL-filled, so a predicate like
-                // `r.x IS NULL` pushed into r's scan would delete the very
-                // rows it is asking about.
-                let (push_left, push_right) = match join_type {
-                    JoinType::Inner => (true, true),
-                    JoinType::Left => (true, false),
-                    JoinType::Right => (false, true),
-                };
-                let left_pred = if push_left {
-                    conjuncts_owned_by(where_clause, left)
-                } else {
-                    None
-                };
-                let right_pred = if push_right {
-                    conjuncts_owned_by(where_clause, right)
-                } else {
-                    None
-                };
-                let left_plan = self.plan_table_scan(left, left_pred.as_ref())?;
-                let right_plan = self.plan_table_scan(right, right_pred.as_ref())?;
+                let left_pred = scan_filter(from, left, where_clause);
+                let right_pred = scan_filter(from, right, where_clause);
+                let left_plan = self.plan_table_scan(left, left_pred.as_deref())?;
+                let right_plan = self.plan_table_scan(right, right_pred.as_deref())?;
 
                 // Cost-based join order: smaller table as build side (hash
                 // table). The join iterator preserves the PROBE side's
@@ -825,10 +792,24 @@ impl Optimizer {
     ) -> Result<PlanNode, String> {
         let stats = self.table_stats(table_name);
         let row_count = stats.map(|s| s.row_count).unwrap_or(DEFAULT_ROW_ESTIMATE);
+        let filtered_rows = |expr: &WhereExpr| {
+            self.estimates
+                .get(&table_name.to_lowercase())
+                .filter(|(predicate, _)| predicate == expr)
+                .map_or_else(
+                    || {
+                        (row_count as f64 * estimate_selectivity_with_stats(expr, stats)).round()
+                            as u64
+                    },
+                    |(_, count)| *count,
+                )
+                .clamp(1, row_count.max(1))
+        };
 
-        // Check for primary key equality lookup
         if let Some(expr) = where_clause {
-            if let Some(pk_val) = self.extract_pk_lookup(table_name, expr) {
+            if let Some(pk_val) =
+                stats.and_then(|s| Self::extract_pk_lookup(table_name, &s.primary_key, expr))
+            {
                 let canonical_pk = match stats.and_then(|s| s.pk_type.as_ref()) {
                     Some(pk_type) => pk_type.canonicalize(&pk_val),
                     None => pk_val.clone(),
@@ -855,8 +836,7 @@ impl Optimizer {
 
             // Check for index scan opportunity
             if let Some(idx) = self.find_best_index(table_name, expr) {
-                let sel = estimate_selectivity(expr);
-                let est_rows = (row_count as f64 * sel) as u64;
+                let est_rows = filtered_rows(expr);
                 let cost = est_rows as f64 * INDEX_SCAN_COST_PER_ROW;
                 return Ok(PlanNode::Scan {
                     table: table_name.to_string(),
@@ -874,8 +854,7 @@ impl Optimizer {
         // Default: sequential scan
         let cost = row_count as f64 * SEQ_SCAN_COST_PER_ROW;
         let (est_rows, filter) = if let Some(expr) = where_clause {
-            let sel = estimate_selectivity(expr);
-            ((row_count as f64 * sel) as u64, Some(expr.clone()))
+            (filtered_rows(expr), Some(expr.clone()))
         } else {
             (row_count, None)
         };
@@ -892,8 +871,7 @@ impl Optimizer {
     /// Check if WHERE has an equality on the table's primary key.
     ///
     /// Only the declared key qualifies — a column named `id` need not be it.
-    fn extract_pk_lookup(&self, table_name: &str, expr: &WhereExpr) -> Option<String> {
-        let pk = self.table_stats(table_name)?.primary_key.clone();
+    fn extract_pk_lookup(table_name: &str, pk: &str, expr: &WhereExpr) -> Option<String> {
         match expr {
             WhereExpr::Comparison {
                 column,
@@ -906,7 +884,7 @@ impl Optimizer {
                     None => true,
                 };
                 if qualifies
-                    && bare_name(column).eq_ignore_ascii_case(&pk)
+                    && bare_name(column).eq_ignore_ascii_case(pk)
                     && !matches!(
                         value,
                         crate::sql::SqlValue::Null | crate::sql::SqlValue::Placeholder(_)
@@ -917,9 +895,8 @@ impl Optimizer {
                     None
                 }
             }
-            WhereExpr::And(a, b) => self
-                .extract_pk_lookup(table_name, a)
-                .or_else(|| self.extract_pk_lookup(table_name, b)),
+            WhereExpr::And(a, b) => Self::extract_pk_lookup(table_name, pk, a)
+                .or_else(|| Self::extract_pk_lookup(table_name, pk, b)),
             _ => None,
         }
     }
