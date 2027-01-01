@@ -3249,6 +3249,8 @@ pub struct OmniKV {
     // Merges never wait for transition_guard. A stalled writer can hold it.
     base_merge: Mutex<()>,
     base_history_changed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) after_replica_insert: OnceLock<Box<dyn Fn() + Send + Sync>>,
     history_revision: AtomicU64,
     l0_merge: Mutex<()>,
     cleanup: Arc<Mutex<CleanupState>>,
@@ -3748,6 +3750,8 @@ impl OmniKV {
             cleanup: Arc::default(),
             base_merge: Mutex::new(()),
             base_history_changed: AtomicBool::new(false),
+            #[cfg(test)]
+            after_replica_insert: OnceLock::new(),
             history_revision: AtomicU64::new(0),
             l0_merge: Mutex::new(()),
             compaction_cv: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
@@ -5201,6 +5205,15 @@ impl OmniKV {
         self.history_revision.load(Ordering::Acquire)
     }
 
+    /// Replica insertion holds write_mutex from before the memtable change
+    /// through revision publication. A busy writer makes the sample a miss.
+    pub(crate) fn sample_is_current(&self, roots: &Weak<StorageRoots>, revision: u64) -> bool {
+        let Ok(_write) = self.write_mutex.try_lock() else {
+            return false;
+        };
+        self.history_revision() == revision && roots.as_ptr() == Arc::as_ptr(&self.roots.load())
+    }
+
     /// Sets the next sequence number. Moving it backwards invalidates a pending base merge.
     ///
     /// # Panics
@@ -5356,6 +5369,10 @@ impl OmniKV {
         let shard = shard_idx(&key);
         let memtable = self.roots.load().memtable.clone();
         memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
+        #[cfg(test)]
+        if let Some(hook) = self.after_replica_insert.get() {
+            hook();
+        }
         if seq < self.global_seq.fetch_max(seq + 1, Ordering::SeqCst) {
             self.mark_history_changed();
         }

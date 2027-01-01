@@ -106,7 +106,9 @@ The optimizer prefers a compatible primary-key lookup. For other filtered
 scans it compares a sequential scan with up to eight ready, single-column
 SQL indexes. To limit sampling work it considers equality bounds first,
 then two-sided ranges, then one-sided ranges. Within each group it uses
-index name order. This limit can exclude a more selective index.
+index name order. This limit can exclude a more selective index. It bounds
+the number of ranges sampled. The planner still examines index metadata
+and constructs bounds for eligible comparisons before choosing eight.
 
 The planner estimates each index's inclusive range independently. It
 uses sample counts where available and falls back to column statistics
@@ -168,7 +170,15 @@ samples for autocommit reads, evicting the oldest first. It retains at most
 requires the same table identity, MVCC sequence, storage roots and history
 revision. A write to another table can invalidate a sample. A replica
 backfill, sequence reset or storage replacement can invalidate it even
-when the sequence is unchanged.
+when the sequence is unchanged. Cycling through three tables can evict
+each sample before it is reused.
+
+After evaluating a cached sample, the planner tries to take the storage
+write mutex briefly to recheck the roots and history revision. Replica
+backfills hold that mutex until the revision is published. If validation
+fails or the mutex is busy, the planner reads storage once and skips
+caching that retry. It uses the same check before admitting a new sample.
+No scan or predicate evaluation holds the mutex for cache validation.
 
 The planner checks each new predicate against the retained values. It
 does not cache result rows or a selected access path. A miss still needs

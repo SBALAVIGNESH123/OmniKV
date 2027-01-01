@@ -50,7 +50,7 @@ impl TableSample {
         sample_limit: usize,
         cache: Option<&SampleCache>,
         has_filter: bool,
-        evaluate: impl FnOnce(&Self) -> Result<ScanStats, String>,
+        evaluate: impl Fn(&Self) -> Result<ScanStats, String>,
     ) -> Result<ScanStats, String> {
         crate::volcano::check_query_deadline()?;
         let Some(cache) = cache.filter(|_| !crate::volcano::work_limited()) else {
@@ -67,16 +67,19 @@ impl TableSample {
                 && entry.table == table.name
                 && entry.uid == table.table_uid
         }) {
-            #[cfg(test)]
-            cache.hits.set(cache.hits.get() + 1);
-            return evaluate(&entry.sample);
+            let result = evaluate(&entry.sample);
+            if db.sample_is_current(&roots, revision) {
+                #[cfg(test)]
+                cache.hits.set(cache.hits.get() + 1);
+                return result;
+            }
+            // Retry once from storage, without caching a contested read.
+            let (sample, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
+            return evaluate(&sample);
         }
         let (sample, cacheable) = Self::read(table, db, seq, sample_limit, true)?;
         let result = evaluate(&sample)?;
-        if cacheable
-            && revision == db.history_revision()
-            && roots.as_ptr() == Arc::as_ptr(&db.load_roots())
-        {
+        if cacheable && db.sample_is_current(&roots, revision) {
             let mut entries = cache.entries.borrow_mut();
             if entries.len() == CACHE_TABLES {
                 entries.pop_front();
@@ -392,6 +395,106 @@ fn cheap_literal(value: &SqlValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_fixture() -> (Arc<crate::OmniKV>, TableDef, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::OmniKV::open(
+            dir.path().join("manifest").to_str().unwrap(),
+            dir.path().join("wal").to_str().unwrap(),
+        )
+        .unwrap();
+        let table = TableDef {
+            name: "events".into(),
+            columns: Vec::new(),
+            primary_key: "id".into(),
+            created_at: 1,
+            row_format: crate::catalog::RowFormat::Typed,
+            table_uid: "events_1".into(),
+        };
+        let mut batch = crate::WriteBatch::new();
+        batch
+            .set(&format!("{}1", table.row_prefix()), r#"{"id":"1"}"#.into())
+            .unwrap();
+        batch.set("other", "value".into()).unwrap();
+        db.commit_batch(&batch).unwrap();
+        (db, table, dir)
+    }
+
+    #[test]
+    fn cache_hit_rechecks_backfill_before_revision_publication() {
+        use std::sync::{Mutex, mpsc::channel};
+        use std::time::Duration;
+        let (db, table, _dir) = sample_fixture();
+        let pin = db.snapshot_guard();
+        let seq = pin.sequence();
+        let cache = SampleCache::default();
+        let estimate = |sample: &TableSample| sample.estimate(&table, None, &[], false);
+        let first =
+            TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate).unwrap();
+        assert_eq!(first.row_count, 1);
+        let revision = db.history_revision();
+        let (visible, wait_visible) = channel();
+        let (resume, wait_resume) = channel();
+        let wait_resume = Mutex::new(wait_resume);
+        let timeout = Duration::from_secs(10);
+        assert!(
+            db.after_replica_insert
+                .set(Box::new(move || {
+                    visible.send(()).unwrap();
+                    wait_resume.lock().unwrap().recv_timeout(timeout).unwrap();
+                }))
+                .is_ok()
+        );
+        let key = format!("{}1", table.row_prefix()).into_bytes();
+        let result = std::thread::scope(|scope| {
+            let (start, wait_start) = channel();
+            let writer = db.clone();
+            scope.spawn(move || {
+                wait_start.recv_timeout(timeout).unwrap();
+                writer
+                    .try_insert_replica_record(key, seq, 0, 0, 0, 0)
+                    .unwrap();
+            });
+            let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
+                if sample.row_count == 1 {
+                    start.send(()).unwrap();
+                    wait_visible.recv_timeout(timeout).unwrap();
+                    assert_eq!(db.history_revision(), revision);
+                }
+                estimate(sample)
+            });
+            resume.send(()).unwrap();
+            result.unwrap()
+        });
+        assert_eq!(result.row_count, 0);
+        assert_eq!(cache.hits.get(), 0);
+        assert_ne!(db.history_revision(), revision);
+    }
+
+    #[test]
+    fn cache_hit_rechecks_replaced_roots_before_returning() {
+        let (db, table, _dir) = sample_fixture();
+        let pin = db.snapshot_guard();
+        let seq = pin.sequence();
+        let cache = SampleCache::default();
+        TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
+            sample.estimate(&table, None, &[], false)
+        })
+        .unwrap();
+        let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    db.update_roots(|roots| crate::StorageRoots {
+                        read_seq_floor: seq + 1,
+                        ..roots.clone()
+                    })
+                });
+            });
+            sample.estimate(&table, None, &[], false)
+        });
+        assert!(matches!(result, Err(error) if error.contains("storage statistics scan failed")));
+        assert_eq!(cache.hits.get(), 0);
+    }
 
     #[test]
     fn tail_stays_bounded_and_repeatable_with_mixed_widths() {

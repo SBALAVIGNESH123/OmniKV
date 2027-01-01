@@ -4521,6 +4521,12 @@ mod tests {
             )
             .unwrap();
         }
+        for _ in 0..3 {
+            for table in ["t", "a", "b"] {
+                rows(&exec, &format!("EXPLAIN SELECT id FROM {table}"));
+            }
+        }
+        assert_eq!(exec.scan_samples.hits.get(), 0);
         for (name, hits) in [("t", 0), ("a", 0), ("b", 0), ("a", 1), ("t", 1)] {
             rows(&exec, &format!("EXPLAIN SELECT id FROM {name}"));
             assert_eq!(exec.scan_samples.hits.get(), hits);
