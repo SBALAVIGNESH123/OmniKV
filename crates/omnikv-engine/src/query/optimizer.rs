@@ -855,21 +855,15 @@ impl Optimizer {
             }
 
             if let Some(stats) = stats {
-                let mut options = index_options(&stats.indexes, table_name, expr);
-                let comparable =
-                    row_count > 0 && options.iter().all(|(_, bounds)| measured(bounds).is_some());
-                if !comparable {
-                    options.truncate(1);
-                }
-                let best = options
+                let best = index_options(&stats.indexes, table_name, expr)
                     .into_iter()
                     .map(|(index, bounds)| (index, filtered_rows(&bounds)))
-                    .min_by_key(|(_, candidates)| *candidates);
+                    .min_by_key(|(index, candidates)| (*candidates, &index.name, index.id));
                 if let Some((idx, candidates)) = best {
                     let cost = INDEX_SEEK_COST
                         + u128::from(candidates)
                             * (INDEX_SCAN_COST_PER_ROW + PK_LOOKUP_COST + FILTER_COST_PER_ROW);
-                    if !comparable || cost < seq_cost {
+                    if cost < seq_cost {
                         return Ok(PlanNode::Scan {
                             table: table_name.to_owned(),
                             access: AccessMethod::IndexScan {
@@ -968,44 +962,55 @@ fn index_options<'a>(
         }
     }
 
-    let mut ordered: Vec<_> = indexes.iter().collect();
-    ordered.sort_unstable_by_key(|index| (&index.name, index.id));
-    ordered
-        .into_iter()
-        .filter_map(|index| {
-            let [(field, ty)] = index.fields.as_slice() else {
-                return None;
-            };
-            let field = column_name(predicate, field)?;
-            let (lower, upper) = crate::volcano::index_bounds(
-                Some(predicate),
-                table,
-                field,
-                ty,
-                index.encoding_version,
-            );
-            let bound = |op, value: &str| WhereExpr::Comparison {
-                column: field.to_owned(),
-                op,
-                value: SqlValue::Text(value.to_owned()),
-            };
-            let range = match (
-                lower.as_ref().and_then(serde_json::Value::as_str),
-                upper.as_ref().and_then(serde_json::Value::as_str),
-            ) {
-                (Some(lo), Some(hi)) if lo == hi => bound(CmpOp::Eq, lo),
-                (Some(lo), Some(hi)) => WhereExpr::And(
-                    Box::new(bound(CmpOp::Gte, lo)),
-                    Box::new(bound(CmpOp::Lte, hi)),
-                ),
-                (Some(lo), None) => bound(CmpOp::Gte, lo),
-                (None, Some(hi)) => bound(CmpOp::Lte, hi),
-                (None, None) => return None,
-            };
-            Some((index, range))
-        })
-        .take(MAX_INDEX_OPTIONS)
-        .collect()
+    fn priority<'i>((index, range): &(&'i IndexDefinition, WhereExpr)) -> (u8, &'i str, u32) {
+        let rank = match range {
+            WhereExpr::Comparison { op: CmpOp::Eq, .. } => 0,
+            WhereExpr::And(..) => 1,
+            _ => 2,
+        };
+        (rank, index.name.as_str(), index.id)
+    }
+
+    let options = indexes.iter().filter_map(|index| {
+        let [(field, ty)] = index.fields.as_slice() else {
+            return None;
+        };
+        let field = column_name(predicate, field)?;
+        let (lower, upper) =
+            crate::volcano::index_bounds(Some(predicate), table, field, ty, index.encoding_version);
+        let bound = |op, value: &str| WhereExpr::Comparison {
+            column: field.to_owned(),
+            op,
+            value: SqlValue::Text(value.to_owned()),
+        };
+        let range = match (
+            lower.as_ref().and_then(serde_json::Value::as_str),
+            upper.as_ref().and_then(serde_json::Value::as_str),
+        ) {
+            (Some(lo), Some(hi)) if lo == hi => bound(CmpOp::Eq, lo),
+            (Some(lo), Some(hi)) => WhereExpr::And(
+                Box::new(bound(CmpOp::Gte, lo)),
+                Box::new(bound(CmpOp::Lte, hi)),
+            ),
+            (Some(lo), None) => bound(CmpOp::Gte, lo),
+            (None, Some(hi)) => bound(CmpOp::Lte, hi),
+            (None, None) => return None,
+        };
+        Some((index, range))
+    });
+
+    // Shortlist equalities before bounded ranges, then one-sided ranges.
+    let mut shortlist = Vec::with_capacity(MAX_INDEX_OPTIONS);
+    for option in options {
+        let position = shortlist.partition_point(|other| priority(other) < priority(&option));
+        if position < MAX_INDEX_OPTIONS {
+            if shortlist.len() == MAX_INDEX_OPTIONS {
+                shortlist.pop();
+            }
+            shortlist.insert(position, option);
+        }
+    }
+    shortlist
 }
 
 /// Extract column names referenced in a WHERE expression.
@@ -1186,6 +1191,47 @@ mod tests {
             },
         );
         m
+    }
+
+    #[test]
+    fn shortlist_is_bounded_and_independent_of_catalog_order() {
+        use crate::secondary_index::{
+            CURRENT_INDEX_ENCODING_VERSION, IndexFieldType, IndexNamespace,
+        };
+        let mut indexes = (0..10)
+            .map(|id| {
+                let field = format!("c{id}");
+                IndexDefinition {
+                    id,
+                    name: field.clone(),
+                    collection: "events".into(),
+                    fields: vec![(field, IndexFieldType::Integer)],
+                    unique: false,
+                    encoding_version: CURRENT_INDEX_ENCODING_VERSION,
+                    namespace: IndexNamespace::Sql,
+                }
+            })
+            .collect::<Vec<_>>();
+        let ranges = (0..8)
+            .map(|n| format!("c{n} >= 0"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("SELECT * FROM events WHERE {ranges} AND c8 > 1 AND c8 < 9 AND c9 = 3");
+        let SqlStatement::Select {
+            where_clause: Some(predicate),
+            ..
+        } = parse_sql(&sql).unwrap()
+        else {
+            panic!("expected filtered SELECT");
+        };
+        for _ in 0..2 {
+            let ids = index_options(&indexes, "events", &predicate)
+                .into_iter()
+                .map(|(idx, _)| idx.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [9, 8, 0, 1, 2, 3, 4, 5]);
+            indexes.reverse();
+        }
     }
 
     #[test]

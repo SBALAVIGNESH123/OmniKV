@@ -343,6 +343,86 @@ fn scan_choice_uses_candidate_rows_across_indexes() {
 }
 
 #[test]
+fn missing_range_estimate_does_not_override_other_scan_costs() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, tag TEXT, flag INTEGER)",
+    );
+    let tag = "x".repeat(257);
+    let values = (1..=40)
+        .map(|id| format!("({id},'{tag}',{})", i32::from(id == 7)))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    for (name, column, ty) in [
+        ("a_tag", "tag", IndexFieldType::String),
+        ("z_flag", "flag", IndexFieldType::Integer),
+    ] {
+        manager
+            .create_index(name, "events", vec![(column.into(), ty)], false)
+            .unwrap();
+        manager.rebuild_index(name).unwrap();
+    }
+    let selective = format!("SELECT id FROM events WHERE tag = '{tag}' AND flag = 1");
+    let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {selective}"));
+    assert!(analyzed.contains("Index Scan (z_flag)"), "{analyzed}");
+    assert_eq!(rows(&exec, &selective), [vec![Some("7".into())]]);
+    let broad = format!("SELECT id FROM events WHERE tag = '{tag}' AND flag = 0");
+    let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {broad}"));
+    assert!(analyzed.contains("Seq Scan on events"), "{analyzed}");
+    assert_eq!(rows(&exec, &broad).len(), 39);
+    let unmeasured = plan(
+        &exec,
+        &format!("EXPLAIN SELECT id FROM events WHERE tag = '{tag}'"),
+    );
+    assert!(unmeasured.contains("Seq Scan on events"), "{unmeasured}");
+}
+
+#[test]
+fn equality_can_displace_a_broad_range_beyond_eight_indexes() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    let columns = (0..8)
+        .map(|n| format!("c{n} INTEGER"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(
+        &exec,
+        &format!("CREATE TABLE events (id INTEGER PRIMARY KEY, {columns}, flag INTEGER)"),
+    );
+    let values = (1..=40)
+        .map(|id| format!("({id},0,0,0,0,0,0,0,0,{id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    for column in (0..8).map(|n| format!("c{n}")).chain(["flag".to_owned()]) {
+        manager
+            .create_index(
+                &column,
+                "events",
+                vec![(column.clone(), IndexFieldType::Integer)],
+                false,
+            )
+            .unwrap();
+        manager.rebuild_index(&column).unwrap();
+    }
+    let ranges = (0..8)
+        .map(|n| format!("c{n} >= 0"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    for suffix in [String::new(), " AND id IS NOT NULL".repeat(9)] {
+        let sql = format!("SELECT id FROM events WHERE {ranges} AND flag = 7{suffix}");
+        let analyzed = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(analyzed.contains("Index Scan (flag)"), "{analyzed}");
+        assert_eq!(rows(&exec, &sql), [vec![Some("7".into())]]);
+    }
+}
+
+#[test]
 fn sequential_scan_wins_an_exact_cost_tie() {
     let (db, _dir) = open_temp_db();
     let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));

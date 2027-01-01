@@ -1818,7 +1818,7 @@ fn transactional_drop_empty_typed_table_updates_explain_for_active_index() {
         "CREATE TABLE tx_drop_active (id INTEGER PRIMARY KEY, email TEXT)",
     );
     let idx_mgr = IndexManager::new(db.clone());
-    idx_mgr
+    let index_id = idx_mgr
         .create_index(
             "tx_drop_active_email_idx",
             "tx_drop_active",
@@ -1830,19 +1830,25 @@ fn transactional_drop_empty_typed_table_updates_explain_for_active_index() {
 
     let tm = TransactionManager::new(db.clone());
     let mut txn = tm.begin();
-    let tx_exec = SqlExecutor::with_transaction(
+    let mut tx_exec = SqlExecutor::with_transaction(
         db.clone(),
         Arc::new(Catalog::at_snapshot(db, txn.read_seq)),
         txn.read_seq,
         &HashMap::new(),
+    );
+    assert!(
+        idx_mgr
+            .catalog_snapshot_at(txn.read_seq)
+            .unwrap()
+            .is_ready_for_plan(index_id, "tx_drop_active_email_idx", "tx_drop_active")
     );
     let plan_before_drop = explain_plan(
         &tx_exec,
         "EXPLAIN SELECT id FROM tx_drop_active WHERE email = 'alice@example.com'",
     );
     assert!(
-        plan_before_drop.contains("Index Scan"),
-        "EXPLAIN on empty typed table with ready active index must select Index Scan before DROP: {plan_before_drop}"
+        plan_before_drop.contains("Seq Scan") && plan_before_drop.contains("cost=0.0)"),
+        "{plan_before_drop}"
     );
     execute(&tx_exec, "DROP TABLE tx_drop_active");
     execute(
@@ -1857,6 +1863,10 @@ fn transactional_drop_empty_typed_table_updates_explain_for_active_index() {
         !plan_after_active_recreate.contains("Index Scan"),
         "EXPLAIN after transactional DROP + CREATE must not select dropped active index: {plan_after_active_recreate}"
     );
+    let (_, deletes) = tx_exec.flush_batch().unwrap().into_parts();
+    for prefix in ["\x00IDX_CATALOG\x00", "\x00IDX_READY\x00"] {
+        assert!(deletes.contains(&format!("{prefix}{index_id}").into_bytes()));
+    }
     tm.abort(&mut txn);
 }
 
@@ -2525,7 +2535,7 @@ fn unpinned_compile_plan_and_plan_executor_do_not_omit_rows_when_index_not_ready
     );
     execute(
         &executor,
-        "INSERT INTO rebuild_scan_tbl (id, tag) VALUES (1, 'hit'), (2, 'miss'), (3, 'hit')",
+        "INSERT INTO rebuild_scan_tbl (id, tag) VALUES (1, 'hit'), (2, 'miss'), (3, 'hit'), (4, 'miss')",
     );
     let idx_id = idx_mgr
         .create_index(

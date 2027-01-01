@@ -103,15 +103,17 @@ transaction, exactly like PostgreSQL's transactional DDL.
 ## Planner contract
 
 The optimizer prefers a compatible primary-key lookup. For other filtered
-scans it compares a sequential scan with up to eight eligible, ready,
-single-column SQL indexes in name order. It checks the inclusive range of
-each index against the same sample. The index with the fewest estimated
-candidates wins if it costs less than a sequential scan. Index ties go to
-the first name. The sequential scan wins a cost tie.
+scans it compares a sequential scan with up to eight ready, single-column
+SQL indexes. To limit sampling work it considers equality bounds first,
+then two-sided ranges, then one-sided ranges. Within each group it uses
+index name order. This limit can exclude a more selective index.
 
-On an empty table or when any candidate range lacks a sample estimate,
-the planner keeps the first eligible index. With no eligible index it uses
-a sequential scan.
+The planner estimates each index's inclusive range independently. It
+uses sample counts where available and falls back to column statistics
+or default selectivity for missing counts. Even when the full filter is
+too complex to sample, its individual index ranges may still be measurable.
+The lowest estimated cost wins. Ties favor a sequential scan, then the
+first index by name. An empty table has zero sequential scan cost.
 
 The executor can fall back to a sequential scan when a transaction has
 staged writes or an index is unavailable at the read snapshot. Check the
