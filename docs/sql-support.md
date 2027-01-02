@@ -205,11 +205,11 @@ at the same sequence remains possible.
 
 After evaluating a cached sample, the planner tries to take the storage
 write mutex briefly to recheck the roots and history revision. If that
-fails, it reads storage once and skips caching that retry. It also
-retries a fresh sample once if the roots or history changed during the
-read or evaluation. A busy writer alone prevents cache admission without
-forcing a second fresh scan. No scan or predicate evaluation holds the
-mutex for cache validation.
+fails, it reads storage once and skips caching that retry. On a cache
+miss, if the planner cannot cache the fresh sample, it rechecks the roots
+and history before returning the estimate. A change triggers one uncached
+reread. A busy writer alone does not force a second scan. No scan or
+predicate evaluation holds the mutex for cache validation.
 
 The planner checks each new predicate against the retained values. It
 does not cache result rows or a selected access path. A miss still needs

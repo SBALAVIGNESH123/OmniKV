@@ -32,6 +32,8 @@ pub struct SampleCache {
     entries: RefCell<VecDeque<CachedSample>>,
     #[cfg(test)]
     pub hits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    before_admission: RefCell<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct CachedSample {
@@ -105,9 +107,9 @@ impl TableSample {
         }
         let (sample, cacheable) = Self::read(table, db, seq, sample_limit, true)?;
         let result = evaluate(&sample);
-        if db.sample_history_changed(&roots, revision) {
-            let (fresh, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
-            return evaluate(&fresh);
+        #[cfg(test)]
+        if let Some(hook) = cache.before_admission.borrow_mut().take() {
+            hook();
         }
         if result.is_ok() && cacheable && db.sample_is_current(&roots, revision) {
             let mut entries = cache.entries.borrow_mut();
@@ -124,6 +126,9 @@ impl TableSample {
                 uid: table.table_uid.clone(),
                 sample,
             });
+        } else if db.sample_history_changed(&roots, revision) {
+            let (fresh, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
+            return evaluate(&fresh);
         }
         result
     }
@@ -575,20 +580,32 @@ mod tests {
 
     #[test]
     fn cache_hit_rechecks_backfill_before_revision_publication() {
-        check_replica_insert(true, true);
+        check_replica_insert(InsertTiming::CacheHit, true);
     }
 
     #[test]
     fn cache_miss_rechecks_backfill_before_revision_publication() {
-        check_replica_insert(false, true);
+        check_replica_insert(InsertTiming::CacheMiss, true);
     }
 
     #[test]
     fn cache_miss_does_not_repeat_a_scan_for_a_newer_write() {
-        check_replica_insert(false, false);
+        check_replica_insert(InsertTiming::CacheMiss, false);
+        check_replica_insert(InsertTiming::BeforeAdmission, false);
     }
 
-    fn check_replica_insert(warm: bool, backfill: bool) {
+    #[test]
+    fn cache_miss_rechecks_backfill_before_admission() {
+        check_replica_insert(InsertTiming::BeforeAdmission, true);
+    }
+
+    enum InsertTiming {
+        CacheHit,
+        CacheMiss,
+        BeforeAdmission,
+    }
+
+    fn check_replica_insert(timing: InsertTiming, backfill: bool) {
         use std::sync::{Mutex, mpsc::channel};
         use std::time::Duration;
         let (db, table, _dir) = sample_fixture();
@@ -596,6 +613,7 @@ mod tests {
         let seq = pin.sequence();
         let cache = SampleCache::default();
         let estimate = |sample: &TableSample| sample.estimate(&table, None, &[], false);
+        let warm = matches!(timing, InsertTiming::CacheHit);
         if warm {
             let first =
                 TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate).unwrap();
@@ -624,15 +642,30 @@ mod tests {
                     .try_insert_replica_record(key, seq + u64::from(!backfill), 0, 0, 0, 0)
                     .unwrap();
             });
+            let observer = db.clone();
+            let trigger = move || {
+                start.send(()).unwrap();
+                wait_visible.recv_timeout(timeout).unwrap();
+                assert_eq!(observer.history_revision(), revision + u64::from(backfill));
+            };
+            let during_evaluation = if matches!(timing, InsertTiming::BeforeAdmission) {
+                cache.before_admission.replace(Some(Box::new(trigger)));
+                None
+            } else {
+                Some(trigger)
+            };
+            let evaluations = std::cell::Cell::new(0);
             let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
-                if sample.row_count == 1 {
-                    start.send(()).unwrap();
-                    wait_visible.recv_timeout(timeout).unwrap();
-                    assert_eq!(db.history_revision(), revision + u64::from(backfill));
+                if evaluations.get() == 0
+                    && let Some(trigger) = &during_evaluation
+                {
+                    trigger();
                 }
+                evaluations.set(evaluations.get() + 1);
                 estimate(sample)
             });
             resume.send(()).unwrap();
+            assert_eq!(evaluations.get(), 1 + usize::from(backfill));
             result.unwrap()
         });
         assert_eq!(result.row_count, u64::from(!backfill));
@@ -655,6 +688,26 @@ mod tests {
     #[test]
     fn cache_miss_rechecks_replaced_roots_before_returning() {
         check_replaced_roots(false);
+    }
+
+    #[test]
+    fn cache_miss_rechecks_replaced_roots_before_admission() {
+        let (db, table, _dir) = sample_fixture();
+        let pin = db.snapshot_guard();
+        let seq = pin.sequence();
+        let cache = SampleCache::default();
+        let writer = db.clone();
+        cache.before_admission.replace(Some(Box::new(move || {
+            writer.update_roots(|roots| crate::StorageRoots {
+                read_seq_floor: seq + 1,
+                ..roots.clone()
+            });
+        })));
+        let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
+            sample.estimate(&table, None, &[], false)
+        });
+        assert!(matches!(result, Err(error) if error.contains("storage statistics scan failed")));
+        assert!(cache.entries.borrow().is_empty());
     }
 
     fn check_replaced_roots(warm: bool) {
