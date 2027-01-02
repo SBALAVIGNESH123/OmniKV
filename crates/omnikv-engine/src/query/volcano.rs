@@ -3,7 +3,7 @@
 //! A pull-based iterator pipeline. Each operator implements `next()`
 //! returning one row at a time, which means:
 //! - O(1) memory for filter, project, limit
-//! - Only sort and hash-join buffer rows (unavoidable)
+//! - Index scans, sorts and hash joins can buffer rows
 //! - Can process tables larger than RAM
 //!
 //! ## Architecture
@@ -1746,17 +1746,53 @@ pub fn try_compile_plan_with_scan(
     compile_node(plan, db, catalog, scan, &mut None)
 }
 
+type ScanCounter = std::rc::Rc<std::cell::Cell<u64>>;
+
 #[derive(Default)]
 pub(crate) struct QueryProfile {
-    nodes: Vec<(String, SharedStats)>,
+    nodes: Vec<(String, SharedStats, Option<ScanCounter>)>,
 }
 
 impl QueryProfile {
     pub(crate) fn finish(self) -> Vec<(String, crate::plan_exec::NodeStats)> {
-        self.nodes
-            .into_iter()
-            .map(|(label, stats)| (label, stats.borrow().clone()))
+        self.into_nodes()
+            .map(|(label, stats, _)| (label, stats))
             .collect()
+    }
+
+    pub(crate) fn into_nodes(
+        self,
+    ) -> impl Iterator<Item = (String, crate::plan_exec::NodeStats, Option<u64>)> {
+        self.nodes.into_iter().map(|(label, stats, examined)| {
+            (
+                label,
+                stats.borrow().clone(),
+                examined.map(|count| count.get()),
+            )
+        })
+    }
+}
+
+struct CountedScan {
+    scan: SeqScanIter,
+    examined: ScanCounter,
+}
+
+impl RowIterator for CountedScan {
+    fn next_row(&mut self) -> Option<Row> {
+        self.try_next_row().ok().flatten()
+    }
+
+    fn try_next_row(&mut self) -> Result<Option<Row>, String> {
+        let row = self.scan.try_next_row()?;
+        if row.is_some() {
+            self.examined.set(self.examined.get() + 1);
+        }
+        Ok(row)
+    }
+
+    fn check_error(&self) -> Result<(), String> {
+        self.scan.check_error()
     }
 }
 
@@ -1796,6 +1832,7 @@ pub(crate) fn compile_node(
     // Blocking operators consume children during construction.
     let start = profile.as_ref().map(|_| std::time::Instant::now());
     let mut actual_access = None;
+    let mut examined: Option<ScanCounter> = None;
     let iter: Result<Box<dyn RowIterator>, String> = match plan {
         PlanNode::Scan {
             table,
@@ -1811,71 +1848,50 @@ pub(crate) fn compile_node(
                 .iter()
                 .map(|c| (c.name.clone(), c.col_type.clone()))
                 .collect::<ColumnTypeMap>();
+            examined = profile.as_ref().map(|_| ScanCounter::default());
+            let seq = scan.map_or_else(|| db.get_seq(), |ctx| ctx.scan_seq);
+            let overlay = scan.map(|ctx| &ctx.overlay);
+            let reads = scan.and_then(|ctx| ctx.reads.as_ref());
+            let sequential = || -> Box<dyn RowIterator> {
+                let scan = SeqScanIter::with_scan(db, &table_def, seq, overlay, reads);
+                match &examined {
+                    Some(count) => Box::new(CountedScan {
+                        scan,
+                        examined: count.clone(),
+                    }),
+                    None => Box::new(scan),
+                }
+            };
             let base: Box<dyn RowIterator> = match access {
                 AccessMethod::PkLookup { key_value } => {
                     let key_value = canonicalize_pk_key(&table_def, key_value);
-                    // Defensive runtime guard for manually constructed plans:
-                    // `Optimizer::plan_table_scan` already plans `SeqScan` (or
-                    // an explicit secondary `IndexScan`) whenever
-                    // `pk_lookup_needs_scan_parts` is true.
+                    // Legacy numeric keys can have more than one spelling.
                     if pk_lookup_needs_scan(&table_def, &key_value) {
-                        // A legacy numeric key may be stored as "007", or a
-                        // cross-format numeric literal like '1.0' on an INTEGER
-                        // PK may still match via `smart_cmp`; scan + filter keeps
-                        // equality semantics identical to SeqScan.
-                        let base: Box<dyn RowIterator> = match scan {
-                            Some(ctx) => Box::new(SeqScanIter::with_scan(
-                                db,
-                                &table_def,
-                                ctx.scan_seq,
-                                Some(&ctx.overlay),
-                                ctx.reads.as_ref(),
-                            )),
-                            None => Box::new(SeqScanIter::new(db, &table_def)),
-                        };
                         Box::new(FilterIter::with_types(
-                            base,
+                            sequential(),
                             pk_equality(&table_def, &key_value),
                             col_types.clone(),
                         ))
                     } else {
                         actual_access = Some(access);
-                        match scan {
-                            Some(ctx) => Box::new(PkLookupIter::with_scan(
-                                db,
-                                &table_def,
-                                &key_value,
-                                ctx.scan_seq,
-                                Some(&ctx.overlay),
-                                ctx.reads.as_ref(),
-                            )),
-                            None => Box::new(PkLookupIter::new(db, &table_def, &key_value)),
+                        let lookup = PkLookupIter::with_scan(
+                            db, &table_def, &key_value, seq, overlay, reads,
+                        );
+                        if let Some(count) = &examined {
+                            count.set(u64::from(lookup.row.is_some()));
                         }
+                        Box::new(lookup)
                     }
                 }
-                AccessMethod::SeqScan => match scan {
-                    Some(ctx) => Box::new(SeqScanIter::with_scan(
-                        db,
-                        &table_def,
-                        ctx.scan_seq,
-                        Some(&ctx.overlay),
-                        ctx.reads.as_ref(),
-                    )),
-                    None => Box::new(SeqScanIter::new(db, &table_def)),
-                },
+                AccessMethod::SeqScan => sequential(),
+                AccessMethod::IndexScan { .. } if overlay.is_some_and(|ov| !ov.is_empty()) => {
+                    sequential()
+                }
                 AccessMethod::IndexScan {
                     index_name,
                     index_id,
-                } => match scan {
-                    // Staged rows aren't in the persisted index; fall back to overlay scan.
-                    Some(ctx) if !ctx.overlay.is_empty() => Box::new(SeqScanIter::with_scan(
-                        db,
-                        &table_def,
-                        ctx.scan_seq,
-                        Some(&ctx.overlay),
-                        ctx.reads.as_ref(),
-                    )),
-                    Some(ctx) => match catalog.index_manager().catalog_snapshot_at(ctx.scan_seq) {
+                } => {
+                    match catalog.index_manager().catalog_snapshot_at(seq) {
                         Ok(idx_catalog)
                             if idx_catalog.is_ready_for_plan(
                                 *index_id,
@@ -1884,59 +1900,28 @@ pub(crate) fn compile_node(
                             ) =>
                         {
                             actual_access = Some(access);
-                            Box::new(IndexScanIter::with_scan_id(
+                            let index = IndexScanIter::with_scan_id(
                                 db,
                                 catalog,
                                 &table_def,
                                 index_name,
                                 *index_id,
                                 filter.as_ref(),
-                                ctx.scan_seq,
-                                ctx.reads.as_ref(),
-                            ))
+                                seq,
+                                reads,
+                            );
+                            // All candidates are decoded before the first row reaches LIMIT.
+                            if let Some(count) = &examined {
+                                count.set(index.rows.len() as u64);
+                            }
+                            Box::new(index)
                         }
-                        Ok(_) => Box::new(SeqScanIter::with_scan(
-                            db,
-                            &table_def,
-                            ctx.scan_seq,
-                            Some(&ctx.overlay),
-                            ctx.reads.as_ref(),
-                        )),
+                        Ok(_) => sequential(),
                         Err(error) => Box::new(IndexScanIter::from_error(format!(
                             "index catalog read failed: {error}"
                         ))),
-                    },
-                    None => {
-                        let seq = db.get_seq();
-                        match catalog.index_manager().catalog_snapshot_at(seq) {
-                            Ok(idx_catalog)
-                                if idx_catalog.is_ready_for_plan(
-                                    *index_id,
-                                    index_name,
-                                    &table_def.name,
-                                ) =>
-                            {
-                                actual_access = Some(access);
-                                Box::new(IndexScanIter::with_scan_id(
-                                    db,
-                                    catalog,
-                                    &table_def,
-                                    index_name,
-                                    *index_id,
-                                    filter.as_ref(),
-                                    seq,
-                                    None,
-                                ))
-                            }
-                            Ok(_) => {
-                                Box::new(SeqScanIter::with_scan(db, &table_def, seq, None, None))
-                            }
-                            Err(error) => Box::new(IndexScanIter::from_error(format!(
-                                "index catalog read failed: {error}"
-                            ))),
-                        }
                     }
-                },
+                }
             };
             Ok(match filter {
                 Some(pred) => Box::new(FilterIter::with_types(base, pred.clone(), col_types)),
@@ -2060,7 +2045,7 @@ pub(crate) fn compile_node(
         actual_time_ms: elapsed.as_secs_f64() * 1000.0,
         estimated_rows: plan.estimated_rows(),
     }));
-    profile.nodes.push((label, stats.clone()));
+    profile.nodes.push((label, stats.clone(), examined));
     Ok(Box::new(MeasuredIter { child, stats }))
 }
 

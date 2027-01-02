@@ -783,14 +783,26 @@ fn explain_analyze_tracks_transactional_inserts_updates_and_deletes() {
         send_query(&mut stream, "EXPLAIN ANALYZE SELECT id FROM t WHERE v = 1").unwrap();
         assert_eq!(read_message(&mut stream).unwrap().0, b'T');
         let mut summary = String::new();
+        let mut scan = None;
         loop {
             let (tag, data) = read_message(&mut stream).unwrap();
             match tag {
-                b'D' => summary = decode_data_row(&data)[0].clone().unwrap(),
+                b'D' => {
+                    summary = decode_data_row(&data)[0].clone().unwrap();
+                    if summary.contains("Seq Scan on t ") {
+                        scan = Some(summary.clone());
+                    }
+                }
                 b'C' => break,
                 _ => panic!("{sql} got {tag} {data:?}"),
             }
         }
+        let examined = usize::from(!sql.starts_with("DELETE"));
+        assert!(
+            scan.as_ref()
+                .is_some_and(|line| line.contains(&format!("rows examined={examined},"))),
+            "{sql}: {scan:?}"
+        );
         assert!(
             summary.contains(&format!("actual rows={expected},")),
             "{sql}: {summary}"

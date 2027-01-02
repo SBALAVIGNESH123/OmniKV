@@ -366,6 +366,19 @@ impl TailSample {
 const RANGE_CHECKS: usize = 8 * (PREFIX_ROWS + TAIL_ROWS);
 const PILOT_ROWS: usize = 32;
 
+#[cfg(test)]
+thread_local! {
+    static CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn refinement_draws(budget: usize, prefix: usize, tail: usize) -> [usize; 2] {
+    let prefix = prefix.min(PILOT_ROWS);
+    let tail = tail.min(PILOT_ROWS);
+    let first = prefix.min(budget.div_ceil(2));
+    let second = tail.min(budget - first);
+    [prefix.min(budget - second), second]
+}
+
 struct ScanEstimate<'a> {
     counts: Vec<(Option<u32>, &'a WhereExpr, u64)>,
     types: ColumnTypeMap,
@@ -450,56 +463,106 @@ impl<'a> ScanEstimate<'a> {
         let mut tail: Vec<_> = sample.tail.rows.iter().map(|(_, _, value)| value).collect();
         prefix.shuffle(&mut rng);
         tail.shuffle(&mut rng);
-        prefix.truncate(draws);
-        tail.truncate(draws);
-        let mut scores = HashMap::<u32, u64>::new();
-        for (values, population) in [
-            (prefix.as_slice(), sample.prefix.len() as u64),
-            (tail.as_slice(), remaining),
-        ] {
-            if values.is_empty() {
-                continue;
-            }
-            for value in values {
-                crate::volcano::check_query_deadline()?;
-                let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(value, format)
+        let (prefix, prefix_rest) = prefix.split_at(draws.min(prefix.len()));
+        let (tail, tail_rest) = tail.split_at(draws.min(tail.len()));
+        let populations = [sample.prefix.len() as u64, remaining];
+        let mut ranges = self
+            .counts
+            .iter()
+            .filter_map(|(id, expr, _)| id.map(|id| (id, *expr)))
+            .collect::<Vec<_>>();
+        let Some(scores) = self.score_ranges(&ranges, [prefix, tail], populations, format)? else {
+            self.counts.clear();
+            self.needs_histograms = true;
+            return Ok(());
+        };
+        let mut ranked = candidates
+            .iter()
+            .filter_map(|(idx, _)| {
+                scores
+                    .get(&idx.id)
+                    .map(|score| (*score, 0, &idx.name, idx.id))
+            })
+            .collect::<Vec<_>>();
+        let budget = RANGE_CHECKS - (prefix.len() + tail.len()) * n;
+        let finalists = budget / rows;
+        if ranked.len() <= finalists {
+            return Ok(());
+        }
+        let (_, first_pruned, _) = ranked.select_nth_unstable(finalists);
+        let cutoff = first_pruned.0;
+        if ranked[..finalists].iter().any(|entry| entry.0 == cutoff) {
+            ranges.retain(|(id, _)| scores[id] == cutoff);
+            // Reserve every full sample before spending the remainder on the tie.
+            let extra = (budget % rows) / ranges.len();
+            let [p, t] = refinement_draws(extra, prefix_rest.len(), tail_rest.len());
+            if p + t > 0 {
+                let Some(refined) = self.score_ranges(
+                    &ranges,
+                    [&prefix_rest[..p], &tail_rest[..t]],
+                    populations,
+                    format,
+                )?
                 else {
                     self.counts.clear();
                     self.needs_histograms = true;
                     return Ok(());
                 };
-                for (id, expr, hits) in &mut self.counts {
-                    if id.is_some() {
-                        *hits += u64::from(try_eval_where_typed(&row, expr, &self.types)?);
+                for (score, second, _, id) in &mut ranked {
+                    if *score == cutoff {
+                        *second = refined[id];
                     }
                 }
+                ranked.select_nth_unstable(finalists);
             }
-            for (id, _, hits) in &mut self.counts {
-                if let Some(id) = id {
-                    *scores.entry(*id).or_default() +=
-                        project(population, *hits, values.len() as u64);
-                    *hits = 0;
+        }
+        self.pruned
+            .extend(ranked[finalists..].iter().map(|entry| entry.3));
+        self.counts
+            .retain(|(id, _, _)| id.is_none_or(|id| !self.pruned.contains(&id)));
+        Ok(())
+    }
+
+    fn score_ranges(
+        &self,
+        ranges: &[(u32, &WhereExpr)],
+        samples: [&[&String]; 2],
+        populations: [u64; 2],
+        format: crate::catalog::RowFormat,
+    ) -> Result<Option<HashMap<u32, u64>>, String> {
+        let mut scores = HashMap::with_capacity(ranges.len());
+        let mut hits = vec![0u64; ranges.len()];
+        for (values, population) in samples.into_iter().zip(populations) {
+            if values.is_empty() {
+                continue;
+            }
+            hits.fill(0);
+            for value in values {
+                crate::volcano::check_query_deadline()?;
+                let Some(row) = crate::plan_exec::PlanExecutor::deserialize_row(value, format)
+                else {
+                    return Ok(None);
+                };
+                for ((_, expr), count) in ranges.iter().zip(&mut hits) {
+                    #[cfg(test)]
+                    CHECKS.set(CHECKS.get() + 1);
+                    *count += u64::from(try_eval_where_typed(&row, expr, &self.types)?);
                 }
             }
+            for ((id, _), count) in ranges.iter().zip(&hits) {
+                *scores.entry(*id).or_default() += project(population, *count, values.len() as u64);
+            }
         }
-        let mut ranked: Vec<_> = candidates
-            .iter()
-            .filter_map(|(idx, _)| scores.get(&idx.id).map(|score| (*score, &idx.name, idx.id)))
-            .collect();
-        let finalists = (RANGE_CHECKS - (prefix.len() + tail.len()) * n) / rows;
-        if ranked.len() > finalists {
-            ranked.select_nth_unstable(finalists);
-            self.pruned
-                .extend(ranked[finalists..].iter().map(|(_, _, id)| *id));
-            self.counts
-                .retain(|(id, _, _)| id.is_none_or(|id| !self.pruned.contains(&id)));
-        }
-        Ok(())
+        Ok(Some(scores))
     }
 
     fn observe(&mut self, row: &Row) -> Result<bool, String> {
         let mut filter_match = false;
         for (id, expr, count) in &mut self.counts {
+            #[cfg(test)]
+            if id.is_some() {
+                CHECKS.set(CHECKS.get() + 1);
+            }
             let matched = try_eval_where_typed(row, expr, &self.types)?;
             *count += u64::from(matched);
             if id.is_none() {
@@ -942,6 +1005,23 @@ mod tests {
     }
 
     #[test]
+    fn refinement_never_spends_more_than_the_leftover_budget() {
+        for budget in 0..=128 {
+            for prefix in [0, 1, 12, 32, PREFIX_ROWS] {
+                for tail in [0, 1, 12, 32, TAIL_ROWS] {
+                    let [p, t] = refinement_draws(budget, prefix, tail);
+                    assert!(p <= prefix && t <= tail);
+                    assert!(p <= PILOT_ROWS && t <= PILOT_ROWS);
+                    assert_eq!(
+                        p + t,
+                        budget.min(prefix.min(PILOT_ROWS) + tail.min(PILOT_ROWS))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn range_budget_weights_the_tail_and_breaks_ties_by_name() {
         use crate::secondary_index::{
             CURRENT_INDEX_ENCODING_VERSION, IndexDefinition, IndexFieldType, IndexNamespace,
@@ -957,7 +1037,14 @@ mod tests {
         for _ in 0..9000 {
             sample.tail.push(r#"{"id":"1"}"#.into());
         }
-        for (n, finalists) in [(2, 2), (8, 8), (9, 7), (24, 6), (104, 4), (3000, 0)] {
+        for (n, finalists, checks) in [
+            (2, 2, 2512),
+            (8, 8, 10048),
+            (9, 7, 9880),
+            (24, 6, 10038),
+            (104, 4, 10016),
+            (3000, 0, 0),
+        ] {
             let indexes = (0..n)
                 .map(|id| IndexDefinition {
                     id,
@@ -983,9 +1070,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             for _ in 0..2 {
+                CHECKS.set(0);
                 let stats = sample
                     .estimate(&table, None, &options, false, None)
                     .unwrap();
+                assert_eq!(CHECKS.get(), checks, "n={n}");
+                assert!(CHECKS.get() <= RANGE_CHECKS);
                 let counts = stats.counts.unwrap();
                 assert_eq!(counts.index_rows.len(), finalists, "n={n}");
                 if finalists == 0 {

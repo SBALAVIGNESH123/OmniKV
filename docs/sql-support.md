@@ -111,10 +111,19 @@ The planner budgets 10,048 sampled index range checks per table. When
 the retained rows and ranges fit, it measures all eligible ranges on
 every retained row. Otherwise it ranks ranges on a repeatable selection
 of up to 32 rows each from the prefix and tail, weighting each part by
-its population. The remaining budget determines how many ranges it
-measures on the full sample. A selective index can be missed if this
-first pass ranks it too low. The budget covers range evaluations only.
-Catalog reads, bound construction, the full filter and table counting
+its population. It reserves enough checks for as many full samples as
+will fit. When equally ranked ranges straddle this cutoff, it spends
+only the leftover checks on a second comparison of the tied ranges.
+They share the same additional rows, up to 32 previously unused draws
+from each part. Only this tie can change order. Remaining ties use
+index name and ID.
+
+For example, with 12 eligible ranges and a 1,000-row prefix alone,
+the first pass costs 384 checks. Nine full samples cost 9,000 checks.
+The remaining 664 checks allow a further 32 rows per tied range if
+all 12 tie. A rare value can still escape both passes. The budget
+covers range evaluations per sampling attempt. Catalog reads, bound
+construction, the full filter, table counting and a possible retry
 are separate work.
 
 When even one initial draw per part exceeds the first-pass allocation,
@@ -126,6 +135,15 @@ zero sequential scan cost.
 The executor can fall back to a sequential scan when a transaction has
 staged writes or an index is unavailable at the read snapshot. Check the
 scan line in `EXPLAIN ANALYZE` for the path actually used.
+
+Each scan reports `rows examined` alongside `actual rows`. The first
+counts visible rows decoded before the scan filter. The second counts
+rows the scan returned to its parent. A sequential scan stops counting
+when its parent stops asking for rows. An index scan counts all decoded
+candidates, even under LIMIT. A primary-key lookup counts zero or one.
+Staged replacements count once and staged deletes do not count. These
+figures exclude planning, invisible versions, missing keys and physical
+I/O. Non-scan nodes and plain EXPLAIN omit this counter.
 
 A direct primary-key lookup estimates one row on a nonempty table.
 If the key needs a compatibility scan, the planner estimates the filter
@@ -169,11 +187,19 @@ To compare forced paths on local data, run
 cargo test --locked --release -p omnikv-engine --test sql_maturity_matrix compare_scan_costs -- --ignored --nocapture
 ```
 
-The diagnostic checks results and reports candidate counts and median
-times in microseconds across seven runs. The cold and warm columns time
-EXPLAIN with a fresh or reused executor, including statistics collection.
-The storage and OS caches can stay warm in both cases. The scan columns
-time each forced path separately. There is no timing threshold.
+The diagnostic checks result IDs and rows examined on 48 combinations
+of match position, row width, LIMIT and OFFSET. The fixtures use
+equal-width primary keys and a single matching index value, so both
+paths visit matching IDs in the same order. SQL without ORDER BY does
+not guarantee that order in general.
+
+Times are medians of seven runs in microseconds. The cold and warm
+columns time EXPLAIN with a fresh or reused executor, including
+statistics collection. Storage and OS caches can stay warm in both
+cases. The scan columns time each forced path through the last
+requested match, including skipped matches. They exclude planning
+and final projection. The first match and sequential stopping position
+are one-based. There is no timing threshold.
 
 ### Filtered row estimates
 
