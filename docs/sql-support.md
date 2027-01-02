@@ -235,10 +235,22 @@ comparison at 33% of non-NULL rows, so rare ranges can be overestimated.
 
 A reused embedded `SqlExecutor` keeps samples for up to two tables
 during autocommit reads. It evicts the oldest entry first. Each sample
-holds up to 256 KiB of prefix keys and values, 64 KiB of tail values
-and 64 KiB of sampled tail keys, plus the last key (up to 256 bytes),
-metadata and allocation overhead. Cycling through three tables can evict
-each sample before reuse.
+holds up to 384 KiB of keys and values, plus the last key (up to
+256 bytes), metadata and allocation overhead. Cycling through three
+tables can evict each sample before reuse.
+
+The 256 KiB prefix threshold determines where sampling stops. If the
+last row crosses it, the cache can use unused space from the 64 KiB
+tail key budget. Prefix values alone must still fit in 256 KiB, and
+the prefix together with the sampled tail keys must fit in 320 KiB.
+The separate 64 KiB allowance for tail values stays fixed. A refresh
+that would move the prefix boundary triggers a recount.
+
+When planning needs only a row count and average width, the planner
+checks that each prefix row is a JSON object with string or null values.
+It can reuse that check while the prefix is unchanged. Predicates and
+histograms still use the row decoder. A later filtered query can use the
+tail sample even when the first query had no filter.
 
 Reuse requires the same table identity, storage roots and history revision.
 To advance a sample taken at the head, the planner inspects up to 1,024
@@ -284,7 +296,7 @@ does not cache result rows or a selected access path. A miss still needs
 a full counting pass for unrestricted queries. Reuse and refresh skip
 that pass and can miss new I/O faults on unread rows. Explicit snapshots,
 transactions and PgWire work budgets bypass the cache. A scan that sees
-an expiring value or crosses the prefix byte limit cannot populate it.
+an expiring value or exceeds the cache limits cannot populate it.
 
 Storage read failures, malformed rows in the initial sample and malformed
 rows reached during execution still return errors.
@@ -299,6 +311,22 @@ caches. The timings exclude the write and query execution.
 ```sh
 cargo test --release -p omnikv-engine --test sql_maturity_matrix compare_statistics_refresh -- --ignored --nocapture
 ```
+
+To compare the first plan with repeated plans, run
+
+```sh
+cargo test --release -p omnikv-engine --lib compare_cold_scan_planning -- --ignored --nocapture --test-threads=1
+```
+
+The test alternates filtered and unfiltered plans on fresh executors.
+For each query it reports median nanoseconds over 21 trials with an
+empty sample cache (`cold_ns`), after the same query (`warm_ns`) and
+after the other query (`switched_ns`). Storage caches can stay warm.
+The test checks the plans against a fresh executor. `cache_bytes`
+estimates retained space after the first plan from struct sizes and
+collection capacities in the test build. `key_bytes` counts key buffers
+and the prefix key vector within that total. These estimates exclude
+allocator overhead, temporary allocations and shared database memory.
 
 PgWire limits statistics reads to at most 128 rows and can stop earlier
 for a small LIMIT or the byte threshold. If that budget stops the scan,

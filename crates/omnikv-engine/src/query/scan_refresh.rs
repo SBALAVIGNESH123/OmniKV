@@ -96,6 +96,7 @@ impl CachedSample {
                 continue;
             }
 
+            sample.prefix_checked.set(false);
             match (keys.prefix.binary_search(&key), value) {
                 (Ok(i), Some(value)) => {
                     bytes -= sample.prefix[i].len();
@@ -117,7 +118,7 @@ impl CachedSample {
                     sample.row_count += 1;
                 }
             }
-            if bytes > PREFIX_BYTES || sample.prefix.len() > PREFIX_ROWS {
+            if bytes > super::PREFIX_AND_TAIL_KEYS || sample.prefix.len() > PREFIX_ROWS {
                 return Ok(None);
             }
         }
@@ -125,7 +126,7 @@ impl CachedSample {
             return Ok(None);
         }
         sample.keys = Some(keys);
-        Ok(Some(sample))
+        Ok(sample.fits_cache(bytes).then_some(sample))
     }
 }
 
@@ -326,6 +327,68 @@ mod tests {
         check(&db, &table, &cache, 0);
         assert_eq!(cache.entries.borrow()[0].sample.row_count, 2);
         assert_eq!(cache.hits.get(), 0);
+    }
+
+    #[test]
+    fn crossing_the_byte_threshold_preserves_the_prefix_boundary() {
+        let (db, table, _dir) = sample_fixture();
+        let cache = SampleCache::default();
+        let prefix = table.row_prefix();
+        let mut batch = WriteBatch::new();
+        for i in 1000..1400 {
+            batch
+                .set(
+                    &format!("{prefix}{i}"),
+                    format!(r#"{{"id":"{}"}}"#, "x".repeat(1010)),
+                )
+                .unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        check(&db, &table, &cache, 0);
+        let (end, grow) = {
+            let entries = cache.entries.borrow();
+            let sample = &entries[0].sample;
+            let keys = &sample.keys.as_ref().unwrap().prefix;
+            let bytes: usize = keys
+                .iter()
+                .zip(&sample.prefix)
+                .map(|(k, v)| k.len() + v.len())
+                .sum();
+            assert!(bytes > PREFIX_BYTES);
+            let end = keys.last().unwrap();
+            let final_row = end.len() + sample.prefix.last().unwrap().len();
+            (end.clone(), PREFIX_BYTES - (bytes - final_row))
+        };
+        check(&db, &table, &cache, 0);
+        assert_eq!(cache.hits.get(), 1);
+
+        let mut batch = WriteBatch::new();
+        batch
+            .set(&end, format!(r#"{{"id":"{}"}}"#, "y".repeat(1010)))
+            .unwrap();
+        db.commit_batch(&batch).unwrap();
+        check(&db, &table, &cache, 1);
+
+        // Growing an earlier row can move the last prefix row into the tail.
+        let mut batch = WriteBatch::new();
+        batch
+            .set(
+                &format!("{prefix}1000"),
+                format!(r#"{{"id":"{}"}}"#, "z".repeat(1010 + grow)),
+            )
+            .unwrap();
+        db.commit_batch(&batch).unwrap();
+        check(&db, &table, &cache, 1);
+        assert_ne!(
+            cache.entries.borrow()[0]
+                .sample
+                .keys
+                .as_ref()
+                .unwrap()
+                .prefix
+                .last(),
+            Some(&end)
+        );
     }
 
     #[test]
