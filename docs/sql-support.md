@@ -220,13 +220,19 @@ versions. A replica backfill or sequence rewind disables this reuse
 across sequences for the rest of the open database's lifetime. Reuse
 at the same sequence remains possible.
 
-After evaluating a cached sample, the planner tries to take the storage
-write mutex briefly to recheck the roots and history revision. If that
-fails, it reads storage once and skips caching that retry. On a cache
-miss, if the planner cannot cache the fresh sample, it rechecks the roots
-and history before returning the estimate. A change triggers one uncached
-reread. A busy writer alone does not force a second scan. No scan or
-predicate evaluation holds the mutex for cache validation.
+After evaluating a cached sample, the planner tries to acquire the
+storage write mutex without waiting to verify the roots and history
+revision. If the lock is busy or validation fails, it discards the
+cached estimate. On a cache miss, the planner discards a fresh estimate
+only if the roots or history changed or a backfill is in progress.
+
+The planner retries at most once and never caches the retry. It starts
+the reread only on an even history revision. After evaluation it checks
+the roots and revision again under the same nonblocking lock. If a
+backfill is already in progress or the final check fails, the planner
+uses its default row estimate without sampled counts or histograms.
+Errors from the reread or its evaluation still propagate. Neither
+scanning nor evaluation holds the write mutex.
 
 The planner checks each new predicate against the retained values. It
 does not cache result rows or a selected access path. A miss still needs

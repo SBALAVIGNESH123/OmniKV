@@ -3269,6 +3269,8 @@ pub struct OmniKV {
     base_merge: Mutex<()>,
     base_history_changed: AtomicBool,
     #[cfg(test)]
+    pub(crate) before_backfill_insert: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     pub(crate) after_replica_insert: OnceLock<Box<dyn Fn() + Send + Sync>>,
     history_revision: AtomicU64,
     l0_merge: Mutex<()>,
@@ -3769,6 +3771,8 @@ impl OmniKV {
             cleanup: Arc::default(),
             base_merge: Mutex::new(()),
             base_history_changed: AtomicBool::new(false),
+            #[cfg(test)]
+            before_backfill_insert: OnceLock::new(),
             #[cfg(test)]
             after_replica_insert: OnceLock::new(),
             history_revision: AtomicU64::new(0),
@@ -5398,6 +5402,10 @@ impl OmniKV {
         let backfill = seq < self.global_seq.load(Ordering::SeqCst);
         if backfill {
             self.history_revision.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            if let Some(hook) = self.before_backfill_insert.get() {
+                hook();
+            }
         }
         memtable[shard].insert((key, Reverse(seq)), (offset, length, crc, expiry));
         #[cfg(test)]

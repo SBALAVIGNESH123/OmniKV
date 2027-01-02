@@ -28,6 +28,17 @@ pub(super) struct ScanStats {
     pub histograms: Vec<ColumnHistogram>,
 }
 
+impl ScanStats {
+    fn fallback() -> Self {
+        Self {
+            row_count: DEFAULT_ROW_ESTIMATE,
+            avg_row_bytes: 128,
+            counts: None,
+            histograms: Vec::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SampleCache {
     entries: RefCell<VecDeque<CachedSample>>,
@@ -86,6 +97,22 @@ impl TableSample {
             let (sample, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
             return evaluate(&sample);
         };
+        let retry = |first: Result<ScanStats, String>| {
+            crate::volcano::check_query_deadline()?;
+            let roots = Arc::downgrade(&db.load_roots());
+            let revision = db.history_revision();
+            // A read starting inside a backfill cannot pass final validation.
+            if revision & 1 != 0 {
+                return first.map(|_| ScanStats::fallback());
+            }
+            let (sample, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
+            let stats = evaluate(&sample)?;
+            if db.sample_is_current(&roots, revision) {
+                Ok(stats)
+            } else {
+                Ok(ScanStats::fallback())
+            }
+        };
         // A weak reference distinguishes replaced storage without pinning a heap.
         let roots = Arc::downgrade(&db.load_roots());
         let revision = db.history_revision();
@@ -102,9 +129,7 @@ impl TableSample {
                 cache.hits.set(cache.hits.get() + 1);
                 return result;
             }
-            // Retry once from storage, without caching a contested read.
-            let (sample, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
-            return evaluate(&sample);
+            return retry(result);
         }
         let (sample, cacheable) = Self::read(table, db, seq, sample_limit, true)?;
         let result = evaluate(&sample);
@@ -128,8 +153,7 @@ impl TableSample {
                 sample,
             });
         } else if db.sample_history_changed(&roots, revision) {
-            let (fresh, _) = Self::read(table, db, seq, sample_limit, has_filter)?;
-            return evaluate(&fresh);
+            return retry(result);
         }
         result
     }
@@ -640,23 +664,39 @@ mod tests {
 
     #[test]
     fn cache_hit_rechecks_backfill_before_revision_publication() {
-        check_replica_insert(InsertTiming::CacheHit, true);
+        check_replica_insert(InsertTiming::CacheHit, ReplicaPause::AfterInsert);
     }
 
     #[test]
     fn cache_miss_rechecks_backfill_before_revision_publication() {
-        check_replica_insert(InsertTiming::CacheMiss, true);
+        check_replica_insert(InsertTiming::CacheMiss, ReplicaPause::AfterInsert);
     }
 
     #[test]
     fn cache_miss_does_not_repeat_a_scan_for_a_newer_write() {
-        check_replica_insert(InsertTiming::CacheMiss, false);
-        check_replica_insert(InsertTiming::BeforeAdmission, false);
+        check_replica_insert(InsertTiming::CacheMiss, ReplicaPause::NewerWrite);
+        check_replica_insert(InsertTiming::BeforeAdmission, ReplicaPause::NewerWrite);
     }
 
     #[test]
     fn cache_miss_rechecks_backfill_before_admission() {
-        check_replica_insert(InsertTiming::BeforeAdmission, true);
+        check_replica_insert(InsertTiming::BeforeAdmission, ReplicaPause::AfterInsert);
+    }
+
+    #[test]
+    fn cache_hit_rejects_retry_before_backfill_insert() {
+        check_replica_insert(InsertTiming::CacheHit, ReplicaPause::BeforeInsert);
+    }
+
+    #[test]
+    fn cache_miss_rejects_retry_before_backfill_insert() {
+        check_replica_insert(InsertTiming::CacheMiss, ReplicaPause::BeforeInsert);
+    }
+
+    enum ReplicaPause {
+        BeforeInsert,
+        AfterInsert,
+        NewerWrite,
     }
 
     enum InsertTiming {
@@ -665,7 +705,7 @@ mod tests {
         BeforeAdmission,
     }
 
-    fn check_replica_insert(timing: InsertTiming, backfill: bool) {
+    fn check_replica_insert(timing: InsertTiming, pause: ReplicaPause) {
         use std::sync::{Mutex, mpsc::channel};
         use std::time::Duration;
         let (db, table, _dir) = sample_fixture();
@@ -680,17 +720,21 @@ mod tests {
             assert_eq!(first.row_count, 1);
         }
         let revision = db.history_revision();
-        let (visible, wait_visible) = channel();
+        let backfill = !matches!(pause, ReplicaPause::NewerWrite);
+        let hook = match pause {
+            ReplicaPause::BeforeInsert => &db.before_backfill_insert,
+            _ => &db.after_replica_insert,
+        };
+        let (paused, wait_paused) = channel();
         let (resume, wait_resume) = channel();
         let wait_resume = Mutex::new(wait_resume);
         let timeout = Duration::from_secs(10);
         assert!(
-            db.after_replica_insert
-                .set(Box::new(move || {
-                    visible.send(()).unwrap();
-                    wait_resume.lock().unwrap().recv_timeout(timeout).unwrap();
-                }))
-                .is_ok()
+            hook.set(Box::new(move || {
+                paused.send(()).unwrap();
+                wait_resume.lock().unwrap().recv_timeout(timeout).unwrap();
+            }))
+            .is_ok()
         );
         let key = format!("{}1", table.row_prefix()).into_bytes();
         let result = std::thread::scope(|scope| {
@@ -705,7 +749,7 @@ mod tests {
             let observer = db.clone();
             let trigger = move || {
                 start.send(()).unwrap();
-                wait_visible.recv_timeout(timeout).unwrap();
+                wait_paused.recv_timeout(timeout).unwrap();
                 assert_eq!(observer.history_revision(), revision + u64::from(backfill));
             };
             let during_evaluation = if matches!(timing, InsertTiming::BeforeAdmission) {
@@ -725,10 +769,16 @@ mod tests {
                 estimate(sample)
             });
             resume.send(()).unwrap();
-            assert_eq!(evaluations.get(), 1 + usize::from(backfill));
+            assert_eq!(evaluations.get(), 1);
             result.unwrap()
         });
-        assert_eq!(result.row_count, u64::from(!backfill));
+        if backfill {
+            assert_eq!(result.row_count, DEFAULT_ROW_ESTIMATE);
+            assert!(result.counts.is_none());
+            assert!(result.histograms.is_empty());
+        } else {
+            assert_eq!(result.row_count, 1);
+        }
         assert_eq!(cache.hits.get(), 0);
         assert_eq!(db.history_revision(), revision + 2 * u64::from(backfill));
         assert_eq!(cache.entries.borrow().len(), usize::from(warm));
@@ -737,6 +787,63 @@ mod tests {
                 TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate).unwrap();
             assert_eq!(fresh.row_count, u64::from(!backfill));
             assert_eq!(cache.hits.get(), expected_hits);
+        }
+    }
+
+    #[test]
+    fn retry_validates_both_roots_and_revision_after_evaluation() {
+        enum Change {
+            None,
+            Roots,
+            Backfill,
+        }
+
+        for warm in [false, true] {
+            for change in [Change::None, Change::Roots, Change::Backfill] {
+                let (db, table, _dir) = sample_fixture();
+                let pin = db.snapshot_guard();
+                let seq = pin.sequence();
+                let cache = SampleCache::default();
+                let estimate =
+                    |sample: &TableSample| sample.estimate(&table, None, &[], false, None);
+                if warm {
+                    TableSample::load(&table, &db, seq, 128, Some(&cache), false, estimate)
+                        .unwrap();
+                }
+                let evaluations = std::cell::Cell::new(0);
+                let delete = |id| {
+                    let key = format!("{}{id}", table.row_prefix()).into_bytes();
+                    db.try_insert_replica_record(key, seq, 0, 0, 0, 0).unwrap();
+                };
+                let result =
+                    TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
+                        let stats = estimate(sample)?;
+                        evaluations.set(evaluations.get() + 1);
+                        match evaluations.get() {
+                            1 => delete(1),
+                            2 => {
+                                assert_eq!(stats.row_count, 0);
+                                match change {
+                                    Change::None => {}
+                                    Change::Roots => db.update_roots(|roots| roots.clone()),
+                                    Change::Backfill => delete(2),
+                                }
+                            }
+                            _ => panic!("more than one retry"),
+                        }
+                        Ok(stats)
+                    })
+                    .unwrap();
+                assert_eq!(evaluations.get(), 2);
+                let expected = if matches!(change, Change::None) {
+                    0
+                } else {
+                    DEFAULT_ROW_ESTIMATE
+                };
+                assert_eq!(result.row_count, expected);
+                assert_eq!(cache.hits.get(), 0);
+                assert_eq!(cache.entries.borrow().len(), usize::from(warm));
+            }
         }
     }
 
