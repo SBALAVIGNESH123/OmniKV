@@ -1023,9 +1023,12 @@ impl SqlExecutor {
         let count = rows.len();
         drop(rows);
         let mut output = Vec::new();
-        for (name, stats) in profile.finish() {
+        for (name, stats, examined) in profile.into_nodes() {
+            let scan = examined
+                .map(|rows| format!("rows examined={rows}, "))
+                .unwrap_or_default();
             output.push(vec![Some(format!(
-                "{} (est. rows={}, actual rows={}, time={:.3}ms)",
+                "{} (est. rows={}, actual rows={}, {scan}time={:.3}ms)",
                 name, stats.estimated_rows, stats.actual_rows, stats.actual_time_ms
             ))]);
         }

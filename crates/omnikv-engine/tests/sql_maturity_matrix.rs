@@ -471,6 +471,142 @@ fn selective_ninth_equality_beats_eight_common_equalities() {
 }
 
 #[test]
+fn tied_rare_indexes_get_another_sample_before_pruning() {
+    use rand::{SeedableRng, rngs::SmallRng, seq::SliceRandom};
+
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    let columns = (0..11).map(|n| format!("c{n}")).collect::<Vec<_>>();
+    let schema = columns
+        .iter()
+        .map(|col| format!("{col} INTEGER"))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(
+        &exec,
+        &format!("CREATE TABLE events (id INTEGER PRIMARY KEY, {schema}, target INTEGER)"),
+    );
+
+    // Hide every match from the first 32 draws. Only target has one candidate.
+    let mut order = (0..1000).collect::<Vec<_>>();
+    order.shuffle(&mut SmallRng::seed_from_u64(1));
+    let key = order[999];
+    for batch in 0..10 {
+        let values = (batch * 100..(batch + 1) * 100)
+            .map(|i| {
+                let hit = i == key || order[32..64].contains(&i);
+                let values = format!("{},", u8::from(hit)).repeat(columns.len());
+                format!("({},{values}{})", 10000 + i, u8::from(i == key))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        run(&exec, &format!("INSERT INTO events VALUES {values}"));
+    }
+    let predicate = columns
+        .iter()
+        .map(|col| format!("{col} = 1"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let sql = format!("SELECT id FROM events WHERE {predicate} AND target = 1");
+    let expected = rows(&exec, &sql);
+    assert_eq!(expected, [vec![Some((10000 + key).to_string())]]);
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    for name in columns.iter().map(String::as_str).chain(["target"]) {
+        manager
+            .create_index(
+                name,
+                "events",
+                vec![(name.into(), IndexFieldType::Integer)],
+                false,
+            )
+            .unwrap();
+        manager.rebuild_index(name).unwrap();
+        assert_eq!(
+            manager.lookup(name, &["1".into()]).unwrap().len(),
+            if name == "target" { 1 } else { 33 }
+        );
+    }
+    for _ in 0..2 {
+        let profile = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(profile.contains("Index Scan (target)"), "{profile}");
+        assert!(profile.contains("rows examined=1,"), "{profile}");
+        assert_eq!(rows(&exec, &sql), expected);
+    }
+}
+
+fn examined(profile: &str) -> usize {
+    let mut counts = profile.lines().filter_map(|line| {
+        let (_, value) = line.split_once("rows examined=")?;
+        Some(value.split_once(',').unwrap().0.parse().unwrap())
+    });
+    let count = counts.next().unwrap_or_else(|| panic!("{profile}"));
+    assert!(counts.next().is_none(), "{profile}");
+    count
+}
+
+#[test]
+fn scan_profile_counts_visible_rows_before_filters_and_limit() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE items (id TEXT PRIMARY KEY, flag INTEGER, ordinal INTEGER)",
+    );
+    run(
+        &exec,
+        "INSERT INTO items VALUES ('a',0,1),('b',1,2),('c',0,3),('d',1,4),('e',0,5),('f',1,6)",
+    );
+    for (predicate, method, visited, returned) in [
+        ("id = 'd' AND flag = 0", "PK Lookup", 1, 0),
+        ("id = 'missing'", "PK Lookup", 0, 0),
+        ("flag = 1 LIMIT 1", "Seq Scan", 2, 1),
+        ("flag = 1 LIMIT 1 OFFSET 1", "Seq Scan", 4, 1),
+        ("flag = 1 LIMIT 1 OFFSET 3", "Seq Scan", 6, 0),
+        ("flag = 9", "Seq Scan", 6, 0),
+    ] {
+        let sql = format!("SELECT id FROM items WHERE {predicate}");
+        let text = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(text.contains(method), "{text}");
+        assert_eq!(examined(&text), visited, "{text}");
+        assert_eq!(rows(&exec, &sql).len(), returned);
+        assert!(!plan(&exec, &format!("EXPLAIN {sql}")).contains("rows examined="));
+    }
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    manager
+        .create_index(
+            "flags",
+            "items",
+            vec![("flag".into(), IndexFieldType::Integer)],
+            false,
+        )
+        .unwrap();
+    manager.rebuild_index("flags").unwrap();
+    let text = plan(
+        &exec,
+        "EXPLAIN ANALYZE SELECT id FROM items WHERE flag = 1 AND ordinal = 4",
+    );
+    assert!(
+        text.contains("Index Scan (flags)") && text.contains("actual rows=1, rows examined=3,"),
+        "{text}"
+    );
+    run(&exec, "CREATE TABLE other (id TEXT PRIMARY KEY)");
+    run(&exec, "INSERT INTO other VALUES ('a')");
+    let join = plan(
+        &exec,
+        "EXPLAIN ANALYZE SELECT items.id FROM items JOIN other ON items.id = other.id",
+    );
+    assert_eq!(join.matches("rows examined=").count(), 2, "{join}");
+    assert!(
+        join.contains("on items (est. rows=6, actual rows=6, rows examined=6,"),
+        "{join}"
+    );
+    assert!(
+        join.contains("on other (est. rows=1, actual rows=1, rows examined=1,"),
+        "{join}"
+    );
+}
+
+#[test]
 fn limit_discounts_only_a_streaming_scan() {
     let (db, _dir) = open_temp_db();
     let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
@@ -542,25 +678,45 @@ fn empty_table_estimates_zero_rows_until_populated() {
     );
 }
 
-fn seed_flags(exec: &SqlExecutor, size: usize, hits: usize, clustered: bool) -> Vec<String> {
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    Spread,
+    Start,
+    Middle,
+    End,
+}
+
+fn seed_flags(
+    exec: &SqlExecutor,
+    size: usize,
+    hits: usize,
+    layout: Layout,
+    padding: usize,
+) -> Vec<String> {
+    let (column, payload) = if padding == 0 {
+        ("", String::new())
+    } else {
+        (", payload TEXT", format!(",'{}'", "x".repeat(padding)))
+    };
     run(
         exec,
-        "CREATE TABLE items (id INTEGER PRIMARY KEY, flag INTEGER)",
+        &format!("CREATE TABLE items (id INTEGER PRIMARY KEY, flag INTEGER{column})"),
     );
     let mut expected = Vec::new();
     for batch in 0..size / 100 {
         let values = (batch * 100..(batch + 1) * 100)
             .map(|i| {
-                let hit = if clustered {
-                    i >= size - hits
-                } else {
-                    (i * 37) % size < hits
+                let hit = match layout {
+                    Layout::Spread => (i * 37) % size < hits,
+                    Layout::Start => i < hits,
+                    Layout::Middle => ((size - hits) / 2..(size - hits) / 2 + hits).contains(&i),
+                    Layout::End => i >= size - hits,
                 };
                 let id = i + 10000;
                 if hit {
                     expected.push(id.to_string());
                 }
-                format!("({id},{})", i32::from(hit))
+                format!("({id},{}{payload})", i32::from(hit))
             })
             .collect::<Vec<_>>()
             .join(",");
@@ -574,7 +730,17 @@ fn limit_accounts_for_where_matches_start_in_key_order() {
     for (clustered, method) in [(true, "Index Scan (flags)"), (false, "Seq Scan")] {
         let (db, _dir) = open_temp_db();
         let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
-        let expected = seed_flags(&exec, 2000, 100, clustered);
+        let expected = seed_flags(
+            &exec,
+            2000,
+            100,
+            if clustered {
+                Layout::End
+            } else {
+                Layout::Spread
+            },
+            0,
+        );
         let manager = omni_engine::secondary_index::IndexManager::new(db);
         manager
             .create_index(
@@ -590,6 +756,12 @@ fn limit_accounts_for_where_matches_start_in_key_order() {
             let text = plan(&exec, &format!("{explain} {sql}"));
             assert!(text.contains(&format!("{method} on items")), "{text}");
         }
+        let profile = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        assert_eq!(
+            examined(&profile),
+            if clustered { 100 } else { 1 },
+            "{profile}"
+        );
         assert_eq!(rows(&exec, sql), [vec![Some(expected[0].clone())]]);
     }
 }
@@ -743,25 +915,83 @@ fn median_plan_us(db: &Arc<OmniKV>, catalog: &Arc<Catalog>, sql: &str, cold: boo
     times[3]
 }
 
+fn median_scan_us(
+    db: &Arc<OmniKV>,
+    catalog: &Arc<Catalog>,
+    index_id: u32,
+    where_clause: Option<&omni_engine::sql::WhereExpr>,
+    target: Option<usize>,
+    expected: &[String],
+) -> (u128, u128) {
+    use std::time::Instant;
+    let measure = |access| {
+        let node = PlanNode::Scan {
+            table: "items".into(),
+            access,
+            filter: where_clause.cloned(),
+            estimated_rows: 0,
+            estimated_cost: 0.0,
+        };
+        let start = Instant::now();
+        let mut scan = omni_engine::volcano::compile_plan(&node, db, catalog);
+        let mut ids = Vec::new();
+        while Some(ids.len()) != target {
+            let Some(mut row) = scan.try_next_row().unwrap() else {
+                break;
+            };
+            ids.push(row.remove("id").flatten().unwrap());
+        }
+        let elapsed = start.elapsed().as_micros();
+        assert_eq!(ids, expected);
+        elapsed
+    };
+    let index = || {
+        measure(AccessMethod::IndexScan {
+            index_name: "flags".into(),
+            index_id,
+        })
+    };
+    let seq = || measure(AccessMethod::SeqScan);
+    let mut times = (0..7)
+        .map(|i| {
+            if i % 2 == 0 {
+                (seq(), index())
+            } else {
+                let t = index();
+                (seq(), t)
+            }
+        })
+        .collect::<Vec<_>>();
+    times.sort_unstable_by_key(|pair| pair.0);
+    let seq_us = times[3].0;
+    times.sort_unstable_by_key(|pair| pair.1);
+    let index_us = times[3].1;
+    (seq_us, index_us)
+}
+
 #[test]
 #[ignore = "manual scan cost comparison"]
 fn compare_scan_costs() {
+    use Layout::*;
     use omni_engine::sql::SqlStatement;
-    use std::time::Instant;
-
-    for (size, hits, clustered) in [
-        (100, 50, false),
-        (2000, 10, false),
-        (2000, 100, false),
-        (2000, 100, true),
-        (2000, 1000, false),
-        (2000, 1000, true),
-        (2000, 1900, false),
+    for (size, hits, layout, padding) in [
+        (100, 50, Spread, 0),
+        (2000, 10, Spread, 0),
+        (2000, 100, Spread, 0),
+        (2000, 100, Start, 0),
+        (2000, 100, Middle, 0),
+        (2000, 100, End, 0),
+        (2000, 1000, Spread, 0),
+        (2000, 1000, End, 0),
+        (2000, 1900, Spread, 0),
+        (2000, 100, Spread, 1024),
+        (2000, 100, Middle, 1024),
+        (2000, 100, End, 1024),
     ] {
         let (db, _dir) = open_temp_db();
         let catalog = Arc::new(Catalog::new(db.clone()));
         let exec = SqlExecutor::new(db.clone(), catalog.clone());
-        let expected = seed_flags(&exec, size, hits, clustered);
+        let expected = seed_flags(&exec, size, hits, layout, padding);
         let manager = omni_engine::secondary_index::IndexManager::new(db.clone());
         let index_id = manager
             .create_index(
@@ -774,8 +1004,14 @@ fn compare_scan_costs() {
         manager.rebuild_index("flags").unwrap();
         let candidates = manager.lookup("flags", &["1".into()]).unwrap().len();
         assert_eq!(candidates, hits);
-        for limit in [None, Some(1)] {
-            let suffix = if limit.is_some() { " LIMIT 1" } else { "" };
+        for (limit, offset) in [(None, 0), (Some(1), 0), (Some(10), 0), (Some(5), hits / 2)] {
+            let suffix = limit.map_or_else(String::new, |n| format!(" LIMIT {n} OFFSET {offset}"));
+            let target = limit.map(|n| n + offset);
+            let last = target.unwrap_or(candidates).min(candidates);
+            let seq_visits = match target {
+                Some(k) if k <= candidates => expected[k - 1].parse::<usize>().unwrap() - 10000 + 1,
+                _ => size,
+            };
             let sql = format!("SELECT id FROM items WHERE flag = 1{suffix}");
             let SqlStatement::Select { where_clause, .. } = parse_sql(&sql).unwrap() else {
                 unreachable!()
@@ -783,52 +1019,30 @@ fn compare_scan_costs() {
             let cold_us = median_plan_us(&db, &catalog, &sql, true);
             let warm_us = median_plan_us(&db, &catalog, &sql, false);
             let chosen = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
-            let measure = |access| {
-                let node = PlanNode::Scan {
-                    table: "items".into(),
-                    access,
-                    filter: where_clause.clone(),
-                    estimated_rows: 0,
-                    estimated_cost: 0.0,
-                };
-                let start = Instant::now();
-                let mut scan = omni_engine::volcano::compile_plan(&node, &db, &catalog);
-                let mut ids = Vec::new();
-                while Some(ids.len()) != limit {
-                    let Some(mut row) = scan.try_next_row().unwrap() else {
-                        break;
-                    };
-                    ids.push(row.remove("id").flatten().unwrap());
-                }
-                let elapsed = start.elapsed().as_micros();
-                ids.sort();
-                assert_eq!(ids, expected[..limit.unwrap_or(candidates)]);
-                elapsed
-            };
-            let index = || {
-                measure(AccessMethod::IndexScan {
-                    index_name: "flags".into(),
-                    index_id,
-                })
-            };
-            let seq = || measure(AccessMethod::SeqScan);
-            let mut times = (0..7)
-                .map(|i| {
-                    if i % 2 == 0 {
-                        (seq(), index())
-                    } else {
-                        let t = index();
-                        (seq(), t)
-                    }
-                })
+            let visited = examined(&chosen);
+            let indexed = chosen.contains("Index Scan");
+            assert_eq!(
+                visited,
+                if indexed { candidates } else { seq_visits },
+                "{sql}: {chosen}"
+            );
+            let actual = rows(&exec, &sql)
+                .into_iter()
+                .map(|mut row| row.remove(0).unwrap())
                 .collect::<Vec<_>>();
-            times.sort_unstable_by_key(|pair| pair.0);
-            let seq_us = times[3].0;
-            times.sort_unstable_by_key(|pair| pair.1);
-            let index_us = times[3].1;
+            assert_eq!(actual, expected[offset..last]);
+            let (seq_us, index_us) = median_scan_us(
+                &db,
+                &catalog,
+                index_id,
+                where_clause.as_ref(),
+                target,
+                &expected[..last],
+            );
             let scan = chosen.lines().find(|s| s.contains("Scan")).unwrap().trim();
             println!(
-                "{size} rows, {candidates} candidates, clustered={clustered} limit={limit:?} cold_us={cold_us} warm_us={warm_us} seq_us={seq_us} index_us={index_us} {scan}"
+                "{size} rows, {candidates} candidates, layout={layout:?} padding={padding} limit={limit:?} offset={offset} first={} seq_visits={seq_visits} cold_us={cold_us} warm_us={warm_us} seq_us={seq_us} index_us={index_us} {scan}",
+                expected[0].parse::<usize>().unwrap() - 10000 + 1
             );
         }
     }
