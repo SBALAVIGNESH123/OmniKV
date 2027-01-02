@@ -3088,6 +3088,34 @@ pub(crate) struct SampleChange {
 }
 
 impl SampleChange {
+    pub(crate) fn fits_budget(
+        &self,
+        roots: &StorageRoots,
+        remaining: &mut u64,
+    ) -> Result<bool, OmniError> {
+        let (offset, length, _, _) = self.pointer;
+        let encoded = length & !UNCOMPRESSED_FLAG;
+        if encoded > *remaining {
+            return Ok(false);
+        }
+        // LZ4 stores the decoded length in the first four bytes of the payload.
+        let cost = if length != 0 && length & UNCOMPRESSED_FLAG == 0 {
+            if encoded < 4 {
+                return Ok(false);
+            }
+            let mut header = [0; 4];
+            wal::read_exact_at_file(&roots.heap_reader, &mut header, offset)?;
+            encoded.max(u64::from(u32::from_le_bytes(header)))
+        } else {
+            encoded
+        };
+        let Some(left) = remaining.checked_sub(cost) else {
+            return Ok(false);
+        };
+        *remaining = left;
+        Ok(true)
+    }
+
     pub(crate) fn read(
         self,
         db: &OmniKV,

@@ -48,6 +48,16 @@ impl CachedSample {
                 self.table
             )
         };
+        let mut remaining = PREFIX_BYTES as u64;
+        for change in &changes {
+            check_query_deadline()?;
+            if !change
+                .fits_budget(&roots, &mut remaining)
+                .map_err(scan_error)?
+            {
+                return Ok(None);
+            }
+        }
         for change in changes {
             check_query_deadline()?;
             let (key, value) = change.read(db, &roots).map_err(scan_error)?;
@@ -406,6 +416,76 @@ mod tests {
             db.commit_batch(&batch).unwrap();
             check(&db, &table, &cache, 1);
         }
+    }
+
+    #[test]
+    fn compressed_appends_share_one_decoded_value_budget() {
+        let (db, table, _dir) = sample_fixture();
+        let cache = SampleCache::default();
+        let prefix = table.row_prefix();
+        let mut batch = WriteBatch::new();
+        for i in 10000..11001 {
+            batch
+                .set(&format!("{prefix}{i}"), r#"{"id":"a"}"#.into())
+                .unwrap();
+        }
+        db.commit_batch(&batch).unwrap();
+        db.compact_sstables().unwrap();
+        check(&db, &table, &cache, 0);
+        for (id, extra) in [(12000, 0), (13000, 1)] {
+            let mut batch = WriteBatch::new();
+            for (key, len) in [(id, PREFIX_BYTES / 2), (id + 1, PREFIX_BYTES / 2 + extra)] {
+                let value = format!(r#"{{"id":"{}"}}"#, "x".repeat(len - 9));
+                assert_eq!(value.len(), len);
+                batch.set(&format!("{prefix}{key}"), value).unwrap();
+            }
+            db.commit_batch(&batch).unwrap();
+            check(&db, &table, &cache, 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_waits_for_reserved_rows_before_refreshing() {
+        use std::time::{Duration, Instant};
+        let (db, table, _dir) = sample_fixture();
+        let cache = SampleCache::default();
+        check(&db, &table, &cache, 0);
+        let before = db.get_seq();
+        let key = format!("{}2", table.row_prefix());
+        let mut batch = WriteBatch::new();
+        batch.set(&key, r#"{"id":"2"}"#.into()).unwrap();
+        std::thread::scope(|scope| {
+            let heap = db.heap_file.lock().unwrap();
+            let writer = scope.spawn(|| db.commit_batch(&batch).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while db.get_seq() == before {
+                assert!(
+                    Instant::now() < deadline,
+                    "writer did not reserve a sequence"
+                );
+                std::thread::yield_now();
+            }
+            assert_eq!(db.find(&key, db.get_seq() - 1).unwrap(), None);
+
+            let reader_db = db.clone();
+            let reader = scope.spawn(move || {
+                let pin = reader_db.snapshot_guard();
+                check_at(&reader_db, &table, &cache, pin.sequence(), 1);
+                assert_eq!(cache.entries.borrow()[0].sample.row_count, 2);
+                pin.sequence()
+            });
+            // On Linux a queued exclusive snapshot blocks new transition readers.
+            while db.transition_guard.try_read().is_ok() {
+                assert!(
+                    !reader.is_finished() && Instant::now() < deadline,
+                    "snapshot did not queue"
+                );
+                std::thread::yield_now();
+            }
+            drop(heap);
+            assert_eq!(writer.join().unwrap(), reader.join().unwrap());
+        });
     }
 
     #[test]

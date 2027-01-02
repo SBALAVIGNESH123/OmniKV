@@ -34,20 +34,24 @@ fn sync_parent_dir(path: &str) -> Result<(), OmniError> {
 }
 
 #[cfg(unix)]
-fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt as _;
     file.read_exact_at(buf, offset)
 }
 
 #[cfg(windows)]
-fn read_exact_at_file(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+pub(crate) fn read_exact_at_file(
+    file: &File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt as _;
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF reading heap payload during WAL replay",
+                "unexpected EOF reading heap payload",
             ));
         }
         buf = &mut buf[n..];

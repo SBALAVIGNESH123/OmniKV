@@ -244,8 +244,15 @@ Reuse requires the same table identity, storage roots and history revision.
 To advance a sample taken at the head, the planner inspects up to 1,024
 versions for the table in the active memtable, including older versions.
 It takes the newest change for each key between the two snapshots, up to
-32 keys and 16 KiB of key bytes. Within these limits, unrelated writes
-leave the sample intact if the storage roots stay the same.
+32 keys and 16 KiB of key bytes. Before loading values, the planner
+checks a separate 256 KiB budget for the whole set of changes. It counts
+the larger of the stored and decoded sizes for each value. For compressed
+rows this requires reading the four-byte LZ4 size header. Tombstones cost
+no value bytes. This budget limits the extra work of a refresh. A full
+scan can still read more.
+
+Within these limits, unrelated writes leave the sample intact if the
+storage roots stay the same.
 A replica backfill or sequence rewind disables cross-sequence reuse until
 the database is reopened. Same-sequence hits remain possible.
 

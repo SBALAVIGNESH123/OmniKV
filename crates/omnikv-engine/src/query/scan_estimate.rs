@@ -131,8 +131,10 @@ impl TableSample {
                 }
                 return retry(result);
             }
-            let entry = cache.entries.borrow_mut().remove(i).unwrap();
-            entry.refresh(db, changes)?
+            match cache.entries.borrow_mut().remove(i) {
+                Some(entry) => entry.refresh(db, changes)?,
+                None => None,
+            }
         } else {
             None
         };
