@@ -139,6 +139,9 @@ impl PlanExecutor {
                 crate::volcano::sort_rows(&mut rows, order_by, &types);
                 Ok(rows)
             }
+            PlanNode::Limit { child, count: 0 } if child.can_skip_scan(&self.catalog) => {
+                Ok(Vec::new())
+            }
             PlanNode::Limit { child, count } => {
                 let mut rows = self.execute_plan(child)?;
                 rows.truncate(*count);

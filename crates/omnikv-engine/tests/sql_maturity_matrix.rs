@@ -493,9 +493,15 @@ fn limit_discounts_only_a_streaming_scan() {
         )
         .unwrap();
     manager.rebuild_index("by_flag").unwrap();
+    let zero = "SELECT id FROM items WHERE flag = 1 LIMIT 0";
+    assert!(plan(&exec, &format!("EXPLAIN {zero}")).contains("Seq Scan on items"));
+    let profile = plan(&exec, &format!("EXPLAIN ANALYZE {zero}"));
+    assert!(
+        profile.contains("Limit 0") && !profile.contains("Scan on items"),
+        "{profile}"
+    );
     for (projection, suffix, expected) in [
         ("id", "LIMIT 1", "Seq Scan"),
-        ("id", "LIMIT 0", "Seq Scan"),
         ("id", "LIMIT 1 OFFSET 49", "Index Scan (by_flag)"),
         ("id", "ORDER BY id LIMIT 1", "Index Scan (by_flag)"),
         ("COUNT(*)", "LIMIT 1", "Index Scan (by_flag)"),
@@ -585,6 +591,119 @@ fn limit_accounts_for_where_matches_start_in_key_order() {
             assert!(text.contains(&format!("{method} on items")), "{text}");
         }
         assert_eq!(rows(&exec, sql), [vec![Some(expected[0].clone())]]);
+    }
+}
+
+#[test]
+fn limit_equal_to_output_uses_the_actual_match_position() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(
+        &exec,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, flag INTEGER, rank_id INTEGER)",
+    );
+    let values = (0..100)
+        .map(|i| format!("({},{},{i})", 100 + i, i % 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(&exec, &format!("INSERT INTO items VALUES {values}"));
+    let manager = omni_engine::secondary_index::IndexManager::new(db);
+    manager
+        .create_index(
+            "flags",
+            "items",
+            vec![("flag".into(), IndexFieldType::Integer)],
+            false,
+        )
+        .unwrap();
+    manager.rebuild_index("flags").unwrap();
+    for (rank, expected) in [(50, "Seq Scan"), (98, "Index Scan (flags)")] {
+        let query = format!("SELECT id FROM items WHERE flag = 0 AND rank_id = {rank} LIMIT 1");
+        let text = plan(&exec, &format!("EXPLAIN ANALYZE {query}"));
+        assert!(
+            text.contains(&format!("{expected} on items (est. rows=1, actual rows=1,")),
+            "{text}"
+        );
+        assert_eq!(rows(&exec, &query), [vec![Some((100 + rank).to_string())]]);
+    }
+}
+
+#[test]
+fn limit_zero_skips_a_text_primary_key_lookup() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+    run(&exec, "CREATE TABLE items (id TEXT PRIMARY KEY)");
+    let prefix = exec.catalog.get_table("items").unwrap().row_prefix();
+    let mut batch = omni_engine::WriteBatch::new();
+    for id in 10000..11000 {
+        batch
+            .set(&format!("{prefix}{id}"), format!(r#"{{"id":"{id}"}}"#))
+            .unwrap();
+    }
+    batch
+        .set(&format!("{prefix}z"), "invalid JSON".into())
+        .unwrap();
+    db.commit_batch(&batch).unwrap();
+    let query = "SELECT id FROM items WHERE id = 'z'";
+    let Err(err) = exec.execute(&parse_sql(query).unwrap()) else {
+        panic!("expected a malformed row error")
+    };
+    assert!(err.contains("decode"), "{err}");
+    for suffix in ["LIMIT 0", "LIMIT 0 OFFSET 1"] {
+        let sql = format!("{query} {suffix}");
+        assert_eq!(rows(&exec, &sql), Vec::<Vec<Option<String>>>::new());
+        let text = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
+        assert!(
+            text.contains("Limit 0") && !text.contains("PK Lookup"),
+            "{text}"
+        );
+        let text = plan(&exec, &format!("EXPLAIN {sql}"));
+        assert!(!text.contains("PK Lookup"), "{text}");
+    }
+    for invalid in [
+        "SELECT missing FROM items LIMIT 0",
+        "SELECT id FROM missing LIMIT 0",
+    ] {
+        assert!(exec.execute(&parse_sql(invalid).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn limit_zero_keeps_table_validation_in_both_executors() {
+    use omni_engine::plan_exec::PlanExecutor;
+    let (db, _dir) = open_temp_db();
+    let catalog = Arc::new(Catalog::new(db.clone()));
+    let exec = SqlExecutor::new(db.clone(), catalog.clone());
+    run(&exec, "CREATE TABLE items (id TEXT PRIMARY KEY)");
+    let prefix = catalog.get_table("items").unwrap().row_prefix();
+    let mut batch = omni_engine::WriteBatch::new();
+    batch
+        .set(&format!("{prefix}z"), "invalid JSON".into())
+        .unwrap();
+    db.commit_batch(&batch).unwrap();
+    for table in ["items", "missing"] {
+        let plan = PlanNode::Limit {
+            child: Box::new(PlanNode::Scan {
+                table: table.into(),
+                access: AccessMethod::PkLookup {
+                    key_value: "z".into(),
+                },
+                filter: None,
+                estimated_rows: 1,
+                estimated_cost: 1.0,
+            }),
+            count: 0,
+        };
+        let direct = PlanExecutor::for_plan(db.clone(), catalog.clone(), &plan).execute_plan(&plan);
+        let streaming = omni_engine::volcano::try_compile_plan(&plan, &db, &catalog)
+            .and_then(|mut iter| iter.try_collect_all());
+        for result in [direct, streaming] {
+            if table == "items" {
+                assert_eq!(result.unwrap(), Vec::<omni_engine::sql_exec::Row>::new());
+            } else {
+                assert!(result.unwrap_err().contains("missing"));
+            }
+        }
     }
 }
 

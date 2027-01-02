@@ -1112,6 +1112,14 @@ impl LimitIter {
     }
 }
 
+struct EmptyIter;
+
+impl RowIterator for EmptyIter {
+    fn next_row(&mut self) -> Option<Row> {
+        None
+    }
+}
+
 impl RowIterator for LimitIter {
     fn next_row(&mut self) -> Option<Row> {
         if self.emitted >= self.limit {
@@ -1984,6 +1992,9 @@ pub(crate) fn compile_node(
                 order_by.clone(),
                 col_types,
             )))
+        }
+        PlanNode::Limit { child, count: 0 } if child.can_skip_scan(catalog) => {
+            Ok(Box::new(EmptyIter))
         }
         PlanNode::Limit { child, count } => {
             let child_iter = compile_node(child, db, catalog, scan, profile)?;

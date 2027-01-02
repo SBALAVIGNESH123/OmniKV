@@ -132,7 +132,13 @@ fn streaming_limit(stmt: &SqlStatement) -> Option<usize> {
                 SelectColumn::Star | SelectColumn::Named(_) | SelectColumn::Qualified(..)
             )
         }))
-    .then(|| limit.saturating_add(offset.unwrap_or(0)))
+    .then(|| {
+        if *limit == 0 {
+            0
+        } else {
+            limit.saturating_add(offset.unwrap_or(0))
+        }
+    })
 }
 
 pub(crate) fn gather_table_stats_at(
@@ -321,6 +327,10 @@ pub enum PlanNode {
 }
 
 impl PlanNode {
+    pub(crate) fn can_skip_scan(&self, catalog: &Catalog) -> bool {
+        matches!(self, Self::Scan { table, .. } if catalog.get_table(table).is_some())
+    }
+
     pub fn estimated_rows(&self) -> u64 {
         match self {
             Self::Scan { estimated_rows, .. } => *estimated_rows,
@@ -836,6 +846,15 @@ impl Optimizer {
     ) -> Result<PlanNode, String> {
         let stats = self.table_stats(table_name);
         let row_count = stats.map(|s| s.row_count).unwrap_or(DEFAULT_ROW_ESTIMATE);
+        if scan_limit == Some(0) {
+            return Ok(PlanNode::Scan {
+                table: table_name.to_owned(),
+                access: AccessMethod::SeqScan,
+                filter: where_clause.cloned(),
+                estimated_rows: 0,
+                estimated_cost: 0.0,
+            });
+        }
         let counts = self.estimates.get(&table_name.to_lowercase());
         let estimate = |expr: &WhereExpr, measured: Option<u64>| {
             measured
@@ -858,7 +877,7 @@ impl Optimizer {
                 .filter(|(target, _)| *target == limit)
                 .map(|(_, prefix)| prefix)
                 .unwrap_or_default();
-            prefix.visits(limit, row_count, output)
+            prefix.visits(limit, row_count, measured.map_or(output, |(hits, _)| hits))
         });
         let seq_cost = visits
             * (SEQ_SCAN_COST_PER_ROW

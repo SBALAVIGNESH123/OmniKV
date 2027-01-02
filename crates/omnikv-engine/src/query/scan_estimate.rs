@@ -525,13 +525,13 @@ impl ScanProgress {
         if self.matches == limit {
             return self.visited as u128;
         }
-        if limit as u64 >= hits {
+        if limit as u64 > hits {
             return u128::from(rows);
         }
-        // Only the unobserved suffix needs a uniformity assumption.
+        // The expected position of match k among m uniformly placed matches is k(n+1)/(m+1).
         let tail = u128::from(rows) - self.visited as u128;
         let tail_hits = u128::from(hits) - self.matches as u128;
-        self.visited as u128 + (tail * (limit - self.matches) as u128).div_ceil(tail_hits)
+        self.visited as u128 + ((tail + 1) * (limit - self.matches) as u128).div_ceil(tail_hits + 1)
     }
 }
 
@@ -600,11 +600,18 @@ mod tests {
             matches: 2,
         };
         assert_eq!(prefix.visits(3, 2000, 102), 1010);
-        assert_eq!(prefix.visits(4, 2000, 5), 1667);
-        assert_eq!(prefix.visits(5, 2000, 5), 2000);
+        assert_eq!(prefix.visits(4, 2000, 5), 1501);
+        assert_eq!(prefix.visits(5, 2000, 5), 1751);
         assert_eq!(prefix.visits(6, 2000, 5), 2000);
         assert_eq!(ScanProgress::default().visits(0, 0, 0), 0);
-        assert_eq!(ScanProgress::default().visits(1, u64::MAX, 2), 1_u128 << 63);
+        let unknown = ScanProgress::default();
+        assert_eq!(unknown.visits(1, 100, 1), 51);
+        assert_eq!(unknown.visits(1, 100, 0), 100);
+        assert_eq!(unknown.visits(1, u64::MAX, 1), 1_u128 << 63);
+        assert_eq!(
+            unknown.visits(usize::MAX, u64::MAX, u64::MAX),
+            usize::MAX as u128
+        );
     }
 
     fn sample_fixture() -> (Arc<crate::OmniKV>, TableDef, tempfile::TempDir) {

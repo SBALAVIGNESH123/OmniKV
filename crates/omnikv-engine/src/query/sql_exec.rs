@@ -2200,6 +2200,7 @@ impl SqlExecutor {
         // When OFFSET is present, fetch limit+offset rows from the pipeline,
         // then skip offset rows in post-processing.
         let effective_limit = match (limit, offset) {
+            (Some(0), _) => Some(0),
             (Some(l), Some(o)) => Some(l.saturating_add(o)),
             _ => limit,
         };

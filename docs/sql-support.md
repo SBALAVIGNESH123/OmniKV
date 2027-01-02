@@ -152,6 +152,17 @@ to the whole table. Index scans fetch all candidates up front. Sorts,
 joins, groups, aggregates, HAVING and windows receive no discount.
 The costs are relative weights.
 
+For an unobserved suffix with N rows and M estimated matches, the
+planner prices the Kth match at position `ceil(K * (N + 1) / (M + 1))`.
+It charges the entire suffix if K exceeds M. An observed stopping
+position in the ordered prefix takes precedence over this estimate.
+
+A direct scan under `LIMIT 0` returns no rows without opening an execution
+cursor or fetching a primary key, even with OFFSET. EXPLAIN ANALYZE
+omits the skipped scan. Planning still validates the query and reads
+statistics, so heap errors and malformed rows in the required statistics
+sample can still surface.
+
 To compare forced paths on local data, run
 
 ```sh
