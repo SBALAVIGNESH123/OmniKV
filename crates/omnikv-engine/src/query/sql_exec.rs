@@ -4528,6 +4528,7 @@ mod tests {
             assert_eq!(tx.scan_samples.hits.get(), 0);
         }
         check(&["1", "3"], 4);
+        assert_eq!(exec.scan_samples.refreshes.get(), 2);
     }
 
     #[test]

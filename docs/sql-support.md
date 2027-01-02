@@ -233,24 +233,43 @@ comparison at 33% of non-NULL rows, so rare ranges can be overestimated.
 
 ### Reusing samples
 
-A reused embedded `SqlExecutor` keeps up to two complete statistics
-samples for autocommit reads, evicting the oldest first. It retains at most
-640 KiB of encoded row values plus metadata and allocation overhead.
-A hit requires the same table identity, storage roots and history
-revision. Cycling through three tables can evict each sample before reuse.
+A reused embedded `SqlExecutor` keeps samples for up to two tables
+during autocommit reads. It evicts the oldest entry first. Each sample
+holds up to 256 KiB of prefix keys and values, 64 KiB of tail values
+and 64 KiB of sampled tail keys, plus the last key (up to 256 bytes),
+metadata and allocation overhead. Cycling through three tables can evict
+each sample before reuse.
 
-After an unrelated write, a sample taken at the latest sequence can
-still be used if the mutable memtable has no newer version for the
-table, including tombstones. The planner gives up after checking 1,024
-versions. A replica backfill or sequence rewind disables this reuse
-across sequences for the rest of the open database's lifetime. Reuse
-at the same sequence remains possible.
+Reuse requires the same table identity, storage roots and history revision.
+To advance a sample taken at the head, the planner inspects up to 1,024
+versions for the table in the active memtable, including older versions.
+It takes the newest change for each key between the two snapshots, up to
+32 keys and 16 KiB of key bytes. Before loading values, the planner
+checks a separate 256 KiB budget for the whole set of changes. It counts
+the larger of the stored and decoded sizes for each value. For compressed
+rows this requires reading the four-byte LZ4 size header. Tombstones cost
+no value bytes. This budget limits the extra work of a refresh. A full
+scan can still read more.
 
-After evaluating a cached sample, the planner tries to acquire the
-storage write mutex without waiting to verify the roots and history
-revision. If the lock is busy or validation fails, it discards the
-cached estimate. On a cache miss, the planner discards a fresh estimate
-only if the roots or history changed or a backfill is in progress.
+Within these limits, unrelated writes leave the sample intact if the
+storage roots stay the same.
+A replica backfill or sequence rewind disables cross-sequence reuse until
+the database is reopened. Same-sequence hits remain possible.
+
+When the whole table fits in the prefix, the planner can apply inserts,
+updates and deletes in key order. With a sampled tail, it can replace
+prefix values if the boundary stays fixed, extend the sample for keys
+above the previous maximum, and update existing tail rows when both the
+old and new widths allow all 256 slots. An interior insert or delete can
+shift every later sampling position, so the planner recounts instead.
+Exceeding a budget, encountering a changed key with an expiry or losing
+the key metadata needed to refresh also triggers a full scan.
+
+After evaluating a reused or refreshed sample, the planner tries to
+acquire the storage write mutex without waiting to verify the roots
+and history revision. If the lock is busy or validation fails, it
+discards the estimate. On a full scan, the planner discards a fresh
+estimate only if the roots or history changed or a backfill is in progress.
 
 The planner retries at most once and never caches the retry. It starts
 the reread only on an even history revision. After evaluation it checks
@@ -262,13 +281,24 @@ scanning nor evaluation holds the write mutex.
 
 The planner checks each new predicate against the retained values. It
 does not cache result rows or a selected access path. A miss still needs
-a full counting pass for unrestricted queries. A hit skips that pass, so
-it does not check unread storage for new I/O faults. Explicit snapshots,
+a full counting pass for unrestricted queries. Reuse and refresh skip
+that pass and can miss new I/O faults on unread rows. Explicit snapshots,
 transactions and PgWire work budgets bypass the cache. A scan that sees
 an expiring value or crosses the prefix byte limit cannot populate it.
 
 Storage read failures, malformed rows in the initial sample and malformed
 rows reached during execution still return errors.
+
+To compare planning after writes, run the following from the workspace
+root. The test flushes each seeded table, then compares the same
+`EXPLAIN` on a reused executor and a fresh one after each write. It
+checks that the plans match and prints median times in microseconds.
+Both executors share the database and may benefit from warm storage
+caches. The timings exclude the write and query execution.
+
+```sh
+cargo test --release -p omnikv-engine --test sql_maturity_matrix compare_statistics_refresh -- --ignored --nocapture
+```
 
 PgWire limits statistics reads to at most 128 rows and can stop earlier
 for a small LIMIT or the byte threshold. If that budget stops the scan,
