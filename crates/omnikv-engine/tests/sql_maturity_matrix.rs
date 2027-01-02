@@ -1049,6 +1049,72 @@ fn compare_scan_costs() {
 }
 
 #[test]
+#[ignore = "manual comparison of fresh and reused planner statistics"]
+fn compare_statistics_refresh() {
+    use std::time::Instant;
+    for size in [500, 10000] {
+        let (db, _dir) = open_temp_db();
+        let catalog = Arc::new(Catalog::new(db.clone()));
+        let exec = SqlExecutor::new(db.clone(), catalog.clone());
+        seed_flags(&exec, size, size / 10, Layout::Spread, 0);
+        db.compact_sstables().unwrap();
+        let stmt = parse_sql("EXPLAIN SELECT id FROM items WHERE flag = 1 LIMIT 5").unwrap();
+        let measure = |executor: &SqlExecutor| {
+            let start = Instant::now();
+            let ExecResult::Rows { rows, .. } = executor.execute(&stmt).unwrap() else {
+                panic!()
+            };
+            (start.elapsed().as_micros(), rows)
+        };
+        measure(&exec);
+        for mode in ["unrelated", "append", "update", "late_update", "delete"] {
+            let mut reused = Vec::new();
+            let mut fresh = Vec::new();
+            for i in 0..21 {
+                let id = 20000 + i;
+                match mode {
+                    "unrelated" => {
+                        let mut batch = omni_engine::WriteBatch::new();
+                        batch.set("unrelated", id.to_string()).unwrap();
+                        db.commit_batch(&batch).unwrap();
+                    }
+                    "append" => {
+                        run(&exec, &format!("INSERT INTO items VALUES ({id},1)"));
+                    }
+                    "update" | "late_update" => {
+                        let row = if mode == "update" { i } else { size - 1 - i };
+                        let flag = usize::from((row * 37) % size >= size / 10);
+                        run(
+                            &exec,
+                            &format!("UPDATE items SET flag = {flag} WHERE id = {}", 10000 + row),
+                        );
+                    }
+                    _ => {
+                        run(&exec, &format!("DELETE FROM items WHERE id = {id}"));
+                    }
+                }
+                let cold = SqlExecutor::new(db.clone(), catalog.clone());
+                let ((a, left), (b, right)) = if i % 2 == 0 {
+                    (measure(&exec), measure(&cold))
+                } else {
+                    let b = measure(&cold);
+                    (measure(&exec), b)
+                };
+                assert_eq!(left, right, "size={size} mode={mode} step={i}");
+                reused.push(a);
+                fresh.push(b);
+            }
+            reused.sort_unstable();
+            fresh.sort_unstable();
+            println!(
+                "size={size} mode={mode} reused_us={} fresh_us={}",
+                reused[10], fresh[10]
+            );
+        }
+    }
+}
+
+#[test]
 fn sequential_scan_wins_an_exact_cost_tie() {
     let (db, _dir) = open_temp_db();
     let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));

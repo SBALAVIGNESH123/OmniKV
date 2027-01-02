@@ -3082,24 +3082,76 @@ pub struct StorageRoots {
     pub read_seq_floor: u64,
 }
 
-impl StorageRoots {
-    /// Only valid when the same roots span both snapshots and history has not changed.
-    pub(crate) fn prefix_unchanged_since(&self, prefix: &str, seq: u64) -> bool {
-        let Some(end) = OmniKV::prefix_successor_str(prefix) else {
-            return false;
+pub(crate) struct SampleChange {
+    key: String,
+    pointer: ValuePointer,
+}
+
+impl SampleChange {
+    pub(crate) fn read(
+        self,
+        db: &OmniKV,
+        roots: &StorageRoots,
+    ) -> Result<(String, Option<String>), OmniError> {
+        let (offset, length, crc, _) = self.pointer;
+        let value = if length == 0 {
+            None
+        } else {
+            Some(db.read_from_heap_with_reader(
+                &roots.heap_reader,
+                roots.heap_generation,
+                offset,
+                length,
+                crc,
+            )?)
         };
+        Ok((self.key, value))
+    }
+}
+
+impl StorageRoots {
+    /// The caller must verify unchanged roots and history after using these keys.
+    pub(crate) fn prefix_changes(
+        &self,
+        prefix: &str,
+        after: u64,
+        through: u64,
+    ) -> Option<Vec<SampleChange>> {
+        let end = OmniKV::prefix_successor_str(prefix)?;
         let start = (prefix.as_bytes().to_vec(), Reverse(u64::MAX));
         let end = (end.into_bytes(), Reverse(u64::MAX));
-        let mut budget = 1024;
+        let mut versions = 1024;
+        let mut bytes = 16 * 1024usize;
+        let mut changes = Vec::<SampleChange>::new();
         for shard in self.memtable.iter() {
             for entry in shard.range(start.clone()..end.clone()) {
-                if budget == 0 || entry.key().1.0 > seq {
-                    return false;
+                if versions == 0 {
+                    return None;
                 }
-                budget -= 1;
+                versions -= 1;
+                let (key, Reverse(seq)) = entry.key();
+                if *seq <= after || *seq > through {
+                    continue;
+                }
+                // A key belongs to one shard and all its versions are adjacent.
+                if changes
+                    .last()
+                    .is_some_and(|last| last.key.as_bytes() == key)
+                {
+                    continue;
+                }
+                if changes.len() == 32 || entry.value().3 != 0 {
+                    return None;
+                }
+                bytes = bytes.checked_sub(key.len())?;
+                changes.push(SampleChange {
+                    key: std::str::from_utf8(key).ok()?.to_owned(),
+                    pointer: *entry.value(),
+                });
             }
         }
-        true
+        changes.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Some(changes)
     }
 
     fn merge_sources(&self) -> usize {
@@ -6784,6 +6836,17 @@ impl OmniKV {
         Ok(self
             .find_version_with_expiry(target_key, read_seq)?
             .map(|(seq, value, _)| (seq, value)))
+    }
+
+    pub(crate) fn sample_row_existed(
+        &self,
+        roots: &StorageRoots,
+        key: &str,
+        seq: u64,
+    ) -> Result<bool, OmniError> {
+        Ok(self
+            .version_pointer(roots, key, seq)?
+            .is_some_and(|(_, (_, length, _, expiry))| length != 0 && expiry == 0))
     }
 
     /// Includes retained tombstones and expired values without reading the heap.
