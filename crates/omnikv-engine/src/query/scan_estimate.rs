@@ -16,6 +16,7 @@ const TAIL_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub(super) struct ScanCounts {
     pub filter: Option<(WhereExpr, u64)>,
+    pub progress: Option<(usize, ScanProgress)>,
     pub index_rows: HashMap<u32, u64>,
     pub pruned: HashSet<u32>,
 }
@@ -195,6 +196,7 @@ impl TableSample {
         filter: Option<&WhereExpr>,
         candidates: &[IndexOption<'_>],
         collect_histograms: bool,
+        scan_limit: Option<usize>,
     ) -> Result<ScanStats, String> {
         let sample = &self.prefix;
         let row_count = self.row_count;
@@ -245,11 +247,16 @@ impl TableSample {
                 && filter.is_some()
                 && estimate.as_ref().is_none_or(|est| est.needs_histograms));
         let mut columns = HashMap::<String, (HashSet<String>, usize)>::new();
+        let mut prefix = ScanProgress::default();
         for value in sample {
             crate::volcano::check_query_deadline()?;
             let row = decode(value)?;
             if let Some(est) = &mut estimate {
-                est.observe(&row)?;
+                let matched = est.observe(&row)?;
+                if scan_limit.is_some_and(|limit| prefix.matches < limit) {
+                    prefix.visited += 1;
+                    prefix.matches += usize::from(matched);
+                }
             }
             if collect_histograms {
                 for (name, value) in row {
@@ -261,7 +268,13 @@ impl TableSample {
                 }
             }
         }
-        let counts = estimate.map(ScanEstimate::finish);
+        let mut counts = estimate.map(ScanEstimate::finish);
+        if let Some(limit) = scan_limit
+            && let Some(counts) = &mut counts
+            && counts.filter.is_some()
+        {
+            counts.progress = Some((limit, prefix));
+        }
         let mut histograms = Vec::new();
         if collect_histograms && !sample.is_empty() {
             for col in &table.columns {
@@ -460,11 +473,16 @@ impl<'a> ScanEstimate<'a> {
         Ok(())
     }
 
-    fn observe(&mut self, row: &Row) -> Result<(), String> {
-        for (_, expr, count) in &mut self.counts {
-            *count += u64::from(try_eval_where_typed(row, expr, &self.types)?);
+    fn observe(&mut self, row: &Row) -> Result<bool, String> {
+        let mut filter_match = false;
+        for (id, expr, count) in &mut self.counts {
+            let matched = try_eval_where_typed(row, expr, &self.types)?;
+            *count += u64::from(matched);
+            if id.is_none() {
+                filter_match = matched;
+            }
         }
-        Ok(())
+        Ok(filter_match)
     }
 
     fn with_tail(
@@ -493,6 +511,27 @@ impl<'a> ScanEstimate<'a> {
             *hits = project(remaining, *hits, count);
         }
         Ok(Some(self))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ScanProgress {
+    visited: usize,
+    matches: usize,
+}
+
+impl ScanProgress {
+    pub fn visits(self, limit: usize, rows: u64, hits: u64) -> u128 {
+        if self.matches == limit {
+            return self.visited as u128;
+        }
+        if limit as u64 >= hits {
+            return u128::from(rows);
+        }
+        // Only the unobserved suffix needs a uniformity assumption.
+        let tail = u128::from(rows) - self.visited as u128;
+        let tail_hits = u128::from(hits) - self.matches as u128;
+        self.visited as u128 + (tail * (limit - self.matches) as u128).div_ceil(tail_hits)
     }
 }
 
@@ -554,6 +593,20 @@ fn cheap_literal(value: &SqlValue) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn limit_projects_only_the_missing_matches() {
+        let prefix = ScanProgress {
+            visited: 1000,
+            matches: 2,
+        };
+        assert_eq!(prefix.visits(3, 2000, 102), 1010);
+        assert_eq!(prefix.visits(4, 2000, 5), 1667);
+        assert_eq!(prefix.visits(5, 2000, 5), 2000);
+        assert_eq!(prefix.visits(6, 2000, 5), 2000);
+        assert_eq!(ScanProgress::default().visits(0, 0, 0), 0);
+        assert_eq!(ScanProgress::default().visits(1, u64::MAX, 2), 1_u128 << 63);
+    }
+
     fn sample_fixture() -> (Arc<crate::OmniKV>, TableDef, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::OmniKV::open(
@@ -612,7 +665,7 @@ mod tests {
         let pin = db.snapshot_guard();
         let seq = pin.sequence();
         let cache = SampleCache::default();
-        let estimate = |sample: &TableSample| sample.estimate(&table, None, &[], false);
+        let estimate = |sample: &TableSample| sample.estimate(&table, None, &[], false, None);
         let warm = matches!(timing, InsertTiming::CacheHit);
         if warm {
             let first =
@@ -704,7 +757,7 @@ mod tests {
             });
         })));
         let result = TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
-            sample.estimate(&table, None, &[], false)
+            sample.estimate(&table, None, &[], false, None)
         });
         assert!(matches!(result, Err(error) if error.contains("storage statistics scan failed")));
         assert!(cache.entries.borrow().is_empty());
@@ -717,7 +770,7 @@ mod tests {
         let cache = SampleCache::default();
         if warm {
             TableSample::load(&table, &db, seq, 128, Some(&cache), false, |sample| {
-                sample.estimate(&table, None, &[], false)
+                sample.estimate(&table, None, &[], false, None)
             })
             .unwrap();
         }
@@ -730,7 +783,7 @@ mod tests {
                     })
                 });
             });
-            sample.estimate(&table, None, &[], false)
+            sample.estimate(&table, None, &[], false, None)
         });
         assert!(matches!(result, Err(error) if error.contains("storage statistics scan failed")));
         assert_eq!(cache.hits.get(), 0);
@@ -759,7 +812,7 @@ mod tests {
                 128,
                 Some(&cache),
                 false,
-                |sample| sample.estimate(&table, None, &[], false),
+                |sample| sample.estimate(&table, None, &[], false, None),
             )
             .unwrap();
             assert_eq!(stats.row_count, 1025);
@@ -816,7 +869,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             for _ in 0..2 {
-                let stats = sample.estimate(&table, None, &options, false).unwrap();
+                let stats = sample
+                    .estimate(&table, None, &options, false, None)
+                    .unwrap();
                 let counts = stats.counts.unwrap();
                 assert_eq!(counts.index_rows.len(), finalists, "n={n}");
                 if finalists == 0 {

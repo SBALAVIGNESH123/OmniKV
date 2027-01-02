@@ -564,6 +564,67 @@ fn seed_flags(exec: &SqlExecutor, size: usize, hits: usize, clustered: bool) -> 
 }
 
 #[test]
+fn limit_accounts_for_where_matches_start_in_key_order() {
+    for (clustered, method) in [(true, "Index Scan (flags)"), (false, "Seq Scan")] {
+        let (db, _dir) = open_temp_db();
+        let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db.clone())));
+        let expected = seed_flags(&exec, 2000, 100, clustered);
+        let manager = omni_engine::secondary_index::IndexManager::new(db);
+        manager
+            .create_index(
+                "flags",
+                "items",
+                vec![("flag".into(), IndexFieldType::Integer)],
+                false,
+            )
+            .unwrap();
+        manager.rebuild_index("flags").unwrap();
+        let sql = "SELECT id FROM items WHERE flag = 1 LIMIT 1";
+        for explain in ["EXPLAIN", "EXPLAIN ANALYZE"] {
+            let text = plan(&exec, &format!("{explain} {sql}"));
+            assert!(text.contains(&format!("{method} on items")), "{text}");
+        }
+        assert_eq!(rows(&exec, sql), [vec![Some(expected[0].clone())]]);
+    }
+}
+
+#[test]
+fn limit_with_offset_uses_the_position_of_the_last_requested_match() {
+    let (db, _dir) = open_temp_db();
+    let exec = SqlExecutor::new(db.clone(), Arc::new(Catalog::new(db)));
+    run(
+        &exec,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, flag INTEGER)",
+    );
+    run(
+        &exec,
+        "INSERT INTO items VALUES (1,1),(2,0),(3,1),(4,0),(5,0),(6,0)",
+    );
+    for (offset, cost) in [(0, "1.1"), (1, "3.3"), (2, "6.6")] {
+        let query = format!("SELECT id FROM items WHERE flag = 1 LIMIT 1 OFFSET {offset}");
+        let text = plan(&exec, &format!("EXPLAIN {query}"));
+        assert!(text.contains(&format!("rows=2, cost={cost}")), "{text}");
+    }
+}
+
+fn median_plan_us(db: &Arc<OmniKV>, catalog: &Arc<Catalog>, sql: &str, cold: bool) -> u128 {
+    let stmt = parse_sql(&format!("EXPLAIN {sql}")).unwrap();
+    let mut exec = SqlExecutor::new(db.clone(), catalog.clone());
+    exec.execute(&stmt).unwrap();
+    let mut times = [0; 7];
+    for elapsed in &mut times {
+        if cold {
+            exec = SqlExecutor::new(db.clone(), catalog.clone());
+        }
+        let start = std::time::Instant::now();
+        exec.execute(&stmt).unwrap();
+        *elapsed = start.elapsed().as_micros();
+    }
+    times.sort_unstable();
+    times[3]
+}
+
+#[test]
 #[ignore = "manual scan cost comparison"]
 fn compare_scan_costs() {
     use omni_engine::sql::SqlStatement;
@@ -572,6 +633,8 @@ fn compare_scan_costs() {
     for (size, hits, clustered) in [
         (100, 50, false),
         (2000, 10, false),
+        (2000, 100, false),
+        (2000, 100, true),
         (2000, 1000, false),
         (2000, 1000, true),
         (2000, 1900, false),
@@ -598,6 +661,8 @@ fn compare_scan_costs() {
             let SqlStatement::Select { where_clause, .. } = parse_sql(&sql).unwrap() else {
                 unreachable!()
             };
+            let cold_us = median_plan_us(&db, &catalog, &sql, true);
+            let warm_us = median_plan_us(&db, &catalog, &sql, false);
             let chosen = plan(&exec, &format!("EXPLAIN ANALYZE {sql}"));
             let measure = |access| {
                 let node = PlanNode::Scan {
@@ -644,7 +709,7 @@ fn compare_scan_costs() {
             let index_us = times[3].1;
             let scan = chosen.lines().find(|s| s.contains("Scan")).unwrap().trim();
             println!(
-                "{size} rows, {candidates} candidates, clustered={clustered} limit={limit:?} seq_us={seq_us} index_us={index_us} {scan}"
+                "{size} rows, {candidates} candidates, clustered={clustered} limit={limit:?} cold_us={cold_us} warm_us={warm_us} seq_us={seq_us} index_us={index_us} {scan}"
             );
         }
     }

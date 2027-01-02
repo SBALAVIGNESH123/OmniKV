@@ -110,6 +110,31 @@ pub fn gather_stats_at_checked(
 
 const DEFAULT_ROW_ESTIMATE: u64 = 1000;
 
+fn streaming_limit(stmt: &SqlStatement) -> Option<usize> {
+    let SqlStatement::Select {
+        columns,
+        from: FromClause::Table(_),
+        group_by,
+        order_by,
+        limit: Some(limit),
+        offset,
+        having: None,
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    (group_by.is_empty()
+        && order_by.is_empty()
+        && columns.iter().all(|column| {
+            matches!(
+                column.unwrap_alias(),
+                SelectColumn::Star | SelectColumn::Named(_) | SelectColumn::Qualified(..)
+            )
+        }))
+    .then(|| limit.saturating_add(offset.unwrap_or(0)))
+}
+
 pub(crate) fn gather_table_stats_at(
     tables: impl IntoIterator<Item = TableDef>,
     index_catalog: Option<&IndexCatalog>,
@@ -121,6 +146,7 @@ pub(crate) fn gather_table_stats_at(
 ) -> Result<Optimizer, String> {
     let mut stats = HashMap::new();
     let mut estimates = HashMap::new();
+    let scan_limit = query.and_then(streaming_limit);
     for table in tables {
         let table_name = table.name.to_lowercase();
         if let std::collections::hash_map::Entry::Vacant(entry) = stats.entry(table_name.clone()) {
@@ -201,7 +227,15 @@ pub(crate) fn gather_table_stats_at(
                 sample_limit,
                 cache,
                 filter.is_some(),
-                |sample| sample.estimate(&table, filter.as_deref(), &candidates, query.is_none()),
+                |sample| {
+                    sample.estimate(
+                        &table,
+                        filter.as_deref(),
+                        &candidates,
+                        query.is_none(),
+                        scan_limit,
+                    )
+                },
             )?;
             if let Some(counts) = counts {
                 estimates.insert(table_name.clone(), counts);
@@ -628,27 +662,14 @@ impl Optimizer {
             group_by,
             order_by,
             limit,
-            offset,
-            having,
+            ..
         } = stmt
         else {
             return Err("Optimizer only handles SELECT queries".into());
         };
         let where_clause = where_clause.as_ref();
         let limit = *limit;
-        let scan_limit = if having.is_none()
-            && group_by.is_empty()
-            && order_by.is_empty()
-            && columns.iter().all(|column| {
-                matches!(
-                    column.unwrap_alias(),
-                    SelectColumn::Star | SelectColumn::Named(_) | SelectColumn::Qualified(..)
-                )
-            }) {
-            limit.map(|n| n.saturating_add(offset.unwrap_or(0)))
-        } else {
-            None
-        };
+        let scan_limit = streaming_limit(stmt);
         let mut plan = self.plan_from(from, where_clause, scan_limit)?;
 
         // 2. Add filter if not already pushed into scan
@@ -824,21 +845,21 @@ impl Optimizer {
                 .max(1)
                 .min(row_count)
         };
-        let output = where_clause.map_or(row_count, |expr| {
-            let measured = counts
-                .and_then(|c| c.filter.as_ref())
-                .filter(|(predicate, _)| predicate == expr)
-                .map(|(_, hits)| *hits);
-            estimate(expr, measured)
+        let measured = counts.and_then(|c| {
+            let (expr, hits) = c.filter.as_ref()?;
+            (Some(expr) == where_clause).then_some((*hits, c.progress))
         });
-        // Only a streaming sequential scan can stop before fetching all candidates.
-        let visits = match scan_limit {
-            Some(0) => 0,
-            Some(limit) if (limit as u64) < output => {
-                (u128::from(row_count) * limit as u128).div_ceil(u128::from(output))
-            }
-            _ => u128::from(row_count),
-        };
+        let output = where_clause.map_or(row_count, |expr| {
+            estimate(expr, measured.map(|(hits, _)| hits))
+        });
+        let visits = scan_limit.map_or(u128::from(row_count), |limit| {
+            let prefix = measured
+                .and_then(|(_, progress)| progress)
+                .filter(|(target, _)| *target == limit)
+                .map(|(_, prefix)| prefix)
+                .unwrap_or_default();
+            prefix.visits(limit, row_count, output)
+        });
         let seq_cost = visits
             * (SEQ_SCAN_COST_PER_ROW
                 + if where_clause.is_some() {

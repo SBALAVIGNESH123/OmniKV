@@ -143,20 +143,26 @@ scan, even if another condition leaves one result.
 
 For a simple streaming SELECT with LIMIT, the planner prices a sequential
 scan by the expected rows visited to produce LIMIT plus OFFSET matches.
-It assumes matches are evenly distributed. Clustering near the end can
-make this optimistic. Index scans fetch all candidates up front. Sorts,
-joins, groups, aggregates, HAVING and windows receive no discount. These
-costs are relative weights, not elapsed times.
+When the planner samples the filter, it counts rows in key order up to
+the requested match in the initial sample. If the prefix has too few
+matches, it charges for the entire prefix and estimates how much of
+the remaining table to read. Only this remaining estimate assumes evenly
+distributed matches. Without a sampled filter, that assumption applies
+to the whole table. Index scans fetch all candidates up front. Sorts,
+joins, groups, aggregates, HAVING and windows receive no discount.
+The costs are relative weights.
 
 To compare forced paths on local data, run
 
 ```sh
-cargo test --locked -p omnikv-engine --test sql_maturity_matrix compare_scan_costs -- --ignored --nocapture
+cargo test --locked --release -p omnikv-engine --test sql_maturity_matrix compare_scan_costs -- --ignored --nocapture
 ```
 
-This diagnostic checks results and reports candidate counts and median
-scan times for evenly spread and clustered matches. It has no timing
-threshold. Use a release build for performance studies.
+The diagnostic checks results and reports candidate counts and median
+times in microseconds across seven runs. The cold and warm columns time
+EXPLAIN with a fresh or reused executor, including statistics collection.
+The storage and OS caches can stay warm in both cases. The scan columns
+time each forced path separately. There is no timing threshold.
 
 ### Filtered row estimates
 
