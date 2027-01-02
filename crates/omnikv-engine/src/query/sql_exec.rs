@@ -2200,6 +2200,7 @@ impl SqlExecutor {
         // When OFFSET is present, fetch limit+offset rows from the pipeline,
         // then skip offset rows in post-processing.
         let effective_limit = match (limit, offset) {
+            (Some(0), _) => Some(0),
             (Some(l), Some(o)) => Some(l.saturating_add(o)),
             _ => limit,
         };
@@ -4475,6 +4476,55 @@ mod tests {
         let result = exec.execute(&parse_sql("EXPLAIN SELECT id FROM t WHERE flag = 0").unwrap());
         assert!(matches!(result, Err(e) if e.contains("storage statistics scan failed")));
         assert_eq!(exec.scan_samples.hits.get(), 4);
+    }
+
+    #[test]
+    fn samples_survive_unrelated_commits_but_observe_updates_and_deletes() {
+        let (exec, _dir) = sample_executor();
+        let check = |expected: &[&str], hits| {
+            let result = rows(&exec, "SELECT id FROM t WHERE flag = 1 ORDER BY id");
+            assert_eq!(
+                result,
+                expected
+                    .iter()
+                    .map(|id| vec![Some(id.to_string())])
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(exec.scan_samples.hits.get(), hits);
+        };
+        check(&["1", "2"], 0);
+        for sql in [
+            "CREATE TABLE other (id INTEGER PRIMARY KEY)",
+            "INSERT INTO other VALUES (1)",
+        ] {
+            exec.execute(&parse_sql(sql).unwrap()).unwrap();
+        }
+        check(&["1", "2"], 1);
+        exec.execute(&parse_sql("UPDATE t SET flag = 1 WHERE id = 3").unwrap())
+            .unwrap();
+        check(&["1", "2", "3"], 1);
+        check(&["1", "2", "3"], 2);
+        exec.execute(&parse_sql("DELETE FROM t WHERE id = 2").unwrap())
+            .unwrap();
+        check(&["1", "3"], 2);
+        check(&["1", "3"], 3);
+        {
+            let snapshot = exec.db.snapshot_guard();
+            let tx = SqlExecutor::with_transaction(
+                exec.db.clone(),
+                exec.catalog.clone(),
+                snapshot.sequence(),
+                &HashMap::new(),
+            );
+            tx.execute(&parse_sql("DELETE FROM t WHERE id = 1").unwrap())
+                .unwrap();
+            assert_eq!(
+                rows(&tx, "SELECT id FROM t WHERE flag = 1"),
+                [vec![Some("3".into())]]
+            );
+            assert_eq!(tx.scan_samples.hits.get(), 0);
+        }
+        check(&["1", "3"], 4);
     }
 
     #[test]

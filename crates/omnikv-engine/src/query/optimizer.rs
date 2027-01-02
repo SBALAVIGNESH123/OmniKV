@@ -24,7 +24,7 @@ use std::sync::Arc;
 #[path = "scan_estimate.rs"]
 mod scan_estimate;
 pub(crate) use scan_estimate::SampleCache;
-use scan_estimate::{ScanStats, TableSample};
+use scan_estimate::{ScanCounts, ScanStats, TableSample};
 
 // ─── Table Statistics ───────────────────────────────────────────────────────
 
@@ -110,6 +110,37 @@ pub fn gather_stats_at_checked(
 
 const DEFAULT_ROW_ESTIMATE: u64 = 1000;
 
+fn streaming_limit(stmt: &SqlStatement) -> Option<usize> {
+    let SqlStatement::Select {
+        columns,
+        from: FromClause::Table(_),
+        group_by,
+        order_by,
+        limit: Some(limit),
+        offset,
+        having: None,
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    (group_by.is_empty()
+        && order_by.is_empty()
+        && columns.iter().all(|column| {
+            matches!(
+                column.unwrap_alias(),
+                SelectColumn::Star | SelectColumn::Named(_) | SelectColumn::Qualified(..)
+            )
+        }))
+    .then(|| {
+        if *limit == 0 {
+            0
+        } else {
+            limit.saturating_add(offset.unwrap_or(0))
+        }
+    })
+}
+
 pub(crate) fn gather_table_stats_at(
     tables: impl IntoIterator<Item = TableDef>,
     index_catalog: Option<&IndexCatalog>,
@@ -121,6 +152,7 @@ pub(crate) fn gather_table_stats_at(
 ) -> Result<Optimizer, String> {
     let mut stats = HashMap::new();
     let mut estimates = HashMap::new();
+    let scan_limit = query.and_then(streaming_limit);
     for table in tables {
         let table_name = table.name.to_lowercase();
         if let std::collections::hash_map::Entry::Vacant(entry) = stats.entry(table_name.clone()) {
@@ -187,6 +219,7 @@ pub(crate) fn gather_table_stats_at(
             let candidates = filter
                 .as_deref()
                 .map(|expr| index_options(&indexes, &table.name, expr))
+                .transpose()?
                 .unwrap_or_default();
             let ScanStats {
                 row_count,
@@ -200,9 +233,17 @@ pub(crate) fn gather_table_stats_at(
                 sample_limit,
                 cache,
                 filter.is_some(),
-                |sample| sample.estimate(&table, filter.as_deref(), &candidates, query.is_none()),
+                |sample| {
+                    sample.estimate(
+                        &table,
+                        filter.as_deref(),
+                        &candidates,
+                        query.is_none(),
+                        scan_limit,
+                    )
+                },
             )?;
-            if !counts.is_empty() {
+            if let Some(counts) = counts {
                 estimates.insert(table_name.clone(), counts);
             }
             entry.insert(TableStats {
@@ -286,6 +327,10 @@ pub enum PlanNode {
 }
 
 impl PlanNode {
+    pub(crate) fn can_skip_scan(&self, catalog: &Catalog) -> bool {
+        matches!(self, Self::Scan { table, .. } if catalog.get_table(table).is_some())
+    }
+
     pub fn estimated_rows(&self) -> u64 {
         match self {
             Self::Scan { estimated_rows, .. } => *estimated_rows,
@@ -604,7 +649,7 @@ pub fn extract_needed_columns(
 /// The query optimizer. Transforms SQL ASTs into physical plans.
 pub struct Optimizer {
     stats: std::collections::HashMap<String, TableStats>,
-    estimates: HashMap<String, Vec<(WhereExpr, u64)>>,
+    estimates: HashMap<String, ScanCounts>,
 }
 
 impl Optimizer {
@@ -617,39 +662,25 @@ impl Optimizer {
 
     /// Optimize a SELECT statement into a physical plan.
     pub fn optimize(&self, stmt: &SqlStatement) -> Result<PlanNode, String> {
-        match stmt {
-            SqlStatement::Select {
-                columns,
-                from,
-                where_clause,
-                group_by,
-                order_by,
-                limit,
-                ..
-            } => self.optimize_select(
-                columns,
-                from,
-                where_clause.as_ref(),
-                group_by,
-                order_by,
-                *limit,
-            ),
-            SqlStatement::Explain(inner) => self.optimize(inner),
-            _ => Err("Optimizer only handles SELECT queries".into()),
+        if let SqlStatement::Explain(inner) = stmt {
+            return self.optimize(inner);
         }
-    }
-
-    fn optimize_select(
-        &self,
-        columns: &[SelectColumn],
-        from: &FromClause,
-        where_clause: Option<&WhereExpr>,
-        group_by: &[String],
-        order_by: &[OrderByItem],
-        limit: Option<usize>,
-    ) -> Result<PlanNode, String> {
-        // 1. Build base scan/join node
-        let mut plan = self.plan_from(from, where_clause)?;
+        let SqlStatement::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            order_by,
+            limit,
+            ..
+        } = stmt
+        else {
+            return Err("Optimizer only handles SELECT queries".into());
+        };
+        let where_clause = where_clause.as_ref();
+        let limit = *limit;
+        let scan_limit = streaming_limit(stmt);
+        let mut plan = self.plan_from(from, where_clause, scan_limit)?;
 
         // 2. Add filter if not already pushed into scan
         if let Some(expr) = where_clause
@@ -680,8 +711,8 @@ impl Optimizer {
             };
             plan = PlanNode::Aggregate {
                 child: Box::new(plan),
-                group_by: group_by.to_vec(),
-                aggregates: columns.to_vec(),
+                group_by: group_by.clone(),
+                aggregates: columns.clone(),
                 estimated_rows: est_groups.max(1),
             };
         }
@@ -697,7 +728,7 @@ impl Optimizer {
             plan = PlanNode::Sort {
                 estimated_cost: plan.estimated_cost() + sort_cost,
                 child: Box::new(plan),
-                order_by: order_by.to_vec(),
+                order_by: order_by.clone(),
             };
         }
 
@@ -712,7 +743,7 @@ impl Optimizer {
         // 6. Project
         plan = PlanNode::Project {
             child: Box::new(plan),
-            columns: columns.to_vec(),
+            columns: columns.clone(),
         };
 
         Ok(plan)
@@ -723,9 +754,10 @@ impl Optimizer {
         &self,
         from: &FromClause,
         where_clause: Option<&WhereExpr>,
+        scan_limit: Option<usize>,
     ) -> Result<PlanNode, String> {
         match from {
-            FromClause::Table(name) => self.plan_table_scan(name, where_clause),
+            FromClause::Table(name) => self.plan_table_scan(name, where_clause, scan_limit),
             FromClause::Join {
                 left,
                 right,
@@ -735,8 +767,8 @@ impl Optimizer {
             } => {
                 let left_pred = scan_filter(from, left, where_clause);
                 let right_pred = scan_filter(from, right, where_clause);
-                let left_plan = self.plan_table_scan(left, left_pred.as_deref())?;
-                let right_plan = self.plan_table_scan(right, right_pred.as_deref())?;
+                let left_plan = self.plan_table_scan(left, left_pred.as_deref(), None)?;
+                let right_plan = self.plan_table_scan(right, right_pred.as_deref(), None)?;
 
                 // Cost-based join order: smaller table as build side (hash
                 // table). The join iterator preserves the PROBE side's
@@ -810,24 +842,44 @@ impl Optimizer {
         &self,
         table_name: &str,
         where_clause: Option<&WhereExpr>,
+        scan_limit: Option<usize>,
     ) -> Result<PlanNode, String> {
         let stats = self.table_stats(table_name);
         let row_count = stats.map(|s| s.row_count).unwrap_or(DEFAULT_ROW_ESTIMATE);
+        if scan_limit == Some(0) {
+            return Ok(PlanNode::Scan {
+                table: table_name.to_owned(),
+                access: AccessMethod::SeqScan,
+                filter: where_clause.cloned(),
+                estimated_rows: 0,
+                estimated_cost: 0.0,
+            });
+        }
         let counts = self.estimates.get(&table_name.to_lowercase());
-        let measured = |expr: &WhereExpr| {
-            counts
-                .and_then(|counts| counts.iter().find(|(predicate, _)| predicate == expr))
-                .map(|(_, rows)| *rows)
-        };
-        let filtered_rows = |expr: &WhereExpr| {
-            measured(expr)
+        let estimate = |expr: &WhereExpr, measured: Option<u64>| {
+            measured
                 .unwrap_or_else(|| {
                     (row_count as f64 * estimate_selectivity_with_stats(expr, stats)).round() as u64
                 })
-                .clamp(1, row_count.max(1))
+                .max(1)
+                .min(row_count)
         };
-
-        let seq_cost = u128::from(row_count)
+        let measured = counts.and_then(|c| {
+            let (expr, hits) = c.filter.as_ref()?;
+            (Some(expr) == where_clause).then_some((*hits, c.progress))
+        });
+        let output = where_clause.map_or(row_count, |expr| {
+            estimate(expr, measured.map(|(hits, _)| hits))
+        });
+        let visits = scan_limit.map_or(u128::from(row_count), |limit| {
+            let prefix = measured
+                .and_then(|(_, progress)| progress)
+                .filter(|(target, _)| *target == limit)
+                .map(|(_, prefix)| prefix)
+                .unwrap_or_default();
+            prefix.visits(limit, row_count, measured.map_or(output, |(hits, _)| hits))
+        });
+        let seq_cost = visits
             * (SEQ_SCAN_COST_PER_ROW
                 + if where_clause.is_some() {
                     FILTER_COST_PER_ROW
@@ -849,15 +901,19 @@ impl Optimizer {
                     table: table_name.to_string(),
                     access: AccessMethod::PkLookup { key_value: pk_val },
                     filter: Some(expr.clone()),
-                    estimated_rows: 1,
+                    estimated_rows: row_count.min(1),
                     estimated_cost: cost_units(PK_LOOKUP_COST),
                 });
             }
 
             if let Some(stats) = stats {
-                let best = index_options(&stats.indexes, table_name, expr)
+                let best = index_options(&stats.indexes, table_name, expr)?
                     .into_iter()
-                    .map(|(index, bounds)| (index, filtered_rows(&bounds)))
+                    .filter(|(index, _)| !counts.is_some_and(|c| c.pruned.contains(&index.id)))
+                    .map(|(index, bounds)| {
+                        let measured = counts.and_then(|c| c.index_rows.get(&index.id)).copied();
+                        (index, estimate(&bounds, measured))
+                    })
                     .min_by_key(|(index, candidates)| (*candidates, &index.name, index.id));
                 if let Some((idx, candidates)) = best {
                     let cost = INDEX_SEEK_COST
@@ -871,7 +927,7 @@ impl Optimizer {
                                 index_id: idx.id,
                             },
                             filter: Some(expr.clone()),
-                            estimated_rows: filtered_rows(expr).min(candidates),
+                            estimated_rows: output.min(candidates),
                             estimated_cost: cost_units(cost),
                         });
                     }
@@ -879,17 +935,11 @@ impl Optimizer {
             }
         }
 
-        let (est_rows, filter) = if let Some(expr) = where_clause {
-            (filtered_rows(expr), Some(expr.clone()))
-        } else {
-            (row_count, None)
-        };
-
         Ok(PlanNode::Scan {
             table: table_name.to_string(),
             access: AccessMethod::SeqScan,
-            filter,
-            estimated_rows: est_rows.max(1),
+            filter: where_clause.cloned(),
+            estimated_rows: output,
             estimated_cost: cost_units(seq_cost),
         })
     }
@@ -942,42 +992,78 @@ impl Optimizer {
     }
 }
 
-const MAX_INDEX_OPTIONS: usize = 8;
+type IndexOption<'a> = (&'a IndexDefinition, WhereExpr);
 
 fn index_options<'a>(
     indexes: &'a [IndexDefinition],
     table: &str,
     predicate: &WhereExpr,
-) -> Vec<(&'a IndexDefinition, WhereExpr)> {
-    // Index metadata can spell the field differently from the stored SQL column.
-    fn column_name<'a>(expr: &'a WhereExpr, field: &str) -> Option<&'a str> {
+) -> Result<Vec<IndexOption<'a>>, String> {
+    if indexes.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only comparisons joined by AND can restrict an index scan.
+    let mut fields = HashMap::<String, (&str, Vec<&WhereExpr>)>::new();
+    let mut stack = vec![predicate];
+    while let Some(expr) = stack.pop() {
         match expr {
-            WhereExpr::And(a, b) => column_name(a, field).or_else(|| column_name(b, field)),
-            WhereExpr::Comparison { column, .. }
-                if bare_name(column).eq_ignore_ascii_case(field) =>
-            {
-                Some(bare_name(column))
+            WhereExpr::And(a, b) => {
+                stack.push(b);
+                stack.push(a);
             }
-            _ => None,
+            WhereExpr::Comparison { column, .. } => {
+                if let Some((qualifier, _)) = crate::sql::split_unquoted_dot(column)
+                    && !qualifier.eq_ignore_ascii_case(table)
+                {
+                    continue;
+                }
+                let field = bare_name(column);
+                crate::volcano::charge_work(field.len().saturating_add(96))?;
+                fields
+                    .entry(field.to_ascii_lowercase())
+                    .or_insert_with(|| (field, Vec::new()))
+                    .1
+                    .push(expr);
+            }
+            _ => {}
         }
     }
-
-    fn priority<'i>((index, range): &(&'i IndexDefinition, WhereExpr)) -> (u8, &'i str, u32) {
-        let rank = match range {
-            WhereExpr::Comparison { op: CmpOp::Eq, .. } => 0,
-            WhereExpr::And(..) => 1,
-            _ => 2,
-        };
-        (rank, index.name.as_str(), index.id)
-    }
-
-    let options = indexes.iter().filter_map(|index| {
+    // Equivalent indexes share one set of bounds and one sampling budget.
+    let mut distinct = HashMap::new();
+    for index in indexes {
+        crate::volcano::check_query_deadline()?;
         let [(field, ty)] = index.fields.as_slice() else {
-            return None;
+            continue;
         };
-        let field = column_name(predicate, field)?;
-        let (lower, upper) =
-            crate::volcano::index_bounds(Some(predicate), table, field, ty, index.encoding_version);
+        let Some(&(field, ref comparisons)) = fields.get(&field.to_ascii_lowercase()) else {
+            continue;
+        };
+        let key = (field, std::mem::discriminant(ty), index.encoding_version);
+        let best = distinct.entry(key).or_insert((index, ty, comparisons));
+        if (&index.name, index.id) < (&best.0.name, best.0.id) {
+            best.0 = index;
+        }
+    }
+    let mut options = Vec::with_capacity(distinct.len());
+    for ((field, _, _), (index, ty, comparisons)) in distinct {
+        crate::volcano::check_query_deadline()?;
+        let (lower, upper) = crate::volcano::index_bounds(
+            comparisons.iter().copied(),
+            table,
+            field,
+            ty,
+            index.encoding_version,
+        );
+        if crate::volcano::work_limited() {
+            let bytes = [lower.as_ref(), upper.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .fold(256usize, |n, v| {
+                    n.saturating_add(field.len()).saturating_add(v.len())
+                });
+            crate::volcano::charge_work(bytes)?;
+        }
         let bound = |op, value: &str| WhereExpr::Comparison {
             column: field.to_owned(),
             op,
@@ -994,23 +1080,11 @@ fn index_options<'a>(
             ),
             (Some(lo), None) => bound(CmpOp::Gte, lo),
             (None, Some(hi)) => bound(CmpOp::Lte, hi),
-            (None, None) => return None,
+            (None, None) => continue,
         };
-        Some((index, range))
-    });
-
-    // Shortlist equalities before bounded ranges, then one-sided ranges.
-    let mut shortlist = Vec::with_capacity(MAX_INDEX_OPTIONS);
-    for option in options {
-        let position = shortlist.partition_point(|other| priority(other) < priority(&option));
-        if position < MAX_INDEX_OPTIONS {
-            if shortlist.len() == MAX_INDEX_OPTIONS {
-                shortlist.pop();
-            }
-            shortlist.insert(position, option);
-        }
+        options.push((index, range));
     }
-    shortlist
+    Ok(options)
 }
 
 /// Extract column names referenced in a WHERE expression.
@@ -1194,7 +1268,7 @@ mod tests {
     }
 
     #[test]
-    fn shortlist_is_bounded_and_independent_of_catalog_order() {
+    fn every_eligible_index_reaches_the_estimator() {
         use crate::secondary_index::{
             CURRENT_INDEX_ENCODING_VERSION, IndexFieldType, IndexNamespace,
         };
@@ -1212,6 +1286,11 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
+        indexes.push(IndexDefinition {
+            id: 10,
+            name: "duplicate".into(),
+            ..indexes[0].clone()
+        });
         let ranges = (0..8)
             .map(|n| format!("c{n} >= 0"))
             .collect::<Vec<_>>()
@@ -1225,11 +1304,13 @@ mod tests {
             panic!("expected filtered SELECT");
         };
         for _ in 0..2 {
-            let ids = index_options(&indexes, "events", &predicate)
+            let mut ids = index_options(&indexes, "events", &predicate)
+                .unwrap()
                 .into_iter()
                 .map(|(idx, _)| idx.id)
                 .collect::<Vec<_>>();
-            assert_eq!(ids, [9, 8, 0, 1, 2, 3, 4, 5]);
+            ids.sort_unstable();
+            assert_eq!(ids, (0..10).collect::<Vec<_>>());
             indexes.reverse();
         }
     }
