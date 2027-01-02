@@ -16,6 +16,7 @@ const PREFIX_BYTES: usize = 256 * 1024;
 const CACHE_TABLES: usize = 2;
 const TAIL_ROWS: usize = 256;
 const TAIL_BYTES: usize = 64 * 1024;
+const PREFIX_AND_TAIL_KEYS: usize = PREFIX_BYTES + TAIL_ROWS * refresh::MAX_TAIL_KEY;
 
 #[derive(Default)]
 pub(super) struct ScanCounts {
@@ -54,6 +55,33 @@ pub struct SampleCache {
     before_admission: RefCell<Option<Box<dyn FnOnce() + Send>>>,
 }
 
+#[cfg(test)]
+impl SampleCache {
+    pub(crate) fn retained_bytes(&self) -> (usize, usize) {
+        let entries = self.entries.borrow();
+        let mut bytes = size_of::<Self>() + entries.capacity() * size_of::<CachedSample>();
+        let mut keys = 0;
+        for entry in entries.iter() {
+            let sample = &entry.sample;
+            bytes += entry.table.capacity()
+                + entry.uid.capacity()
+                + sample.prefix.capacity() * size_of::<String>()
+                + sample.prefix.iter().map(String::capacity).sum::<usize>()
+                + sample.tail.rows.capacity() * size_of::<TailRow>();
+            for row in &sample.tail.rows {
+                bytes += row.value.capacity();
+                keys += row.key.capacity();
+            }
+            if let Some(tracked) = &sample.keys {
+                keys += tracked.last.capacity()
+                    + tracked.prefix.capacity() * size_of::<String>()
+                    + tracked.prefix.iter().map(String::capacity).sum::<usize>();
+            }
+        }
+        (bytes + keys, keys)
+    }
+}
+
 struct CachedSample {
     roots: Weak<crate::StorageRoots>,
     seq: u64,
@@ -65,6 +93,7 @@ struct CachedSample {
 }
 
 pub(super) struct TableSample {
+    prefix_checked: std::cell::Cell<bool>,
     keys: Option<SampleKeys>,
     prefix: Vec<String>,
     tail: TailSample,
@@ -72,7 +101,61 @@ pub(super) struct TableSample {
     truncated: bool,
 }
 
+// Validate the same object of nullable strings as Row without building a map.
+fn valid_row_shape(value: &str) -> bool {
+    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+    use std::fmt;
+
+    struct Text;
+    impl<'de> Deserialize<'de> for Text {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_str(Self)
+        }
+    }
+    impl Visitor<'_> for Text {
+        type Value = Self;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string")
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+            Ok(Self)
+        }
+    }
+
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a stored row")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map.next_entry::<Text, Option<Text>>()?.is_some() {}
+            Ok(())
+        }
+    }
+    let mut json = serde_json::Deserializer::from_str(value);
+    json.deserialize_map(Fields)
+        .and_then(|()| json.end())
+        .is_ok()
+}
+
 impl TableSample {
+    fn fits_cache(&self, prefix_bytes: usize) -> bool {
+        if prefix_bytes <= PREFIX_BYTES {
+            return true;
+        }
+        // The last prefix row may cross the scan threshold. Borrow only spare
+        // tail key space, without increasing the value or total payload limits.
+        let Some(keys) = &self.keys else { return false };
+        let Some((key, value)) = keys.prefix.last().zip(self.prefix.last()) else {
+            return false;
+        };
+        let tail_keys: usize = self.tail.rows.iter().map(|row| row.key.len()).sum();
+        prefix_bytes - key.len() - value.len() < PREFIX_BYTES
+            && self.prefix.iter().map(String::len).sum::<usize>() <= PREFIX_BYTES
+            && prefix_bytes + tail_keys <= PREFIX_AND_TAIL_KEYS
+    }
+
     pub(super) fn load(
         table: &TableDef,
         db: &crate::OmniKV,
@@ -237,13 +320,15 @@ impl TableSample {
         }
 
         let sample = Self {
+            prefix_checked: std::cell::Cell::new(false),
             keys,
             prefix: sample,
             tail,
             row_count,
             truncated,
         };
-        Ok((sample, cacheable && !truncated && bytes <= PREFIX_BYTES))
+        cacheable &= !truncated && sample.fits_cache(bytes);
+        Ok((sample, cacheable))
     }
 
     pub(super) fn estimate(
@@ -287,6 +372,23 @@ impl TableSample {
                     )
                 })
         };
+        if estimate.is_none() && !collect_histograms && filter.is_none() {
+            if !self.prefix_checked.get() {
+                for value in sample {
+                    crate::volcano::check_query_deadline()?;
+                    if !valid_row_shape(value) {
+                        decode(value)?;
+                    }
+                }
+                self.prefix_checked.set(true);
+            }
+            return Ok(ScanStats {
+                row_count,
+                avg_row_bytes,
+                counts: None,
+                histograms: Vec::new(),
+            });
+        }
         let mut estimate = if truncated {
             None
         } else if let Some(est) = estimate {
@@ -324,6 +426,7 @@ impl TableSample {
                 }
             }
         }
+        self.prefix_checked.set(true);
         let mut counts = estimate.map(ScanEstimate::finish);
         if let Some(limit) = scan_limit
             && let Some(counts) = &mut counts
@@ -727,6 +830,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shape_check_matches_stored_rows() {
+        use crate::catalog::RowFormat;
+        use crate::plan_exec::PlanExecutor;
+        for value in [
+            "{}",
+            r#"{"a":"NULL","b":null,"b":"again"}"#,
+            r#"{"\u0000":"a\nb","a\"b":"\ud83d\udc4b"}"#,
+            r#"{"bad":"\ud800"}"#,
+            r#"{"bad":false}"#,
+            r#"{"bad":0}"#,
+            r#"{"bad":{}}"#,
+            r#"{"bad":[]}"#,
+            r#"{"good":"value"} []"#,
+            r#"{"bad":null,}"#,
+            r#"["bad"]"#,
+            "null",
+            "",
+        ] {
+            for format in [RowFormat::Legacy, RowFormat::Typed] {
+                assert_eq!(
+                    valid_row_shape(value),
+                    PlanExecutor::deserialize_row_checked(value, format).is_ok(),
+                    "{value}"
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn shape_check_agrees_with_json_decode_on_escaped_fields(
+            key in ".{0,32}",
+            text in ".{0,64}",
+            suffix in proptest::sample::select(vec!["", " ", "{}", "x"]),
+            field in proptest::sample::select(vec!["null", "true", "[]", "{}", "0", "\"NULL\""]),
+        ) {
+            let key = serde_json::to_string(&key).unwrap();
+            let text = serde_json::to_string(&text).unwrap();
+            let value = format!(r#"{{{key}:{text},"v":{field}}}{suffix}"#);
+            proptest::prop_assert_eq!(valid_row_shape(&value), serde_json::from_str::<Row>(&value).is_ok());
+        }
+    }
+
+    #[test]
+    fn prefix_values_and_tail_keys_both_limit_cache_admission() {
+        let key = "k".repeat(refresh::MAX_TAIL_KEY);
+        let mut sample = TableSample {
+            prefix_checked: std::cell::Cell::new(false),
+            keys: Some(SampleKeys {
+                prefix: vec!["a".into()],
+                last: key.clone(),
+            }),
+            prefix: vec!["x".repeat(PREFIX_BYTES)],
+            tail: TailSample::new(),
+            row_count: 1,
+            truncated: false,
+        };
+        for _ in 0..TAIL_ROWS - 1 {
+            sample.tail.push("v".into(), &key);
+            sample.row_count += 1;
+        }
+        assert!(sample.fits_cache(PREFIX_BYTES + 1));
+        sample.prefix[0].push('x');
+        assert!(!sample.fits_cache(PREFIX_BYTES + 2));
+        sample.prefix[0].pop();
+        sample.tail.push("v".into(), &key[1..]);
+        sample.row_count += 1;
+        assert!(sample.fits_cache(PREFIX_BYTES + 1));
+        sample.keys.as_mut().unwrap().prefix[0].push('a');
+        assert!(!sample.fits_cache(PREFIX_BYTES + 2));
+    }
+
+    #[test]
+    fn invalid_replacement_cannot_reuse_prefix_validation() {
+        let (db, table, _dir) = sample_fixture();
+        let cache = SampleCache::default();
+        let read = || {
+            let pin = db.snapshot_guard();
+            TableSample::load(
+                &table,
+                &db,
+                pin.sequence(),
+                128,
+                Some(&cache),
+                false,
+                |sample| sample.estimate(&table, None, &[], false, None),
+            )
+        };
+        assert_eq!(read().unwrap().row_count, 1);
+        assert!(cache.entries.borrow()[0].sample.prefix_checked.get());
+        assert_eq!(read().unwrap().row_count, 1);
+        let mut batch = crate::WriteBatch::new();
+        batch
+            .set(&format!("{}1", table.row_prefix()), r#"{"id":1}"#.into())
+            .unwrap();
+        db.commit_batch(&batch).unwrap();
+        assert!(matches!(read(), Err(error) if error.contains("invalid stored row JSON")));
+        assert_eq!(cache.refreshes.get(), 1);
+        assert!(cache.entries.borrow().is_empty());
+    }
+
+    #[test]
     fn limit_projects_only_the_missing_matches() {
         let prefix = ScanProgress {
             visited: 1000,
@@ -1075,6 +1280,7 @@ mod tests {
 
         let (_db, table, _dir) = sample_fixture();
         let mut sample = TableSample {
+            prefix_checked: std::cell::Cell::new(false),
             keys: None,
             prefix: vec![r#"{"id":"0"}"#.into(); 1000],
             tail: TailSample::new(),

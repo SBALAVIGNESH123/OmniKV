@@ -4436,6 +4436,128 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual comparison of cold and cached EXPLAIN"]
+    fn compare_cold_scan_planning() {
+        use std::time::Instant;
+
+        for (size, padding) in [(500, 0), (10000, 0), (10000, 1024)] {
+            let (exec, _dir) = sample_executor();
+            exec.execute(
+                &parse_sql(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, flag INTEGER, payload TEXT)",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let prefix = exec.catalog.get_table("items").unwrap().row_prefix();
+            let mut batch = crate::WriteBatch::new();
+            for id in 1..=size {
+                let row = serde_json::json!({"id": id.to_string(), "flag": (id%3).to_string(), "payload": "x".repeat(padding)});
+                batch
+                    .set(&format!("{prefix}{id}"), row.to_string())
+                    .unwrap();
+                if id % 250 == 0 {
+                    exec.db.commit_batch(&batch).unwrap();
+                    batch = crate::WriteBatch::new();
+                }
+            }
+            exec.db.compact_sstables().unwrap();
+            let fresh = || SqlExecutor::new(exec.db.clone(), exec.catalog.clone());
+            let statements = [
+                parse_sql("EXPLAIN SELECT id FROM items LIMIT 5").unwrap(),
+                parse_sql("EXPLAIN SELECT id FROM items WHERE flag = 1 LIMIT 5").unwrap(),
+            ];
+            let measure = |executor: &SqlExecutor, i: usize| {
+                let start = Instant::now();
+                let ExecResult::Rows { rows, .. } = executor.execute(&statements[i]).unwrap()
+                else {
+                    panic!("expected an EXPLAIN plan");
+                };
+                (start.elapsed().as_nanos(), rows)
+            };
+            let expected = [measure(&fresh(), 0).1, measure(&fresh(), 1).1];
+            let mut cold = [[0; 21]; 2];
+            let mut warm = cold;
+            let mut mixed = cold;
+            let mut memory = [(0, 0); 2];
+            let mut hits = [0; 2];
+            for n in 0..21 {
+                for first in [n % 2, 1 - n % 2] {
+                    let executor = fresh();
+                    let (time, plan) = measure(&executor, first);
+                    assert_eq!(plan, expected[first]);
+                    cold[first][n] = time;
+                    memory[first] = executor.scan_samples.retained_bytes();
+                    for next in [first, 1 - first] {
+                        let (time, plan) = measure(&executor, next);
+                        assert_eq!(plan, expected[next]);
+                        if next == first {
+                            warm[next][n] = time;
+                        } else {
+                            mixed[next][n] = time;
+                        }
+                    }
+                    hits[first] += executor.scan_samples.hits.get();
+                }
+            }
+            for i in 0..2 {
+                assert_eq!(hits[i], 42);
+                cold[i].sort_unstable();
+                warm[i].sort_unstable();
+                mixed[i].sort_unstable();
+                println!(
+                    "size={size} padding={padding} filtered={} cold_ns={} warm_ns={} switched_ns={} cache_bytes={} key_bytes={} hits={}",
+                    i == 1,
+                    cold[i][10],
+                    warm[i][10],
+                    mixed[i][10],
+                    memory[i].0,
+                    memory[i].1,
+                    hits[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn samples_switch_filters_across_wide_row_updates() {
+        let (exec, _dir) = sample_executor();
+        let prefix = exec.catalog.get_table("t").unwrap().row_prefix();
+        let mut batch = crate::WriteBatch::new();
+        for id in 1000..1400 {
+            let row =
+                serde_json::json!({"id": id.to_string(), "flag": "0", "pad": "x".repeat(1024)});
+            batch
+                .set(&format!("{prefix}{id}"), row.to_string())
+                .unwrap();
+        }
+        exec.db.commit_batch(&batch).unwrap();
+        let unfiltered = "EXPLAIN SELECT id FROM t LIMIT 2";
+        let filtered = "EXPLAIN SELECT id FROM t WHERE flag = 1";
+        let compare = |sql| {
+            let fresh = SqlExecutor::new(exec.db.clone(), exec.catalog.clone());
+            assert_eq!(rows(&exec, sql), rows(&fresh, sql));
+        };
+        compare(unfiltered);
+        compare(filtered);
+        compare(unfiltered);
+        assert_eq!(exec.scan_samples.hits.get(), 2);
+
+        let mut batch = crate::WriteBatch::new();
+        batch
+            .set(&format!("{prefix}1"), r#"{"id":"1","flag":"0"}"#.into())
+            .unwrap();
+        exec.db.commit_batch(&batch).unwrap();
+        compare(unfiltered);
+        compare(filtered);
+        assert_eq!(exec.scan_samples.refreshes.get(), 1);
+        assert_eq!(
+            rows(&exec, "SELECT id FROM t WHERE flag = 1"),
+            [vec![Some("2".into())]]
+        );
+    }
+
+    #[test]
     fn samples_recheck_predicates_and_follow_storage_changes() {
         let (exec, _dir) = sample_executor();
         let check = |flag, expected, hits| {
